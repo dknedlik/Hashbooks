@@ -1,0 +1,857 @@
+package service
+
+import (
+	"cmp"
+	"math"
+	"math/bits"
+	"slices"
+	"strings"
+	"time"
+	"unicode"
+
+	"pagezero/internal/model"
+	"pagezero/internal/store"
+)
+
+type AddBookInput struct {
+	WorkID, EditionID uint32
+	Status            model.Status
+	Shelves           uint64
+	OwnedFormats      model.OwnedFormats
+	StartedDate       model.Date
+}
+
+type FinishBookInput struct {
+	EditionID              uint32
+	StartedDate, EndedDate model.Date
+	Rating                 *model.Rating
+	ReviewText             *string
+	ReviewHasSpoilers      *bool
+}
+
+type MarkDNFInput struct {
+	EditionID  uint32
+	EndedDate  model.Date
+	DNFPercent uint8
+	DNFPages   uint32
+	DNFReason  string
+}
+
+type LogProgressInput struct {
+	Unit      model.ProgressUnit
+	Value     uint32
+	Note      string
+	LoggedAt  int64
+	EditionID uint32
+}
+
+type ProgressResult struct {
+	model.ProgressLog
+	Note             string  `json:"note"`
+	EstimatedPercent float64 `json:"estimated_percent"`
+	EstimatedPages   uint32  `json:"estimated_pages"`
+}
+
+type RateReviewInput struct {
+	Rating                                       model.Rating
+	ReviewHasSpoilers                            bool
+	CharTraits                                   model.CharTraits
+	ReviewText, PrivateNotes, ContentWarningNote string
+}
+
+type OverridesInput struct {
+	MoodsOverridden bool
+	MoodOverrides   model.MoodMask
+	PaceOverridden  bool
+	PaceOverride    model.Pace
+	FocusOverridden bool
+	FocusOverride   model.Focus
+}
+
+func dateOf(t time.Time) model.Date {
+	y, m, d := t.Date()
+	return model.Date(y*10000 + int(m)*100 + d)
+}
+
+func dateTime(d model.Date) time.Time {
+	return time.Date(int(d)/10000, time.Month(d/100%100), int(d%100), 0, 0, 0, 0, time.UTC)
+}
+
+func shelfMask(shelves []model.UserShelf) (mask uint64) {
+	for _, shelf := range shelves {
+		mask |= uint64(1) << shelf.Slot
+	}
+	return mask
+}
+
+type bookState struct {
+	book    model.UserBook
+	active  model.ReadThrough
+	text    model.UserBookText
+	shelves uint64
+}
+
+func (s *Service) readBookState(userID, workID uint32) (bookState, error) {
+	var b bookState
+	err := s.st.ViewLibrary(userID, func(v store.LibraryView) error {
+		b.shelves = shelfMask(v.Shelves())
+		b.book, _ = v.GetBook(workID)
+		if b.book.ID != 0 {
+			b.text, _ = v.BookText(b.book.ID)
+			v.ReadThroughs(b.book.ID, func(r model.ReadThrough) bool {
+				if r.Outcome == model.OutcomeInProgress {
+					b.active = r
+				}
+				return true
+			})
+		}
+		return nil
+	})
+	return b, err
+}
+
+func (s *Service) readingState(userID, workID uint32) (bookState, error) {
+	b, err := s.readBookState(userID, workID)
+	if err == nil && b.book.ID == 0 {
+		err = ErrNotFound
+	}
+	return b, err
+}
+
+func (s *Service) catalog(workID, editionID uint32) (model.Work, model.Edition, error) {
+	work, ok := s.st.GetWork(workID)
+	if !ok {
+		return model.Work{}, model.Edition{}, ErrNotFound
+	}
+	if editionID == 0 {
+		return work, model.Edition{}, nil
+	}
+	edition, ok := s.st.GetEdition(editionID)
+	if !ok {
+		return work, model.Edition{}, ErrNotFound
+	}
+	if edition.WorkID != workID {
+		return work, model.Edition{}, ErrInvalid
+	}
+	return work, edition, nil
+}
+
+func (s *Service) saveBook(b model.UserBook) (model.UserBook, error) {
+	b.UpdatedAt = s.now().Unix()
+	if b.ID == 0 {
+		b.AddedAt = b.UpdatedAt
+	}
+	return s.st.PutUserBook(b.UserID, b)
+}
+
+func (s *Service) AddBook(userID uint32, in AddBookInput) (model.UserBook, error) {
+	defer s.lockUser(userID)()
+	state, err := s.readBookState(userID, in.WorkID)
+	if err != nil {
+		return model.UserBook{}, err
+	}
+	if in.Shelves&^state.shelves != 0 || !in.StartedDate.Valid() {
+		return model.UserBook{}, ErrInvalid
+	}
+	b := state.book
+	b.UserID, b.WorkID = userID, in.WorkID
+	b.Status, b.Shelves, b.OwnedFormats = in.Status, in.Shelves, in.OwnedFormats
+	if in.EditionID != 0 {
+		b.EditionID = in.EditionID
+	}
+	if !b.Status.Valid() || !b.OwnedFormats.Valid() {
+		return model.UserBook{}, ErrInvalid
+	}
+	if b.Status == model.StatusReading {
+		b, _, err = s.saveReading(b, state.active, b.Status, in.EditionID, in.StartedDate, 0)
+		return b, err
+	}
+	return s.saveBook(b)
+}
+
+func (s *Service) UpdateStatus(userID, workID uint32, status model.Status, editionID uint32, date model.Date) (model.UserBook, error) {
+	defer s.lockUser(userID)()
+	state, err := s.readingState(userID, workID)
+	if err != nil {
+		return model.UserBook{}, err
+	}
+	if !status.Valid() || !date.Valid() {
+		return model.UserBook{}, ErrInvalid
+	}
+	b := state.book
+	switch status {
+	case model.StatusReading:
+		b, _, err = s.saveReading(b, state.active, status, editionID, date, 0)
+	case model.StatusFinished, model.StatusDNF:
+		b, _, err = s.saveReading(b, state.active, status, editionID, 0, date)
+	case model.StatusPaused, model.StatusTBR:
+		b.Status = status
+		if editionID != 0 {
+			b.EditionID = editionID
+		}
+		b, err = s.saveBook(b)
+	}
+	return b, err
+}
+
+func (s *Service) StartReRead(userID, workID, editionID uint32, started model.Date) (model.ReadThrough, error) {
+	defer s.lockUser(userID)()
+	state, err := s.readingState(userID, workID)
+	if err != nil {
+		return model.ReadThrough{}, err
+	}
+	if state.active.ID != 0 {
+		return model.ReadThrough{}, ErrConflict
+	}
+	_, read, err := s.saveReading(state.book, state.active, model.StatusReading, editionID, started, 0)
+	return read, err
+}
+
+func (s *Service) FinishBook(userID, workID uint32, in FinishBookInput) (model.UserBook, model.ReadThrough, error) {
+	defer s.lockUser(userID)()
+	state, err := s.readingState(userID, workID)
+	if err != nil {
+		return model.UserBook{}, model.ReadThrough{}, err
+	}
+	b := state.book
+	if in.Rating != nil {
+		b.Rating = *in.Rating
+	}
+	if in.ReviewHasSpoilers != nil {
+		b.ReviewHasSpoilers = *in.ReviewHasSpoilers
+	}
+	b, read, err := s.saveReadingBeforeBook(b, state.active, model.StatusFinished, in.EditionID, in.StartedDate, in.EndedDate, func(r model.ReadThrough) error {
+		if in.ReviewText == nil {
+			return nil
+		}
+		state.text.UserBookID, state.text.ReviewText = b.ID, *in.ReviewText
+		return s.st.PutUserBookText(userID, state.text)
+	})
+	return b, read, err
+}
+
+func (s *Service) MarkDNF(userID, workID uint32, in MarkDNFInput) (model.UserBook, model.ReadThrough, error) {
+	defer s.lockUser(userID)()
+	state, err := s.readingState(userID, workID)
+	if err != nil {
+		return model.UserBook{}, model.ReadThrough{}, err
+	}
+	read := state.active
+	read.DNFPercent, read.DNFPages = in.DNFPercent, in.DNFPages
+	b, read, err := s.saveReadingBeforeBook(state.book, read, model.StatusDNF, in.EditionID, 0, in.EndedDate, func(r model.ReadThrough) error {
+		if in.DNFReason == "" {
+			return nil
+		}
+		return s.st.PutReadThroughReason(userID, r.ID, in.DNFReason)
+	})
+	return b, read, err
+}
+
+func (s *Service) saveReading(b model.UserBook, r model.ReadThrough, status model.Status, editionID uint32, started, ended model.Date) (model.UserBook, model.ReadThrough, error) {
+	return s.saveReadingBeforeBook(b, r, status, editionID, started, ended, nil)
+}
+
+func (s *Service) saveReadingBeforeBook(b model.UserBook, r model.ReadThrough, status model.Status, editionID uint32, started, ended model.Date, beforeBook func(model.ReadThrough) error) (model.UserBook, model.ReadThrough, error) {
+	previous := r
+	b.Status = status
+	r.UserID, r.WorkID, r.UserBookID = b.UserID, b.WorkID, b.ID
+	r.EditionID = firstID(editionID, r.EditionID, b.EditionID)
+	b.EditionID = r.EditionID
+	if _, _, err := s.catalog(b.WorkID, r.EditionID); err != nil {
+		return model.UserBook{}, model.ReadThrough{}, err
+	}
+	if !started.Valid() || !ended.Valid() || r.DNFPercent > 100 || b.Validate() != nil {
+		return model.UserBook{}, model.ReadThrough{}, ErrInvalid
+	}
+	if started != 0 && (r.ID == 0 || status != model.StatusReading) {
+		r.StartedDate = started
+	}
+	today := dateOf(s.now())
+	if status == model.StatusReading {
+		if r.StartedDate == 0 && r.ID == 0 {
+			r.StartedDate = today
+		}
+	} else {
+		r.Outcome = model.OutcomeFinished
+		if status == model.StatusDNF {
+			r.Outcome = model.OutcomeDNF
+		}
+		if ended == 0 {
+			ended = today
+		}
+		r.EndedDate = ended
+	}
+	if r.StartedDate != 0 && r.EndedDate != 0 && r.EndedDate < r.StartedDate {
+		return model.UserBook{}, model.ReadThrough{}, ErrInvalid
+	}
+	var err error
+	if b.ID == 0 {
+		initial := b
+		if status == model.StatusFinished || status == model.StatusDNF {
+			initial.Status = model.StatusReading
+		}
+		b, err = s.saveBook(initial)
+		if err != nil {
+			return model.UserBook{}, model.ReadThrough{}, err
+		}
+		b.Status = status
+	}
+	r.UserBookID = b.ID
+	if r == previous && r.ID != 0 {
+		b, err = s.saveBook(b)
+		return b, r, err
+	}
+	r, err = s.st.PutReadThrough(b.UserID, r)
+	if err != nil {
+		return b, model.ReadThrough{}, err
+	}
+	if beforeBook != nil {
+		if err := beforeBook(r); err != nil {
+			return b, r, err
+		}
+	}
+	b, err = s.saveBook(b)
+	return b, r, err
+}
+
+func firstID(ids ...uint32) uint32 {
+	for _, id := range ids {
+		if id != 0 {
+			return id
+		}
+	}
+	return 0
+}
+
+func readingSize(work model.Work, edition model.Edition) (uint32, uint32) {
+	return firstID(edition.PageCount, work.MedianPages), edition.AudioSeconds
+}
+
+func progressAmounts(p model.ProgressLog, pages, seconds uint32) (percent, pageAmount, audioSeconds float64) {
+	switch p.Unit {
+	case model.UnitPages:
+		pageAmount = float64(p.Value)
+		if pages != 0 {
+			percent = 100 * pageAmount / float64(pages)
+			audioSeconds = float64(seconds) * min(100, percent) / 100
+		}
+	case model.UnitAudioSeconds:
+		audioSeconds = float64(p.Value)
+		if seconds != 0 {
+			percent = 100 * audioSeconds / float64(seconds)
+			pageAmount = float64(pages) * min(100, percent) / 100
+		}
+	case model.UnitPercent:
+		percent = float64(p.Value)
+		pageAmount = float64(pages) * percent / 100
+		audioSeconds = float64(seconds) * percent / 100
+	}
+	return min(100, percent), pageAmount, audioSeconds
+}
+
+func progressView(log model.ProgressLog, note string, work model.Work, edition model.Edition) ProgressResult {
+	pages, seconds := readingSize(work, edition)
+	percent, amount, _ := progressAmounts(log, pages, seconds)
+	return ProgressResult{log, note, percent, uint32(math.Round(amount))}
+}
+
+func (s *Service) LogProgress(userID, workID uint32, in LogProgressInput) (ProgressResult, error) {
+	defer s.lockUser(userID)()
+	state, err := s.readingState(userID, workID)
+	if err != nil {
+		return ProgressResult{}, err
+	}
+	log := model.ProgressLog{ReadThroughID: 1, LoggedAt: in.LoggedAt, Unit: in.Unit, Value: in.Value}
+	if log.Validate() != nil {
+		return ProgressResult{}, ErrInvalid
+	}
+	if log.LoggedAt == 0 {
+		log.LoggedAt = s.now().Unix()
+	}
+	work, edition, err := s.catalog(workID, firstID(in.EditionID, state.active.EditionID, state.book.EditionID))
+	if err != nil {
+		return ProgressResult{}, err
+	}
+	_, read, err := s.saveReading(state.book, state.active, model.StatusReading, in.EditionID, 0, 0)
+	if err != nil {
+		return ProgressResult{}, err
+	}
+	log.ReadThroughID = read.ID
+	log, err = s.st.AppendProgress(userID, log)
+	if err != nil {
+		return ProgressResult{}, err
+	}
+	if in.Note != "" {
+		if err := s.st.PutProgressNote(userID, log.ID, in.Note); err != nil {
+			return ProgressResult{}, err
+		}
+	}
+	return progressView(log, in.Note, work, edition), nil
+}
+
+func (s *Service) RateAndReview(userID, workID uint32, in RateReviewInput) (model.UserBook, error) {
+	defer s.lockUser(userID)()
+	state, err := s.readingState(userID, workID)
+	if err != nil {
+		return model.UserBook{}, err
+	}
+	b := state.book
+	b.Rating, b.ReviewHasSpoilers, b.CharTraits = in.Rating, in.ReviewHasSpoilers, in.CharTraits
+	b, err = s.saveBook(b)
+	if err != nil {
+		return model.UserBook{}, err
+	}
+	return b, s.st.PutUserBookText(userID, model.UserBookText{
+		UserBookID: b.ID, ReviewText: in.ReviewText, PrivateNotes: in.PrivateNotes, ContentWarningNote: in.ContentWarningNote,
+	})
+}
+
+func (s *Service) SetOverrides(userID, workID uint32, in OverridesInput) (model.UserBook, error) {
+	return s.editBook(userID, workID, func(b *model.UserBook) {
+		b.MoodsOverridden, b.MoodOverrides = in.MoodsOverridden, in.MoodOverrides
+		b.PaceOverridden, b.PaceOverride = in.PaceOverridden, in.PaceOverride
+		b.FocusOverridden, b.FocusOverride = in.FocusOverridden, in.FocusOverride
+	})
+}
+
+func (s *Service) SetOwnedFormats(userID, workID uint32, owned model.OwnedFormats) (model.UserBook, error) {
+	return s.editBook(userID, workID, func(b *model.UserBook) { b.OwnedFormats = owned })
+}
+
+func (s *Service) editBook(userID, workID uint32, edit func(*model.UserBook)) (model.UserBook, error) {
+	defer s.lockUser(userID)()
+	var b model.UserBook
+	err := s.st.ViewLibrary(userID, func(v store.LibraryView) error {
+		var ok bool
+		b, ok = v.GetBook(workID)
+		if !ok {
+			return ErrNotFound
+		}
+		return nil
+	})
+	if err != nil {
+		return model.UserBook{}, err
+	}
+	edit(&b)
+	return s.saveBook(b)
+}
+
+func (s *Service) ListShelves(userID uint32) ([]model.UserShelf, error) {
+	var shelves []model.UserShelf
+	err := s.st.ViewLibrary(userID, func(v store.LibraryView) error {
+		shelves = v.Shelves()
+		return nil
+	})
+	return shelves, err
+}
+
+func (s *Service) CreateShelf(userID uint32, name string) (model.UserShelf, error) {
+	defer s.lockUser(userID)()
+	shelves, err := s.ListShelves(userID)
+	if err != nil {
+		return model.UserShelf{}, err
+	}
+	slot := bits.TrailingZeros64(^shelfMask(shelves))
+	if slot == 64 {
+		return model.UserShelf{}, ErrConflict
+	}
+	return s.saveShelf(userID, uint8(slot), name)
+}
+
+func (s *Service) RenameShelf(userID uint32, slot uint8, name string) (model.UserShelf, error) {
+	defer s.lockUser(userID)()
+	if err := s.checkShelf(userID, slot); err != nil {
+		return model.UserShelf{}, err
+	}
+	return s.saveShelf(userID, slot, name)
+}
+
+func (s *Service) saveShelf(userID uint32, slot uint8, name string) (model.UserShelf, error) {
+	shelf := model.UserShelf{Slot: slot, Name: model.NormalizeWhitespace(name)}
+	if err := s.st.PutUserShelf(userID, shelf); err != nil {
+		return model.UserShelf{}, err
+	}
+	return shelf, nil
+}
+
+func (s *Service) checkShelf(userID uint32, slot uint8) error {
+	if slot >= 64 {
+		return ErrInvalid
+	}
+	shelves, err := s.ListShelves(userID)
+	if err != nil {
+		return err
+	}
+	if shelfMask(shelves)&(uint64(1)<<slot) == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Service) DeleteShelf(userID uint32, slot uint8) error {
+	defer s.lockUser(userID)()
+	if err := s.checkShelf(userID, slot); err != nil {
+		return err
+	}
+	return s.st.DeleteUserShelf(userID, slot)
+}
+
+func (s *Service) SetBookShelves(userID, workID uint32, shelves uint64) (model.UserBook, error) {
+	defer s.lockUser(userID)()
+	state, err := s.readingState(userID, workID)
+	if err != nil {
+		return model.UserBook{}, err
+	}
+	if shelves&^state.shelves != 0 {
+		return model.UserBook{}, ErrInvalid
+	}
+	state.book.Shelves = shelves
+	return s.saveBook(state.book)
+}
+
+type BooksFilter struct {
+	Status               *model.Status
+	ShelfSlot            int // -1 disables shelf filtering.
+	Format               model.Format
+	YearFinished         int
+	Mood                 model.MoodMask
+	Pace                 model.Pace
+	Focus                model.Focus
+	GenreTheme           model.GenreThemeMask
+	MinRating, MaxRating model.Rating
+	Query, Sort          string
+	Limit, Offset        int
+}
+
+type BookSummary struct {
+	Work           model.Work
+	Edition        model.Edition
+	UserBook       model.UserBook
+	LastFinished   model.Date
+	EffectiveMoods model.MoodMask
+	EffectivePace  model.Pace
+	EffectiveFocus model.Focus
+}
+
+type BooksPage struct {
+	Books                []BookSummary
+	Total, Limit, Offset int
+}
+
+type ReadThroughDetail struct {
+	model.ReadThrough
+	Edition      model.Edition    `json:"edition"`
+	DNFReason    string           `json:"dnf_reason"`
+	ProgressLogs []ProgressResult `json:"progress_logs"`
+}
+
+type BookDetail struct {
+	Work           model.Work
+	WorkMeta       model.WorkMeta
+	Editions       []model.Edition
+	SimilarWorks   []SimilarWork
+	HasUserBook    bool
+	UserBook       model.UserBook
+	UserBookText   model.UserBookText
+	ReadThroughs   []ReadThroughDetail
+	EffectiveMoods model.MoodMask
+	EffectivePace  model.Pace
+	EffectiveFocus model.Focus
+	Shelves        []model.UserShelf
+}
+
+type libraryBook struct {
+	book  model.UserBook
+	text  model.UserBookText
+	reads []ReadThroughDetail
+}
+
+func copyBook(v store.LibraryView, b model.UserBook, logs, text bool) libraryBook {
+	result := libraryBook{book: b}
+	if text {
+		result.text, _ = v.BookText(b.ID)
+	}
+	v.ReadThroughs(b.ID, func(read model.ReadThrough) bool {
+		r := ReadThroughDetail{ReadThrough: read}
+		if text {
+			r.DNFReason, _ = v.DNFReason(read.ID)
+		}
+		if logs {
+			v.ProgressLogs(read.ID, func(log model.ProgressLog) bool {
+				p := ProgressResult{ProgressLog: log}
+				if text {
+					p.Note, _ = v.ProgressNote(log.ID)
+				}
+				r.ProgressLogs = append(r.ProgressLogs, p)
+				return true
+			})
+		}
+		result.reads = append(result.reads, r)
+		return true
+	})
+	return result
+}
+
+func (s *Service) librarySnapshot(userID uint32, reads, logs, text bool) ([]libraryBook, []model.UserShelf, error) {
+	var books []libraryBook
+	var shelves []model.UserShelf
+	err := s.st.ViewLibrary(userID, func(v store.LibraryView) error {
+		shelves = v.Shelves()
+		v.Books(func(b model.UserBook) bool {
+			entry := libraryBook{book: b}
+			if reads {
+				entry = copyBook(v, b, logs, text)
+			}
+			books = append(books, entry)
+			return true
+		})
+		return nil
+	})
+	return books, shelves, err
+}
+
+func (s *Service) summary(b model.UserBook) BookSummary {
+	work, _ := s.st.GetWork(b.WorkID)
+	edition, _ := s.st.GetEdition(b.EditionID)
+	return BookSummary{
+		Work: work, Edition: edition, UserBook: b,
+		EffectiveMoods: model.EffectiveMoods(work.Moods, b),
+		EffectivePace:  model.EffectivePace(work.Pace, b),
+		EffectiveFocus: model.EffectiveFocus(work.Focus, b),
+	}
+}
+
+func (b BookSummary) matchesFacets(shelf int, mood model.MoodMask, pace model.Pace, focus model.Focus, genre model.GenreThemeMask) bool {
+	return (shelf == -1 || b.UserBook.Shelves&(uint64(1)<<shelf) != 0) &&
+		b.EffectiveMoods.Has(mood) && (pace == 0 || b.EffectivePace == pace) &&
+		(focus == 0 || b.EffectiveFocus == focus) && b.Work.GenreThemes.Has(genre)
+}
+
+func validFacets(shelf int, format model.Format, mood model.MoodMask, pace model.Pace, focus model.Focus, genre model.GenreThemeMask) bool {
+	return shelf >= -1 && shelf < 64 && format.Valid() && mood.Valid() && pace.Valid() && focus.Valid() && genre.Valid()
+}
+
+func (s *Service) ListBooks(userID uint32, f BooksFilter) (BooksPage, error) {
+	if !validFacets(f.ShelfSlot, f.Format, f.Mood, f.Pace, f.Focus, f.GenreTheme) ||
+		f.Offset < 0 || f.Limit < 0 || f.YearFinished < 0 || f.YearFinished > 9999 ||
+		!f.MinRating.Valid() || !f.MaxRating.Valid() || (f.MaxRating != 0 && f.MinRating > f.MaxRating) ||
+		(f.Status != nil && !f.Status.Valid()) {
+		return BooksPage{}, ErrInvalid
+	}
+	switch f.Sort {
+	case "", "added_desc", "updated_desc", "finished_desc", "rating_desc", "title_asc":
+	default:
+		return BooksPage{}, ErrInvalid
+	}
+	books, _, err := s.librarySnapshot(userID, f.YearFinished != 0 || f.Sort == "finished_desc", false, false)
+	if err != nil {
+		return BooksPage{}, err
+	}
+	rows := make([]BookSummary, 0)
+	tokens := strings.Fields(strings.ToLower(f.Query))
+	for _, entry := range books {
+		b := entry.book
+		if (f.Status != nil && b.Status != *f.Status) || b.Rating < f.MinRating || (f.MaxRating != 0 && b.Rating > f.MaxRating) {
+			continue
+		}
+		row := s.summary(b)
+		if (f.Format != 0 && row.Edition.Format != f.Format) || !row.matchesFacets(f.ShelfSlot, f.Mood, f.Pace, f.Focus, f.GenreTheme) {
+			continue
+		}
+		if len(tokens) != 0 && !matchesQuery(row, tokens) {
+			continue
+		}
+		yearMatch := f.YearFinished == 0
+		for _, r := range entry.reads {
+			if r.Outcome == model.OutcomeFinished {
+				row.LastFinished = max(row.LastFinished, r.EndedDate)
+				yearMatch = yearMatch || int(r.EndedDate)/10000 == f.YearFinished
+			}
+		}
+		if yearMatch {
+			rows = append(rows, row)
+		}
+	}
+	slices.SortFunc(rows, func(a, b BookSummary) int {
+		var order int
+		switch f.Sort {
+		case "updated_desc":
+			order = cmp.Compare(b.UserBook.UpdatedAt, a.UserBook.UpdatedAt)
+		case "finished_desc":
+			order = cmp.Compare(b.LastFinished, a.LastFinished)
+		case "rating_desc":
+			order = cmp.Compare(b.UserBook.Rating, a.UserBook.Rating)
+		case "title_asc":
+			order = cmp.Compare(strings.ToLower(a.Work.Title), strings.ToLower(b.Work.Title))
+		default:
+			order = cmp.Compare(b.UserBook.AddedAt, a.UserBook.AddedAt)
+		}
+		if order == 0 {
+			order = cmp.Compare(a.UserBook.ID, b.UserBook.ID)
+		}
+		return order
+	})
+	start := min(f.Offset, len(rows))
+	end := len(rows)
+	if f.Limit != 0 {
+		end = start + min(f.Limit, end-start)
+	}
+	return BooksPage{Books: rows[start:end:end], Total: len(rows), Limit: f.Limit, Offset: f.Offset}, nil
+}
+
+func matchesQuery(b BookSummary, tokens []string) bool {
+	title := strings.ToLower(b.Work.Title)
+	edition := strings.ToLower(b.Edition.Title)
+	for _, token := range tokens {
+		if strings.Contains(title, token) || strings.Contains(edition, token) {
+			continue
+		}
+		if !slices.ContainsFunc(b.Work.Authors, func(author string) bool {
+			return strings.Contains(strings.ToLower(author), token)
+		}) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Service) GetBookDetail(userID, workID uint32) (BookDetail, error) {
+	var entry libraryBook
+	var shelves []model.UserShelf
+	err := s.st.ViewLibrary(userID, func(v store.LibraryView) error {
+		if b, ok := v.GetBook(workID); ok {
+			entry = copyBook(v, b, true, true)
+			shelves = v.Shelves()
+		}
+		return nil
+	})
+	if err != nil {
+		return BookDetail{}, err
+	}
+	work, ok := s.st.GetWork(workID)
+	if !ok {
+		return BookDetail{}, ErrNotFound
+	}
+	meta, _ := s.st.GetWorkMeta(workID)
+	b := entry.book
+	return BookDetail{
+		Work: work, WorkMeta: meta, Editions: s.st.ListEditions(workID), SimilarWorks: s.SimilarWorks(workID, 6),
+		HasUserBook: b.ID != 0, UserBook: b, UserBookText: entry.text, ReadThroughs: s.enrichReads(entry.reads, work),
+		EffectiveMoods: model.EffectiveMoods(work.Moods, b), EffectivePace: model.EffectivePace(work.Pace, b),
+		EffectiveFocus: model.EffectiveFocus(work.Focus, b), Shelves: bookShelves(shelves, b.Shelves),
+	}, nil
+}
+
+func (s *Service) enrichReads(reads []ReadThroughDetail, work model.Work) []ReadThroughDetail {
+	if reads == nil {
+		reads = []ReadThroughDetail{}
+	}
+	for i := range reads {
+		r := &reads[i]
+		r.Edition, _ = s.st.GetEdition(r.EditionID)
+		sortLogs(r.ProgressLogs)
+		for j, p := range r.ProgressLogs {
+			r.ProgressLogs[j] = progressView(p.ProgressLog, p.Note, work, r.Edition)
+		}
+		if r.ProgressLogs == nil {
+			r.ProgressLogs = []ProgressResult{}
+		}
+	}
+	return reads
+}
+
+func sortLogs(logs []ProgressResult) {
+	slices.SortFunc(logs, func(a, b ProgressResult) int {
+		if c := cmp.Compare(a.LoggedAt, b.LoggedAt); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.ID, b.ID)
+	})
+}
+
+func bookShelves(shelves []model.UserShelf, mask uint64) []model.UserShelf {
+	result := make([]model.UserShelf, 0)
+	for _, shelf := range shelves {
+		if mask&(uint64(1)<<shelf.Slot) != 0 {
+			result = append(result, shelf)
+		}
+	}
+	return result
+}
+
+type SimilarWork struct {
+	Work  model.Work
+	Score int
+}
+
+func (s *Service) SimilarWorks(workID uint32, limit int) []SimilarWork {
+	work, ok := s.st.GetWork(workID)
+	if !ok || limit <= 0 {
+		return nil
+	}
+	meta, _ := s.st.GetWorkMeta(workID)
+	const perQuery = 32
+	queries := make([]string, 0, 12)
+	add := func(q string) {
+		q = strings.ToLower(strings.TrimSpace(q))
+		if q != "" && strings.ContainsFunc(q, func(r rune) bool { return unicode.IsLetter(r) || unicode.IsNumber(r) }) &&
+			!slices.Contains(queries, q) {
+			queries = append(queries, q)
+		}
+	}
+	for _, author := range work.Authors[:min(4, len(work.Authors))] {
+		add(author)
+	}
+	tokens := func(value string, cap int) {
+		for _, token := range strings.FieldsFunc(value, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsNumber(r) }) {
+			if len(queries) >= cap {
+				break
+			}
+			switch strings.ToLower(token) {
+			case "the", "and", "for", "with", "from":
+				continue
+			}
+			if len(token) >= 3 {
+				add(token)
+			}
+		}
+	}
+	tokens(work.Title, len(queries)+4)
+	for _, subject := range meta.Subjects {
+		if len(queries) >= 12 {
+			break
+		}
+		tokens(subject, 12)
+	}
+	seen := map[uint32]bool{workID: true}
+	var found []SimilarWork
+	for _, q := range queries {
+		for _, candidate := range s.st.SearchWorks(q, perQuery) {
+			if seen[candidate.ID] {
+				continue
+			}
+			seen[candidate.ID] = true
+			score := 4*bits.OnesCount64(uint64(work.Moods&candidate.Moods)) +
+				3*bits.OnesCount64(uint64(work.GenreThemes&candidate.GenreThemes))
+			if work.Pace == candidate.Pace {
+				score += 2
+			}
+			if work.Focus == candidate.Focus {
+				score += 2
+			}
+			if slices.ContainsFunc(candidate.Authors, func(author string) bool {
+				return slices.ContainsFunc(work.Authors, func(original string) bool { return strings.EqualFold(author, original) })
+			}) {
+				score += 2
+			}
+			found = append(found, SimilarWork{candidate, score})
+		}
+	}
+	slices.SortFunc(found, func(a, b SimilarWork) int {
+		if a.Score != b.Score {
+			return cmp.Compare(b.Score, a.Score)
+		}
+		return cmp.Compare(a.Work.ID, b.Work.ID)
+	})
+	return found[:min(limit, len(found))]
+}

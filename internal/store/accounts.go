@@ -2,11 +2,58 @@ package store
 
 import (
 	"cmp"
+	"crypto/rand"
+	"errors"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 
 	"pagezero/internal/model"
 )
+
+// TOTPKey loads or provisions the private key used to seal enrollment secrets.
+// It is kept outside snapshots and the WAL.
+func (s *Store) TOTPKey() ([32]byte, error) {
+	var key [32]byte
+	path := filepath.Join(s.dir, "totp.key")
+	data, err := os.ReadFile(path)
+	if err == nil {
+		if len(data) != len(key) {
+			return key, ErrCorrupt
+		}
+		copy(key[:], data)
+		return key, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return key, err
+	}
+	if _, err := rand.Read(key[:]); err != nil {
+		return key, err
+	}
+	f, err := os.CreateTemp(s.dir, "totp-key-*")
+	if err != nil {
+		return key, err
+	}
+	defer os.Remove(f.Name())
+	_, err = f.Write(key[:])
+	if err == nil && !s.opts.DisableSync {
+		err = f.Sync()
+	}
+	if err = errors.Join(err, f.Close()); err != nil {
+		return key, err
+	}
+	if err := os.Link(f.Name(), path); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return s.TOTPKey()
+		}
+		return key, err
+	}
+	if !s.opts.DisableSync {
+		return key, syncDir(s.dir)
+	}
+	return key, nil
+}
 
 func normalizeName(name string) string {
 	return strings.ToLower(strings.TrimSpace(name))

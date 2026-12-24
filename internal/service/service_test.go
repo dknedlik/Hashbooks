@@ -1,0 +1,557 @@
+package service_test
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/csv"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/url"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"pagezero/internal/model"
+	"pagezero/internal/service"
+	"pagezero/internal/store"
+)
+
+const password = "test password"
+
+var testNow = time.Date(2026, 3, 2, 12, 0, 0, 0, time.UTC)
+
+type fixture struct {
+	s            *service.Service
+	st           *store.Store
+	now          *time.Time
+	alice, bob   model.User
+	work         model.Work
+	print, audio model.Edition
+	sibling      model.Work
+}
+
+func must[T any](t *testing.T, value T, err error) T {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return value
+}
+
+// check lets tests pass multi-valued calls directly.
+func check[T any](value T, err error) func(*testing.T) T {
+	return func(t *testing.T) T {
+		t.Helper()
+		return must(t, value, err)
+	}
+}
+
+func wantErr(t *testing.T, got, want error) {
+	t.Helper()
+	if !errors.Is(got, want) {
+		t.Fatalf("error = %v, want %v", got, want)
+	}
+}
+
+func newFixture(t *testing.T) fixture {
+	t.Helper()
+	now := testNow
+	st := check(store.Open(t.TempDir(), store.Options{}))(t)
+	t.Cleanup(func() { wantErr(t, st.Close(), nil) })
+	s := service.New(st, service.Options{Now: func() time.Time { return now }, PBKDF2Iterations: 2, SessionTTL: time.Hour})
+	alice := check(s.RegisterLocal(service.RegisterInput{Handle: "alice", Email: "alice@example.com", Password: password}))(t)
+	bob := check(s.RegisterLocal(service.RegisterInput{Handle: "bob", Email: "bob@example.com", Password: password}))(t)
+	work := check(st.PutWork(model.Work{
+		Key: "night", Title: "The Long Night", Authors: []string{"R. K. Starr"},
+		MedianPages: 200, Moods: model.MoodDark | model.MoodTense, GenreThemes: model.GenreMystery,
+		Pace: model.PaceMedium, Focus: model.FocusPlot,
+	}))(t)
+	sibling := check(st.PutWork(model.Work{
+		Key: "stars", Title: "Distant Stars", Authors: work.Authors,
+		Moods: model.MoodDark, GenreThemes: model.GenreMystery, Pace: work.Pace, Focus: work.Focus,
+	}))(t)
+	print := check(st.PutEdition(model.Edition{
+		WorkID: work.ID, Title: "Night Illustrated", Format: model.FormatHardcover,
+		ISBN13: "9781234567890",
+	}))(t)
+	audio := check(st.PutEdition(model.Edition{
+		WorkID: work.ID, Format: model.FormatAudiobook, AudioSeconds: 3600, ASIN: "B012345678",
+	}))(t)
+	return fixture{s, st, &now, alice, bob, work, print, audio, sibling}
+}
+
+func TestPasswordHash(t *testing.T) {
+	f := newFixture(t)
+	a := check(f.s.HashPassword(password))(t)
+	b := check(f.s.HashPassword(password))(t)
+	if len(a) != 53 || a[0] != 1 || binary.BigEndian.Uint32(a[1:5]) != 2 || bytes.Equal(a[5:21], b[5:21]) {
+		t.Fatalf("unexpected stored password format")
+	}
+	if !service.VerifyPassword(a, password) || service.VerifyPassword(a, "wrong password") {
+		t.Fatal("password verification failed")
+	}
+	binary.BigEndian.PutUint32(a[1:5], ^uint32(0))
+	if service.VerifyPassword(a, password) || service.VerifyPassword(a[:1], password) {
+		t.Fatal("accepted invalid password hash")
+	}
+	for _, invalid := range []string{"short", strings.Repeat("x", 257)} {
+		_, err := f.s.HashPassword(invalid)
+		wantErr(t, err, service.ErrInvalid)
+	}
+}
+
+func TestTOTP(t *testing.T) {
+	secret := []byte("12345678901234567890")
+	for _, v := range []struct {
+		at   int64
+		code string
+	}{{59, "287082"}, {1111111109, "081804"}, {1234567890, "005924"}, {20000000000, "353130"}} {
+		at := time.Unix(v.at, 0)
+		if code := service.TOTPCode(secret, at); code != v.code ||
+			func() bool { _, ok := service.VerifyTOTP(secret, code, at.Add(-30*time.Second)); return !ok }() ||
+			func() bool { _, ok := service.VerifyTOTP(secret, code, at.Add(30*time.Second)); return !ok }() ||
+			func() bool { _, ok := service.VerifyTOTP(secret, code, at.Add(60*time.Second)); return ok }() {
+			t.Fatalf("unexpected TOTP for %d: %s", v.at, code)
+		}
+	}
+	uri := check(url.Parse(service.TOTPProvisioningURI("Page Zero", "a/b@example.com", secret)))(t)
+	if uri.Scheme != "otpauth" || uri.Host != "totp" || uri.Path != "/Page Zero:a/b@example.com" ||
+		uri.Query().Get("issuer") != "Page Zero" || uri.Query().Get("secret") != "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ" {
+		t.Fatalf("unexpected provisioning URI %s", uri)
+	}
+	generated := check(service.GenerateTOTPSecret())(t)
+	if len(generated) != 20 {
+		t.Fatal("invalid generated secret")
+	}
+}
+
+func TestLocalAuthAndSessions(t *testing.T) {
+	f := newFixture(t)
+	_, err := f.s.RegisterLocal(service.RegisterInput{Handle: "invalid/name", Email: "valid@example.com", Password: password})
+	wantErr(t, err, service.ErrInvalid)
+	_, err = f.s.RegisterLocal(service.RegisterInput{Handle: "ALICE", Email: "other@example.com", Password: password})
+	wantErr(t, err, service.ErrConflict)
+	if !strings.HasPrefix(f.alice.Key, "usr_") || len(f.alice.Key) != 36 || f.alice.PasswordHash != nil {
+		t.Fatal("unsafe registration result")
+	}
+	secret := check(service.GenerateTOTPSecret())(t)
+	code := service.TOTPCode(secret, *f.now)
+	wantErr(t, f.s.EnableTOTP(f.alice.ID, secret, "invalid"), service.ErrUnauthorized)
+	wantErr(t, f.s.EnableTOTP(f.alice.ID, secret, code), nil)
+	_, err = f.s.LoginLocal("alice", "wrong password", code)
+	wantErr(t, err, service.ErrUnauthorized)
+	_, err = f.s.LoginLocal("alice", password, "")
+	wantErr(t, err, service.ErrTOTPRequired)
+	_, err = f.s.LoginLocal("alice", password, "abc123")
+	wantErr(t, err, service.ErrUnauthorized)
+	// Replaying the enrollment TOTP code in the same step must fail.
+	_, err = f.s.LoginLocal("alice", password, code)
+	wantErr(t, err, service.ErrUnauthorized)
+	*f.now = f.now.Add(30 * time.Second)
+	loginCode := service.TOTPCode(secret, *f.now)
+	login := check(f.s.LoginLocal("ALICE@EXAMPLE.COM", password, loginCode))(t)
+	// Replaying the login TOTP code in the same step must also fail.
+	_, err = f.s.LoginLocal("alice", password, loginCode)
+	wantErr(t, err, service.ErrUnauthorized)
+	if login.User.ID != f.alice.ID || login.User.PasswordHash != nil || login.User.TOTPSecretEnc != nil ||
+		login.Session.TokenHash != sha256.Sum256([]byte(login.SessionToken)) {
+		t.Fatalf("unexpected login result: %v", login.User.ID)
+	}
+	csrf := service.SignCSRF(login.Session.CSRFSecret, "/books/add")
+	if !service.VerifyCSRF(login.Session.CSRFSecret, "/books/add", csrf) ||
+		service.VerifyCSRF(login.Session.CSRFSecret, "/logout", csrf) ||
+		service.VerifyCSRF([32]byte{}, "/books/add", csrf) {
+		t.Fatal("CSRF token failed action or session binding")
+	}
+	lsn := f.st.LSN()
+	*f.now = f.now.Add(time.Minute)
+	sess, user, err := f.s.AuthenticateSession(login.SessionToken)
+	wantErr(t, err, nil)
+	if user.ID != f.alice.ID || user.PasswordHash != nil || user.TOTPSecretEnc != nil ||
+		sess.LastSeenAt != f.now.Unix() || f.st.LSN() != lsn {
+		t.Fatal("incorrect session authentication or durable touch")
+	}
+	*f.now = f.now.Add(time.Hour)
+	_, _, err = f.s.AuthenticateSession(login.SessionToken)
+	wantErr(t, err, service.ErrUnauthorized)
+	wantErr(t, f.s.DisableTOTP(f.alice.ID, "bad password"), service.ErrUnauthorized)
+	wantErr(t, f.s.DisableTOTP(f.alice.ID, password), nil)
+	login = check(f.s.LoginLocal("alice", password, ""))(t)
+	wantErr(t, f.s.ChangePassword(f.alice.ID, password, "new password"), nil)
+	_, _, err = f.s.AuthenticateSession(login.SessionToken)
+	wantErr(t, err, service.ErrUnauthorized)
+	_, err = f.s.LoginLocal("alice", password, "")
+	wantErr(t, err, service.ErrUnauthorized)
+	login = check(f.s.LoginLocal("alice", "new password", ""))(t)
+	wantErr(t, f.s.Logout(login.SessionToken), nil)
+	raw, _, err := f.s.CreateSession(f.alice.ID)
+	wantErr(t, err, nil)
+	wantErr(t, f.s.LogoutAll(f.alice.ID), nil)
+	_, _, err = f.s.AuthenticateSession(raw)
+	wantErr(t, err, service.ErrUnauthorized)
+}
+
+func TestOAuthLinkingAndProfile(t *testing.T) {
+	f := newFixture(t)
+	// Unverified local email (f.alice) must not block or pre-hijack a new verified OAuth account.
+	unverifiedCollision := service.OAuthProfile{Provider: "oidc", SubjectID: "isolated-subject", Email: f.alice.Email, EmailVerified: true}
+	iso := check(f.s.LoginOrRegisterOAuth(unverifiedCollision))(t)
+	if iso.User.ID == f.alice.ID || iso.User.Email != "" || iso.User.EmailVerified {
+		t.Fatalf("expected isolated account without squatted email, got %+v", iso.User)
+	}
+	// Unverified provider email must not be claimed on a new account.
+	unverifiedProv := service.OAuthProfile{Provider: "oidc", SubjectID: "unverified-prov", Email: "unverified@example.com", EmailVerified: false}
+	up := check(f.s.LoginOrRegisterOAuth(unverifiedProv))(t)
+	if up.User.Email != "" || up.User.EmailVerified {
+		t.Fatalf("expected unverified provider email ignored, got %+v", up.User)
+	}
+	// Verified OAuth signup claims its verified email; a second provider with that verified email requires explicit linking.
+	in := service.OAuthProfile{Provider: "oidc", SubjectID: "new", DisplayName: " Alice!! ", Email: "new@example.com", EmailVerified: true}
+	newLogin := check(f.s.LoginOrRegisterOAuth(in))(t)
+	if newLogin.User.Handle != "alice-2" || !newLogin.User.EmailVerified || newLogin.User.Email != "new@example.com" {
+		t.Fatalf("OAuth profile = %+v", newLogin.User)
+	}
+	secondProv := service.OAuthProfile{Provider: "github", SubjectID: "gh-new", Email: "new@example.com", EmailVerified: true}
+	_, err := f.s.LoginOrRegisterOAuth(secondProv)
+	wantErr(t, err, service.ErrAccountLinkRequired)
+	wantErr(t, f.s.LinkOAuthIdentity(newLogin.User.ID, secondProv), nil)
+	wantErr(t, f.s.LinkOAuthIdentity(f.bob.ID, secondProv), service.ErrConflict)
+	secondProv.Email = f.bob.Email
+	*f.now = f.now.Add(time.Minute)
+	login := check(f.s.LoginOrRegisterOAuth(secondProv))(t)
+	stored, ok := f.st.FindAuthIdentity(secondProv.Provider, secondProv.SubjectID)
+	if !ok || stored.LastLoginAt != f.now.Unix() || login.User.ID != newLogin.User.ID {
+		t.Fatal("OAuth did not resolve immutable subject")
+	}
+	goal := model.YearlyGoal{Year: 2026, Books: 12}
+	u := check(f.s.UpdateProfile(newLogin.User.ID, service.UpdateProfileInput{
+		Handle: "a-reader", Email: "changed@example.com", DisplayName: " Reader ", YearlyGoals: []model.YearlyGoal{goal},
+	}))(t)
+	if u.DisplayName != "Reader" || u.Key != newLogin.User.Key || u.EmailVerified || !slices.Equal(u.YearlyGoals, []model.YearlyGoal{goal}) {
+		t.Fatalf("profile = %+v", u)
+	}
+}
+
+func TestTOTPEnrollmentSurvivesReopen(t *testing.T) {
+	dir := t.TempDir()
+	opts := service.Options{PBKDF2Iterations: 2, Now: func() time.Time { return testNow }}
+	st := check(store.Open(dir, store.Options{}))(t)
+	s := service.New(st, opts)
+	u := check(s.RegisterLocal(service.RegisterInput{Handle: "alice", Email: "alice@example.com", Password: password}))(t)
+	secret := check(service.GenerateTOTPSecret())(t)
+	code := service.TOTPCode(secret, testNow)
+	wantErr(t, s.EnableTOTP(u.ID, secret, code), nil)
+	stored, ok := st.GetUser(u.ID)
+	if !ok || len(stored.TOTPSecretEnc) <= len(secret) || bytes.Contains(stored.TOTPSecretEnc, secret) {
+		t.Fatal("enrollment secret was not sealed")
+	}
+	wantErr(t, st.Close(), nil)
+	st = check(store.Open(dir, store.Options{}))(t)
+	t.Cleanup(func() { wantErr(t, st.Close(), nil) })
+	login := check(service.New(st, opts).LoginLocal("alice", password, code))(t)
+	if login.User.ID != u.ID || login.User.TOTPSecretEnc != nil {
+		t.Fatal("incorrect user or exposed enrollment secret")
+	}
+}
+
+func TestMCPTokenIsolationAndScopes(t *testing.T) {
+	f := newFixture(t)
+	raw, tok, err := f.s.CreateAccessToken(f.alice.ID, "Reader", model.ScopeRead)
+	wantErr(t, err, nil)
+	if !strings.HasPrefix(raw, "pz_") || len(raw) != 46 || tok.TokenHash != sha256.Sum256([]byte(raw)) {
+		t.Fatal("invalid opaque token")
+	}
+	_, _, err = f.s.AuthenticateToken(strings.TrimPrefix(raw, "pz_"), model.ScopeRead)
+	wantErr(t, err, service.ErrUnauthorized)
+	_, _, err = f.s.AuthenticateToken(raw, model.ScopeRead|model.ScopeWrite)
+	wantErr(t, err, service.ErrScopeDenied)
+	*f.now = f.now.Add(time.Minute)
+	lsn := f.st.LSN()
+	tok, u, err := f.s.AuthenticateToken(raw, model.ScopeRead)
+	wantErr(t, err, nil)
+	if u.ID != f.alice.ID || u.PasswordHash != nil || tok.LastUsedAt != f.now.Unix() || lsn != f.st.LSN() {
+		t.Fatal("incorrect token authentication or durable touch")
+	}
+	if len(check(f.s.ListAccessTokens(f.bob.ID))(t)) != 0 {
+		t.Fatal("token leaked to another user")
+	}
+	wantErr(t, f.s.RevokeAccessToken(f.bob.ID, tok.ID), service.ErrForbidden)
+	wantErr(t, f.s.RevokeAccessToken(f.alice.ID, tok.ID), nil)
+	_, _, err = f.s.AuthenticateToken(raw, model.ScopeRead)
+	wantErr(t, err, service.ErrUnauthorized)
+}
+
+func TestReadingWorkflowAndDetail(t *testing.T) {
+	f := newFixture(t)
+	uid, wid := f.alice.ID, f.work.ID
+	detail := check(f.s.GetBookDetail(uid, wid))(t)
+	if detail.HasUserBook || detail.Work.ID != wid || len(detail.Editions) != 2 ||
+		len(detail.SimilarWorks) == 0 || detail.SimilarWorks[0].Work.ID != f.sibling.ID || detail.SimilarWorks[0].Score != 13 {
+		t.Fatalf("catalog detail = %+v", detail)
+	}
+	book := check(f.s.AddBook(uid, service.AddBookInput{WorkID: wid, EditionID: f.print.ID, Status: model.StatusReading}))(t)
+	_ = check(f.s.AddBook(uid, service.AddBookInput{WorkID: wid, Status: model.StatusReading}))(t)
+	_, err := f.s.StartReRead(uid, wid, 0, 0)
+	wantErr(t, err, service.ErrConflict)
+	_ = check(f.s.UpdateStatus(uid, wid, model.StatusPaused, 0, 0))(t)
+	p := check(f.s.LogProgress(uid, wid, service.LogProgressInput{Unit: model.UnitPages, Value: 50, Note: "private progress"}))(t)
+	if p.EstimatedPercent != 25 || p.EstimatedPages != 50 {
+		t.Fatalf("page progress = %+v", p)
+	}
+	rating, review, spoiler := model.Rating(17), "Great,\n\"twisty\".", true
+	b, first, err := f.s.FinishBook(uid, wid, service.FinishBookInput{Rating: &rating, ReviewText: &review, ReviewHasSpoilers: &spoiler})
+	wantErr(t, err, nil)
+	if b.ID != book.ID || b.Status != model.StatusFinished || b.Rating != rating || !b.ReviewHasSpoilers ||
+		first.StartedDate != 20260302 || first.EndedDate != 20260302 || first.ID != p.ReadThroughID {
+		t.Fatalf("finish = %+v %+v", b, first)
+	}
+	r := check(f.s.StartReRead(uid, wid, f.audio.ID, 20260301))(t)
+	p = check(f.s.LogProgress(uid, wid, service.LogProgressInput{Unit: model.UnitAudioSeconds, Value: 1800}))(t)
+	if p.ReadThroughID != r.ID || p.EstimatedPercent != 50 || p.EstimatedPages != 100 {
+		t.Fatalf("audio progress = %+v", p)
+	}
+	b, dnf, err := f.s.MarkDNF(uid, wid, service.MarkDNFInput{DNFPercent: 50, DNFReason: "Personal reason"})
+	wantErr(t, err, nil)
+	if b.Status != model.StatusDNF || dnf.ID != r.ID || dnf.Outcome != model.OutcomeDNF {
+		t.Fatalf("DNF = %+v %+v", b, dnf)
+	}
+	detail = check(f.s.GetBookDetail(uid, wid))(t)
+	if !detail.HasUserBook || len(detail.ReadThroughs) != 2 || detail.ReadThroughs[0].ReadThrough != first ||
+		detail.ReadThroughs[1].DNFReason != "Personal reason" || detail.UserBookText.ReviewText != review ||
+		detail.ReadThroughs[0].ProgressLogs[0].Note != "private progress" {
+		t.Fatalf("history = %+v", detail)
+	}
+	other := check(f.s.GetBookDetail(f.bob.ID, wid))(t)
+	if other.HasUserBook || len(other.ReadThroughs) != 0 || other.UserBookText != (model.UserBookText{}) {
+		t.Fatal("personal book data leaked")
+	}
+	_, err = f.s.LogProgress(f.bob.ID, wid, service.LogProgressInput{Unit: model.UnitPages, Value: 50})
+	wantErr(t, err, service.ErrNotFound)
+	_, err = f.s.GetBookDetail(0, wid)
+	wantErr(t, err, service.ErrNotFound)
+}
+
+func TestTransitionsValidateBeforeWriting(t *testing.T) {
+	f := newFixture(t)
+	uid, wid := f.alice.ID, f.work.ID
+	other := check(f.st.PutEdition(model.Edition{WorkID: f.sibling.ID}))(t)
+	_, err := f.s.AddBook(uid, service.AddBookInput{WorkID: wid, EditionID: other.ID, Status: model.StatusReading})
+	wantErr(t, err, service.ErrInvalid)
+	_ = check(f.s.AddBook(uid, service.AddBookInput{WorkID: wid}))(t)
+	_, err = f.s.LogProgress(uid, wid, service.LogProgressInput{Unit: model.UnitPercent, Value: 101})
+	wantErr(t, err, service.ErrInvalid)
+	_ = check(f.s.UpdateStatus(uid, wid, model.StatusReading, 0, 20260301))(t)
+	_, _, err = f.s.FinishBook(uid, wid, service.FinishBookInput{EndedDate: 20260228})
+	wantErr(t, err, service.ErrInvalid)
+	_ = check(f.s.UpdateStatus(uid, wid, model.StatusFinished, 0, 20260302))(t)
+	_ = check(f.s.UpdateStatus(uid, wid, model.StatusDNF, 0, 20260302))(t)
+	_ = check(f.s.UpdateStatus(uid, wid, model.StatusTBR, 0, 0))(t)
+	detail := check(f.s.GetBookDetail(uid, wid))(t)
+	if detail.UserBook.Status != model.StatusTBR || len(detail.ReadThroughs) != 2 ||
+		detail.ReadThroughs[0].Outcome != model.OutcomeFinished || detail.ReadThroughs[1].Outcome != model.OutcomeDNF {
+		t.Fatalf("transitions = %+v", detail)
+	}
+}
+
+func TestShelvesOverridesAndListBooks(t *testing.T) {
+	f := newFixture(t)
+	uid, wid := f.alice.ID, f.work.ID
+	shelf := check(f.s.CreateShelf(uid, "  Short  List "))(t)
+	_, err := f.s.CreateShelf(uid, "short list")
+	wantErr(t, err, service.ErrConflict)
+	_, err = f.s.AddBook(uid, service.AddBookInput{WorkID: wid, Shelves: 2})
+	wantErr(t, err, service.ErrInvalid)
+	_ = check(f.s.AddBook(uid, service.AddBookInput{WorkID: wid, EditionID: f.print.ID, Shelves: 1}))(t)
+	_ = check(f.s.AddBook(uid, service.AddBookInput{WorkID: f.sibling.ID}))(t)
+	_ = check(f.s.UpdateStatus(uid, wid, model.StatusFinished, 0, 20251231))(t)
+	_ = check(f.s.UpdateStatus(uid, wid, model.StatusFinished, 0, 20260201))(t)
+	_ = check(f.s.SetOwnedFormats(uid, wid, model.OwnHardcover|model.OwnAudiobook))(t)
+	_ = check(f.s.RateAndReview(uid, wid, service.RateReviewInput{Rating: 18, ReviewText: "text", PrivateNotes: "secret notes"}))(t)
+	filter := service.BooksFilter{
+		ShelfSlot: int(shelf.Slot), Format: f.print.Format, YearFinished: 2025, GenreTheme: model.GenreMystery,
+		Mood: model.MoodDark, Focus: model.FocusPlot, Pace: model.PaceMedium, MinRating: 16, MaxRating: 20,
+		Query: "iLLUs starr night", Sort: "finished_desc", Limit: 1,
+	}
+	page := check(f.s.ListBooks(uid, filter))(t)
+	if page.Total != 1 || len(page.Books) != 1 || page.Books[0].LastFinished != 20260201 {
+		t.Fatalf("filtered page = %+v", page)
+	}
+	_ = check(f.s.SetOverrides(uid, wid, service.OverridesInput{
+		MoodsOverridden: true, PaceOverridden: true, PaceOverride: model.PaceSlow,
+		FocusOverridden: true, FocusOverride: model.FocusCharacter,
+	}))(t)
+	if check(f.s.ListBooks(uid, filter))(t).Total != 0 {
+		t.Fatal("list ignored overrides")
+	}
+	_ = check(f.s.RenameShelf(uid, shelf.Slot, "Favorites"))(t)
+	_, err = f.s.SetBookShelves(uid, wid, 2)
+	wantErr(t, err, service.ErrInvalid)
+	wantErr(t, f.s.DeleteShelf(f.bob.ID, shelf.Slot), service.ErrNotFound)
+	wantErr(t, f.s.DeleteShelf(uid, shelf.Slot), nil)
+	if check(f.s.GetBookDetail(uid, wid))(t).UserBook.Shelves != 0 {
+		t.Fatal("shelf deletion left a book bit set")
+	}
+	page = check(f.s.ListBooks(uid, service.BooksFilter{ShelfSlot: -1, Sort: "title_asc", Offset: 1, Limit: 1}))(t)
+	if page.Total != 2 || len(page.Books) != 1 || page.Books[0].Work.ID != wid {
+		t.Fatalf("paginated page = %+v", page)
+	}
+	for i := range 64 {
+		if got := check(f.s.CreateShelf(uid, fmt.Sprintf("shelf %d", i)))(t); int(got.Slot) != i {
+			t.Fatalf("slot = %d, want %d", got.Slot, i)
+		}
+	}
+	_, err = f.s.CreateShelf(uid, "too many")
+	wantErr(t, err, service.ErrConflict)
+}
+
+func TestConcurrentReread(t *testing.T) {
+	f := newFixture(t)
+	_ = check(f.s.AddBook(f.alice.ID, service.AddBookInput{WorkID: f.work.ID}))(t)
+	var wg sync.WaitGroup
+	results := make(chan error, 16)
+	for range cap(results) {
+		wg.Go(func() {
+			_, err := f.s.StartReRead(f.alice.ID, f.work.ID, 0, 0)
+			results <- err
+		})
+	}
+	wg.Wait()
+	close(results)
+	successes := 0
+	for err := range results {
+		if err == nil {
+			successes++
+		} else {
+			wantErr(t, err, service.ErrConflict)
+		}
+	}
+	if successes != 1 {
+		t.Fatalf("started %d rereads", successes)
+	}
+}
+
+func TestAnalyticsAcrossYearsAndRereads(t *testing.T) {
+	f := newFixture(t)
+	uid, wid := f.alice.ID, f.work.ID
+	_ = check(f.s.UpdateProfile(uid, service.UpdateProfileInput{
+		Handle: f.alice.Handle, Email: f.alice.Email,
+		YearlyGoals: []model.YearlyGoal{{Year: 2026, Books: 4, Pages: 500}, {Year: 2028, Books: 12}},
+	}))(t)
+	_ = check(f.s.AddBook(uid, service.AddBookInput{
+		WorkID: wid, EditionID: f.print.ID, Status: model.StatusReading, StartedDate: 20251230,
+	}))(t)
+	log := func(year int, month time.Month, day int, value uint32) {
+		_ = check(f.s.LogProgress(uid, wid, service.LogProgressInput{
+			Unit: model.UnitPages, Value: value, LoggedAt: time.Date(year, month, day, 12, 0, 0, 0, time.UTC).Unix(),
+		}))(t)
+	}
+	log(2025, time.December, 31, 40)
+	log(2026, time.January, 1, 70)
+	log(2026, time.February, 28, 65)
+	log(2026, time.March, 1, 100)
+	_ = check(f.s.UpdateStatus(uid, wid, model.StatusFinished, 0, 20260302))(t)
+	_ = check(f.s.StartReRead(uid, wid, f.audio.ID, 20260301))(t)
+	_ = check(f.s.UpdateStatus(uid, wid, model.StatusFinished, f.audio.ID, 20260302))(t)
+	_, _, err := f.s.MarkDNF(uid, wid, service.MarkDNFInput{EditionID: f.print.ID, EndedDate: 20260202, DNFPercent: 25})
+	wantErr(t, err, nil)
+	_ = check(f.s.RateAndReview(uid, wid, service.RateReviewInput{Rating: 17}))(t)
+	_ = check(f.s.SetOverrides(uid, wid, service.OverridesInput{
+		MoodsOverridden: true, PaceOverridden: true, PaceOverride: model.PaceSlow,
+	}))(t)
+	// Imported, undated finish contributes to all-time books only.
+	b := check(f.s.AddBook(uid, service.AddBookInput{WorkID: f.sibling.ID, Status: model.StatusFinished}))(t)
+	_ = check(f.st.PutReadThrough(uid, model.ReadThrough{UserBookID: b.ID, WorkID: b.WorkID, Outcome: model.OutcomeFinished}))(t)
+	stats := check(f.s.GetStats(uid, service.StatsFilter{Year: 2026, ShelfSlot: -1}))(t)
+	if stats.BooksFinished != 2 || stats.Pages != 315 || stats.AudioMinutes != 60 ||
+		stats.Monthly[0].Pages != 30 || stats.Monthly[1].Pages != 50 || stats.Monthly[2].Pages != 235 ||
+		stats.Monthly[2].BooksFinished != 2 || stats.GoalProgress == nil || stats.GoalProgress.Target.Books != 4 ||
+		stats.GoalProgress.Pages != 315 || stats.RatedCount != 1 || stats.RatingHistogram[17] != 1 || stats.AverageRating != 4.25 ||
+		stats.FormatCounts[model.FormatAudiobook] != 1 || stats.FormatCounts[model.FormatHardcover] != 1 ||
+		stats.MoodCounts[3] != 0 || stats.PaceCounts[model.PaceSlow] != 1 ||
+		stats.CurrentStreakDays != 3 || stats.LongestStreakDays != 3 || len(stats.Heatmap) != 365 ||
+		!slices.Equal(stats.AvailableYears, []int{2028, 2026, 2025}) {
+		t.Fatalf("stats = %+v, heatmap length = %d", stats.Monthly, len(stats.Heatmap))
+	}
+	leap := check(f.s.GetStats(uid, service.StatsFilter{Year: 2028, ShelfSlot: -1}))(t)
+	if len(leap.Heatmap) != 366 || leap.Heatmap[59].Date != 20280229 || leap.BooksFinished != 0 {
+		t.Fatal("bad leap-year heatmap")
+	}
+	all := check(f.s.GetStats(uid, service.StatsFilter{ShelfSlot: -1}))(t)
+	if all.BooksFinished != 3 || all.Pages != 355 || all.Heatmap[364].Date != 20260302 {
+		t.Fatalf("all-time totals = %d books, %d pages", all.BooksFinished, all.Pages)
+	}
+	audio := check(f.s.GetStats(uid, service.StatsFilter{Year: 2026, ShelfSlot: -1, Format: model.FormatAudiobook}))(t)
+	if audio.BooksFinished != 1 || audio.AudioMinutes != 60 || audio.FormatCounts[model.FormatHardcover] != 0 {
+		t.Fatal("format filter ignored read-through editions")
+	}
+}
+
+func TestExports(t *testing.T) {
+	f := newFixture(t)
+	uid, wid := f.alice.ID, f.work.ID
+	rawSecret := check(service.GenerateTOTPSecret())(t)
+	wantErr(t, f.s.EnableTOTP(uid, rawSecret, service.TOTPCode(rawSecret, *f.now)), nil)
+	_ = check(f.s.CreateShelf(uid, "Shelf One"))(t)
+	_ = check(f.s.AddBook(uid, service.AddBookInput{WorkID: wid, EditionID: f.print.ID, Shelves: 1}))(t)
+	_ = check(f.s.AddBook(f.bob.ID, service.AddBookInput{WorkID: f.sibling.ID}))(t)
+	_ = check(f.s.LogProgress(uid, wid, service.LogProgressInput{Unit: model.UnitPercent, Value: 10, Note: "log note"}))(t)
+	_ = check(f.s.UpdateStatus(uid, wid, model.StatusFinished, 0, 0))(t)
+	_, _, err := f.s.MarkDNF(uid, wid, service.MarkDNFInput{DNFReason: "DNF reason"})
+	wantErr(t, err, nil)
+	review := "Café, \"quoted\"\r\nreview"
+	_ = check(f.s.RateAndReview(uid, wid, service.RateReviewInput{ReviewText: review, PrivateNotes: "private notes", Rating: 19}))(t)
+	var output bytes.Buffer
+	wantErr(t, f.s.ExportJSON(uid, &output), nil)
+	var data struct {
+		User  map[string]json.RawMessage
+		Books []struct {
+			Work         model.Work
+			ReadThroughs []service.ReadThroughDetail `json:"read_throughs"`
+		}
+	}
+	wantErr(t, json.Unmarshal(output.Bytes(), &data), nil)
+	if len(data.User) != 6 || len(data.Books) != 1 || data.Books[0].Work.ID != wid ||
+		strings.Contains(strings.ToLower(output.String()), "password") || strings.Contains(strings.ToLower(output.String()), "totp") ||
+		data.Books[0].ReadThroughs[0].ProgressLogs[0].Note != "log note" ||
+		data.Books[0].ReadThroughs[1].DNFReason != "DNF reason" {
+		t.Fatalf("unexpected JSON export %s", &output)
+	}
+	output.Reset()
+	wantErr(t, f.s.ExportCSV(uid, &output), nil)
+	rows := check(csv.NewReader(&output).ReadAll())(t)
+	if len(rows) != 2 || rows[1][2] != f.print.ISBN13 || rows[1][7] != "4.75" || rows[1][8] != "1" ||
+		rows[1][9] != "2026-03-02" || rows[1][10] != "Shelf One" ||
+		rows[1][11] != strings.ReplaceAll(review, "\r\n", "\n") || rows[1][12] != "private notes" {
+		t.Fatalf("CSV export = %q", rows)
+	}
+	wantErr(t, f.s.ExportJSON(0, io.Discard), service.ErrNotFound)
+	wantErr(t, f.s.ExportCSV(0, io.Discard), service.ErrNotFound)
+	wantErr(t, f.s.ExportJSON(uid, brokenWriter{}), io.ErrClosedPipe)
+	wantErr(t, f.s.ExportCSV(uid, brokenWriter{}), io.ErrClosedPipe)
+}
+
+type brokenWriter struct{}
+
+func (brokenWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
+
+func TestExportWriterCanReenterLibrary(t *testing.T) {
+	f := newFixture(t)
+	uid, wid := f.alice.ID, f.work.ID
+	_ = check(f.s.AddBook(uid, service.AddBookInput{WorkID: wid}))(t)
+	for _, export := range []func(uint32, io.Writer) error{f.s.ExportJSON, f.s.ExportCSV} {
+		var once sync.Once
+		wantErr(t, export(uid, writerFunc(func(p []byte) (int, error) {
+			once.Do(func() { _ = check(f.s.SetOwnedFormats(uid, wid, model.OwnPrint))(t) })
+			return len(p), nil
+		})), nil)
+	}
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }

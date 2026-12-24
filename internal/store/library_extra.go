@@ -120,8 +120,10 @@ func (s *Store) putLibraryNote(op byte, v *libraryNote, m mutation) error {
 
 func (lib *userLibrary) listShelves() []model.UserShelf {
 	shelves := make([]model.UserShelf, 0, len(lib.shelves))
-	for _, slot := range slices.Sorted(maps.Keys(lib.shelves)) {
-		shelves = append(shelves, lib.shelves[slot])
+	for slot := range uint8(64) {
+		if shelf, ok := lib.shelves[slot]; ok {
+			shelves = append(shelves, shelf)
+		}
 	}
 	return shelves
 }

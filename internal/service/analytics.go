@@ -1,0 +1,247 @@
+package service
+
+import (
+	"math"
+	"math/bits"
+	"time"
+
+	"pagezero/internal/model"
+)
+
+type StatsFilter struct {
+	Year       int // Zero includes all years.
+	Format     model.Format
+	Mood       model.MoodMask
+	Pace       model.Pace
+	Focus      model.Focus
+	GenreTheme model.GenreThemeMask
+	ShelfSlot  int // -1 disables shelf filtering.
+}
+
+type MonthStat struct {
+	Month               time.Month
+	BooksFinished       uint32
+	Pages, AudioMinutes uint64
+}
+
+type DayStat struct {
+	Date                    model.Date
+	Activity, BooksFinished uint32
+	Pages, AudioMinutes     uint64
+}
+
+type GoalProgress struct {
+	Target              model.YearlyGoal
+	BooksFinished       uint32
+	Pages, AudioMinutes uint64
+}
+
+type StatsView struct {
+	Monthly                              [12]MonthStat
+	Heatmap                              []DayStat
+	CurrentStreakDays, LongestStreakDays int
+	BooksFinished                        uint32
+	Pages, AudioMinutes                  uint64
+	RatingHistogram                      [21]uint32
+	AverageRating                        float64
+	RatedCount                           uint32
+	MoodCounts                           [64]uint32
+	PaceCounts                           [model.PaceFast + 1]uint32
+	FocusCounts                          [model.FocusBalanced + 1]uint32
+	GenreCounts                          [64]uint32
+	FormatCounts                         [model.FormatPaperback + 1]uint32
+	GoalProgress                         *GoalProgress
+	AvailableYears                       []int
+}
+
+// Keep fractional pages and seconds until the final projection so small log
+// deltas can accumulate without losing precision.
+type readingActivity struct {
+	events, finished uint32
+	pages, seconds   float64
+}
+
+func (a *readingActivity) add(finished bool, pages, seconds float64) {
+	a.events++
+	a.pages += pages
+	a.seconds += seconds
+	if finished {
+		a.finished++
+	}
+}
+
+func (s *Service) GetStats(userID uint32, f StatsFilter) (StatsView, error) {
+	if f.Year < 0 || f.Year > 9999 || !validFacets(f.ShelfSlot, f.Format, f.Mood, f.Pace, f.Focus, f.GenreTheme) {
+		return StatsView{}, ErrInvalid
+	}
+	u, err := s.user(userID)
+	if err != nil {
+		return StatsView{}, err
+	}
+	books, _, err := s.librarySnapshot(userID, true, true, false)
+	if err != nil {
+		return StatsView{}, err
+	}
+	var out StatsView
+	var years [10000]bool
+	var months [12]readingActivity
+	var totals readingActivity
+	var ratingSum uint64
+	days := make(map[int64]readingActivity)
+	today := dateTime(dateOf(s.now()))
+	addYear := func(year int) {
+		if year > 0 && year < len(years) {
+			years[year] = true
+		}
+	}
+	inYear := func(at time.Time) bool {
+		return f.Year == 0 || at.Year() == f.Year
+	}
+	credit := func(at time.Time, finished bool, pages, seconds float64) {
+		totals.add(finished, pages, seconds)
+		months[at.Month()-1].add(finished, pages, seconds)
+		day := dayNumber(at)
+		daily := days[day]
+		daily.add(finished, pages, seconds)
+		days[day] = daily
+	}
+	for _, entry := range books {
+		b := s.summary(entry.book)
+		facets := b.matchesFacets(f.ShelfSlot, f.Mood, f.Pace, f.Focus, f.GenreTheme)
+		var formats uint64
+		if len(entry.reads) == 0 && f.Year == 0 && facets && (f.Format == 0 || b.Edition.Format == f.Format) {
+			formats = 1 << b.Edition.Format
+		}
+		for _, r := range entry.reads {
+			startYear, endYear := int(r.StartedDate)/10000, int(r.EndedDate)/10000
+			addYear(startYear)
+			addYear(endYear)
+			edition := b.Edition
+			if r.EditionID != 0 {
+				edition, _ = s.st.GetEdition(r.EditionID)
+			}
+			matches := facets && (f.Format == 0 || edition.Format == f.Format)
+			readInYear := f.Year == 0 || startYear == f.Year || endYear == f.Year
+			ended := dateTime(r.EndedDate)
+			pages, seconds := readingSize(b.Work, edition)
+			if matches {
+				sortLogs(r.ProgressLogs)
+			}
+			var prevPages, prevSeconds float64
+			for _, p := range r.ProgressLogs {
+				at := time.Unix(p.LoggedAt, 0).UTC()
+				addYear(at.Year())
+				if !matches {
+					continue
+				}
+				_, pageAmount, audioAmount := progressAmounts(p.ProgressLog, pages, seconds)
+				if inYear(at) {
+					readInYear = true
+					credit(at, false, max(0, pageAmount-prevPages), max(0, audioAmount-prevSeconds))
+				}
+				prevPages, prevSeconds = pageAmount, audioAmount
+			}
+			if !matches {
+				continue
+			}
+			if readInYear {
+				formats |= 1 << edition.Format
+			}
+			finished := r.Outcome == model.OutcomeFinished
+			if r.EndedDate == 0 {
+				if finished && f.Year == 0 {
+					totals.finished++
+				}
+				continue
+			}
+			if !inYear(ended) {
+				continue
+			}
+			var pageAmount, audioAmount float64
+			if len(r.ProgressLogs) == 0 && r.Outcome != model.OutcomeInProgress {
+				pageAmount, audioAmount = float64(pages), float64(seconds)
+				if r.Outcome == model.OutcomeDNF {
+					if r.DNFPages != 0 {
+						pageAmount = float64(r.DNFPages)
+					} else {
+						pageAmount *= float64(r.DNFPercent) / 100
+					}
+				}
+			}
+			credit(ended, finished, pageAmount, audioAmount)
+		}
+		if formats == 0 {
+			continue
+		}
+		if rating := b.UserBook.Rating; rating != 0 {
+			out.RatingHistogram[rating]++
+			out.RatedCount++
+			ratingSum += uint64(rating)
+		}
+		countBits(out.MoodCounts[:], uint64(b.EffectiveMoods))
+		countBits(out.GenreCounts[:], uint64(b.Work.GenreThemes))
+		countBits(out.FormatCounts[:], formats)
+		out.PaceCounts[b.EffectivePace]++
+		out.FocusCounts[b.EffectiveFocus]++
+	}
+	for i, m := range months {
+		out.Monthly[i] = MonthStat{time.Month(i + 1), m.finished, whole(m.pages), whole(m.seconds / 60)}
+	}
+	out.BooksFinished, out.Pages, out.AudioMinutes = totals.finished, whole(totals.pages), whole(totals.seconds/60)
+	if out.RatedCount != 0 {
+		out.AverageRating = float64(ratingSum) / (4 * float64(out.RatedCount))
+	}
+	start, end := today.AddDate(0, 0, -364), today.AddDate(0, 0, 1)
+	if f.Year != 0 {
+		start = time.Date(f.Year, 1, 1, 0, 0, 0, 0, time.UTC)
+		end = start.AddDate(1, 0, 0)
+	}
+	out.Heatmap = make([]DayStat, 0, dayNumber(end)-dayNumber(start))
+	for at := start; at.Before(end); at = at.AddDate(0, 0, 1) {
+		a := days[dayNumber(at)]
+		out.Heatmap = append(out.Heatmap, DayStat{dateOf(at), a.events, a.finished, whole(a.pages), whole(a.seconds / 60)})
+	}
+	todayNumber := dayNumber(today)
+	for day := range days {
+		if days[day-1].events == 0 {
+			length := 1
+			for days[day+int64(length)].events != 0 {
+				length++
+			}
+			out.LongestStreakDays = max(out.LongestStreakDays, length)
+		}
+	}
+	if days[todayNumber].events == 0 {
+		todayNumber--
+	}
+	for day := todayNumber; days[day].events != 0; day-- {
+		out.CurrentStreakDays++
+	}
+	for _, goal := range u.YearlyGoals {
+		addYear(int(goal.Year))
+		if int(goal.Year) == f.Year {
+			out.GoalProgress = &GoalProgress{goal, out.BooksFinished, out.Pages, out.AudioMinutes}
+		}
+	}
+	for year := len(years) - 1; year > 0; year-- {
+		if years[year] {
+			out.AvailableYears = append(out.AvailableYears, year)
+		}
+	}
+	return out, nil
+}
+
+func countBits(counts []uint32, mask uint64) {
+	for mask != 0 {
+		counts[bits.TrailingZeros64(mask)]++
+		mask &= mask - 1
+	}
+}
+
+func dayNumber(at time.Time) int64 {
+	return at.Truncate(24*time.Hour).Unix() / 86400
+}
+
+func whole(value float64) uint64 {
+	return uint64(math.Floor(value + 1e-9))
+}
