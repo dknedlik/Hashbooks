@@ -24,6 +24,9 @@ func TestTokenize(t *testing.T) {
 		{"甲'乙 กิ ＋", []string{"甲", "乙", "ก"}},
 		{"the / OF / It / 1984", []string{"the", "of", "it", "1984"}},
 		{"... ـ \u0301", nil},
+		{"Ā ē Ī ō Ū", []string{"a", "e", "i", "o", "u"}},
+		{"'Salem's Lot", []string{"salems", "lot"}},
+		{"’Salem’s Lot", []string{"salems", "lot"}},
 	} {
 		equal(t, tokenize(tt.input), tt.want)
 	}
@@ -276,7 +279,9 @@ func TestConcurrentSearchUpdatesAndCompact(t *testing.T) {
 func TestSearchRebuildDeterministic(t *testing.T) {
 	s := capture(Open(t.TempDir(), Options{DisableSync: true})).must(t)
 	defer s.Close()
-	seedScale(t, s, scale{works: searchDeltaLimit + 31})
+	seedScale(t, s, scale{works: searchDeltaLimit + 31, editions: 31})
+	capture(s.PutEdition(model.Edition{WorkID: 1, Title: "Alternate search title"})).must(t)
+	capture(s.PutEdition(model.Edition{WorkID: 1, Title: "Alternate Search Title"})).must(t)
 	check(t, s.Compact())
 	want := s.search
 
@@ -290,9 +295,55 @@ func TestSearchRebuildDeterministic(t *testing.T) {
 		equal(t, s.search.basePostings, want.basePostings)
 		equal(t, s.search.baseSkips, want.baseSkips)
 		equal(t, s.search.baseExactTitle, want.baseExactTitle)
+		equal(t, s.search.baseTitleHeads, want.baseTitleHeads)
+		equal(t, s.search.exactTitles(titleHash("alternate search title")), []uint32{1})
 	}
 	// The rare final token drives an intersection with several long
 	// postings, forcing checkpoint seeks past multi-byte deltas.
 	w, _ := s.GetWork(searchDeltaLimit + 31)
 	equal(t, searchIDs(s, w.Title, 0), []uint32{w.ID})
+}
+
+func TestSearchEditionTitles(t *testing.T) {
+	dir := t.TempDir()
+	opts := Options{DisableSync: true}
+	s := capture(Open(dir, opts)).must(t)
+	monte := capture(s.PutWork(model.Work{Title: "Le Comte de Monte-Cristo", Authors: []string{"Alexandre Dumas"}})).must(t)
+	english := capture(s.PutEdition(model.Edition{WorkID: monte.ID, Title: "The Count of Monte Cristo"})).must(t)
+	duplicate := capture(s.PutEdition(model.Edition{WorkID: monte.ID, Title: english.Title})).must(t)
+	capture(s.PutEdition(model.Edition{WorkID: monte.ID, Title: "The Prisoner of If"})).must(t)
+	shogun := capture(s.PutWork(model.Work{Title: "Shōgun"})).must(t)
+	salem := capture(s.PutWork(model.Work{Title: "'Salem's Lot"})).must(t)
+	curly := capture(s.PutWork(model.Work{Title: "’Salem’s Lot"})).must(t)
+	verify := func() {
+		equal(t, searchIDs(s, "the count of monte cristo", 1), []uint32{monte.ID})
+		equal(t, searchIDs(s, "prisoner dumas", 1), []uint32{monte.ID})
+		equal(t, searchIDs(s, "le comte de monte cristo", 1), []uint32{monte.ID})
+		equal(t, searchIDs(s, "count prisoner", 10), []uint32(nil))
+		equal(t, searchIDs(s, "shogun", 1), []uint32{shogun.ID})
+		equal(t, searchIDs(s, "salems lot", 0), []uint32{salem.ID, curly.ID})
+	}
+	verify()
+	english.Title = "Count of Monte Cristo"
+	capture(s.PutEdition(english)).must(t)
+	verify()
+	check(t, s.Compact())
+	verify()
+	check(t, s.Close())
+	s = capture(Open(dir, opts)).must(t)
+	defer s.Close()
+	verify()
+
+	duplicate.Title = ""
+	capture(s.PutEdition(duplicate)).must(t)
+	equal(t, searchIDs(s, "the count of monte cristo", 1), []uint32(nil))
+	equal(t, searchIDs(s, english.Title, 1), []uint32{monte.ID})
+	monte.Title, monte.Authors = "French classic", []string{"New Author"}
+	capture(s.PutWork(monte)).must(t)
+	equal(t, searchIDs(s, english.Title, 1), []uint32{monte.ID})
+	equal(t, searchIDs(s, "prisoner dumas", 1), []uint32(nil))
+	equal(t, searchIDs(s, "prisoner author", 1), []uint32{monte.ID})
+	english.Title = ""
+	capture(s.PutEdition(english)).must(t)
+	equal(t, searchIDs(s, "count of monte cristo", 1), []uint32(nil))
 }

@@ -2,6 +2,7 @@ package store
 
 import (
 	"encoding/binary"
+	"fmt"
 	"math/bits"
 
 	"pagezero/internal/model"
@@ -14,7 +15,23 @@ const (
 	opBook
 	opRead
 	opLog
-	recCounts
+	recCounts // Reserved for snapshot counts.
+	opWorkMeta
+	opClassification
+	opUpdateUser
+	opAuthIdentity
+	opSessionPut
+	opSessionDelete
+	opDeleteUserSessions
+	opAccessToken
+	opRevokeAccessToken
+	opUserBookText
+	opReadThroughReason
+	opProgressNote
+	opUserShelf
+	opDeleteUserShelf
+	opImportJob
+	opImportRow
 
 	maxPayload = 16 << 20
 )
@@ -30,10 +47,17 @@ type codec struct {
 	bad      bool
 }
 
-func encode(dst []byte, record any) []byte {
+func validOp(op byte) bool {
+	return op >= opWork && op <= opImportRow && op != recCounts
+}
+
+func encode(dst []byte, record any) ([]byte, error) {
 	c := codec{dst: dst}
 	c.record(record)
-	return c.dst
+	if c.bad {
+		return dst, fmt.Errorf("%w: unsupported TLV type in %T", ErrInvalid, record)
+	}
+	return c.dst, nil
 }
 
 func (c *codec) record(record any) {
@@ -44,6 +68,28 @@ func (c *codec) record(record any) {
 		c.edition(v)
 	case *model.User:
 		c.user(v)
+	case *model.AuthIdentity:
+		c.fields(&v.Provider, &v.SubjectID, &v.UserID, &v.ProviderEmail, &v.CreatedAt, &v.LastLoginAt)
+	case *model.Session:
+		c.fields(&v.TokenHash, &v.UserID, &v.CSRFSecret, &v.CreatedAt, &v.ExpiresAt, &v.LastSeenAt)
+	case *sessionDelete:
+		c.fields(&v.hash, &v.user)
+	case *model.AccessToken:
+		c.fields(&v.ID, &v.TokenHash, &v.UserID, &v.Label, (*uint8)(&v.Scopes), &v.CreatedAt, &v.LastUsedAt, &v.RevokedAt)
+	case *tokenRevocation:
+		c.fields(&v.user, &v.id, &v.at)
+	case *bookTextRecord:
+		c.fields(&v.user, &v.UserBookID, &v.ReviewText, &v.PrivateNotes, &v.ContentWarningNote)
+	case *libraryNote:
+		c.fields(&v.user, &v.id, &v.text)
+	case *shelfRecord:
+		c.fields(&v.user, &v.Slot, &v.Name)
+	case *model.ImportJob:
+		c.fields(&v.ID, &v.UserID, (*uint8)(&v.Source), (*uint8)(&v.Status), &v.TotalRows, &v.MatchedRows,
+			&v.NeedsReviewRows, &v.SkippedRows, &v.ErrorText, &v.CreatedAt, &v.CompletedAt)
+	case *model.ImportRow:
+		c.fields(&v.JobID, &v.RowIndex, &v.UserID, (*uint8)(&v.Status), &v.RawTitle, &v.RawAuthor, &v.RawISBN,
+			&v.RawFormat, &v.RawStatus, &v.RawJSON, &v.ResolvedWorkID, &v.ResolvedEditionID)
 	case *model.UserBook:
 		c.book(v)
 	case *model.ReadThrough:
@@ -52,36 +98,108 @@ func (c *codec) record(record any) {
 		c.log(v)
 	case *counts:
 		c.counts(v)
+	case *model.WorkMeta:
+		c.workMeta(v)
+	case *model.Classification:
+		c.classification(v)
+	case *classificationRecord:
+		c.fields(&v.WorkID, &v.Classification)
+	default:
+		c.bad = true
 	}
 }
 
 // The argument position is the persisted tag (starting at 1). Append new
 // fields at the end and reserve removed positions with nil.
 func (c *codec) work(v *model.Work) {
-	c.fields(&v.ID, &v.Key, &v.Title, &v.Authors, &v.Year, (*uint64)(&v.Moods), (*uint8)(&v.Pace))
+	c.fields(&v.ID, &v.Key, &v.Title, &v.Authors, &v.Year, (*uint64)(&v.Moods), (*uint8)(&v.Pace), (*uint64)(&v.GenreThemes), (*uint8)(&v.Focus), &v.MedianPages)
 }
 
 func (c *codec) edition(v *model.Edition) {
-	c.fields(&v.ID, &v.WorkID, (*uint8)(&v.Format), &v.ISBN13, &v.PageCount, &v.AudioSeconds)
+	c.fields(&v.ID, &v.WorkID, (*uint8)(&v.Format), &v.ISBN13, &v.PageCount, &v.AudioSeconds,
+		&v.Title, &v.ISBN10, &v.ASIN, &v.OpenLibraryKey, &v.GoodreadsID,
+		&v.Publisher, &v.PublishYear, &v.Language, &v.CoverSHA256, &v.OpenLibraryCoverID, &v.Contributors)
 }
 
 func (c *codec) user(v *model.User) {
-	c.fields(&v.ID, &v.Key, &v.Handle)
+	c.fields(&v.ID, &v.Key, &v.Handle, &v.DisplayName, &v.Email, &v.EmailVerified,
+		&v.PasswordHash, &v.TOTPSecretEnc, &v.YearlyGoals, &v.CreatedAt)
 }
 
 func (c *codec) book(v *model.UserBook) {
 	c.fields(&v.ID, &v.UserID, &v.WorkID, &v.EditionID, (*uint8)(&v.Status), (*uint8)(&v.Rating),
 		&v.MoodsOverridden, (*uint64)(&v.MoodOverrides), &v.PaceOverridden, (*uint8)(&v.PaceOverride),
-		&v.AddedAt, &v.UpdatedAt)
+		&v.AddedAt, &v.UpdatedAt, &v.Shelves, (*uint8)(&v.OwnedFormats),
+		&v.FocusOverridden, (*uint8)(&v.FocusOverride), (*uint8)(&v.CharTraits), &v.ReviewHasSpoilers)
 }
 
 func (c *codec) read(v *model.ReadThrough) {
 	c.fields(&v.ID, &v.UserBookID, &v.UserID, &v.WorkID, &v.EditionID, (*uint8)(&v.Outcome),
-		(*int32)(&v.StartedDate), (*int32)(&v.EndedDate))
+		(*int32)(&v.StartedDate), (*int32)(&v.EndedDate), &v.DNFPercent, &v.DNFPages)
 }
 
 func (c *codec) log(v *model.ProgressLog) {
 	c.fields(&v.ID, &v.ReadThroughID, &v.LoggedAt, (*uint8)(&v.Unit), &v.Value)
+}
+
+func (c *codec) workMeta(v *model.WorkMeta) {
+	c.fields(&v.WorkID, &v.Subtitle, &v.Description, &v.SeriesName, &v.SeriesPosition, &v.Subjects, &v.Classification)
+}
+
+func (c *codec) classification(v *model.Classification) {
+	c.fields((*uint64)(&v.Moods), (*uint64)(&v.GenreThemes), (*uint8)(&v.Pace), (*uint8)(&v.Focus),
+		&v.Themes, &v.ContentWarnings, (*uint8)(&v.Source), &v.TaxonomyVersion, &v.Model, &v.PromptVersion, &v.ClassifiedAt)
+}
+
+func (c *codec) contributor(v *model.Contributor) { c.fields(&v.Name, &v.Role) }
+
+func (c *codec) yearlyGoal(v *model.YearlyGoal) {
+	c.fields(&v.Year, &v.Books, &v.Pages, &v.AudioMinutes)
+}
+
+func (c *codec) appendValue(tag byte, value []byte) {
+	c.tag(tag, len(value))
+	c.dst = append(c.dst, value...)
+}
+
+func encodeList[T any](c *codec, tag byte, list []T, record func(*codec, *T)) {
+	if list == nil {
+		return
+	}
+	var value, item []byte
+	for i := range list {
+		nested := codec{dst: item[:0]}
+		record(&nested, &list[i])
+		if nested.bad {
+			c.bad = true
+			return
+		}
+		item = nested.dst
+		value = binary.AppendUvarint(value, uint64(len(item)))
+		value = append(value, item...)
+	}
+	c.appendValue(tag, value)
+}
+
+func decodeList[T any](c *codec, value []byte, record func(*codec, *T)) []T {
+	list := []T{}
+	for len(value) != 0 {
+		part, rest, ok := lengthValue(value)
+		if !ok {
+			c.bad = true
+			break
+		}
+		var item T
+		nested := codec{src: part, decoding: true}
+		record(&nested, &item)
+		if nested.bad {
+			c.bad = true
+			break
+		}
+		list = append(list, item)
+		value = rest
+	}
+	return list
 }
 
 func (c *codec) counts(v *counts) {
@@ -126,6 +244,27 @@ func (c *codec) encodeField(tag byte, field any) {
 	var num [binary.MaxVarintLen64]byte
 	var n int
 	switch v := field.(type) {
+	case nil: // Reserved field tag.
+	case *[32]byte:
+		if *v != [32]byte{} {
+			c.appendValue(tag, v[:])
+		}
+	case *[]byte:
+		if *v != nil {
+			c.appendValue(tag, *v)
+		}
+	case *[]model.Contributor:
+		encodeList(c, tag, *v, (*codec).contributor)
+	case *[]model.YearlyGoal:
+		encodeList(c, tag, *v, (*codec).yearlyGoal)
+	case *model.Classification:
+		nested := codec{}
+		nested.classification(v)
+		if nested.bad {
+			c.bad = true
+		} else if len(nested.dst) != 0 {
+			c.appendValue(tag, nested.dst)
+		}
 	case *string:
 		if *v != "" {
 			c.tag(tag, len(*v))
@@ -151,6 +290,8 @@ func (c *codec) encodeField(tag byte, field any) {
 		n = binary.PutVarint(num[:], *v)
 	case *int32:
 		n = binary.PutVarint(num[:], int64(*v))
+	case *int16:
+		n = binary.PutVarint(num[:], int64(*v))
 	case *uint64:
 		n = binary.PutUvarint(num[:], *v)
 	case *uint32:
@@ -159,6 +300,8 @@ func (c *codec) encodeField(tag byte, field any) {
 		n = binary.PutUvarint(num[:], uint64(*v))
 	case *uint8:
 		n = binary.PutUvarint(num[:], uint64(*v))
+	default:
+		c.bad = true
 	}
 	if n > 1 || (n == 1 && num[0] != 0) {
 		c.dst = append(c.dst, tag, byte(n))
@@ -169,6 +312,19 @@ func (c *codec) encodeField(tag byte, field any) {
 func (c *codec) decodeField(field any, value []byte) {
 	switch v := field.(type) {
 	case nil:
+	case *[32]byte:
+		c.bad = len(value) != len(v)
+		copy(v[:], value)
+	case *[]byte:
+		*v = append([]byte{}, value...)
+	case *[]model.Contributor:
+		*v = decodeList(c, value, (*codec).contributor)
+	case *[]model.YearlyGoal:
+		*v = decodeList(c, value, (*codec).yearlyGoal)
+	case *model.Classification:
+		nested := codec{src: value, decoding: true}
+		nested.classification(v)
+		c.bad = nested.bad
 	case *string:
 		*v = string(value)
 	case *[]string:
@@ -188,6 +344,10 @@ func (c *codec) decodeField(field any, value []byte) {
 			return
 		}
 		*v = value[0] != 0
+	case *int16:
+		num, n := binary.Varint(value)
+		c.bad = n <= 0 || n != len(value) || int64(int16(num)) != num
+		*v = int16(num)
 	case *int64:
 		num, n := binary.Varint(value)
 		c.bad = n <= 0 || n != len(value)
@@ -204,6 +364,8 @@ func (c *codec) decodeField(field any, value []byte) {
 		*v = uint16(c.unsigned(value, 16))
 	case *uint8:
 		*v = uint8(c.unsigned(value, 8))
+	default:
+		c.bad = true
 	}
 }
 
@@ -213,7 +375,7 @@ func (c *codec) unsigned(value []byte, width int) uint64 {
 	return num
 }
 
-func (s *Store) applyPayload(op byte, payload []byte, snapshot bool) error {
+func (s *Store) applyPayload(op byte, payload []byte, snapshot bool, sparseLast *[2]uint32) error {
 	c := codec{src: payload, decoding: true}
 	switch op {
 	case opWork:
@@ -258,7 +420,105 @@ func (s *Store) applyPayload(op byte, payload []byte, snapshot bool) error {
 			return ErrCorrupt
 		}
 		return s.putLog(&v, mutation{mode: recovery})
+	case opWorkMeta:
+		var v model.WorkMeta
+		c.record(&v)
+		if c.bad || (snapshot && (!hasWorkMeta(v) || !advanceSparse(&sparseLast[0], v.WorkID))) {
+			return ErrCorrupt
+		}
+		return s.putWorkMeta(&v, mutation{mode: recovery})
+	case opClassification:
+		var v classificationRecord
+		c.record(&v)
+		if c.bad {
+			return ErrCorrupt
+		}
+		if snapshot {
+			if !exists(v.WorkID, len(s.works)) || !advanceSparse(&sparseLast[1], v.WorkID) {
+				return ErrCorrupt
+			}
+			w, class := s.works[v.WorkID], v.Classification
+			if w.moods != class.Moods || w.genreThemes != class.GenreThemes || w.pace != class.Pace || w.focus != class.Focus {
+				return ErrCorrupt
+			}
+		}
+		return s.putClassification(&v, mutation{mode: recovery})
+	default:
+		return s.applyColdPayload(op, &c, snapshot)
+	}
+}
+
+func (s *Store) applyColdPayload(op byte, c *codec, snapshot bool) error {
+	var record any
+	switch op {
+	case opUpdateUser:
+		record = new(model.User)
+	case opAuthIdentity:
+		record = new(model.AuthIdentity)
+	case opSessionPut:
+		record = new(model.Session)
+	case opSessionDelete, opDeleteUserSessions:
+		record = new(sessionDelete)
+	case opAccessToken:
+		record = new(model.AccessToken)
+	case opRevokeAccessToken:
+		record = new(tokenRevocation)
+	case opUserBookText:
+		record = new(bookTextRecord)
+	case opReadThroughReason, opProgressNote:
+		record = new(libraryNote)
+	case opUserShelf, opDeleteUserShelf:
+		record = new(shelfRecord)
+	case opImportJob:
+		record = new(model.ImportJob)
+	case opImportRow:
+		record = new(model.ImportRow)
 	default:
 		return ErrCorrupt
 	}
+	c.record(record)
+	if c.bad || snapshot && !s.validColdSnapshotRecord(op, record) {
+		return ErrCorrupt
+	}
+	return s.mutate(op, record, mutation{mode: recovery})
+}
+
+func (s *Store) validColdSnapshotRecord(op byte, record any) bool {
+	switch v := record.(type) {
+	case *model.AuthIdentity:
+		_, found := s.identities[identityKey{v.Provider, v.SubjectID}]
+		return !found
+	case *model.Session:
+		_, found := s.sessions[v.TokenHash]
+		return !found
+	case *model.AccessToken:
+		return uint64(v.ID) == uint64(len(s.tokens))
+	case *bookTextRecord:
+		return exists(v.user, len(s.libs)) && hasBookText(v.UserBookText) && s.libs[v.user].bookText[v.UserBookID].UserBookID == 0
+	case *libraryNote:
+		if !exists(v.user, len(s.libs)) || v.text == "" {
+			return false
+		}
+		lib := s.libs[v.user]
+		if op == opReadThroughReason {
+			return lib.reasons[v.id] == ""
+		}
+		return lib.notes[v.id] == ""
+	case *shelfRecord:
+		return op == opUserShelf && exists(v.user, len(s.libs)) && s.libs[v.user].shelves[v.Slot].Name == ""
+	case *model.ImportJob:
+		return uint64(v.ID) == uint64(len(s.jobs))
+	case *model.ImportRow:
+		return exists(v.UserID, len(s.libs)) && s.libs[v.UserID].rows[v.JobID][v.RowIndex].JobID == 0
+	default:
+		return false
+	}
+}
+
+func advanceSparse(last *uint32, id uint32) bool {
+	if id <= *last {
+		return false
+	}
+	*last = id
+	return true
 }

@@ -75,8 +75,12 @@ func seedScale(t testing.TB, s *Store, cfg scale) {
 		capture(s.PutWork(scaleWork(i))).must(t)
 	}
 	for i := range cfg.editions {
-		capture(s.PutEdition(model.Edition{WorkID: uint32(i%cfg.works + 1),
-			ISBN13: fmt.Sprintf("%013d", i), Format: model.FormatPrint, PageCount: 320})).must(t)
+		edition := model.Edition{WorkID: uint32(i%cfg.works + 1),
+			ISBN13: fmt.Sprintf("%013d", i), Format: model.FormatPrint, PageCount: 320}
+		if i%4 == 0 {
+			edition.Title = fmt.Sprintf("Alternate title %d", i)
+		}
+		capture(s.PutEdition(edition)).must(t)
 	}
 	for i := range cfg.users {
 		user := capture(s.CreateUser(model.User{Key: fmt.Sprintf("key-%d", i), Handle: fmt.Sprintf("reader-%d", i)})).must(t)
@@ -142,11 +146,11 @@ func TestScaleProfile(t *testing.T) {
 	runtime.GC()
 	runtime.ReadMemStats(&mem)
 	x := &s.search
-	t.Logf("catalog_text_bytes=%d author_text_bytes=%d unique_authors=%d",
-		len(s.workText), len(s.authorText), len(s.authors)-1)
+	t.Logf("catalog_text_bytes=%d edition_text_bytes=%d author_text_bytes=%d unique_authors=%d",
+		len(s.workText), len(s.editionText), len(s.authorText), len(s.authors)-1)
 	t.Logf("search_index terms=%d vocab_bytes=%d term_bytes=%d postings_bytes=%d exact_title_bytes=%d gc_num=%d gc_pause_ms=%.3f cold_heap_alloc=%d cold_heap_inuse=%d cold_sys=%d",
 		len(x.baseVocab), len(x.baseVocab)*16, len(x.baseVocabBytes), len(x.basePostings),
-		len(x.baseExactTitle)*16, mem.NumGC, float64(mem.PauseTotalNs)/float64(time.Millisecond), mem.HeapAlloc, mem.HeapInuse, mem.Sys)
+		len(x.baseExactTitle)*16+len(x.baseTitleHeads)*4, mem.NumGC, float64(mem.PauseTotalNs)/float64(time.Millisecond), mem.HeapAlloc, mem.HeapInuse, mem.Sys)
 
 	const samples = 256
 	if cfg.users > 0 {

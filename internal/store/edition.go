@@ -1,0 +1,233 @@
+package store
+
+import (
+	"math"
+	"slices"
+
+	"pagezero/internal/model"
+)
+
+const (
+	edISBN13 = iota
+	edISBN10
+	edASIN
+	edOpenLibrary
+	edGoodreads
+	editionIDCount
+
+	edTitle          = editionIDCount
+	edPublisher      = edTitle + 1
+	edLanguage       = edTitle + 2
+	editionTextCount = edTitle + 3
+)
+
+type editionSlot struct {
+	text                                                [editionTextCount]textSpan
+	workID, pageCount, audioSeconds, openLibraryCoverID uint32
+	publishYear                                         int16
+	format                                              model.Format
+}
+
+func editionStrings(e *model.Edition) [editionTextCount]string {
+	return [...]string{e.ISBN13, e.ISBN10, e.ASIN, e.OpenLibraryKey, e.GoodreadsID, e.Title, e.Publisher, e.Language}
+}
+
+func (s *Store) editionBytes(id uint32, field int) []byte {
+	return s.editions[id].text[field].bytes(s.editionText)
+}
+
+func (s *Store) editionKey(field int) func(uint32) []byte {
+	return func(id uint32) []byte { return s.editionBytes(id, field) }
+}
+
+func (s *Store) PutEdition(e model.Edition) (model.Edition, error) {
+	e.ISBN13, e.ISBN10 = model.CleanISBN(e.ISBN13), model.CleanISBN(e.ISBN10)
+	e.Contributors = append([]model.Contributor(nil), e.Contributors...)
+	if err := s.put(opEdition, &e); err != nil {
+		return model.Edition{}, err
+	}
+	e.Contributors = slices.Clone(e.Contributors)
+	return e, nil
+}
+
+func (s *Store) putEdition(op byte, e *model.Edition, m mutation) error {
+	if err := m.assignID(&e.ID, len(s.editions)); err != nil {
+		return err
+	}
+	if err := e.Validate(); err != nil {
+		return invalid(err)
+	}
+	if !exists(e.WorkID, len(s.works)) {
+		return ErrNotFound
+	}
+
+	var slot editionSlot
+	update := exists(e.ID, len(s.editions))
+	if update {
+		slot = s.editions[e.ID]
+		if slot.workID != e.WorkID {
+			return ErrInvalid
+		}
+	}
+	values := editionStrings(e)
+	var changed [editionTextCount]bool
+	size := uint64(len(s.editionText))
+	for i, value := range values {
+		changed[i] = value != string(slot.text[i].bytes(s.editionText))
+		if !changed[i] {
+			continue
+		}
+		size += uint64(len(value))
+		if i < editionIDCount && value != "" && s.editionIDs[i].find(value, s.editionKey(i)) != 0 {
+			return ErrConflict
+		}
+	}
+	if size > math.MaxUint32 {
+		return ErrInvalid
+	}
+	if err := s.commit(op, e, m); err != nil || m.mode == staging {
+		return err
+	}
+
+	var previous searchDoc
+	searchChanged := m.mode != recovery && changed[edTitle]
+	if searchChanged {
+		s.searchMu.Lock()
+		previous = s.previousSearchDoc(e.WorkID)
+	}
+	s.catalogMu.Lock()
+	for i, value := range values {
+		if !changed[i] {
+			continue
+		}
+		old := slot.text[i]
+		if i < editionIDCount && old.len != 0 {
+			s.editionIDs[i].remove(string(old.bytes(s.editionText)), s.editionKey(i))
+			s.editionIDCounts[i]--
+		}
+		s.deadEditionText += int(old.len)
+		slot.text[i] = textSpan{uint32(len(s.editionText)), uint32(len(value))}
+		s.editionText = append(s.editionText, value...)
+	}
+	slot.workID, slot.format, slot.publishYear = e.WorkID, e.Format, e.PublishYear
+	slot.pageCount, slot.audioSeconds, slot.openLibraryCoverID = e.PageCount, e.AudioSeconds, e.OpenLibraryCoverID
+	saveValue(&s.editions, e.ID, slot)
+	if !update {
+		s.edNext = append(s.edNext, s.workEdHead[e.WorkID])
+		s.workEdHead[e.WorkID] = e.ID
+	}
+	for i, value := range values[:editionIDCount] {
+		if changed[i] && value != "" {
+			s.editionIDCounts[i]++
+			s.editionIDs[i] = s.editionIDs[i].insert(e.ID, value, s.editionIDCounts[i], s.editionKey(i))
+		}
+	}
+	if e.CoverSHA256 == [32]byte{} {
+		delete(s.editionCovers, e.ID)
+	} else {
+		if s.editionCovers == nil {
+			s.editionCovers = make(map[uint32][32]byte)
+		}
+		s.editionCovers[e.ID] = e.CoverSHA256
+	}
+	if len(e.Contributors) == 0 {
+		delete(s.editionContribs, e.ID)
+	} else {
+		if s.editionContribs == nil {
+			s.editionContribs = make(map[uint32][]model.Contributor)
+		}
+		s.editionContribs[e.ID] = e.Contributors
+	}
+	s.applied(m)
+	s.catalogMu.Unlock()
+	if searchChanged {
+		repack := s.updateSearch(e.WorkID, previous)
+		s.searchMu.Unlock()
+		if repack {
+			s.repackSearch()
+		}
+	}
+	return nil
+}
+
+func (s *Store) GetEdition(id uint32) (model.Edition, bool) {
+	s.catalogMu.RLock()
+	defer s.catalogMu.RUnlock()
+	return s.getEdition(id)
+}
+
+func (s *Store) FindEditionByISBN(isbn string) (model.Edition, bool) {
+	isbn = model.CleanISBN(isbn)
+	s.catalogMu.RLock()
+	defer s.catalogMu.RUnlock()
+	id := s.editionIDs[edISBN13].find(isbn, s.editionKey(edISBN13))
+	if id == 0 {
+		if converted, ok := model.ISBN10To13(isbn); ok {
+			id = s.editionIDs[edISBN13].find(converted, s.editionKey(edISBN13))
+		}
+	}
+	if id == 0 {
+		id = s.editionIDs[edISBN10].find(isbn, s.editionKey(edISBN10))
+	}
+	return s.getEdition(id)
+}
+
+func (s *Store) FindEditionByASIN(asin string) (model.Edition, bool) {
+	return s.findEdition(edASIN, asin)
+}
+
+func (s *Store) FindEditionByOpenLibraryKey(key string) (model.Edition, bool) {
+	return s.findEdition(edOpenLibrary, key)
+}
+
+func (s *Store) FindEditionByGoodreadsID(id string) (model.Edition, bool) {
+	return s.findEdition(edGoodreads, id)
+}
+
+func (s *Store) findEdition(field int, key string) (model.Edition, bool) {
+	s.catalogMu.RLock()
+	defer s.catalogMu.RUnlock()
+	return s.getEdition(s.editionIDs[field].find(key, s.editionKey(field)))
+}
+
+func (s *Store) getEdition(id uint32) (model.Edition, bool) {
+	if !exists(id, len(s.editions)) {
+		return model.Edition{}, false
+	}
+	e := s.editions[id]
+	text := func(field int) string { return string(e.text[field].bytes(s.editionText)) }
+	return model.Edition{ID: id, WorkID: e.workID, Title: text(edTitle), Format: e.format,
+		ISBN13: text(edISBN13), ISBN10: text(edISBN10), ASIN: text(edASIN),
+		OpenLibraryKey: text(edOpenLibrary), GoodreadsID: text(edGoodreads),
+		Publisher: text(edPublisher), PublishYear: e.publishYear, Language: text(edLanguage),
+		PageCount: e.pageCount, AudioSeconds: e.audioSeconds, OpenLibraryCoverID: e.openLibraryCoverID,
+		CoverSHA256: s.editionCovers[id], Contributors: slices.Clone(s.editionContribs[id])}, true
+}
+
+func (s *Store) ListEditions(workID uint32) []model.Edition {
+	s.catalogMu.RLock()
+	defer s.catalogMu.RUnlock()
+	if !exists(workID, len(s.works)) {
+		return nil
+	}
+	var found []model.Edition
+	for id := s.workEdHead[workID]; id != 0; id = s.edNext[id] {
+		edition, _ := s.getEdition(id)
+		found = append(found, edition)
+	}
+	slices.Reverse(found)
+	return found
+}
+
+func (s *Store) repackEditionText() {
+	s.catalogMu.Lock()
+	defer s.catalogMu.Unlock()
+	text := make([]byte, 0, len(s.editionText)-s.deadEditionText)
+	for i := range s.editions {
+		for j, span := range s.editions[i].text {
+			s.editions[i].text[j].off = uint32(len(text))
+			text = append(text, span.bytes(s.editionText)...)
+		}
+	}
+	s.editionText, s.deadEditionText = text, 0
+}

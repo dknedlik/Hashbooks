@@ -14,7 +14,7 @@ func FuzzWALRecovery(f *testing.F) {
 	dir := f.TempDir()
 	opts := Options{DisableSync: true}
 	s := capture(Open(dir, opts)).must(f)
-	seedFixture(f, s)
+	seedRecoveryCorpus(f, s)
 	check(f, s.Close())
 	wal := capture(os.ReadFile(filepath.Join(dir, "wal.log"))).must(f)
 	f.Add(wal)
@@ -57,7 +57,7 @@ func FuzzSnapshotRecovery(f *testing.F) {
 	dir := f.TempDir()
 	opts := Options{DisableSync: true}
 	s := capture(Open(dir, opts)).must(f)
-	seedFixture(f, s)
+	seedRecoveryCorpus(f, s)
 	check(f, s.Compact())
 	check(f, s.Close())
 	snapshot := capture(os.ReadFile(filepath.Join(dir, "snapshot.bin"))).must(f)
@@ -92,4 +92,11 @@ func FuzzSnapshotRecovery(f *testing.F) {
 		}
 		check(t, s.Close())
 	})
+}
+
+func seedRecoveryCorpus(t testing.TB, s *Store) {
+	t.Helper()
+	f := seedLayer2(t, s)
+	check(t, s.PutImportRow(f.user.ID, model.ImportRow{JobID: f.job.ID, Status: model.ImportRowMatched,
+		ResolvedWorkID: f.work.ID, ResolvedEditionID: f.edition.ID}))
 }

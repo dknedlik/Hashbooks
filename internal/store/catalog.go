@@ -2,21 +2,22 @@ package store
 
 import (
 	"math"
-	"strings"
+	"slices"
 
 	"pagezero/internal/model"
 )
 
-// The catalog accepts 16 mood bits today. A uint32 leaves room for expansion
-// while keeping the slot at 32 bytes on both 32- and 64-bit platforms.
 type workSlot struct {
-	keyOff, keyLen     uint32
-	titleOff, titleLen uint32
-	authOff            uint32
-	moods              uint32
-	authLen, year      uint16
-	pace               model.Pace
-	hasAuthors         bool
+	moods                  model.MoodMask
+	genreThemes            model.GenreThemeMask
+	keyOff, keyLen         uint32
+	titleOff, titleLen     uint32
+	authOff, medianPages   uint32
+	authLen                uint16
+	year                   int16
+	pace                   model.Pace
+	focus                  model.Focus
+	hasAuthors, classified bool
 }
 
 type textSpan struct{ off, len uint32 }
@@ -85,6 +86,7 @@ func (h idHash) remove(key string, bytesFor func(uint32) []byte) {
 }
 
 func (s *Store) PutWork(w model.Work) (model.Work, error) {
+	w.Authors = slices.Clone(w.Authors)
 	if err := s.put(opWork, &w); err != nil {
 		return model.Work{}, err
 	}
@@ -95,16 +97,18 @@ func (s *Store) putWork(op byte, w *model.Work, m mutation) error {
 	if err := m.assignID(&w.ID, len(s.works)); err != nil {
 		return err
 	}
+	var old workSlot
+	if exists(w.ID, len(s.works)) {
+		old = s.works[w.ID]
+		if old.classified {
+			w.Moods, w.GenreThemes, w.Pace, w.Focus = old.moods, old.genreThemes, old.pace, old.focus
+		}
+	}
 	if err := w.Validate(); err != nil {
 		return invalid(err)
 	}
 	if id := s.workKeyHash.find(w.Key, s.workKeyBytes); id != 0 && id != w.ID {
 		return ErrConflict
-	}
-
-	var old workSlot
-	if exists(w.ID, len(s.works)) {
-		old = s.works[w.ID]
 	}
 	keyChanged := w.Key != string(old.keySpan().bytes(s.workText))
 	titleChanged := w.Title != string(old.titleSpan().bytes(s.workText))
@@ -125,7 +129,7 @@ func (s *Store) putWork(op byte, w *model.Work, m mutation) error {
 			}
 		}
 	}
-	if textLen > math.MaxUint32 || w.Moods > math.MaxUint32 {
+	if textLen > math.MaxUint32 {
 		return ErrInvalid
 	}
 	if authorsChanged {
@@ -156,15 +160,16 @@ func (s *Store) putWork(op byte, w *model.Work, m mutation) error {
 		return err
 	}
 
-	var previous model.Work
+	var previous searchDoc
 	searchChanged := m.mode != recovery && (titleChanged || authorsChanged)
 	if searchChanged {
 		s.searchMu.Lock()
-		previous, _ = s.getWork(w.ID)
+		previous = s.previousSearchDoc(w.ID)
 	}
 	s.catalogMu.Lock()
 	slot := old
-	slot.year, slot.moods, slot.pace = w.Year, uint32(w.Moods), w.Pace
+	slot.year, slot.medianPages = w.Year, w.MedianPages
+	slot.moods, slot.genreThemes, slot.pace, slot.focus = w.Moods, w.GenreThemes, w.Pace, w.Focus
 	slot.hasAuthors = w.Authors != nil
 	if keyChanged {
 		if old.keyLen != 0 {
@@ -197,6 +202,9 @@ func (s *Store) putWork(op byte, w *model.Work, m mutation) error {
 			s.workAuthors = append(s.workAuthors, id)
 		}
 	}
+	if !exists(w.ID, len(s.works)) {
+		s.workEdHead = append(s.workEdHead, 0)
+	}
 	saveValue(&s.works, w.ID, slot)
 	if keyChanged && w.Key != "" {
 		s.workKeyCount++
@@ -205,7 +213,7 @@ func (s *Store) putWork(op byte, w *model.Work, m mutation) error {
 	s.applied(m)
 	s.catalogMu.Unlock()
 	if searchChanged {
-		repack := s.updateSearch(previous, *w)
+		repack := s.updateSearch(w.ID, previous)
 		s.searchMu.Unlock()
 		if repack {
 			s.repackSearch()
@@ -261,7 +269,7 @@ func (s *Store) getWork(id uint32) (model.Work, bool) {
 	}
 	slot := s.works[id]
 	w := model.Work{ID: id, Key: string(s.workKeyBytes(id)), Title: string(s.workTitleBytes(id)),
-		Year: slot.year, Moods: model.MoodMask(slot.moods), Pace: slot.pace}
+		Year: slot.year, Moods: slot.moods, GenreThemes: slot.genreThemes, Pace: slot.pace, Focus: slot.focus, MedianPages: slot.medianPages}
 	if slot.hasAuthors {
 		ids := s.authorIDs(slot)
 		w.Authors = make([]string, len(ids))
@@ -291,154 +299,4 @@ func (s *Store) repackWorkArenas() {
 	}
 	s.workText, s.workAuthors = text, authors
 	s.deadWorkText, s.deadWorkAuthors = 0, 0
-}
-
-func (s *Store) PutEdition(e model.Edition) (model.Edition, error) {
-	if err := s.put(opEdition, &e); err != nil {
-		return model.Edition{}, err
-	}
-	return e, nil
-}
-
-func (s *Store) putEdition(op byte, e *model.Edition, m mutation) error {
-	if err := m.assignID(&e.ID, len(s.editions)); err != nil {
-		return err
-	}
-	update := exists(e.ID, len(s.editions))
-	if update && s.editions[e.ID].WorkID != e.WorkID {
-		return ErrInvalid
-	}
-	if err := e.Validate(); err != nil {
-		return invalid(err)
-	}
-	if !exists(e.WorkID, len(s.works)) {
-		return ErrNotFound
-	}
-	if id := s.isbns[e.ISBN13]; id != 0 && id != e.ID {
-		return ErrConflict
-	}
-	if err := s.commit(op, e, m); err != nil || m.mode == staging {
-		return err
-	}
-	s.catalogMu.Lock()
-	defer s.catalogMu.Unlock()
-	if update {
-		delete(s.isbns, s.editions[e.ID].ISBN13)
-	} else {
-		s.editionsByWork[e.WorkID] = append(s.editionsByWork[e.WorkID], e.ID)
-	}
-	saveValue(&s.editions, e.ID, *e)
-	if e.ISBN13 != "" {
-		s.isbns[e.ISBN13] = e.ID
-	}
-	s.applied(m)
-	return nil
-}
-
-func (s *Store) GetEdition(id uint32) (model.Edition, bool) {
-	s.catalogMu.RLock()
-	defer s.catalogMu.RUnlock()
-	return s.getEdition(id)
-}
-
-func (s *Store) FindEditionByISBN(isbn13 string) (model.Edition, bool) {
-	s.catalogMu.RLock()
-	defer s.catalogMu.RUnlock()
-	return s.getEdition(s.isbns[isbn13])
-}
-
-func (s *Store) getEdition(id uint32) (model.Edition, bool) {
-	if !exists(id, len(s.editions)) {
-		return model.Edition{}, false
-	}
-	return s.editions[id], true
-}
-
-func (s *Store) ListEditions(workID uint32) []model.Edition {
-	s.catalogMu.RLock()
-	defer s.catalogMu.RUnlock()
-	var found []model.Edition
-	for _, id := range s.editionsByWork[workID] {
-		found = append(found, s.editions[id])
-	}
-	return found
-}
-
-func normalizeHandle(handle string) string {
-	return strings.ToLower(strings.TrimSpace(handle))
-}
-
-func (s *Store) CreateUser(u model.User) (model.User, error) {
-	if u.ID != 0 {
-		return model.User{}, ErrInvalid
-	}
-	if err := s.put(opUser, &u); err != nil {
-		return model.User{}, err
-	}
-	return u, nil
-}
-
-func (s *Store) putUser(op byte, u *model.User, m mutation) error {
-	if err := m.assignID(&u.ID, len(s.users)); err != nil {
-		return err
-	}
-	if err := u.Validate(); err != nil {
-		return invalid(err)
-	}
-	handle := normalizeHandle(u.Handle)
-	if id := s.userKeys[u.Key]; id != 0 && id != u.ID {
-		return ErrConflict
-	}
-	if id := s.handles[handle]; id != 0 && id != u.ID {
-		return ErrConflict
-	}
-	if err := s.commit(op, u, m); err != nil || m.mode == staging {
-		return err
-	}
-	s.accountsMu.Lock()
-	defer s.accountsMu.Unlock()
-	// Publish the new library and account together.
-	if uint64(u.ID) == uint64(len(s.users)) {
-		lib := &userLibrary{
-			books: make([]model.UserBook, 1), reads: make([]model.ReadThrough, 1),
-			logs: make([]model.ProgressLog, 1), byWork: make(map[uint32]uint32),
-		}
-		s.libsMu.Lock()
-		defer s.libsMu.Unlock()
-		s.libs = append(s.libs, lib)
-	}
-	if exists(u.ID, len(s.users)) {
-		old := s.users[u.ID]
-		delete(s.userKeys, old.Key)
-		delete(s.handles, normalizeHandle(old.Handle))
-	}
-	saveValue(&s.users, u.ID, *u)
-	s.userKeys[u.Key], s.handles[handle] = u.ID, u.ID
-	s.applied(m)
-	return nil
-}
-
-func (s *Store) GetUser(id uint32) (model.User, bool) {
-	s.accountsMu.RLock()
-	defer s.accountsMu.RUnlock()
-	return s.getUser(id)
-}
-
-func (s *Store) FindUserByKey(key string) (model.User, bool) {
-	s.accountsMu.RLock()
-	defer s.accountsMu.RUnlock()
-	return s.getUser(s.userKeys[key])
-}
-
-func (s *Store) FindUserByHandle(handle string) (model.User, bool) {
-	s.accountsMu.RLock()
-	defer s.accountsMu.RUnlock()
-	return s.getUser(s.handles[normalizeHandle(handle)])
-}
-
-func (s *Store) getUser(id uint32) (model.User, bool) {
-	if !exists(id, len(s.users)) {
-		return model.User{}, false
-	}
-	return s.users[id], true
 }

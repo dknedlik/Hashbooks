@@ -15,6 +15,13 @@ type userLibrary struct {
 	logs   []model.ProgressLog
 	byWork map[uint32]uint32
 
+	bookText map[uint32]model.UserBookText
+	reasons  map[uint32]string
+	notes    map[uint32]string
+	shelves  map[uint8]model.UserShelf
+	jobs     []model.ImportJob
+	rows     map[uint32]map[uint32]model.ImportRow
+
 	bookReads children
 	readLogs  children
 }
@@ -56,6 +63,12 @@ type LibraryView struct {
 	ProgressLogs func(readThroughID uint32, fn func(model.ProgressLog) bool)
 	GetBook      func(workID uint32) (model.UserBook, bool)
 	GetBookByID  func(userBookID uint32) (model.UserBook, bool)
+	BookText     func(userBookID uint32) (model.UserBookText, bool)
+	DNFReason    func(readThroughID uint32) (string, bool)
+	ProgressNote func(progressLogID uint32) (string, bool)
+	Shelves      func() []model.UserShelf
+	ImportJobs   func(fn func(model.ImportJob) bool)
+	ImportRows   func(jobID uint32, fn func(model.ImportRow) bool)
 }
 
 // ViewLibrary calls fn under the user's read lock. Its functions are valid only
@@ -105,6 +118,27 @@ func (s *Store) ViewLibrary(userID uint32, fn func(LibraryView) error) error {
 			i, found := lib.bookIndex(id)
 			return lib.books[i], found
 		},
+		BookText: func(id uint32) (model.UserBookText, bool) {
+			v, ok := lib.bookText[id]
+			return v, ok
+		},
+		DNFReason: func(id uint32) (string, bool) {
+			v, ok := lib.reasons[id]
+			return v, ok
+		},
+		ProgressNote: func(id uint32) (string, bool) {
+			v, ok := lib.notes[id]
+			return v, ok
+		},
+		Shelves: lib.listShelves,
+		ImportJobs: func(fn func(model.ImportJob) bool) {
+			for _, job := range lib.jobs {
+				if !fn(job) {
+					break
+				}
+			}
+		},
+		ImportRows: lib.importRows,
 	})
 }
 
@@ -173,7 +207,7 @@ func (s *Store) checkWorkEdition(work, edition uint32) error {
 		if !exists(edition, len(s.editions)) {
 			return ErrNotFound
 		}
-		if s.editions[edition].WorkID != work {
+		if s.editions[edition].workID != work {
 			return ErrInvalid
 		}
 	}

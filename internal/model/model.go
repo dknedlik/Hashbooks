@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode"
 )
 
 type Format uint8
@@ -15,9 +16,11 @@ const (
 	FormatPrint
 	FormatEbook
 	FormatAudiobook
+	FormatHardcover
+	FormatPaperback
 )
 
-func (v Format) Valid() bool { return v <= FormatAudiobook }
+func (v Format) Valid() bool { return v <= FormatPaperback }
 
 type Status uint8
 
@@ -26,9 +29,10 @@ const (
 	StatusReading
 	StatusFinished
 	StatusDNF
+	StatusPaused
 )
 
-func (v Status) Valid() bool { return v <= StatusDNF }
+func (v Status) Valid() bool { return v <= StatusPaused }
 
 type Outcome uint8
 
@@ -61,15 +65,89 @@ const (
 
 func (v Pace) Valid() bool { return v <= PaceFast }
 
+type Focus uint8
+
+const (
+	FocusUnknown Focus = iota
+	FocusCharacter
+	FocusPlot
+	FocusBalanced
+)
+
+func (v Focus) Valid() bool { return v <= FocusBalanced }
+
+type OwnedFormats uint8
+
+const (
+	OwnPrint OwnedFormats = 1 << iota
+	OwnHardcover
+	OwnPaperback
+	OwnEbook
+	OwnAudiobook
+)
+
+func (v OwnedFormats) Valid() bool {
+	return v & ^(OwnPrint|OwnHardcover|OwnPaperback|OwnEbook|OwnAudiobook) == 0
+}
+
+type TriState uint8
+
+const (
+	TriUnset TriState = iota
+	TriYes
+	TriNo
+	TriComplicated
+)
+
+type CharTraits uint8
+
+const (
+	TraitStrongDev uint8 = 2 * iota
+	TraitLoveable
+	TraitDiverse
+	TraitFlawed
+)
+
+func (v CharTraits) Get(shift uint8) TriState { return TriState(v >> shift & 3) }
+func (v CharTraits) Set(shift uint8, state TriState) CharTraits {
+	return v & ^(3<<shift) | (CharTraits(state)&3)<<shift
+}
+
 type Rating uint8
 
-func (v Rating) Valid() bool { return v <= 10 }
+func (v Rating) Valid() bool { return v <= 20 }
 
 func (v Rating) String() string {
 	if v == 0 {
 		return "unrated"
 	}
-	return fmt.Sprintf("%d.%d", v/2, (v%2)*5)
+	return fmt.Sprintf("%d.%s", v/4, [...]string{"0", "25", "5", "75"}[v%4])
+}
+
+func ParseRating(s string) (Rating, error) {
+	s = strings.ToLower(strings.TrimSpace(s))
+	if s == "unrated" {
+		return 0, nil
+	}
+	whole, fraction, decimal := strings.Cut(s, ".")
+	if len(whole) == 1 && whole[0] >= '0' && whole[0] <= '5' && (!decimal || fraction != "") {
+		stars := Rating(whole[0]-'0') * 4
+		switch fraction {
+		case "", "0", "00":
+		case "25":
+			stars++
+		case "5", "50":
+			stars += 2
+		case "75":
+			stars += 3
+		default:
+			return 0, errors.New("invalid rating fraction")
+		}
+		if stars.Valid() {
+			return stars, nil
+		}
+	}
+	return 0, errors.New("invalid rating")
 }
 
 type MoodMask uint64
@@ -102,25 +180,86 @@ var moods = [...]string{
 func (m MoodMask) Valid() bool         { return m < 1<<len(moods) }
 func (m MoodMask) Has(v MoodMask) bool { return m&v == v }
 
-func (m MoodMask) Strings() []string {
+func (m MoodMask) Strings() []string { return maskStrings(uint64(m), moods[:]) }
+
+func ParseMood(s string) (MoodMask, bool) {
+	mask, ok := parseMask(s, moods[:])
+	return MoodMask(mask), ok
+}
+
+type GenreThemeMask uint64
+
+const (
+	GenreFiction GenreThemeMask = 1 << iota
+	GenreNonFiction
+	GenreClassics
+	GenreFantasy
+	GenreSciFi
+	GenreMystery
+	GenreThriller
+	GenreHorror
+	GenreHistorical
+	GenreRomance
+	GenreBiography
+	GenreHistory
+	GenrePhilosophy
+	GenreReligion
+	GenreScience
+	GenrePoetry
+	GenreDrama
+	GenreEssays
+	GenreAdventure
+	GenreLiterary
+	GenreDystopian
+	GenreCrime
+	GenreHumor
+	GenreWar
+)
+
+var genreThemes = [...]string{
+	"fiction", "nonfiction", "classics", "fantasy", "sci-fi", "mystery",
+	"thriller", "horror", "historical", "romance", "biography", "history",
+	"philosophy", "religion", "science", "poetry", "drama", "essays",
+	"adventure", "literary", "dystopian", "crime", "humor", "war",
+}
+
+func (m GenreThemeMask) Valid() bool               { return m < 1<<len(genreThemes) }
+func (m GenreThemeMask) Has(v GenreThemeMask) bool { return m&v == v }
+func (m GenreThemeMask) Strings() []string         { return maskStrings(uint64(m), genreThemes[:]) }
+
+func ParseGenreTheme(s string) (GenreThemeMask, bool) {
+	mask, ok := parseMask(s, genreThemes[:])
+	return GenreThemeMask(mask), ok
+}
+
+func maskStrings(mask uint64, labels []string) []string {
 	var names []string
-	for i, name := range moods {
-		if m.Has(1 << i) {
+	for i, name := range labels {
+		if mask&(1<<i) != 0 {
 			names = append(names, name)
 		}
 	}
 	return names
 }
 
-func ParseMood(s string) (MoodMask, bool) {
+func parseMask(s string, labels []string) (uint64, bool) {
 	s = strings.ToLower(strings.TrimSpace(s))
-	for i, name := range moods {
+	for i, name := range labels {
 		if s == name {
 			return 1 << i, true
 		}
 	}
 	return 0, false
 }
+
+type ClassificationSource uint8
+
+const (
+	ClassificationNone ClassificationSource = iota
+	ClassificationAIInferred
+	ClassificationCommunity
+	ClassificationCurated
+)
 
 type Date int32
 
@@ -143,54 +282,99 @@ func (d Date) String() string {
 }
 
 type Work struct {
-	ID      uint32
-	Key     string
-	Title   string
-	Authors []string
-	Year    uint16
-	Moods   MoodMask
-	Pace    Pace
+	ID          uint32
+	Key         string
+	Title       string
+	Authors     []string
+	Year        int16
+	Moods       MoodMask
+	GenreThemes GenreThemeMask
+	Pace        Pace
+	Focus       Focus
+	MedianPages uint32
+}
+
+type Classification struct {
+	Moods           MoodMask
+	GenreThemes     GenreThemeMask
+	Pace            Pace
+	Focus           Focus
+	Themes          []string
+	ContentWarnings []string
+	Source          ClassificationSource
+	TaxonomyVersion uint16
+	Model           string
+	PromptVersion   string
+	ClassifiedAt    int64
+}
+
+type WorkMeta struct {
+	WorkID         uint32
+	Subtitle       string
+	Description    string
+	SeriesName     string
+	SeriesPosition string
+	Subjects       []string
+	Classification Classification
+}
+
+type Contributor struct {
+	Name string
+	Role string
 }
 
 type Edition struct {
-	ID           uint32
-	WorkID       uint32
-	Format       Format
-	ISBN13       string
-	PageCount    uint32
-	AudioSeconds uint32
-}
-
-type User struct {
-	ID     uint32
-	Key    string
-	Handle string
+	ID                 uint32
+	WorkID             uint32
+	Title              string
+	Format             Format
+	ISBN13             string
+	ISBN10             string
+	ASIN               string
+	OpenLibraryKey     string
+	GoodreadsID        string
+	PageCount          uint32
+	AudioSeconds       uint32
+	Publisher          string
+	PublishYear        int16
+	Language           string
+	CoverSHA256        [32]byte
+	OpenLibraryCoverID uint32
+	Contributors       []Contributor
 }
 
 type UserBook struct {
-	ID              uint32
-	UserID          uint32
-	WorkID          uint32
-	EditionID       uint32
-	Status          Status
-	Rating          Rating
-	MoodsOverridden bool
-	MoodOverrides   MoodMask
-	PaceOverridden  bool
-	PaceOverride    Pace
-	AddedAt         int64
-	UpdatedAt       int64
+	ID, UserID, WorkID, EditionID uint32
+	Status                        Status
+	Rating                        Rating
+	Shelves                       uint64
+	OwnedFormats                  OwnedFormats
+	MoodsOverridden               bool
+	MoodOverrides                 MoodMask
+	PaceOverridden                bool
+	PaceOverride                  Pace
+	FocusOverridden               bool
+	FocusOverride                 Focus
+	CharTraits                    CharTraits
+	ReviewHasSpoilers             bool
+	AddedAt                       int64
+	UpdatedAt                     int64
+}
+
+type UserBookText struct {
+	UserBookID         uint32
+	ReviewText         string
+	PrivateNotes       string
+	ContentWarningNote string
 }
 
 type ReadThrough struct {
-	ID          uint32
-	UserBookID  uint32
-	UserID      uint32
-	WorkID      uint32
-	EditionID   uint32
-	Outcome     Outcome
-	StartedDate Date
-	EndedDate   Date
+	ID, UserBookID, UserID, WorkID, EditionID uint32
+	Outcome                                   Outcome
+	StartedDate                               Date
+	EndedDate                                 Date
+	DNFPercent                                uint8
+	DNFPages                                  uint32
 }
 
 type ProgressLog struct {
@@ -215,9 +399,90 @@ func EffectivePace(workPace Pace, ub UserBook) Pace {
 	return workPace
 }
 
+func EffectiveFocus(workFocus Focus, ub UserBook) Focus {
+	if ub.FocusOverridden {
+		return ub.FocusOverride
+	}
+	return workFocus
+}
+
+func NormalizeWhitespace(s string) string { return strings.Join(strings.Fields(s), " ") }
+
+func CleanISBN(s string) string {
+	s = strings.TrimSpace(s)
+	if strings.HasPrefix(s, `="`) && strings.HasSuffix(s, `"`) && len(s) >= 3 {
+		s = s[2 : len(s)-1]
+	}
+	return strings.Map(func(r rune) rune {
+		if r == '-' || unicode.IsSpace(r) {
+			return -1
+		}
+		if r == 'x' {
+			return 'X'
+		}
+		return r
+	}, s)
+}
+
+func ISBN10To13(isbn10 string) (string, bool) {
+	isbn10 = CleanISBN(isbn10)
+	if !isbnDigits(isbn10, 10) {
+		return "", false
+	}
+	sum, check := 0, 38 // ISBN-13 weighted sum of the prefix 978.
+	for i := range 9 {
+		digit := int(isbn10[i] - '0')
+		sum += (10 - i) * digit
+		check += (3 - 2*(i%2)) * digit
+	}
+	last := 10
+	if isbn10[9] != 'X' {
+		last = int(isbn10[9] - '0')
+	}
+	if (sum+last)%11 != 0 {
+		return "", false
+	}
+	return "978" + isbn10[:9] + string(byte('0'+(10-check%10)%10)), true
+}
+
+func isbnDigits(s string, n int) bool {
+	if len(s) != n {
+		return false
+	}
+	for i := range len(s) {
+		if (s[i] < '0' || s[i] > '9') && !(n == 10 && i == 9 && s[i] == 'X') {
+			return false
+		}
+	}
+	return true
+}
+
 func (w Work) Validate() error {
-	if strings.TrimSpace(w.Title) == "" || !w.Moods.Valid() || !w.Pace.Valid() {
-		return errors.New("invalid work title, moods, or pace")
+	if strings.TrimSpace(w.Title) == "" || !w.Moods.Valid() || !w.GenreThemes.Valid() ||
+		!w.Pace.Valid() || !w.Focus.Valid() {
+		return errors.New("invalid work title or classification facets")
+	}
+	return nil
+}
+
+func (c Classification) Validate() error {
+	if !c.Moods.Valid() || !c.GenreThemes.Valid() || !c.Pace.Valid() ||
+		!c.Focus.Valid() || c.Source > ClassificationCurated {
+		return errors.New("invalid classification facets or source")
+	}
+	return nil
+}
+
+func (m WorkMeta) Validate() error {
+	if m.WorkID == 0 {
+		return errors.New("work metadata requires a work")
+	}
+	return m.Classification.Validate()
+}
+
+func (c Contributor) Validate() error {
+	if strings.TrimSpace(c.Name) == "" || strings.TrimSpace(c.Role) == "" {
+		return errors.New("contributor name and role are required")
 	}
 	return nil
 }
@@ -226,34 +491,40 @@ func (e Edition) Validate() error {
 	if e.WorkID == 0 || !e.Format.Valid() {
 		return errors.New("invalid edition work or format")
 	}
-	if e.ISBN13 != "" {
-		if len(e.ISBN13) != 13 || strings.IndexFunc(e.ISBN13, func(r rune) bool { return r < '0' || r > '9' }) >= 0 {
-			return errors.New("ISBN13 must contain 13 digits")
+	if e.ISBN13 != "" && !isbnDigits(e.ISBN13, 13) {
+		return errors.New("ISBN13 must contain 13 digits")
+	}
+	if e.ISBN10 != "" && !isbnDigits(e.ISBN10, 10) {
+		return errors.New("invalid ISBN10")
+	}
+	for _, c := range e.Contributors {
+		if err := c.Validate(); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-func (u User) Validate() error {
-	if strings.TrimSpace(u.Key) == "" || strings.TrimSpace(u.Handle) == "" {
-		return errors.New("user key and handle are required")
+func (b UserBookText) Validate() error {
+	if b.UserBookID == 0 {
+		return errors.New("book text requires a user book")
 	}
 	return nil
 }
 
 func (b UserBook) Validate() error {
 	if b.UserID == 0 || b.WorkID == 0 || !b.Status.Valid() || !b.Rating.Valid() ||
-		!b.MoodOverrides.Valid() || !b.PaceOverride.Valid() {
-		return errors.New("invalid user book owner, work, status, rating, moods, or pace")
+		!b.MoodOverrides.Valid() || !b.PaceOverride.Valid() || !b.FocusOverride.Valid() || !b.OwnedFormats.Valid() {
+		return errors.New("invalid user book owner, work, status, rating, formats, or overrides")
 	}
 	return nil
 }
 
 func (r ReadThrough) Validate() error {
-	if r.UserBookID == 0 || r.UserID == 0 || r.WorkID == 0 || !r.Outcome.Valid() ||
+	if r.UserBookID == 0 || r.UserID == 0 || r.WorkID == 0 || !r.Outcome.Valid() || r.DNFPercent > 100 ||
 		!r.StartedDate.Valid() || !r.EndedDate.Valid() ||
 		(r.StartedDate != 0 && r.EndedDate != 0 && r.EndedDate < r.StartedDate) {
-		return errors.New("invalid read-through book, owner, work, outcome, or dates")
+		return errors.New("invalid read-through book, owner, work, outcome, DNF percentage, or dates")
 	}
 	return nil
 }

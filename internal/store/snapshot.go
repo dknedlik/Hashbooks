@@ -2,14 +2,19 @@ package store
 
 import (
 	"bufio"
+	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"hash"
 	"hash/crc32"
 	"io"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
+	"time"
 
 	"pagezero/internal/model"
 )
@@ -18,10 +23,11 @@ const (
 	snapMagic   = "PZS1"
 	snapHeader  = 16
 	recHeader   = 5
-	snapVersion = 2
+	snapVersion = 1
 )
 
 func (s *Store) Compact() error {
+	now := time.Now().Unix()
 	s.walMu.Lock()
 	defer s.walMu.Unlock()
 	if err := s.writable(); err != nil {
@@ -32,7 +38,7 @@ func (s *Store) Compact() error {
 	if err != nil {
 		return err
 	}
-	err = s.writeSnapshot(f)
+	err = s.writeSnapshot(f, now)
 	if err == nil {
 		err = f.Sync()
 	}
@@ -50,9 +56,19 @@ func (s *Store) Compact() error {
 		s.failed = err
 		return err
 	}
+	s.accountsMu.Lock()
+	for hash, session := range s.sessions {
+		if session.ExpiresAt <= now {
+			delete(s.sessions, hash)
+		}
+	}
+	s.accountsMu.Unlock()
 	s.walEnd = 0
 	if s.deadWorkText > len(s.workText)/4 || s.deadWorkAuthors > len(s.workAuthors)/4 {
 		s.repackWorkArenas()
+	}
+	if s.deadEditionText > len(s.editionText)/4 {
+		s.repackEditionText()
 	}
 	if s.search.deltaDocs != 0 {
 		s.rebuildSearch()
@@ -84,7 +100,15 @@ func (w *snapshotWriter) record(kind byte, value any) {
 	if w.err != nil {
 		return
 	}
-	p := encode(append(w.scratch[:0], make([]byte, recHeader)...), value)
+	p, err := encode(append(w.scratch[:0], make([]byte, recHeader)...), value)
+	if err != nil {
+		w.err = err
+		return
+	}
+	if len(p)-recHeader > maxPayload {
+		w.err = ErrInvalid
+		return
+	}
 	w.scratch = p[:0]
 	p[0] = kind
 	byteOrder.PutUint32(p[1:recHeader], uint32(len(p)-recHeader))
@@ -99,7 +123,7 @@ func (w *snapshotWriter) write(p []byte) {
 	w.sum.Write(p)
 }
 
-func (s *Store) writeSnapshot(f *os.File) error {
+func (s *Store) writeSnapshot(f *os.File, now int64) error {
 	w := snapshotWriter{buf: bufio.NewWriterSize(f, 64<<10), sum: crc32.NewIEEE(), scratch: s.scratch}
 	var header [snapHeader]byte
 	copy(header[:], snapMagic)
@@ -115,7 +139,20 @@ func (s *Store) writeSnapshot(f *os.File) error {
 		w.record(opWork, &work)
 	}
 	for i := 1; i < len(s.editions) && w.err == nil; i++ {
-		w.record(opEdition, &s.editions[i])
+		edition, _ := s.getEdition(uint32(i))
+		w.record(opEdition, &edition)
+	}
+	for i := 1; i < len(s.works) && w.err == nil; i++ {
+		id := uint32(i)
+		meta := s.workMeta[id]
+		if hasWorkMeta(meta) {
+			plain := meta
+			plain.Classification = model.Classification{}
+			w.record(opWorkMeta, &plain)
+		}
+		if s.works[i].classified {
+			w.record(opClassification, &classificationRecord{id, meta.Classification})
+		}
 	}
 	for i := 1; i < len(s.users) && w.err == nil; i++ {
 		w.record(opUser, &s.users[i])
@@ -144,6 +181,8 @@ func (s *Store) writeSnapshot(f *os.File) error {
 		}
 		w.record(opLog, &s.libs[loc.user].logs[loc.index])
 	}
+	s.writeAccountSnapshot(&w, now)
+	s.writeLibrarySnapshot(&w)
 	if cap(w.scratch) <= 1<<20 {
 		s.scratch = w.scratch
 	}
@@ -155,6 +194,78 @@ func (s *Store) writeSnapshot(f *os.File) error {
 		return err
 	}
 	return w.buf.Flush()
+}
+
+// Touches can race with compaction even though walMu freezes durable writes.
+func (s *Store) writeAccountSnapshot(w *snapshotWriter, now int64) {
+	s.accountsMu.RLock()
+	keys := slices.SortedFunc(maps.Keys(s.identities), func(a, b identityKey) int {
+		if order := cmp.Compare(a.provider, b.provider); order != 0 {
+			return order
+		}
+		return cmp.Compare(a.subject, b.subject)
+	})
+	identities := make([]model.AuthIdentity, 0, len(keys))
+	for _, key := range keys {
+		identities = append(identities, s.identities[key])
+	}
+	hashes := slices.SortedFunc(maps.Keys(s.sessions), func(a, b [32]byte) int {
+		return bytes.Compare(a[:], b[:])
+	})
+	sessions := make([]model.Session, 0, len(hashes))
+	for _, hash := range hashes {
+		session := s.sessions[hash]
+		if session.ExpiresAt > now {
+			sessions = append(sessions, session.Session)
+		}
+	}
+	tokens := make([]model.AccessToken, 0, len(s.tokens)-1)
+	for i := 1; i < len(s.tokens) && w.err == nil; i++ {
+		tokens = append(tokens, s.tokens[i].AccessToken)
+	}
+	s.accountsMu.RUnlock()
+	for i := range identities {
+		w.record(opAuthIdentity, &identities[i])
+	}
+	for i := range sessions {
+		w.record(opSessionPut, &sessions[i])
+	}
+	for i := range tokens {
+		w.record(opAccessToken, &tokens[i])
+	}
+}
+
+func (s *Store) writeLibrarySnapshot(w *snapshotWriter) {
+	for user, lib := range s.libs[1:] {
+		if w.err != nil {
+			return
+		}
+		id := uint32(user + 1)
+		for _, key := range slices.Sorted(maps.Keys(lib.bookText)) {
+			w.record(opUserBookText, &bookTextRecord{id, lib.bookText[key]})
+		}
+		for _, key := range slices.Sorted(maps.Keys(lib.reasons)) {
+			w.record(opReadThroughReason, &libraryNote{id, key, lib.reasons[key]})
+		}
+		for _, key := range slices.Sorted(maps.Keys(lib.notes)) {
+			w.record(opProgressNote, &libraryNote{id, key, lib.notes[key]})
+		}
+		for _, shelf := range lib.listShelves() {
+			w.record(opUserShelf, &shelfRecord{id, shelf})
+		}
+	}
+	for _, loc := range s.jobs[1:] {
+		if w.err != nil {
+			return
+		}
+		lib := s.libs[loc.user]
+		job := &lib.jobs[loc.index]
+		w.record(opImportJob, job)
+		lib.importRows(job.ID, func(row model.ImportRow) bool {
+			w.record(opImportRow, &row)
+			return w.err == nil
+		})
+	}
 }
 
 func (s *Store) loadSnapshot() error {
@@ -185,11 +296,12 @@ func (s *Store) loadSnapshot() error {
 		return fmt.Errorf("%w: snapshot header", ErrCorrupt)
 	}
 	format := byteOrder.Uint32(header[4:8])
-	if format != version && format != snapVersion {
+	if format != snapVersion {
 		return fmt.Errorf("%w: snapshot version", ErrCorrupt)
 	}
 	s.lsn.Store(byteOrder.Uint64(header[8:]))
-	var total counts
+	var total, seen counts
+	var sparseLast [2]uint32
 	var libraryRemaining [3]uint32
 	haveCounts := false
 	var entry [recHeader]byte
@@ -210,26 +322,32 @@ func (s *Store) loadSnapshot() error {
 		if entry[0] == recCounts {
 			c := codec{src: payload, decoding: true}
 			c.counts(&total)
-			if haveCounts || c.bad || (format == version && body.N != 0) {
+			if haveCounts || c.bad {
 				return fmt.Errorf("%w: snapshot record counts", ErrCorrupt)
 			}
 			haveCounts = true
-			if format == snapVersion {
-				if err := s.reserveSnapshot(total, body.N); err != nil {
-					return err
-				}
-				copy(libraryRemaining[:], total[3:])
+			if err := s.reserveSnapshot(total, body.N); err != nil {
+				return err
 			}
+			copy(libraryRemaining[:], total[3:])
 			continue
 		}
-		if format == snapVersion && (!haveCounts || entry[0] < opWork || entry[0] > opLog ||
-			s.recordCounts()[entry[0]-opWork] >= total[entry[0]-opWork]) {
-			return fmt.Errorf("%w: snapshot record counts", ErrCorrupt)
+		op := entry[0]
+		if !haveCounts || !validOp(op) {
+			return fmt.Errorf("%w: snapshot record type %d", ErrCorrupt, op)
 		}
-		if err := s.applyPayload(entry[0], payload, true); err != nil {
-			return fmt.Errorf("%w: snapshot record type %d: %v", ErrCorrupt, entry[0], err)
+		switch op {
+		case opWork, opEdition, opUser, opBook, opRead, opLog:
+			i := op - opWork
+			if seen[i] >= total[i] {
+				return fmt.Errorf("%w: snapshot record counts", ErrCorrupt)
+			}
+			seen[i]++
 		}
-		if format == snapVersion && entry[0] == opUser {
+		if err := s.applyPayload(op, payload, true, &sparseLast); err != nil {
+			return fmt.Errorf("%w: snapshot record type %d: %v", ErrCorrupt, op, err)
+		}
+		if op == opUser {
 			if _, err := io.ReadFull(reader, sizes[:]); err != nil {
 				return fmt.Errorf("%w: snapshot library counts: %v", ErrCorrupt, err)
 			}
@@ -238,7 +356,7 @@ func (s *Store) loadSnapshot() error {
 			}
 		}
 	}
-	if !haveCounts || total != s.recordCounts() || libraryRemaining != [3]uint32{} {
+	if !haveCounts || total != seen || libraryRemaining != [3]uint32{} {
 		return fmt.Errorf("%w: snapshot record counts", ErrCorrupt)
 	}
 	var trailer [crcSize]byte
@@ -261,7 +379,9 @@ func (s *Store) reserveSnapshot(total counts, remaining int64) error {
 		return fmt.Errorf("%w: snapshot record counts exceed file size", ErrCorrupt)
 	}
 	s.works = make([]workSlot, 1, int(total[0])+1)
-	s.editions = make([]model.Edition, 1, int(total[1])+1)
+	s.editions = make([]editionSlot, 1, int(total[1])+1)
+	s.workEdHead = make([]uint32, 1, int(total[0])+1)
+	s.edNext = make([]uint32, 1, int(total[1])+1)
 	s.users = make([]model.User, 1, int(total[2])+1)
 	s.libs = make([]*userLibrary, 1, int(total[2])+1)
 	s.books = make([]location, 1, int(total[3])+1)

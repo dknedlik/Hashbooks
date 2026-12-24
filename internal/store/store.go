@@ -30,28 +30,41 @@ var (
 // accountsMu before libsMu. View callbacks may hold a library read lock while
 // reading catalog or accounts; writers never wait on a library under those locks.
 type Store struct {
-	catalogMu       sync.RWMutex
-	works           []workSlot
-	workText        []byte
-	workAuthors     []uint32
-	authors         []textSpan
-	authorText      []byte
-	workKeyHash     idHash
-	authorHash      idHash
-	workKeyCount    int
-	deadWorkText    int
-	deadWorkAuthors int
-	editions        []model.Edition
-	editionsByWork  map[uint32][]uint32
-	isbns           map[string]uint32
+	catalogMu          sync.RWMutex
+	works              []workSlot
+	workText           []byte
+	workAuthors        []uint32
+	authors            []textSpan
+	authorText         []byte
+	workKeyHash        idHash
+	authorHash         idHash
+	workKeyCount       int
+	deadWorkText       int
+	deadWorkAuthors    int
+	workMeta           map[uint32]model.WorkMeta
+	editions           []editionSlot
+	editionText        []byte
+	deadEditionText    int
+	workEdHead, edNext []uint32
+	editionIDs         [editionIDCount]idHash
+	editionIDCounts    [editionIDCount]int
+	editionCovers      map[uint32][32]byte
+	editionContribs    map[uint32][]model.Contributor
 
 	searchMu sync.RWMutex
 	search   searchIndex
 
-	accountsMu sync.RWMutex
-	users      []model.User
-	userKeys   map[string]uint32
-	handles    map[string]uint32
+	accountsMu       sync.RWMutex
+	users            []model.User
+	userKeys         map[string]uint32
+	handles          map[string]uint32
+	emails           map[string]uint32
+	identities       map[identityKey]model.AuthIdentity
+	identitiesByUser map[uint32][]identityKey
+	sessions         map[[32]byte]sessionState
+	tokens           []accessTokenState
+	tokensByUser     map[uint32][]uint32
+	tokenIDs         map[[32]byte]uint32
 
 	libsMu sync.RWMutex
 	libs   []*userLibrary
@@ -73,6 +86,7 @@ type Store struct {
 	books []location
 	reads []location
 	logs  []location
+	jobs  []location
 }
 
 type location struct {
@@ -105,12 +119,15 @@ func Open(dir string, opts Options) (*Store, error) {
 	}
 	s := &Store{
 		dir: dir, opts: opts, lock: lock,
-		works: make([]workSlot, 1), authors: make([]textSpan, 1), editions: make([]model.Edition, 1),
+		works: make([]workSlot, 1), authors: make([]textSpan, 1), editions: make([]editionSlot, 1),
+		workEdHead: make([]uint32, 1), edNext: make([]uint32, 1),
 		users: make([]model.User, 1), libs: make([]*userLibrary, 1),
-		books: make([]location, 1), reads: make([]location, 1), logs: make([]location, 1),
-		isbns:          make(map[string]uint32),
-		editionsByWork: make(map[uint32][]uint32),
-		userKeys:       make(map[string]uint32), handles: make(map[string]uint32),
+		tokens: make([]accessTokenState, 1), jobs: make([]location, 1),
+		emails: make(map[string]uint32), identities: make(map[identityKey]model.AuthIdentity), identitiesByUser: make(map[uint32][]identityKey),
+		sessions: make(map[[32]byte]sessionState), tokenIDs: make(map[[32]byte]uint32),
+		tokensByUser: make(map[uint32][]uint32),
+		books:        make([]location, 1), reads: make([]location, 1), logs: make([]location, 1),
+		userKeys: make(map[string]uint32), handles: make(map[string]uint32),
 	}
 	if err := s.loadSnapshot(); err != nil {
 		return nil, err
@@ -201,10 +218,34 @@ func (s *Store) mutate(op byte, record any, m mutation) error {
 	switch v := record.(type) {
 	case *model.Work:
 		return s.putWork(op, v, m)
+	case *model.WorkMeta:
+		return s.putWorkMeta(v, m)
+	case *classificationRecord:
+		return s.putClassification(v, m)
 	case *model.Edition:
 		return s.putEdition(op, v, m)
 	case *model.User:
 		return s.putUser(op, v, m)
+	case *model.AuthIdentity:
+		return s.putIdentity(v, m)
+	case *model.Session:
+		return s.putSession(v, m)
+	case *sessionDelete:
+		return s.deleteSessions(op, v, m)
+	case *model.AccessToken:
+		return s.putToken(v, m)
+	case *tokenRevocation:
+		return s.revokeToken(v, m)
+	case *bookTextRecord:
+		return s.putBookText(v, m)
+	case *libraryNote:
+		return s.putLibraryNote(op, v, m)
+	case *shelfRecord:
+		return s.putShelf(op, v, m)
+	case *model.ImportJob:
+		return s.putImportJob(v, m)
+	case *model.ImportRow:
+		return s.putImportRow(v, m)
 	case *model.UserBook:
 		return s.putBook(op, v, m)
 	case *model.ReadThrough:

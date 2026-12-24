@@ -8,13 +8,13 @@ import (
 
 func TestValues(t *testing.T) {
 	for n := range 256 {
-		if Format(n).Valid() != (n <= 3) || Status(n).Valid() != (n <= 3) ||
+		if Format(n).Valid() != (n <= 5) || Status(n).Valid() != (n <= 4) ||
 			Outcome(n).Valid() != (n <= 2) || ProgressUnit(n).Valid() != (n <= 2) ||
-			Pace(n).Valid() != (n <= 3) || Rating(n).Valid() != (n <= 10) {
+			Pace(n).Valid() != (n <= 3) || Rating(n).Valid() != (n <= 20) {
 			t.Errorf("enum bounds at %d", n)
 		}
 	}
-	for i, want := range []string{"unrated", "0.5", "1.0", "1.5", "2.0", "2.5", "3.0", "3.5", "4.0", "4.5", "5.0"} {
+	for i, want := range []string{"unrated", "0.25", "0.5", "0.75", "1.0", "1.25", "1.5", "1.75", "2.0", "2.25", "2.5", "2.75", "3.0", "3.25", "3.5", "3.75", "4.0", "4.25", "4.5", "4.75", "5.0"} {
 		if got := Rating(i).String(); got != want {
 			t.Errorf("rating %d = %q, want %q", i, got, want)
 		}
@@ -75,11 +75,11 @@ func TestEffectiveOverrides(t *testing.T) {
 func TestEntityValidation(t *testing.T) {
 	type entity interface{ Validate() error }
 	valid := []entity{
-		Work{Title: "A"},
+		Work{Title: "A", Year: -750},
 		Edition{WorkID: 1, ISBN13: "9781234567890"},
 		User{Key: "k", Handle: "Reader"},
-		UserBook{UserID: 1, WorkID: 1},
-		ReadThrough{UserID: 1, WorkID: 1, UserBookID: 1},
+		UserBook{UserID: 1, WorkID: 1, Status: StatusPaused},
+		ReadThrough{UserID: 1, WorkID: 1, UserBookID: 1, Outcome: OutcomeFinished},
 		ProgressLog{ReadThroughID: 1, Unit: UnitPercent, Value: 100},
 	}
 	for _, v := range valid {
@@ -91,7 +91,7 @@ func TestEntityValidation(t *testing.T) {
 		Work{Title: " "}, Work{Title: "A", Moods: 1 << 16},
 		Edition{}, Edition{WorkID: 1, ISBN13: "978123456789X"},
 		User{Key: "k", Handle: " "}, User{Handle: "reader"},
-		UserBook{WorkID: 1}, UserBook{UserID: 1, WorkID: 1, Rating: 11},
+		UserBook{WorkID: 1}, UserBook{UserID: 1, WorkID: 1, Rating: 21},
 		ReadThrough{UserID: 1, WorkID: 1, UserBookID: 1, StartedDate: 20261231, EndedDate: 20260101},
 		ReadThrough{UserID: 1, WorkID: 1, UserBookID: 1, EndedDate: 20260229},
 		ProgressLog{}, ProgressLog{ReadThroughID: 1, Unit: UnitPercent, Value: 101},
@@ -125,5 +125,69 @@ func TestHotEntitiesPointerFree(t *testing.T) {
 		if !pointerFree(reflect.TypeOf(v)) {
 			t.Errorf("%T must remain pointer-free", v)
 		}
+	}
+}
+
+func TestLayer2Values(t *testing.T) {
+	for _, tt := range []struct {
+		input string
+		want  Rating
+	}{
+		{"0.25", 1}, {"3.25", 13}, {"3.50", 14}, {" 3.75 ", 15}, {"4", 16}, {"5.00", 20}, {"unrated", 0},
+	} {
+		if got, err := ParseRating(tt.input); err != nil || got != tt.want {
+			t.Errorf("ParseRating(%q) = %v, %v, want %v", tt.input, got, err, tt.want)
+		}
+	}
+	for _, input := range []string{"5.25", "3.2", "NaN", "-0.25", "4e0", "4.", "", ".5"} {
+		if _, err := ParseRating(input); err == nil {
+			t.Errorf("ParseRating(%q) accepted", input)
+		}
+	}
+
+	traits := CharTraits(0).Set(TraitFlawed, TriYes).Set(TraitDiverse, TriComplicated).Set(TraitLoveable, TriNo).Set(TraitStrongDev, TriYes)
+	if traits.Get(TraitFlawed) != TriYes || traits.Get(TraitDiverse) != TriComplicated || traits.Get(TraitLoveable) != TriNo ||
+		traits.Set(TraitStrongDev, TriUnset).Get(TraitStrongDev) != TriUnset || traits.Get(TraitStrongDev) != TriYes {
+		t.Fatal("character traits did not remain independent")
+	}
+	var genres GenreThemeMask
+	for i, name := range genreThemes {
+		mask, ok := ParseGenreTheme(name)
+		if !ok || mask != 1<<i {
+			t.Errorf("genre %q = %v, %t", name, mask, ok)
+		}
+		genres |= mask
+	}
+	if !genres.Valid() || (GenreThemeMask(1) << 24).Valid() || !genres.Has(GenreWar|GenreClassics) ||
+		!slices.Equal(genres.Strings(), genreThemes[:]) {
+		t.Fatal("invalid genre mask behavior")
+	}
+	b := UserBook{FocusOverride: FocusPlot}
+	if EffectiveFocus(FocusCharacter, b) != FocusCharacter {
+		t.Fatal("inactive focus did not inherit")
+	}
+	b.FocusOverridden = true
+	if EffectiveFocus(FocusCharacter, b) != FocusPlot {
+		t.Fatal("active focus did not override")
+	}
+	b.FocusOverride = FocusUnknown
+	if EffectiveFocus(FocusCharacter, b) != FocusUnknown {
+		t.Fatal("active empty focus did not clear")
+	}
+
+	if got := CleanISBN(` ="0-8044 2957-x" `); got != "080442957X" {
+		t.Errorf("CleanISBN = %q", got)
+	}
+	if got, ok := ISBN10To13("0-8044-2957-X"); !ok || got != "9780804429573" {
+		t.Errorf("ISBN10To13 = %q, %t", got, ok)
+	}
+	if got, ok := ISBN10To13("0306406152"); !ok || got != "9780306406157" {
+		t.Errorf("ISBN10To13 = %q, %t", got, ok)
+	}
+	if _, ok := ISBN10To13("0804429570"); ok {
+		t.Fatal("invalid ISBN-10 checksum accepted")
+	}
+	if got := NormalizeWhitespace("  one\n two\u00a0 three  "); got != "one two three" {
+		t.Errorf("NormalizeWhitespace = %q", got)
 	}
 }

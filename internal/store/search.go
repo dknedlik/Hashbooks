@@ -40,6 +40,7 @@ type searchIndex struct {
 	baseVocab       []vocabEntry
 	baseVocabBytes  []byte
 	baseExactTitle  []titleHashEntry
+	baseTitleHeads  []uint32
 	baseDocs        uint32
 	deltaAdd        map[string][]uint32
 	deltaExactTitle map[uint64][]uint32
@@ -54,17 +55,17 @@ func eastern(r rune) bool {
 func normalizeRune(r rune) rune {
 	r = unicode.ToLower(r)
 	switch r {
-	case 'á', 'à', 'â', 'ä', 'ã', 'å':
+	case 'ā', 'á', 'à', 'â', 'ä', 'ã', 'å':
 		return 'a'
 	case 'أ', 'إ', 'آ', 'ٱ':
 		return 'ا'
-	case 'é', 'è', 'ê', 'ë':
+	case 'ē', 'é', 'è', 'ê', 'ë':
 		return 'e'
-	case 'í', 'ì', 'î', 'ï', 'ı':
+	case 'ī', 'í', 'ì', 'î', 'ï', 'ı':
 		return 'i'
-	case 'ó', 'ò', 'ô', 'ö', 'õ', 'ø':
+	case 'ō', 'ó', 'ò', 'ô', 'ö', 'õ', 'ø':
 		return 'o'
-	case 'ú', 'ù', 'û', 'ü':
+	case 'ū', 'ú', 'ù', 'û', 'ü':
 		return 'u'
 	case 'ñ', 'ň':
 		return 'n'
@@ -108,7 +109,7 @@ func normalize[T ~string | ~[]byte](dst []byte, s T) []byte {
 				c += 'a' - 'A'
 			case c >= 'a' && c <= 'z', c >= '0' && c <= '9':
 			case c == '\'':
-				if previous != 'w' {
+				if previous == 'e' {
 					previous = 0
 				}
 				continue
@@ -130,7 +131,7 @@ func normalize[T ~string | ~[]byte](dst []byte, s T) []byte {
 		case r == 'ـ', unicode.Is(unicode.Mn, r):
 			continue
 		case r == '’', r == 'ʼ':
-			if previous != 'w' {
+			if previous == 'e' {
 				previous = 0
 			}
 			continue
@@ -202,13 +203,72 @@ func appendTokens(dst []string, phrase string) []string {
 
 func tokenize(s string) []string { return appendTokens(nil, string(normalize(nil, s))) }
 
-func workTokens(dst []string, title string, authors []string) []string {
-	dst = appendTokens(dst[:0], title)
-	for _, author := range authors {
-		dst = appendTokens(dst, string(normalize(nil, author)))
+// eachWorkTitle yields the canonical title and distinct nonempty edition titles.
+func (s *Store) eachWorkTitle(id uint32, yield func([]byte)) {
+	title := s.workTitleBytes(id)
+	yield(title)
+	var local [4][]byte
+	local[0] = title
+	seen := local[:1]
+	var overflow map[string]struct{}
+	for ed := s.workEdHead[id]; ed != 0; ed = s.edNext[ed] {
+		title = s.editionBytes(ed, edTitle)
+		if len(title) == 0 {
+			continue
+		}
+		if overflow == nil {
+			if slices.ContainsFunc(seen, func(t []byte) bool { return bytes.Equal(title, t) }) {
+				continue
+			}
+			if len(seen) < len(local) {
+				seen = append(seen, title)
+				yield(title)
+				continue
+			}
+			overflow = make(map[string]struct{}, len(local)+1)
+			for _, t := range seen {
+				overflow[string(t)] = struct{}{}
+			}
+		}
+		if _, ok := overflow[string(title)]; !ok {
+			overflow[string(title)] = struct{}{}
+			yield(title)
+		}
 	}
-	slices.Sort(dst)
-	return slices.Compact(dst)
+}
+
+type searchDoc struct {
+	terms   []string
+	titles  []uint64
+	existed bool
+}
+
+func (s *Store) searchDoc(id uint32) searchDoc {
+	doc := searchDoc{existed: true}
+	var buf [256]byte
+	s.eachWorkTitle(id, func(raw []byte) {
+		title := string(normalize(buf[:], raw))
+		doc.titles = append(doc.titles, titleHash(title))
+		doc.terms = appendTokens(doc.terms, title)
+	})
+	for _, author := range s.authorIDs(s.works[id]) {
+		doc.terms = appendTokens(doc.terms, string(normalize(buf[:], s.workAuthorBytes(author))))
+	}
+	slices.Sort(doc.terms)
+	slices.Sort(doc.titles)
+	doc.terms = slices.Compact(doc.terms)
+	doc.titles = slices.Compact(doc.titles)
+	return doc
+}
+
+func (s *Store) previousSearchDoc(id uint32) searchDoc {
+	if !exists(id, len(s.works)) {
+		return searchDoc{}
+	}
+	if _, overridden := s.search.overridden[id]; id <= s.search.baseDocs && !overridden {
+		return searchDoc{existed: true}
+	}
+	return s.searchDoc(id)
 }
 
 // titleHash hashes space-separated normalized tokens using FNV-1a.
@@ -246,43 +306,42 @@ func (x *searchIndex) add(term string, id uint32) {
 }
 
 // Live updates hold walMu and searchMu.
-func (s *Store) updateSearch(old, w model.Work) bool {
+func (s *Store) updateSearch(id uint32, old searchDoc) bool {
 	x := &s.search
-	if old.ID == 0 {
+	if !old.existed {
 		x.deltaDocs++
-	} else {
-		if old.ID <= x.baseDocs {
-			if _, seen := x.overridden[old.ID]; !seen {
-				x.overridden[old.ID] = struct{}{}
-				x.deltaDocs++
-			}
+	} else if id <= x.baseDocs {
+		if _, seen := x.overridden[id]; !seen {
+			x.overridden[id] = struct{}{}
+			x.deltaDocs++
 		}
-		title := string(normalize(nil, old.Title))
-		hash := titleHash(title)
+	}
+	for _, hash := range old.titles {
 		ids := x.deltaExactTitle[hash]
-		if i := slices.Index(ids, old.ID); i >= 0 {
+		if i := slices.Index(ids, id); i >= 0 {
 			if len(ids) == 1 {
 				delete(x.deltaExactTitle, hash)
 			} else {
 				x.deltaExactTitle[hash] = slices.Delete(ids, i, i+1)
 			}
 		}
-		for _, term := range workTokens(nil, title, old.Authors) {
-			ids := x.deltaAdd[term]
-			if i, ok := slices.BinarySearch(ids, old.ID); ok {
-				if len(ids) == 1 {
-					delete(x.deltaAdd, term)
-				} else {
-					x.deltaAdd[strings.Clone(term)] = slices.Delete(ids, i, i+1)
-				}
+	}
+	for _, term := range old.terms {
+		ids := x.deltaAdd[term]
+		if i, ok := slices.BinarySearch(ids, id); ok {
+			if len(ids) == 1 {
+				delete(x.deltaAdd, term)
+			} else {
+				x.deltaAdd[strings.Clone(term)] = slices.Delete(ids, i, i+1)
 			}
 		}
 	}
-	title := string(normalize(nil, w.Title))
-	hash := titleHash(title)
-	x.deltaExactTitle[hash] = append(x.deltaExactTitle[hash], w.ID)
-	for _, term := range workTokens(nil, title, w.Authors) {
-		x.add(term, w.ID)
+	doc := s.searchDoc(id)
+	for _, hash := range doc.titles {
+		x.deltaExactTitle[hash] = append(x.deltaExactTitle[hash], id)
+	}
+	for _, term := range doc.terms {
+		x.add(term, id)
 	}
 	return x.deltaDocs >= searchDeltaLimit
 }
@@ -378,7 +437,7 @@ func compareTitleHashes(a, b titleHashEntry) int {
 }
 
 func (x *searchIndex) repackExactTitles(docs uint32) []titleHashEntry {
-	if len(x.deltaExactTitle) == 0 {
+	if len(x.deltaExactTitle) == 0 && len(x.overridden) == 0 {
 		return x.baseExactTitle
 	}
 	delta := make([]titleHashEntry, 0, x.deltaDocs)
@@ -401,15 +460,51 @@ func (x *searchIndex) repackExactTitles(docs uint32) []titleHashEntry {
 	return append(base, delta...)
 }
 
-func (x *searchIndex) exactTitles(hash uint64) []uint32 {
-	at := sort.Search(len(x.baseExactTitle), func(i int) bool { return x.baseExactTitle[i].hash >= hash })
-	ids := slices.Clone(x.deltaExactTitle[hash])
-	for _, entry := range x.baseExactTitle[at:] {
-		if entry.hash != hash {
-			break
+// The table points to the first entry for each hash in the sorted title arena.
+func (x *searchIndex) indexTitleHashes() {
+	if len(x.baseExactTitle) == 0 {
+		return
+	}
+	groups := 1
+	for i := 1; i < len(x.baseExactTitle); i++ {
+		if x.baseExactTitle[i-1].hash != x.baseExactTitle[i].hash {
+			groups++
 		}
-		if _, removed := x.overridden[entry.workID]; !removed {
-			ids = append(ids, entry.workID)
+	}
+	size := 1
+	for size/2 < groups {
+		size *= 2
+	}
+	x.baseTitleHeads = make([]uint32, size)
+	for i, entry := range x.baseExactTitle {
+		if i == 0 || x.baseExactTitle[i-1].hash != entry.hash {
+			x.baseTitleHeads[x.titleProbe(entry.hash)] = uint32(i + 1)
+		}
+	}
+}
+
+func (x *searchIndex) titleProbe(hash uint64) int {
+	mask := len(x.baseTitleHeads) - 1
+	for i := int(hash) & mask; ; i = (i + 1) & mask {
+		head := x.baseTitleHeads[i]
+		if head == 0 || x.baseExactTitle[head-1].hash == hash {
+			return i
+		}
+	}
+}
+
+func (x *searchIndex) exactTitles(hash uint64) []uint32 {
+	ids := slices.Clone(x.deltaExactTitle[hash])
+	if len(x.baseTitleHeads) != 0 {
+		if head := x.baseTitleHeads[x.titleProbe(hash)]; head != 0 {
+			for _, entry := range x.baseExactTitle[head-1:] {
+				if entry.hash != hash {
+					break
+				}
+				if _, removed := x.overridden[entry.workID]; !removed {
+					ids = append(ids, entry.workID)
+				}
+			}
 		}
 	}
 	slices.Sort(ids)
@@ -506,6 +601,7 @@ func (x *searchIndex) copyPosting(src *searchIndex, at int) {
 }
 
 func (s *Store) publishSearch(next searchIndex) {
+	next.indexTitleHashes()
 	s.searchMu.Lock()
 	s.search = next
 	s.searchMu.Unlock()
@@ -742,8 +838,19 @@ func hasWord(text, word []byte) bool {
 }
 
 func (s *Store) scoreWork(id uint32, phrase []byte, terms []queryTerm, singleWord bool, title, author []byte, matched []byte) (searchHit, bool) {
+	var best searchHit
+	var found bool
+	s.eachWorkTitle(id, func(raw []byte) {
+		hit, ok := s.scoreTitle(id, raw, phrase, terms, singleWord, title, author, matched)
+		if ok && (!found || compareHits(hit, best) > 0) {
+			best, found = hit, true
+		}
+	})
+	return best, found
+}
+
+func (s *Store) scoreTitle(id uint32, rawTitle, phrase []byte, terms []queryTerm, singleWord bool, title, author, matched []byte) (searchHit, bool) {
 	hit := searchHit{id: id}
-	rawTitle := s.workTitleBytes(id)
 	name := normalize(title, rawTitle)
 	authors := s.authorIDs(s.works[id])
 	switch {

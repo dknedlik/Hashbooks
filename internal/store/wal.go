@@ -3,13 +3,14 @@ package store
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
 	"math"
+	"os"
 	"slices"
 
-	"os"
 	"pagezero/internal/model"
 )
 
@@ -29,7 +30,12 @@ type walFile interface {
 	Close() error
 }
 
-const maxGroupBatch = 256
+const (
+	maxGroupBatch = 256
+	maxGroupBytes = 4 << 20
+)
+
+var errNoChange = errors.New("no WAL change")
 
 type commitReq struct {
 	op     byte
@@ -37,6 +43,7 @@ type commitReq struct {
 	user   uint32
 	done   chan error
 	err    error
+	staged bool
 }
 
 func (s *Store) groupCommit(op byte, record any, user uint32) error {
@@ -75,13 +82,22 @@ func (s *Store) flushGroup(batch []*commitReq) int {
 		return len(batch)
 	}
 
-	var added [opLog + 1]int // Library IDs are global; local positions are assigned on publication.
+	added := make(map[byte]int) // Library IDs are global; local positions are assigned on publication.
 	n, done := 0, len(batch)
 	buf, lsn := s.scratch[:0], s.lsn.Load()
 	guard := make(map[groupKey]bool)
 	for i, r := range batch {
-		var keys [8]groupAccess
-		id, accesses := s.groupAccesses(r, keys[:0])
+		if len(buf) >= maxGroupBytes {
+			done = i
+			break
+		}
+		var keys [16]groupAccess
+		if !validOp(r.op) {
+			r.err = ErrInvalid
+			continue
+		}
+		id := allocationID(r)
+		accesses := s.groupAccesses(r, keys[:0])
 		if slices.ContainsFunc(accesses, func(a groupAccess) bool {
 			write, seen := guard[a.key]
 			return seen && (write || a.write)
@@ -89,14 +105,24 @@ func (s *Store) flushGroup(batch []*commitReq) int {
 			done = i
 			break
 		}
-		newID := *id == 0
+		newID := id != nil && *id == 0
 		r.err = s.mutate(r.op, r.record, mutation{mode: staging, user: r.user, added: added[r.op]})
+		if r.err == errNoChange {
+			r.err = nil
+			continue
+		}
 		if r.err == nil {
 			next, err := encodeFrame(buf, r.op, r.record, lsn+uint64(n))
-			// A frame bounds its additions to each work arena. Near the limit,
-			// publish the prefix before validating this work against exact sizes.
-			if err == nil && n != 0 && r.op == opWork &&
-				uint64(max(len(s.workText), len(s.workAuthors), len(s.authorText)))+uint64(len(next)) > math.MaxUint32 {
+			// Encoded frames bound the additions to catalog arenas. Near the
+			// limit, publish the prefix before validating against exact sizes.
+			arena := 0
+			switch r.op {
+			case opWork:
+				arena = max(len(s.workText), len(s.workAuthors), len(s.authorText))
+			case opEdition:
+				arena = len(s.editionText)
+			}
+			if err == nil && n != 0 && (len(next) > maxGroupBytes || uint64(arena)+uint64(len(next)) > math.MaxUint32) {
 				if newID {
 					*id = 0
 				}
@@ -112,7 +138,10 @@ func (s *Store) flushGroup(batch []*commitReq) int {
 			for _, a := range accesses {
 				guard[a.key] = a.write
 			}
-			guard[groupKey{op: r.op, id: *id}] = true
+			if newID {
+				guard[groupKey{op: r.op, id: *id}] = true
+			}
+			r.staged = true
 			n++
 		}
 	}
@@ -120,7 +149,7 @@ func (s *Store) flushGroup(batch []*commitReq) int {
 	if n != 0 {
 		err := s.flushWAL(buf)
 		for _, r := range batch[:done] {
-			if r.err != nil {
+			if !r.staged {
 				continue
 			}
 			r.err = err
@@ -135,9 +164,10 @@ func (s *Store) flushGroup(batch []*commitReq) int {
 }
 
 type groupKey struct {
-	op       byte
-	id, work uint32
-	text     string
+	op            byte
+	id, sub       uint32
+	text, subject string
+	hash          [32]byte
 }
 
 type groupAccess struct {
@@ -145,72 +175,174 @@ type groupAccess struct {
 	write bool
 }
 
+// Only create-capable records allocate IDs. Conflict keys also include
+// non-allocating updates, secondary indexes, and parent reads.
+func allocationID(r *commitReq) *uint32 {
+	switch v := r.record.(type) {
+	case *model.Work:
+		return &v.ID
+	case *model.Edition:
+		return &v.ID
+	case *model.User:
+		if r.op == opUser {
+			return &v.ID
+		}
+	case *model.UserBook:
+		return &v.ID
+	case *model.ReadThrough:
+		return &v.ID
+	case *model.ProgressLog:
+		return &v.ID
+	case *model.AccessToken:
+		return &v.ID
+	case *model.ImportJob:
+		return &v.ID
+	}
+	return nil
+}
+
 // Track both sides of key changes, and order parent changes with child writes.
-func (s *Store) groupAccesses(r *commitReq, keys []groupAccess) (*uint32, []groupAccess) {
+func (s *Store) groupAccesses(r *commitReq, keys []groupAccess) []groupAccess {
+	add := func(key groupKey, write bool) {
+		keys = append(keys, groupAccess{key, write})
+	}
 	addID := func(op byte, id uint32, write bool) {
 		if id != 0 {
-			keys = append(keys, groupAccess{groupKey{op: op, id: id}, write})
+			add(groupKey{op: op, id: id}, write)
 		}
 	}
 	addKey := func(op byte, id uint32, key string) {
 		if key != "" {
-			keys = append(keys, groupAccess{groupKey{op: op, id: id, text: key}, true})
+			add(groupKey{op: op, id: id, text: key}, true)
 		}
 	}
-	var id *uint32
+	addBookWork := func(user, work uint32) {
+		add(groupKey{op: opBook, id: user, sub: work}, true)
+	}
 	switch v := r.record.(type) {
 	case *model.Work:
-		id = &v.ID
+		addID(opWork, v.ID, true)
 		addKey(opWork, 0, v.Key)
 		if exists(v.ID, len(s.works)) {
 			addKey(opWork, 0, string(s.workKeyBytes(v.ID)))
 		}
+	case *model.WorkMeta:
+		addID(opWork, v.WorkID, true)
+	case *classificationRecord:
+		addID(opWork, v.WorkID, true)
 	case *model.Edition:
-		id = &v.ID
+		addID(opEdition, v.ID, true)
 		addID(opWork, v.WorkID, false)
-		addKey(opEdition, 0, v.ISBN13)
-		if exists(v.ID, len(s.editions)) {
-			addKey(opEdition, 0, s.editions[v.ID].ISBN13)
+		values := editionStrings(v)
+		update := exists(v.ID, len(s.editions))
+		for i, value := range values[:editionIDCount] {
+			addKey(opEdition, uint32(i), value)
+			if update {
+				addKey(opEdition, uint32(i), string(s.editionBytes(v.ID, i)))
+			}
 		}
 	case *model.User:
-		id = &v.ID
+		addID(opUser, v.ID, true)
 		addKey(opUser, 0, v.Key)
-		addKey(opUser, 1, normalizeHandle(v.Handle))
+		addKey(opUser, 1, normalizeName(v.Handle))
+		addKey(opUser, 2, normalizeName(v.Email))
 		if exists(v.ID, len(s.users)) {
-			addKey(opUser, 0, s.users[v.ID].Key)
-			addKey(opUser, 1, normalizeHandle(s.users[v.ID].Handle))
+			old := s.users[v.ID]
+			addKey(opUser, 0, old.Key)
+			addKey(opUser, 1, normalizeName(old.Handle))
+			addKey(opUser, 2, normalizeName(old.Email))
 		}
+	case *model.AuthIdentity:
+		addID(opUser, v.UserID, false)
+		add(groupKey{op: opAuthIdentity, text: v.Provider, subject: v.SubjectID}, true)
+	case *model.Session:
+		addID(opUser, v.UserID, false)
+		addID(opDeleteUserSessions, v.UserID, false)
+		add(groupKey{op: opSessionPut, hash: v.TokenHash}, true)
+	case *sessionDelete:
+		if r.op == opDeleteUserSessions {
+			addID(opUser, v.user, false)
+			addID(opDeleteUserSessions, v.user, true)
+		} else {
+			add(groupKey{op: opSessionPut, hash: v.hash}, true)
+			if old, ok := s.session(v.hash); ok {
+				addID(opDeleteUserSessions, old.UserID, false)
+			}
+		}
+	case *model.AccessToken:
+		addID(opUser, v.UserID, false)
+		addID(opAccessToken, v.ID, true)
+		add(groupKey{op: opAccessToken, hash: v.TokenHash}, true)
+		if exists(v.ID, len(s.tokens)) {
+			add(groupKey{op: opAccessToken, hash: s.tokens[v.ID].TokenHash}, true)
+		}
+	case *tokenRevocation:
+		addID(opAccessToken, v.id, true)
 	case *model.UserBook:
-		id = &v.ID
+		addID(opBook, v.ID, true)
 		addID(opUser, v.UserID, false)
 		addID(opWork, v.WorkID, false)
 		addID(opEdition, v.EditionID, false)
-		keys = append(keys, groupAccess{groupKey{op: opBook, id: v.UserID, work: v.WorkID}, true})
+		addID(opDeleteUserShelf, v.UserID, false)
+		addBookWork(v.UserID, v.WorkID)
 		if exists(v.ID, len(s.books)) {
 			loc := s.books[v.ID]
-			keys = append(keys, groupAccess{groupKey{op: opBook, id: loc.user, work: s.libs[loc.user].books[loc.index].WorkID}, true})
+			addBookWork(loc.user, s.libs[loc.user].books[loc.index].WorkID)
 		}
 	case *model.ReadThrough:
-		id = &v.ID
+		addID(opRead, v.ID, true)
 		addID(opBook, v.UserBookID, false)
 		addID(opUser, v.UserID, false)
 		addID(opWork, v.WorkID, false)
 		addID(opEdition, v.EditionID, false)
 	case *model.ProgressLog:
-		id = &v.ID
+		addID(opLog, v.ID, true)
 		addID(opRead, v.ReadThroughID, false)
 		addID(opUser, r.user, false)
+	case *bookTextRecord:
+		addID(opBook, v.UserBookID, false)
+		addID(opUserBookText, v.UserBookID, true)
+	case *libraryNote:
+		parent := opLog
+		if r.op == opReadThroughReason {
+			parent = opRead
+		}
+		addID(parent, v.id, false)
+		addID(r.op, v.id, true)
+	case *shelfRecord:
+		addID(opUser, v.user, false)
+		if r.op == opDeleteUserShelf {
+			addID(opDeleteUserShelf, v.user, true)
+		}
+		add(groupKey{op: opUserShelf, id: v.user, sub: uint32(v.Slot)}, true)
+		addKey(opUserShelf, v.user, normalizeName(v.Name))
+		if exists(v.user, len(s.libs)) {
+			addKey(opUserShelf, v.user, normalizeName(s.libs[v.user].shelves[v.Slot].Name))
+		}
+	case *model.ImportJob:
+		addID(opUser, v.UserID, false)
+		addID(opImportJob, v.ID, true)
+	case *model.ImportRow:
+		addID(opImportJob, v.JobID, false)
+		addID(opWork, v.ResolvedWorkID, false)
+		addID(opEdition, v.ResolvedEditionID, false)
+		add(groupKey{op: opImportRow, id: v.JobID, sub: v.RowIndex}, true)
 	}
-	addID(r.op, *id, true)
-	return id, keys
+	return keys
 }
 
 func encodeFrame(buf []byte, op byte, record any, lsn uint64) ([]byte, error) {
+	if !validOp(op) {
+		return buf, ErrInvalid
+	}
 	if lsn == ^uint64(0) {
 		return buf, fmt.Errorf("%w: LSN space exhausted", ErrInvalid)
 	}
 	start := len(buf)
-	buf = encode(append(buf, make([]byte, walHeader)...), record)
+	buf, err := encode(append(buf, make([]byte, walHeader)...), record)
+	if err != nil {
+		return buf[:start], err
+	}
 	frame := buf[start:]
 	size := len(frame) - walHeader
 	if size > maxPayload {
@@ -309,7 +441,7 @@ func (s *Store) replayWAL() error {
 			return fmt.Errorf("%w: invalid WAL header or LSN %d at byte %d", ErrCorrupt, lsn, offset)
 		}
 		if lsn > snapshotLSN {
-			if err := s.applyPayload(header[5], body[:len(body)-crcSize], false); err != nil {
+			if err := s.applyPayload(header[5], body[:len(body)-crcSize], false, nil); err != nil {
 				return fmt.Errorf("%w: WAL LSN %d: %v", ErrCorrupt, lsn, err)
 			}
 			s.lsn.Store(lsn)
@@ -321,7 +453,7 @@ func (s *Store) replayWAL() error {
 }
 
 func validWALHeader(h []byte) bool {
-	return h[4] == version && h[5] >= opWork && h[5] <= opLog && byteOrder.Uint16(h[6:8]) == 0
+	return h[4] == version && validOp(h[5]) && byteOrder.Uint16(h[6:8]) == 0
 }
 
 func validCRC(header, body []byte) bool {

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -60,13 +61,19 @@ type fixture struct {
 
 func seedFixture(t testing.TB, s *Store) fixture {
 	t.Helper()
-	w := capture(s.PutWork(model.Work{Key: "/works/OL1", Title: "A Way Home", Authors: []string{"Inez", "", "Émile"}, Year: 2026, Moods: model.MoodHopeful, Pace: model.PaceSlow})).must(t)
-	e := capture(s.PutEdition(model.Edition{WorkID: w.ID, ISBN13: "9781234567890", Format: model.FormatPrint, PageCount: 350, AudioSeconds: 120})).must(t)
-	u := capture(s.CreateUser(model.User{Key: "key-alice", Handle: "Alice"})).must(t)
-	b := capture(s.PutUserBook(u.ID, model.UserBook{WorkID: w.ID, EditionID: e.ID, Status: model.StatusReading, Rating: 7,
-		MoodsOverridden: true, PaceOverridden: true, PaceOverride: model.PaceFast, AddedAt: -5, UpdatedAt: 45})).must(t)
+	w := capture(s.PutWork(model.Work{Key: "/works/OL1", Title: "A Way Home", Authors: []string{"Inez", "", "Émile"}, Year: -750, Moods: model.MoodHopeful, GenreThemes: model.GenreFiction, Pace: model.PaceSlow, Focus: model.FocusBalanced, MedianPages: 345})).must(t)
+	e := capture(s.PutEdition(model.Edition{WorkID: w.ID, Title: "The Way Back", ISBN13: "9781234567890", ISBN10: "080442957X",
+		ASIN: "B001", OpenLibraryKey: "/books/OL1M", GoodreadsID: "123", Format: model.FormatHardcover,
+		PageCount: 350, AudioSeconds: 120, Publisher: "Press", PublishYear: -20, Language: "en",
+		CoverSHA256: [32]byte{1, 2}, OpenLibraryCoverID: 7, Contributors: []model.Contributor{{Name: "Inez", Role: "translator"}}})).must(t)
+	u := capture(s.CreateUser(model.User{Key: "key-alice", Handle: "Alice", DisplayName: "Alice Example",
+		Email: "alice@example.test", EmailVerified: true, PasswordHash: []byte{3, 4}, TOTPSecretEnc: []byte{5, 6},
+		YearlyGoals: []model.YearlyGoal{{Year: 2026, Books: 10, Pages: 900, AudioMinutes: 300}}, CreatedAt: 25})).must(t)
+	b := capture(s.PutUserBook(u.ID, model.UserBook{WorkID: w.ID, EditionID: e.ID, Status: model.StatusPaused, Rating: 17, Shelves: 1 << 63, OwnedFormats: model.OwnHardcover | model.OwnEbook,
+		MoodsOverridden: true, PaceOverridden: true, PaceOverride: model.PaceFast, FocusOverridden: true, FocusOverride: model.FocusPlot,
+		CharTraits: model.CharTraits(0).Set(model.TraitFlawed, model.TriComplicated), ReviewHasSpoilers: true, AddedAt: -5, UpdatedAt: 45})).must(t)
 	r := capture(s.PutReadThrough(u.ID, model.ReadThrough{UserBookID: b.ID, WorkID: w.ID, EditionID: e.ID,
-		Outcome: model.OutcomeFinished, StartedDate: 20240229, EndedDate: 20240301})).must(t)
+		Outcome: model.OutcomeFinished, StartedDate: 20240229, EndedDate: 20240301, DNFPercent: 75, DNFPages: 200})).must(t)
 	p := capture(s.AppendProgress(u.ID, model.ProgressLog{ReadThroughID: r.ID, LoggedAt: -9, Unit: model.UnitPercent, Value: 85})).must(t)
 	return fixture{w, e, u, b, r, p}
 }
@@ -195,11 +202,11 @@ func TestCRUDAndIsolation(t *testing.T) {
 		t.Fatal("old ISBN indexed")
 	}
 	isbnEdition, ok := s.FindEditionByISBN(f.edition.ISBN13)
-	if !ok || isbnEdition != f.edition {
+	if !ok || !reflect.DeepEqual(isbnEdition, f.edition) {
 		t.Fatal("ISBN lookup failed")
 	}
 	handleUser, ok := s.FindUserByHandle("  ALICE ")
-	if !ok || handleUser != f.user {
+	if !ok || !reflect.DeepEqual(handleUser, f.user) {
 		t.Fatal("normalized handle lookup failed")
 	}
 	secondEdition := capture(s.PutEdition(model.Edition{WorkID: f.work.ID, Format: model.FormatEbook})).must(t)
@@ -311,29 +318,6 @@ func TestPersistenceAndCompaction(t *testing.T) {
 	expect(t, capture(Open(dir, Options{})).err, ErrCorrupt)
 }
 
-func TestLegacySnapshot(t *testing.T) {
-	dir := t.TempDir()
-	var header [snapHeader]byte
-	copy(header[:], snapMagic)
-	header[4] = version
-	byteOrder.PutUint64(header[8:], 1)
-	w := model.Work{ID: 1, Title: "Legacy"}
-	data := header[:]
-	for _, entry := range []struct {
-		op    byte
-		value any
-	}{{opWork, &w}, {recCounts, &counts{1}}} {
-		payload := encode(nil, entry.value)
-		data = byteOrder.AppendUint32(append(data, entry.op), uint32(len(payload)))
-		data = append(data, payload...)
-	}
-	data = byteOrder.AppendUint32(data, crc32.ChecksumIEEE(data))
-	check(t, os.WriteFile(filepath.Join(dir, "snapshot.bin"), data, 0600))
-	s := capture(Open(dir, Options{})).must(t)
-	equal(t, s.SearchWorks("", 0), []model.Work{w})
-	check(t, s.Close())
-}
-
 func TestTornWALTail(t *testing.T) {
 	dir := t.TempDir()
 	s := capture(Open(dir, Options{DisableSync: true})).must(t)
@@ -416,8 +400,15 @@ func TestWALMidFileCorruptionAndLSN(t *testing.T) {
 }
 
 func TestTLV(t *testing.T) {
+	_, err := encode(nil, struct{}{})
+	expect(t, err, ErrInvalid)
+	field := codec{}
+	unsupported := float64(1)
+	field.encodeField(1, &unsupported)
+	equal(t, field.bad, true)
+
 	var w model.Work
-	data := encode(nil, &model.Work{ID: 5, Title: "Test"})
+	data := capture(encode(nil, &model.Work{ID: 5, Title: "Test"})).must(t)
 	data = append(data, 200, 3, 1, 2, 3)
 	c := codec{src: data, decoding: true}
 	c.work(&w)
@@ -874,4 +865,224 @@ func TestGroupCommitRecovery(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestEditionIndexesAndIsolation(t *testing.T) {
+	dir := t.TempDir()
+	opts := Options{DisableSync: true}
+	s := capture(Open(dir, opts)).must(t)
+	w := capture(s.PutWork(model.Work{Title: "A"})).must(t)
+	input := model.Edition{WorkID: w.ID, ISBN13: "9780804429573", ISBN10: "0306406152",
+		ASIN: "ASIN", OpenLibraryKey: "/books/OL1M", GoodreadsID: "gr1", Title: "Edition",
+		Publisher: strings.Repeat("Publisher ", 30), CoverSHA256: [32]byte{1},
+		Contributors: []model.Contributor{{Name: "Reader", Role: "narrator"}}}
+	e := capture(s.PutEdition(input)).must(t)
+	input.Contributors[0].Name = "ingress"
+	e.Contributors[0].Name = "return"
+	for _, lookup := range []struct {
+		find func(string) (model.Edition, bool)
+		key  string
+	}{
+		{s.FindEditionByISBN, "978-0-8044-2957-3"}, {s.FindEditionByISBN, `="0-8044-2957-x"`},
+		{s.FindEditionByISBN, "0306406152"}, {s.FindEditionByASIN, "ASIN"},
+		{s.FindEditionByOpenLibraryKey, "/books/OL1M"}, {s.FindEditionByGoodreadsID, "gr1"},
+	} {
+		got, ok := lookup.find(lookup.key)
+		equal(t, ok, true)
+		equal(t, got.ID, e.ID)
+		equal(t, got.Contributors[0].Name, "Reader")
+		got.Contributors[0].Name = "lookup"
+	}
+	editions := s.ListEditions(w.ID)
+	editions[0].Contributors[0].Name = "list"
+	got, _ := s.GetEdition(e.ID)
+	equal(t, got.Contributors[0].Name, "Reader")
+	got.Contributors[0].Name = "get"
+
+	// Deliberately collide ASINs and remove the first entry of their probe chain.
+	var collision string
+	for i := 0; collision == ""; i++ {
+		key := fmt.Sprintf("collision-%d", i)
+		if fnv64a(key)&15 == fnv64a(e.ASIN)&15 {
+			collision = key
+		}
+	}
+	other := capture(s.PutEdition(model.Edition{WorkID: w.ID, ASIN: collision})).must(t)
+	e.ISBN13, e.ISBN10, e.ASIN, e.OpenLibraryKey, e.GoodreadsID, e.Publisher = "", "", "", "", "", ""
+	e.Contributors, e.CoverSHA256 = nil, [32]byte{}
+	e = capture(s.PutEdition(e)).must(t)
+	equal(t, len(s.editionCovers), 0)
+	equal(t, len(s.editionContribs), 0)
+	for _, lookup := range []struct {
+		find func(string) (model.Edition, bool)
+		key  string
+	}{{s.FindEditionByISBN, "9780804429573"}, {s.FindEditionByISBN, "0306406152"},
+		{s.FindEditionByASIN, "ASIN"}, {s.FindEditionByOpenLibraryKey, "/books/OL1M"}, {s.FindEditionByGoodreadsID, "gr1"}} {
+		_, ok := lookup.find(lookup.key)
+		equal(t, ok, false)
+	}
+	found, _ := s.FindEditionByASIN(collision)
+	equal(t, found, other)
+	check(t, s.Compact())
+	equal(t, s.deadEditionText, 0)
+	equal(t, len(s.editionText), len(e.Title)+len(collision))
+	check(t, s.Close())
+	s = capture(Open(dir, opts)).must(t)
+	defer s.Close()
+	equal(t, s.ListEditions(w.ID), []model.Edition{e, other})
+}
+
+func TestWorkMetaClassificationRecovery(t *testing.T) {
+	dir := t.TempDir()
+	opts := Options{DisableSync: true}
+	s := capture(Open(dir, opts)).must(t)
+	w := capture(s.PutWork(model.Work{Title: "A", Moods: model.MoodDark, Year: -700})).must(t)
+	clear := capture(s.PutWork(model.Work{Title: "Explicitly cleared", Moods: model.MoodDark})).must(t)
+	check(t, s.PutClassification(clear.ID, model.Classification{}))
+	m := model.WorkMeta{WorkID: w.ID, Subtitle: "Subtitle", Description: "Description",
+		SeriesName: "Series", SeriesPosition: "1.5", Subjects: []string{"sailing"}}
+	c := model.Classification{Moods: model.MoodHopeful, GenreThemes: model.GenreAdventure | model.GenreWar,
+		Pace: model.PaceFast, Focus: model.FocusCharacter, Themes: []string{"family"},
+		ContentWarnings: []string{"grief"}, Source: model.ClassificationAIInferred, TaxonomyVersion: 1,
+		Model: "classifier", PromptVersion: "1.2", ClassifiedAt: 123}
+	check(t, s.PutClassification(w.ID, c))
+	check(t, s.PutWorkMeta(m))
+	m.Subjects[0], c.Themes[0], c.ContentWarnings[0] = "input", "input", "input"
+	m.Subjects, c.Themes, c.ContentWarnings = []string{"sailing"}, []string{"family"}, []string{"grief"}
+	m.Classification = c
+	w.Title = "Updated work"
+	w = capture(s.PutWork(w)).must(t)
+	equal(t, w.Moods, c.Moods)
+	equal(t, w.GenreThemes, c.GenreThemes)
+	equal(t, w.Pace, c.Pace)
+	equal(t, w.Focus, c.Focus)
+
+	for _, compact := range []bool{false, true} {
+		if compact {
+			check(t, s.Compact())
+		}
+		check(t, s.Close())
+		s = capture(Open(dir, opts)).must(t)
+		got, ok := s.GetWorkMeta(w.ID)
+		equal(t, ok, true)
+		equal(t, got, m)
+		got.Subjects[0], got.Classification.Themes[0], got.Classification.ContentWarnings[0] = "output", "output", "output"
+		got, _ = s.GetWorkMeta(w.ID)
+		equal(t, got, m)
+		hot, _ := s.GetWork(w.ID)
+		equal(t, hot, w)
+		rewritten := capture(s.PutWork(clear)).must(t)
+		equal(t, rewritten.Moods, model.MoodMask(0))
+		_, ok = s.GetWorkMeta(clear.ID)
+		equal(t, ok, false)
+	}
+	defer s.Close()
+	check(t, s.PutWorkMeta(model.WorkMeta{WorkID: w.ID}))
+	got, ok := s.GetWorkMeta(w.ID)
+	equal(t, ok, true)
+	equal(t, got, model.WorkMeta{WorkID: w.ID, Classification: c})
+	check(t, s.PutClassification(w.ID, model.Classification{}))
+	_, ok = s.GetWorkMeta(w.ID)
+	equal(t, ok, false)
+}
+
+func TestUserSliceIsolation(t *testing.T) {
+	s := capture(Open(t.TempDir(), Options{DisableSync: true})).must(t)
+	defer s.Close()
+	input := model.User{Key: "key", Handle: "user", PasswordHash: []byte{1}, TOTPSecretEnc: []byte{2},
+		YearlyGoals: []model.YearlyGoal{{Year: 2026, Books: 3}}}
+	created := capture(s.CreateUser(input)).must(t)
+	input.PasswordHash[0], created.TOTPSecretEnc[0], created.YearlyGoals[0].Books = 4, 5, 6
+	for _, lookup := range []func() (model.User, bool){
+		func() (model.User, bool) { return s.GetUser(created.ID) },
+		func() (model.User, bool) { return s.FindUserByKey(input.Key) },
+		func() (model.User, bool) { return s.FindUserByHandle(input.Handle) },
+	} {
+		got, ok := lookup()
+		equal(t, ok, true)
+		equal(t, got.PasswordHash, []byte{1})
+		equal(t, got.TOTPSecretEnc, []byte{2})
+		equal(t, got.YearlyGoals, []model.YearlyGoal{{Year: 2026, Books: 3}})
+		got.PasswordHash[0], got.TOTPSecretEnc[0], got.YearlyGoals[0].Books = 7, 8, 9
+	}
+}
+
+func TestHotCatalogLayouts(t *testing.T) {
+	equal(t, reflect.TypeFor[workSlot]().Size(), uintptr(48))
+	var checkType func(reflect.Type)
+	checkType = func(typ reflect.Type) {
+		switch typ.Kind() {
+		case reflect.Struct:
+			for i := range typ.NumField() {
+				checkType(typ.Field(i).Type)
+			}
+		case reflect.Array:
+			checkType(typ.Elem())
+		case reflect.Bool, reflect.Int16, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		default:
+			t.Fatalf("unexpected field type %v in a hot slot", typ)
+		}
+	}
+	checkType(reflect.TypeFor[workSlot]())
+	checkType(reflect.TypeFor[editionSlot]())
+}
+
+func TestGroupCommitCatalogConflicts(t *testing.T) {
+	s := capture(Open(t.TempDir(), Options{})).must(t)
+	defer s.Close()
+	w := capture(s.PutWork(model.Work{Title: "Work"})).must(t)
+	meta := &commitReq{op: opWorkMeta, record: &model.WorkMeta{WorkID: w.ID, Subtitle: "Catalog"}}
+	class := &commitReq{op: opClassification, record: &classificationRecord{w.ID, model.Classification{Moods: model.MoodDark}}}
+	update := &commitReq{op: opWork, record: &model.Work{ID: w.ID, Title: "New work"}}
+	batch := []*commitReq{meta, class, update}
+	for len(batch) != 0 {
+		equal(t, s.flushGroup(batch), 1)
+		check(t, batch[0].err)
+		batch = batch[1:]
+	}
+	got, _ := s.GetWorkMeta(w.ID)
+	equal(t, got.Subtitle, "Catalog")
+	equal(t, got.Classification.Moods, model.MoodDark)
+	hot, _ := s.GetWork(w.ID)
+	equal(t, hot.Moods, model.MoodDark)
+	for _, duplicate := range []model.Edition{
+		{ISBN13: "9780804429573"}, {ISBN10: "0306406152"},
+		{ASIN: "ASIN"}, {OpenLibraryKey: "/books/OL1M"}, {GoodreadsID: "gr1"},
+	} {
+		duplicate.WorkID = w.ID
+		first, second := duplicate, duplicate
+		batch := []*commitReq{{op: opEdition, record: &first}, {op: opEdition, record: &second}}
+		equal(t, s.flushGroup(batch), 1)
+		check(t, batch[0].err)
+		equal(t, s.flushGroup(batch[1:]), 1)
+		expect(t, batch[1].err, ErrConflict)
+
+		oldKey := first
+		first.ISBN13, first.ISBN10, first.ASIN, first.OpenLibraryKey, first.GoodreadsID = "", "", "", "", ""
+		oldKey.ID = 0
+		batch = []*commitReq{{op: opEdition, record: &first}, {op: opEdition, record: &oldKey}}
+		equal(t, s.flushGroup(batch), 1)
+		check(t, batch[0].err)
+		equal(t, s.flushGroup(batch[1:]), 1)
+		check(t, batch[1].err)
+	}
+
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(func() {
+			if err := s.PutWorkMeta(model.WorkMeta{WorkID: w.ID, Subjects: []string{"subject"}}); err != nil {
+				t.Error(err)
+			}
+			if err := s.PutClassification(w.ID, model.Classification{Focus: model.FocusPlot}); err != nil {
+				t.Error(err)
+			}
+			if _, err := s.PutEdition(model.Edition{WorkID: w.ID, ASIN: "ASIN"}); !errors.Is(err, ErrConflict) {
+				t.Errorf("duplicate ASIN: %v", err)
+			}
+		})
+	}
+	wg.Wait()
+	result, _ := s.GetWorkMeta(w.ID)
+	equal(t, result.Subjects, []string{"subject"})
+	equal(t, result.Classification.Focus, model.FocusPlot)
 }

@@ -36,27 +36,31 @@ func (s *Store) rebuildSearch() {
 		workers = min(runtime.GOMAXPROCS(0), 16)
 	}
 	buffers := make([]termBuffer, workers*workers)
-	titles := make([]titleHashEntry, docs)
+	workerTitles := make([][]titleHashEntry, workers)
 	runSearchWorkers(workers, func(w int) {
 		start := int(int64(w) * int64(docs) / int64(workers))
 		end := int(int64(w+1) * int64(docs) / int64(workers))
 		local := buffers[w*workers : (w+1)*workers]
+		titles := make([]titleHashEntry, 0, end-start)
 		var title, author [256]byte
 		for i := start; i < end; i++ {
 			id := uint32(i + 1)
-			name := normalize(title[:], s.workTitleBytes(id))
-			titles[i] = titleHashEntry{titleHash(name), id}
 			emit := func(term []byte) {
 				if len(term) <= math.MaxUint16 {
 					p := fnv64a(term) % uint64(workers)
 					local[p].add(term, id)
 				}
 			}
-			eachToken(name, emit)
+			s.eachWorkTitle(id, func(raw []byte) {
+				name := normalize(title[:], raw)
+				titles = append(titles, titleHashEntry{titleHash(name), id})
+				eachToken(name, emit)
+			})
 			for _, auth := range s.authorIDs(s.works[id]) {
 				eachToken(normalize(author[:], s.workAuthorBytes(auth)), emit)
 			}
 		}
+		workerTitles[w] = titles
 	})
 
 	shards := make([]searchIndex, workers)
@@ -71,8 +75,12 @@ func (s *Store) rebuildSearch() {
 	} else {
 		next = mergeSearchShards(shards, uint32(docs))
 	}
+	titles := workerTitles[0]
+	if workers > 1 {
+		titles = slices.Concat(workerTitles...)
+	}
 	slices.SortFunc(titles, compareTitleHashes)
-	next.baseExactTitle = titles
+	next.baseExactTitle = slices.Compact(titles)
 	s.publishSearch(next)
 }
 
