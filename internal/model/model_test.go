@@ -75,7 +75,7 @@ func TestEffectiveOverrides(t *testing.T) {
 func TestEntityValidation(t *testing.T) {
 	type entity interface{ Validate() error }
 	valid := []entity{
-		Work{Title: "A", Year: -750},
+		Work{Title: "A", Year: -750, Moods: ^MoodMask(0), GenreThemes: ^GenreThemeMask(0)},
 		Edition{WorkID: 1, ISBN13: "9781234567890"},
 		User{Key: "k", Handle: "Reader"},
 		UserBook{UserID: 1, WorkID: 1, Status: StatusPaused},
@@ -88,7 +88,7 @@ func TestEntityValidation(t *testing.T) {
 		}
 	}
 	for _, v := range []entity{
-		Work{Title: " "}, Work{Title: "A", Moods: 1 << 16},
+		Work{Title: " "}, Work{Title: "A", Pace: 255},
 		Edition{}, Edition{WorkID: 1, ISBN13: "978123456789X"},
 		User{Key: "k", Handle: " "}, User{Handle: "reader"},
 		UserBook{WorkID: 1}, UserBook{UserID: 1, WorkID: 1, Rating: 21},

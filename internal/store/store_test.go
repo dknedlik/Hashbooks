@@ -355,12 +355,21 @@ func TestTornWALTail(t *testing.T) {
 			equal(t, s.LSN(), uint64(5))
 		})
 	}
-	t.Run("bad-tail-CRC", func(t *testing.T) {
-		all[len(all)-1] ^= 1
-		check(t, os.WriteFile(path, all, 0600))
-		expect(t, capture(Open(dir, Options{})).err, ErrCorrupt)
-		equal(t, capture(os.ReadFile(path)).must(t), all)
-	})
+	for name, offset := range map[string]int{
+		"bad-tail-magic":   len(prefix),
+		"bad-tail-version": len(prefix) + 4,
+		"bad-tail-op":      len(prefix) + 5,
+		"bad-tail-flags":   len(prefix) + 6,
+		"bad-tail-CRC":     len(all) - 1,
+	} {
+		t.Run(name, func(t *testing.T) {
+			damaged := slices.Clone(all)
+			damaged[offset] ^= 0x80
+			check(t, os.WriteFile(path, damaged, 0600))
+			expect(t, capture(Open(dir, Options{})).err, ErrCorrupt)
+			equal(t, capture(os.ReadFile(path)).must(t), damaged)
+		})
+	}
 }
 
 func TestWALMidFileCorruptionAndLSN(t *testing.T) {

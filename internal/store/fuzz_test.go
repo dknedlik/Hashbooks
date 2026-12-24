@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"pagezero/internal/model"
@@ -99,4 +100,65 @@ func seedRecoveryCorpus(t testing.TB, s *Store) {
 	f := seedLayer2(t, s)
 	check(t, s.PutImportRow(f.user.ID, model.ImportRow{JobID: f.job.ID, Status: model.ImportRowMatched,
 		ResolvedWorkID: f.work.ID, ResolvedEditionID: f.edition.ID}))
+}
+
+func FuzzCodecRoundTrip(f *testing.F) {
+	f.Add("Shōgun\xff", int16(-431), ^uint64(0), []byte{0, 0xff}, []byte{1, 0x80})
+	f.Add("", int16(0), uint64(0), []byte{}, []byte{0, 0})
+	f.Add("村上春樹", int16(32767), uint64(1)<<63, []byte{0x80}, []byte{250, 1, 0xff})
+	f.Fuzz(func(t *testing.T, raw string, year int16, mask uint64, data, arbitrary []byte) {
+		records := []struct {
+			op        byte
+			want, got any
+		}{
+			{opWork, &model.Work{Title: raw, Authors: []string{"", raw}, Year: year,
+				Moods: model.MoodMask(mask), GenreThemes: model.GenreThemeMask(^mask)}, &model.Work{}},
+			{opEdition, &model.Edition{Title: raw, PublishYear: year,
+				Contributors: []model.Contributor{{Name: raw, Role: string(data)}, {}}}, &model.Edition{}},
+			{opUser, &model.User{Handle: raw, PasswordHash: data, TOTPSecretEnc: []byte{},
+				YearlyGoals: []model.YearlyGoal{{Year: uint16(year), Books: uint16(mask), Pages: uint32(mask >> 16)}, {}}}, &model.User{}},
+			{opBook, &model.UserBook{Shelves: mask, MoodsOverridden: true}, &model.UserBook{}},
+		}
+		s := newStore("")
+		for _, tc := range records {
+			wire := capture(encode(nil, tc.want)).must(t)
+			decoded := codec{src: wire, decoding: true}
+			decoded.record(tc.got)
+			equal(t, decoded.bad, false)
+			equal(t, tc.got, tc.want)
+
+			// An unterminated length varint must reject the whole record.
+			broken := append(wire, 255, 0x80)
+			expect(t, s.applyPayload(tc.op, broken, false, nil), ErrCorrupt)
+
+			// Arbitrary records may contain valid unknown tags, which are skipped.
+			decoded = codec{src: arbitrary, decoding: true}
+			decoded.record(tc.got)
+			if decoded.bad {
+				expect(t, s.applyPayload(tc.op, arbitrary, false, nil), ErrCorrupt)
+			}
+		}
+		equal(t, s.recordCounts(), counts{})
+	})
+}
+
+func FuzzSearchTokenizer(f *testing.F) {
+	f.Add([]byte("أولاد حارتنا ノルウェイの森 村上春樹 e\u0301\x00\x1f"), []byte("'Salem's Lot Shōgun"))
+	f.Add([]byte{0xff, 0x80, 0xc0, 0xaf}, []byte{0xed, 0xa0, 0x80, 0})
+	f.Add([]byte(strings.Repeat("A", 65536)), []byte(strings.Repeat("é", 32769)))
+	f.Fuzz(func(t *testing.T, rawTitle, rawEdition []byte) {
+		s := capture(Open(t.TempDir(), Options{DisableSync: true})).must(t)
+		defer func() { check(t, s.Close()) }()
+		w := capture(s.PutWork(model.Work{Title: "Work " + string(rawTitle), Authors: []string{string(rawEdition)}})).must(t)
+		capture(s.PutEdition(model.Edition{WorkID: w.ID, Title: string(rawEdition)})).must(t)
+		for _, rebuild := range []bool{false, true} {
+			if rebuild {
+				s.rebuildSearch()
+			}
+			s.SearchWorks(string(rawTitle), 10)
+			s.SearchWorks(string(rawEdition), 10)
+			s.SearchWorks(w.Title, 10)
+			check(t, s.VerifyInvariants())
+		}
+	})
 }

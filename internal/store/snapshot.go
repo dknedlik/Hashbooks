@@ -34,10 +34,11 @@ func (s *Store) Compact() error {
 		return err
 	}
 	tmp := filepath.Join(s.dir, "snapshot.tmp")
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
 	}
+	defer os.Remove(tmp)
 	if s.fault != nil {
 		err = s.fault("compact.write")
 	}
@@ -54,9 +55,20 @@ func (s *Store) Compact() error {
 		return err
 	}
 	if s.fault != nil {
+		if err := s.fault("compact.verify"); err != nil {
+			return fmt.Errorf("%w: snapshot verification: %v", ErrCorrupt, err)
+		}
+	}
+	if _, err := readSnapshot(tmp, nil); err != nil {
+		return fmt.Errorf("%w: snapshot verification: %v", ErrCorrupt, err)
+	}
+	if s.fault != nil {
 		if err := s.fault("compact.rename"); err != nil {
 			return err
 		}
+	}
+	if err := preserveSnapshot(s.dir); err != nil {
+		return err
 	}
 	if err := os.Rename(tmp, filepath.Join(s.dir, "snapshot.bin")); err != nil {
 		return err
@@ -99,6 +111,33 @@ func (s *Store) Compact() error {
 		s.rebuildSearch()
 	}
 	return nil
+}
+
+func preserveSnapshot(dir string) error {
+	snap := filepath.Join(dir, "snapshot.bin")
+	if _, err := os.Stat(snap); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	tmp := filepath.Join(dir, "snapshot.prev.tmp")
+	if err := os.Remove(tmp); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	defer os.Remove(tmp)
+	if err := os.Link(snap, tmp); err != nil {
+		if err := copySyncedFile(snap, tmp); err != nil {
+			return err
+		}
+	}
+	if err := os.Rename(tmp, filepath.Join(dir, "snapshot.prev.bin")); err != nil {
+		return err
+	}
+	// Renaming two hard links to the same inode can leave tmp in place.
+	if err := os.Remove(tmp); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return syncDir(dir)
 }
 
 func syncDir(dir string) error {
@@ -149,7 +188,7 @@ func (w *snapshotWriter) write(p []byte) {
 }
 
 func (s *Store) writeSnapshot(f *os.File, now int64) error {
-	w := snapshotWriter{buf: bufio.NewWriterSize(f, 64<<10), sum: crc32.NewIEEE(), scratch: s.scratch}
+	w := snapshotWriter{buf: bufio.NewWriterSize(f, 64<<10), sum: crc32.NewIEEE()}
 	var header [snapHeader]byte
 	copy(header[:], snapMagic)
 	header[4] = snapVersion
@@ -208,9 +247,6 @@ func (s *Store) writeSnapshot(f *os.File, now int64) error {
 	}
 	s.writeAccountSnapshot(&w, now)
 	s.writeLibrarySnapshot(&w)
-	if cap(w.scratch) <= 1<<20 {
-		s.scratch = w.scratch
-	}
 	if w.err != nil {
 		return w.err
 	}
@@ -293,23 +329,36 @@ func (s *Store) writeLibrarySnapshot(w *snapshotWriter) {
 	}
 }
 
-func (s *Store) loadSnapshot() error {
-	f, err := os.Open(filepath.Join(s.dir, "snapshot.bin"))
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
+func (s *Store) readCurrentSnapshot() error {
+	_, err := readSnapshot(filepath.Join(s.dir, "snapshot.bin"), s)
+	if !errors.Is(err, os.ErrNotExist) {
 		return err
+	}
+	_, prevErr := os.Lstat(filepath.Join(s.dir, "snapshot.prev.bin"))
+	if prevErr == nil {
+		return fmt.Errorf("%w: snapshot.bin is missing while snapshot.prev.bin exists", ErrCorrupt)
+	}
+	if !errors.Is(prevErr, os.ErrNotExist) {
+		return prevErr
+	}
+	return err
+}
+
+// With no destination, verify the framing, counts and checksum without loading records.
+func readSnapshot(path string, s *Store) (uint64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, err
 	}
 	defer f.Close()
 
 	info, err := f.Stat()
 	if err != nil {
-		return err
+		return 0, err
 	}
 	end := info.Size() - crcSize
 	if end < snapHeader {
-		return fmt.Errorf("%w: short snapshot", ErrCorrupt)
+		return 0, fmt.Errorf("%w: short snapshot", ErrCorrupt)
 	}
 	buf := bufio.NewReaderSize(f, 64<<10)
 	body := &io.LimitedReader{R: buf, N: end}
@@ -318,13 +367,13 @@ func (s *Store) loadSnapshot() error {
 	var header [snapHeader]byte
 	if _, err := io.ReadFull(reader, header[:]); err != nil ||
 		string(header[:4]) != snapMagic {
-		return fmt.Errorf("%w: snapshot header", ErrCorrupt)
+		return 0, fmt.Errorf("%w: snapshot header", ErrCorrupt)
 	}
 	format := byteOrder.Uint32(header[4:8])
 	if format != snapVersion {
-		return fmt.Errorf("%w: snapshot version", ErrCorrupt)
+		return 0, fmt.Errorf("%w: snapshot version", ErrCorrupt)
 	}
-	s.lsn.Store(byteOrder.Uint64(header[8:]))
+	lsn := byteOrder.Uint64(header[8:])
 	var total, seen counts
 	var sparseLast [2]uint32
 	var libraryRemaining [3]uint32
@@ -334,64 +383,90 @@ func (s *Store) loadSnapshot() error {
 	var payload []byte
 	for body.N != 0 {
 		if _, err := io.ReadFull(reader, entry[:]); err != nil {
-			return fmt.Errorf("%w: snapshot record header: %v", ErrCorrupt, err)
+			return 0, fmt.Errorf("%w: snapshot record header: %v", ErrCorrupt, err)
 		}
 		size := int64(byteOrder.Uint32(entry[1:]))
 		if size > body.N || size > maxPayload {
-			return fmt.Errorf("%w: snapshot record length", ErrCorrupt)
+			return 0, fmt.Errorf("%w: snapshot record length", ErrCorrupt)
 		}
 		payload = resize(payload, int(size))
 		if _, err := io.ReadFull(reader, payload); err != nil {
-			return fmt.Errorf("%w: snapshot record: %v", ErrCorrupt, err)
+			return 0, fmt.Errorf("%w: snapshot record: %v", ErrCorrupt, err)
 		}
 		if entry[0] == recCounts {
 			c := codec{src: payload, decoding: true}
 			c.counts(&total)
 			if haveCounts || c.bad {
-				return fmt.Errorf("%w: snapshot record counts", ErrCorrupt)
+				return 0, fmt.Errorf("%w: snapshot record counts", ErrCorrupt)
 			}
 			haveCounts = true
-			if err := s.reserveSnapshot(total, body.N); err != nil {
-				return err
+			if err := checkSnapshotCounts(total, body.N); err != nil {
+				return 0, err
+			}
+			if s != nil {
+				s.reserveSnapshot(total)
 			}
 			copy(libraryRemaining[:], total[3:])
 			continue
 		}
 		op := entry[0]
-		if !haveCounts || !validOp(op) {
-			return fmt.Errorf("%w: snapshot record type %d", ErrCorrupt, op)
+		if !haveCounts || !validSnapshotOp(op) {
+			return 0, fmt.Errorf("%w: snapshot record type %d", ErrCorrupt, op)
 		}
 		switch op {
 		case opWork, opEdition, opUser, opBook, opRead, opLog:
 			i := op - opWork
 			if seen[i] >= total[i] {
-				return fmt.Errorf("%w: snapshot record counts", ErrCorrupt)
+				return 0, fmt.Errorf("%w: snapshot record counts", ErrCorrupt)
 			}
 			seen[i]++
 		}
-		if err := s.applyPayload(op, payload, true, &sparseLast); err != nil {
-			return fmt.Errorf("%w: snapshot record type %d: %v", ErrCorrupt, op, err)
+		if s != nil {
+			if err := s.applyPayload(op, payload, true, &sparseLast); err != nil {
+				return 0, fmt.Errorf("%w: snapshot record type %d: %v", ErrCorrupt, op, err)
+			}
 		}
 		if op == opUser {
 			if _, err := io.ReadFull(reader, sizes[:]); err != nil {
-				return fmt.Errorf("%w: snapshot library counts: %v", ErrCorrupt, err)
+				return 0, fmt.Errorf("%w: snapshot library counts: %v", ErrCorrupt, err)
 			}
-			if err := s.libs[len(s.libs)-1].reserveSnapshot(sizes, &libraryRemaining); err != nil {
-				return err
+			var n [3]int
+			for i := range n {
+				count := byteOrder.Uint32(sizes[i*4:])
+				if count > libraryRemaining[i] {
+					return 0, fmt.Errorf("%w: snapshot library counts", ErrCorrupt)
+				}
+				libraryRemaining[i] -= count
+				n[i] = int(count) + 1
+			}
+			if s != nil {
+				s.libs[len(s.libs)-1].reserveSnapshot(n)
 			}
 		}
 	}
 	if !haveCounts || total != seen || libraryRemaining != [3]uint32{} {
-		return fmt.Errorf("%w: snapshot record counts", ErrCorrupt)
+		return 0, fmt.Errorf("%w: snapshot record counts", ErrCorrupt)
 	}
 	var trailer [crcSize]byte
 	if _, err := io.ReadFull(buf, trailer[:]); err != nil || sum.Sum32() != byteOrder.Uint32(trailer[:]) {
-		return fmt.Errorf("%w: snapshot checksum", ErrCorrupt)
+		return 0, fmt.Errorf("%w: snapshot checksum", ErrCorrupt)
 	}
-	return nil
+	if s != nil {
+		s.lsn.Store(lsn)
+	}
+	return lsn, nil
 }
 
-func (s *Store) reserveSnapshot(total counts, remaining int64) error {
+func validSnapshotOp(op byte) bool {
+	switch op {
+	case opUpdateUser, opSessionDelete, opDeleteUserSessions, opRevokeAccessToken, opDeleteUserShelf:
+		return false
+	default:
+		return validOp(op)
+	}
+}
+
+func checkSnapshotCounts(total counts, remaining int64) error {
 	// Each encoded record includes a record header and a nonzero ID field.
 	minSize := int64(total[2]) * 12
 	for _, n := range total {
@@ -403,6 +478,10 @@ func (s *Store) reserveSnapshot(total counts, remaining int64) error {
 	if minSize > remaining {
 		return fmt.Errorf("%w: snapshot record counts exceed file size", ErrCorrupt)
 	}
+	return nil
+}
+
+func (s *Store) reserveSnapshot(total counts) {
 	s.works = make([]workSlot, 1, int(total[0])+1)
 	s.editions = make([]editionSlot, 1, int(total[1])+1)
 	s.workEdHead = make([]uint32, 1, int(total[0])+1)
@@ -412,23 +491,12 @@ func (s *Store) reserveSnapshot(total counts, remaining int64) error {
 	s.books = make([]location, 1, int(total[3])+1)
 	s.reads = make([]location, 1, int(total[4])+1)
 	s.logs = make([]location, 1, int(total[5])+1)
-	return nil
 }
 
-func (lib *userLibrary) reserveSnapshot(sizes [12]byte, remaining *[3]uint32) error {
-	var n [3]int
-	for i := range n {
-		count := byteOrder.Uint32(sizes[i*4:])
-		if count > remaining[i] {
-			return fmt.Errorf("%w: snapshot library counts", ErrCorrupt)
-		}
-		remaining[i] -= count
-		n[i] = int(count) + 1
-	}
+func (lib *userLibrary) reserveSnapshot(n [3]int) {
 	lib.books = make([]model.UserBook, 1, n[0])
 	lib.reads = make([]model.ReadThrough, 1, n[1])
 	lib.logs = make([]model.ProgressLog, 1, n[2])
 	lib.bookReads = children{ends: make([]childEnds, 1, n[0]), next: make([]uint32, 1, n[1])}
 	lib.readLogs = children{ends: make([]childEnds, 1, n[1]), next: make([]uint32, 1, n[2])}
-	return nil
 }

@@ -9,6 +9,7 @@ data/
 covers/
 *.wal
 *.bin
+!/internal/store/testdata/v1_golden/snapshot.bin
 *.tmp
 
 # OS / Editor

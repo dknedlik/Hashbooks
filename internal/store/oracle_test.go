@@ -187,8 +187,8 @@ func oracleAppendTail(t *testing.T, s *Store, dir string, r *rand.Rand) *Store {
 	check(t, s.Close())
 	path := filepath.Join(dir, "wal.log")
 	f := capture(os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0600)).must(t)
-	// Alternate random garbage with a valid header and incomplete payload.
-	tail := make([]byte, 1+r.IntN(3*walHeader))
+	// Alternate a short header with a prefix of a valid frame.
+	tail := make([]byte, 1+r.IntN(walHeader-1))
 	for i := range tail {
 		tail[i] = byte(r.Uint32())
 	}

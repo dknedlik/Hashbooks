@@ -54,6 +54,8 @@ type Store struct {
 	searchMu sync.RWMutex
 	search   searchIndex
 
+	totpMu           sync.Mutex
+	totpKeySynced    bool
 	accountsMu       sync.RWMutex
 	users            []model.User
 	userKeys         map[string]uint32
@@ -115,11 +117,36 @@ func Open(dir string, opts Options) (*Store, error) {
 		}
 		return nil, err
 	}
-	if err := os.Remove(filepath.Join(dir, "snapshot.tmp")); err != nil && !errors.Is(err, os.ErrNotExist) {
+	for _, name := range []string{"snapshot.tmp", "snapshot.prev.tmp"} {
+		if err := os.Remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+	}
+	s := newStore(dir)
+	s.opts, s.lock = opts, lock
+	if err := s.readCurrentSnapshot(); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	s := &Store{
-		dir: dir, opts: opts, lock: lock,
+	f, err := openWAL(dir, !opts.DisableSync)
+	if err != nil {
+		return nil, err
+	}
+	s.wal = f
+	if err := s.replayWAL(); err != nil {
+		f.Close()
+		return nil, err
+	}
+	if s.deadWorkText != 0 || s.deadWorkAuthors != 0 {
+		s.repackWorkArenas()
+	}
+	s.rebuildSearch()
+	opened = true
+	return s, nil
+}
+
+func newStore(dir string) *Store {
+	return &Store{
+		dir:   dir,
 		works: make([]workSlot, 1), authors: make([]textSpan, 1), editions: make([]editionSlot, 1),
 		workEdHead: make([]uint32, 1), edNext: make([]uint32, 1),
 		users: make([]model.User, 1), libs: make([]*userLibrary, 1),
@@ -130,30 +157,6 @@ func Open(dir string, opts Options) (*Store, error) {
 		books:        make([]location, 1), reads: make([]location, 1), logs: make([]location, 1),
 		userKeys: make(map[string]uint32), handles: make(map[string]uint32),
 	}
-	if err := s.loadSnapshot(); err != nil {
-		return nil, err
-	}
-	f, err := os.OpenFile(filepath.Join(dir, "wal.log"), os.O_RDWR|os.O_CREATE, 0600)
-	if err != nil {
-		return nil, err
-	}
-	s.wal = f
-	if err := s.replayWAL(); err != nil {
-		f.Close()
-		return nil, err
-	}
-	if !opts.DisableSync {
-		if err := syncDir(dir); err != nil {
-			f.Close()
-			return nil, err
-		}
-	}
-	if s.deadWorkText != 0 || s.deadWorkAuthors != 0 {
-		s.repackWorkArenas()
-	}
-	s.rebuildSearch()
-	opened = true
-	return s, nil
 }
 
 func (s *Store) Close() error {

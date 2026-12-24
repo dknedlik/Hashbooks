@@ -15,6 +15,17 @@ import (
 // TOTPKey loads or provisions the private key used to seal enrollment secrets.
 // It is kept outside snapshots and the WAL.
 func (s *Store) TOTPKey() ([32]byte, error) {
+	s.totpMu.Lock()
+	defer s.totpMu.Unlock()
+	key, err := s.totpKey()
+	if err == nil && !s.totpKeySynced {
+		err = syncDir(s.dir)
+		s.totpKeySynced = err == nil
+	}
+	return key, err
+}
+
+func (s *Store) totpKey() ([32]byte, error) {
 	var key [32]byte
 	path := filepath.Join(s.dir, "totp.key")
 	data, err := os.ReadFile(path)
@@ -28,6 +39,7 @@ func (s *Store) TOTPKey() ([32]byte, error) {
 	if !errors.Is(err, os.ErrNotExist) {
 		return key, err
 	}
+	s.totpKeySynced = false
 	if _, err := rand.Read(key[:]); err != nil {
 		return key, err
 	}
@@ -37,7 +49,7 @@ func (s *Store) TOTPKey() ([32]byte, error) {
 	}
 	defer os.Remove(f.Name())
 	_, err = f.Write(key[:])
-	if err == nil && !s.opts.DisableSync {
+	if err == nil {
 		err = f.Sync()
 	}
 	if err = errors.Join(err, f.Close()); err != nil {
@@ -45,12 +57,9 @@ func (s *Store) TOTPKey() ([32]byte, error) {
 	}
 	if err := os.Link(f.Name(), path); err != nil {
 		if errors.Is(err, os.ErrExist) {
-			return s.TOTPKey()
+			return s.totpKey()
 		}
 		return key, err
-	}
-	if !s.opts.DisableSync {
-		return key, syncDir(s.dir)
 	}
 	return key, nil
 }

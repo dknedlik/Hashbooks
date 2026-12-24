@@ -458,8 +458,8 @@ func isbnDigits(s string, n int) bool {
 }
 
 func (w Work) Validate() error {
-	if strings.TrimSpace(w.Title) == "" || !w.Moods.Valid() || !w.GenreThemes.Valid() ||
-		!w.Pace.Valid() || !w.Focus.Valid() {
+	// Preserve unknown facet bits so older stores can carry future taxonomy values.
+	if strings.TrimSpace(w.Title) == "" || !w.Pace.Valid() || !w.Focus.Valid() {
 		return errors.New("invalid work title or classification facets")
 	}
 	return nil

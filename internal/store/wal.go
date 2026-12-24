@@ -9,6 +9,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"path/filepath"
 	"slices"
 
 	"pagezero/internal/model"
@@ -21,10 +22,14 @@ const (
 	version   = 1
 )
 
-type walFile interface {
+type walReader interface {
 	io.ReaderAt
-	io.WriterAt
 	Stat() (os.FileInfo, error)
+}
+
+type walFile interface {
+	walReader
+	io.WriterAt
 	Sync() error
 	Truncate(int64) error
 	Close() error
@@ -411,69 +416,111 @@ func truncateSync(f walFile, size int64) error {
 	return f.Sync()
 }
 
-func (s *Store) replayWAL() error {
-	info, err := s.wal.Stat()
+func openWAL(dir string, syncExisting bool) (*os.File, error) {
+	path := filepath.Join(dir, "wal.log")
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
+	created := err == nil
+	if errors.Is(err, os.ErrExist) {
+		f, err = os.OpenFile(path, os.O_RDWR, 0600)
+	}
 	if err != nil {
+		return nil, err
+	}
+	if created || syncExisting {
+		if err := syncDir(dir); err != nil {
+			f.Close()
+			return nil, err
+		}
+	}
+	return f, nil
+}
+
+type walScan struct {
+	end, offset      int64
+	frames, applied  int
+	last             uint64
+	possibleTornTail bool
+}
+
+func (s *Store) replayWAL() error {
+	scan, err := scanWAL(s.wal, s.lsn.Load(), s)
+	s.walEnd = scan.offset
+	if !scan.possibleTornTail {
 		return err
 	}
-	end := info.Size()
-	reader := bufio.NewReaderSize(io.NewSectionReader(s.wal, 0, end), 64<<10)
-	snapshotLSN := s.lsn.Load()
-	var previous uint64
+	follows, scanErr := validFrameAfter(s.wal, scan.offset+1, scan.end)
+	if scanErr != nil {
+		return scanErr
+	}
+	if follows {
+		return fmt.Errorf("%w before an intact frame", err)
+	}
+	return truncateSync(s.wal, scan.offset)
+}
+
+// scanWAL reads a stable-length prefix. A nil Store checks frames without replay.
+func scanWAL(f walReader, base uint64, s *Store) (scan walScan, err error) {
+	info, err := f.Stat()
+	if err != nil {
+		return scan, err
+	}
+	scan.end = info.Size()
+	reader := bufio.NewReaderSize(io.NewSectionReader(f, 0, scan.end), 64<<10)
 	var header [walHeader]byte
 	var body []byte
-	for s.walEnd < end {
-		offset := s.walEnd
-		bad := end-offset < walHeader
-		if !bad {
-			if _, err := io.ReadFull(reader, header[:]); err != nil {
-				return err
-			}
-			size := int64(byteOrder.Uint32(header[16:]))
-			bad = string(header[:4]) != walMagic || size+walHeader+crcSize > end-offset
-			if !bad {
-				if size > maxPayload {
-					return fmt.Errorf("%w: WAL record length at byte %d", ErrCorrupt, offset)
-				}
-				body = resize(body, int(size)+crcSize)
-				if _, err := io.ReadFull(reader, body); err != nil {
-					return err
-				}
-				bad = !validCRC(header[:], body)
-				if bad && header[4] == version {
-					return fmt.Errorf("%w: WAL checksum at byte %d", ErrCorrupt, offset)
-				}
-			}
+	badFrame := func(reason string, torn bool) (walScan, error) {
+		scan.possibleTornTail = torn
+		return scan, fmt.Errorf("%w: %s at WAL byte %d", ErrCorrupt, reason, scan.offset)
+	}
+	for scan.offset < scan.end {
+		remaining := scan.end - scan.offset
+		if remaining < walHeader {
+			return badFrame("short header", true)
 		}
-		if bad {
-			follows, err := validFrameAfter(s.wal, offset+1, end)
-			if err != nil {
-				return err
-			}
-			if follows {
-				return fmt.Errorf("%w: damaged WAL frame at byte %d before an intact frame", ErrCorrupt, offset)
-			}
-			return truncateSync(s.wal, offset)
+		if _, err := io.ReadFull(reader, header[:]); err != nil {
+			return scan, err
+		}
+		if !validWALHeader(header[:]) {
+			return badFrame("invalid header", false)
+		}
+		size := int64(byteOrder.Uint32(header[16:]))
+		if size > maxPayload {
+			return badFrame("invalid record length", false)
+		}
+		if size+walHeader+crcSize > remaining {
+			return badFrame("truncated frame", true)
+		}
+		body = resize(body, int(size)+crcSize)
+		if _, err := io.ReadFull(reader, body); err != nil {
+			return scan, err
+		}
+		if !validCRC(header[:], body) {
+			return badFrame("checksum mismatch", false)
 		}
 		lsn := byteOrder.Uint64(header[8:16])
-		if !validWALHeader(header[:]) || lsn <= previous ||
-			(previous != 0 && lsn != previous+1) || (lsn > snapshotLSN && lsn != s.lsn.Load()+1) {
-			return fmt.Errorf("%w: invalid WAL header or LSN %d at byte %d", ErrCorrupt, lsn, offset)
+		if lsn <= scan.last ||
+			(scan.last != 0 && lsn != scan.last+1) ||
+			(lsn > base && lsn != max(base, scan.last)+1) {
+			return badFrame("invalid LSN", false)
 		}
-		if lsn > snapshotLSN {
-			if err := s.applyPayload(header[5], body[:len(body)-crcSize], false, nil); err != nil {
-				return fmt.Errorf("%w: WAL LSN %d: %v", ErrCorrupt, lsn, err)
+		if lsn > base {
+			if s != nil {
+				if err := s.applyPayload(header[5], body[:len(body)-crcSize], false, nil); err != nil {
+					return badFrame(fmt.Sprintf("LSN %d: %v", lsn, err), false)
+				}
+				s.lsn.Store(lsn)
 			}
-			s.lsn.Store(lsn)
+			scan.applied++
 		}
-		previous = lsn
-		s.walEnd += int64(walHeader + len(body))
+		scan.last = lsn
+		scan.frames++
+		scan.offset += int64(walHeader + len(body))
 	}
-	return nil
+	return scan, nil
 }
 
 func validWALHeader(h []byte) bool {
-	return h[4] == version && validOp(h[5]) && byteOrder.Uint16(h[6:8]) == 0
+	return string(h[:4]) == walMagic && h[4] == version && validOp(h[5]) && byteOrder.Uint16(h[6:8]) == 0
 }
 
 func validCRC(header, body []byte) bool {

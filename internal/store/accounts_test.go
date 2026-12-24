@@ -64,6 +64,30 @@ func TestAccountUpdates(t *testing.T) {
 	equal(t, ok, false)
 }
 
+func TestTOTPKeyRetriesDirectorySync(t *testing.T) {
+	dir := t.TempDir()
+	s := capture(Open(dir, Options{})).must(t)
+	defer s.Close()
+	defer func() { check(t, os.Chmod(dir, 0700)) }()
+	// Allow creation and lookup by name while preventing syncDir from opening the directory.
+	check(t, os.Chmod(dir, 0300))
+	if err := syncDir(dir); err == nil {
+		t.Skip("process can open a directory without read permission")
+	} else {
+		expect(t, err, os.ErrPermission)
+	}
+
+	_, err := s.TOTPKey()
+	expect(t, err, os.ErrPermission)
+	path := filepath.Join(dir, "totp.key")
+	key := capture(os.ReadFile(path)).must(t)
+	expect(t, capture(s.TOTPKey()).err, os.ErrPermission)
+	check(t, os.Chmod(dir, 0700))
+	reloaded := capture(s.TOTPKey()).must(t)
+	equal(t, reloaded[:], key)
+	equal(t, s.totpKeySynced, true)
+}
+
 func TestAuthSessionsAndAccessTokens(t *testing.T) {
 	dir := t.TempDir()
 	s := capture(Open(dir, Options{})).must(t)
