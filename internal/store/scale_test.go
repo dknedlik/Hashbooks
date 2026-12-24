@@ -1,7 +1,9 @@
 package store
 
 import (
+	"bytes"
 	"fmt"
+	"html/template"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -19,7 +21,7 @@ type scale struct {
 	works, editions, users, booksPerUser, logsPerBook int
 }
 
-func scaleSetting(t *testing.T, name string, fallback int) int {
+func scaleSetting(t testing.TB, name string, fallback int) int {
 	t.Helper()
 	raw, set := os.LookupEnv(name)
 	if !set {
@@ -148,9 +150,10 @@ func TestScaleProfile(t *testing.T) {
 	x := &s.search
 	t.Logf("catalog_text_bytes=%d edition_text_bytes=%d author_text_bytes=%d unique_authors=%d",
 		len(s.workText), len(s.editionText), len(s.authorText), len(s.authors)-1)
-	t.Logf("search_index terms=%d vocab_bytes=%d term_bytes=%d postings_bytes=%d exact_title_bytes=%d gc_num=%d gc_pause_ms=%.3f cold_heap_alloc=%d cold_heap_inuse=%d cold_sys=%d",
+	t.Logf("search_index terms=%d vocab_bytes=%d term_bytes=%d postings_bytes=%d exact_title_bytes=%d high_df_terms=%d high_df_bytes=%d eytz_bytes=%d gc_num=%d gc_pause_ms=%.3f cold_heap_alloc=%d cold_heap_inuse=%d cold_sys=%d",
 		len(x.baseVocab), len(x.baseVocab)*16, len(x.baseVocabBytes), len(x.basePostings),
-		len(x.baseExactTitle)*16+len(x.baseTitleHeads)*4, mem.NumGC, float64(mem.PauseTotalNs)/float64(time.Millisecond), mem.HeapAlloc, mem.HeapInuse, mem.Sys)
+		len(x.baseExactTitle)*16+len(x.baseTitleHeads)*4, len(x.baseHighDFIdx), len(x.baseHighDFIdx)*12+len(x.baseHighDF)*4,
+		len(x.baseEytz)*12, mem.NumGC, float64(mem.PauseTotalNs)/float64(time.Millisecond), mem.HeapAlloc, mem.HeapInuse, mem.Sys)
 
 	const samples = 256
 	if cfg.users > 0 {
@@ -341,11 +344,15 @@ func scaleQueries(s *Store, works int, query func(model.Work) string) []string {
 }
 
 func BenchmarkSearchWorks(b *testing.B) {
+	works := scaleSetting(b, "PZ_SCALE_WORKS", searchScaleWorks)
+	if works == 0 {
+		b.Skip("search benchmark requires works")
+	}
 	s := benchmarkStore(b, Options{DisableSync: true})
-	seedScale(b, s, scale{works: searchScaleWorks})
+	seedScale(b, s, scale{works: works, editions: scaleSetting(b, "PZ_SCALE_EDITIONS", 0)})
 	check(b, s.Compact())
 	for _, tc := range scaleSearches {
-		queries := scaleQueries(s, searchScaleWorks, tc.query)
+		queries := scaleQueries(s, works, tc.query)
 		b.Run(tc.op, func(b *testing.B) {
 			b.ReportAllocs()
 			i := 0
@@ -356,5 +363,33 @@ func BenchmarkSearchWorks(b *testing.B) {
 				i++
 			}
 		})
+	}
+}
+
+func BenchmarkHTMLCardRender(b *testing.B) {
+	card := template.Must(template.New("book-card").Parse(`
+<article class="book-card">
+  <h2><a href="/works/{{.WorkID}}">{{.Title}}</a></h2>
+  <p>{{range $i, $author := .Authors}}{{if $i}}, {{end}}{{$author}}{{end}}</p>
+  <p>{{.Year}} · {{.Format}} <span class="rating-badge">{{.Rating}} / 5</span></p>
+  <form method="post" action="/library/books">
+    <input type="hidden" name="work_id" value="{{.WorkID}}">
+    <button type="submit">Add to library</button>
+  </form>
+</article>`))
+	book := struct {
+		Title   string
+		Authors []string
+		Year    int
+		Format  string
+		WorkID  uint32
+		Rating  string
+	}{"The Harbor & the Sea", []string{"Mara O’Neill", "Ada Rivera"}, 2024, "Paperback", 17891, "4.5"}
+	var out bytes.Buffer
+	check(b, card.Execute(&out, book))
+	b.ReportAllocs()
+	for b.Loop() {
+		out.Reset()
+		check(b, card.Execute(&out, book))
 	}
 }

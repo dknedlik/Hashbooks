@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"runtime"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -119,7 +120,7 @@ func TestSearchRankingAndPrefix(t *testing.T) {
 	equal(t, len(searchIDs(s, "silv arrow", 0)), 10)
 	check(t, s.Compact())
 	equal(t, searchIDs(s, "silver arrow", 20), want)
-	at := s.search.lowerBound("arrows")
+	at, _ := s.search.findVocab("arrows")
 	equal(t, s.search.posting(at), []byte{11, 1})
 	equal(t, s.search.baseVocab[at].docCount, uint32(2))
 
@@ -178,6 +179,126 @@ func TestSearchStopwordKeepsExactTitle(t *testing.T) {
 	hits := s.SearchWorks("the", 10)
 	equal(t, len(hits), 10)
 	equal(t, hits[0].ID, uint32(1))
+}
+
+func TestHighDFExactEquivalence(t *testing.T) {
+	s := capture(Open(t.TempDir(), Options{DisableSync: true})).must(t)
+	defer s.Close()
+	put := func(w model.Work) uint32 { return capture(s.PutWork(w)).must(t).ID }
+	prefix := put(model.Work{Title: "Theater"})
+	put(model.Work{Title: "Their"})
+	for i := range searchPrefixLimit + 1 {
+		put(model.Work{Title: fmt.Sprintf("Thez%03d", i)})
+	}
+	authorOnly := put(model.Work{Title: "Unrelated", Authors: []string{"The Writer"}})
+	for i := range 5100 {
+		title := fmt.Sprintf("The %s %d", strings.Repeat("é", 1+i%9), i)
+		authors := []string{"Ada Writer"}
+		if i%3 == 0 {
+			authors = []string{"The Writer"}
+		}
+		put(model.Work{Title: title, Authors: authors})
+	}
+	late := put(model.Work{Title: "The X", Authors: []string{"The Writer"}})
+	exact := put(model.Work{Title: "The"})
+	check(t, s.Compact())
+	at, found := s.search.findVocab("the")
+	equal(t, found, true)
+	top := slices.Clone(s.search.highDFPosting(at))
+	equal(t, len(top), highDFTopK)
+	equal(t, top[0], exact)
+	equal(t, top[1], late)
+
+	verify := func(limit int) []uint32 {
+		t.Helper()
+		var hits []searchHit
+		var title, author [256]byte
+		var matched [1]byte
+		terms := []queryTerm{{term: "the", prefixEnd: "thez128"}}
+		for i := 1; i < len(s.works); i++ {
+			if hit, ok := s.scoreWork(uint32(i), []byte("the"), terms, false, title[:], author[:], matched[:]); ok {
+				hits = append(hits, hit)
+			}
+		}
+		slices.SortFunc(hits, func(a, b searchHit) int { return compareHits(b, a) })
+		if limit > 0 {
+			hits = hits[:min(len(hits), limit)]
+		}
+		want := make([]uint32, len(hits))
+		for i, hit := range hits {
+			want[i] = hit.id
+		}
+		got := searchIDs(s, "the", limit)
+		for i := range min(len(got), len(want)) {
+			if got[i] != want[i] {
+				t.Fatalf("limit %d rank %d: got work %d, want %d (counts %d and %d)", limit, i, got[i], want[i], len(got), len(want))
+			}
+		}
+		equal(t, len(got), len(want))
+		return want
+	}
+	equal(t, verify(20)[0], exact)
+	var mediocre []uint32
+	var better uint32
+	for i := range 15 {
+		if i < 5 {
+			better = put(model.Work{Title: "The!"})
+		} else {
+			mediocre = append(mediocre, put(model.Work{Title: "Unrelated story", Authors: []string{"The Writer"}}))
+		}
+	}
+	equal(t, slices.Contains(verify(20), better), true)
+	for _, id := range top[:50] {
+		put(model.Work{ID: id, Title: "Replacement"})
+	}
+	// Fourteen cached base survivors cannot cover the query limit even
+	// though the exact-token delta makes the combined candidate set larger.
+	got := verify(20)
+	for _, id := range mediocre {
+		equal(t, slices.Contains(got, id), false)
+	}
+	if !slices.ContainsFunc(got, func(id uint32) bool { return id < exact && !slices.Contains(top, id) }) {
+		t.Fatal("fallback did not recover any omitted base hits")
+	}
+	verify(80)
+	all := verify(0)
+	equal(t, slices.Index(all, prefix) > slices.Index(all, authorOnly), true)
+
+	s.repackSearch()
+	verify(20)
+	newTop := put(model.Work{Title: "The"})
+	s.repackSearch()
+	equal(t, verify(20)[0], newTop)
+}
+
+func TestEytzingerVocabLookup(t *testing.T) {
+	for _, n := range []int{0, 1, 63, 64, 65, 127, 128, 129, 1000} {
+		t.Run(fmt.Sprint(n), func(t *testing.T) {
+			x := newSearchIndex(0, n, 0, 0)
+			terms := make([]string, n)
+			for i := range terms {
+				terms[i] = fmt.Sprintf("term%04d界", 2*i)
+				x.addVocab([]byte(terms[i]), 0, 0)
+			}
+			x.buildVocabRouting()
+			verify := func(q string) {
+				t.Helper()
+				want := sort.SearchStrings(terms, q)
+				i, found := x.findVocab(q)
+				equal(t, i, want)
+				equal(t, found, want < n && terms[want] == q)
+			}
+			verify("")
+			verify("zzz")
+			for i, term := range terms {
+				for j := 1; j <= len(term); j++ {
+					verify(term[:j])
+				}
+				verify(term + "z")
+				verify(fmt.Sprintf("term%04d界", 2*i+1))
+			}
+		})
+	}
 }
 
 func TestSearchUpdatesAndReopen(t *testing.T) {
@@ -292,6 +413,9 @@ func TestSearchRebuildDeterministic(t *testing.T) {
 		s.rebuildSearch()
 		equal(t, s.search.baseVocab, want.baseVocab)
 		equal(t, s.search.baseVocabBytes, want.baseVocabBytes)
+		equal(t, s.search.baseEytz, want.baseEytz)
+		equal(t, s.search.baseHighDFIdx, want.baseHighDFIdx)
+		equal(t, s.search.baseHighDF, want.baseHighDF)
 		equal(t, s.search.basePostings, want.basePostings)
 		equal(t, s.search.baseSkips, want.baseSkips)
 		equal(t, s.search.baseExactTitle, want.baseExactTitle)

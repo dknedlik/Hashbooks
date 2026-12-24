@@ -81,7 +81,79 @@ func (s *Store) rebuildSearch() {
 	}
 	slices.SortFunc(titles, compareTitleHashes)
 	next.baseExactTitle = slices.Compact(titles)
-	s.publishSearch(next)
+	s.publishSearch(next, nil)
+}
+
+func (x *searchIndex) buildVocabRouting() {
+	if len(x.baseVocab) == 0 {
+		return
+	}
+	x.baseEytz = make([]eytzEntry, (len(x.baseVocab)-1)/eytzBlock+2)
+	at := 0
+	var fill func(int)
+	fill = func(k int) {
+		if k < len(x.baseEytz) {
+			fill(2 * k)
+			e := x.baseVocab[at]
+			x.baseEytz[k] = eytzEntry{termOff: e.termOff, baseIdx: uint32(at), termLen: e.termLen}
+			at += eytzBlock
+			fill(2*k + 1)
+		}
+	}
+	fill(1)
+}
+
+func (s *Store) buildHighDF(x, prev *searchIndex) {
+	for i, e := range x.baseVocab {
+		if e.docCount > highDFThreshold {
+			off := len(x.baseHighDFIdx) * highDFTopK
+			x.baseHighDFIdx = append(x.baseHighDFIdx, highDFEntry{vocabIdx: uint32(i), off: uint32(off), n: highDFTopK})
+		}
+	}
+	x.baseHighDF = make([]uint32, len(x.baseHighDFIdx)*highDFTopK)
+	workers := min(len(x.baseHighDFIdx), runtime.GOMAXPROCS(0), 16)
+	runSearchWorkers(workers, func(worker int) {
+		for i := worker; i < len(x.baseHighDFIdx); i += workers {
+			e := x.baseHighDFIdx[i]
+			at := int(e.vocabIdx)
+			phrase := x.term(x.baseVocab[at])
+			terms := [...]queryTerm{{term: string(phrase)}}
+			singleWord := plainWord(phrase, terms[:])
+			var title, author [256]byte
+			var matched [1]byte
+			var heap [highDFTopK]searchHit
+			hits := heap[:0]
+			offer := func(id uint32) {
+				if hit, ok := s.scoreWork(id, phrase, terms[:], singleWord, title[:], author[:], matched[:]); ok {
+					hits = keepHit(hits, hit)
+				}
+			}
+			var cached []uint32
+			if prev != nil && len(prev.overridden) == 0 {
+				if old, found := prev.findVocab(terms[0].term); found {
+					cached = prev.highDFPosting(old)
+				}
+			}
+			if len(cached) != 0 {
+				// In an append-only repack the old cutoff still bounds every
+				// omitted work. Only the old top hits and delta can improve it.
+				for _, id := range cached {
+					offer(id)
+				}
+				for _, id := range prev.deltaAdd[terms[0].term] {
+					offer(id)
+				}
+			} else {
+				for p := (postIter{raw: x.posting(at)}); p.next(); {
+					offer(p.id)
+				}
+			}
+			slices.SortFunc(hits, func(a, b searchHit) int { return compareHits(b, a) })
+			for j, hit := range hits {
+				x.baseHighDF[int(e.off)+j] = hit.id
+			}
+		}
+	})
 }
 
 func runSearchWorkers(n int, run func(int)) {
