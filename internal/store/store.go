@@ -77,6 +77,7 @@ type Store struct {
 	walEnd  int64
 	lsn     atomic.Uint64
 	failed  error
+	fault   func(point string) error // Test hook, configured under walMu.
 	scratch []byte
 
 	groupMu     sync.Mutex

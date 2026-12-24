@@ -714,13 +714,13 @@ func TestGroupCommitPublication(t *testing.T) {
 	}
 	s.wal = wal
 	defer close(stop)
-	awaitSync := func(n int) {
+	awaitSync := func(writes, syncs int) {
 		t.Helper()
 		select {
 		case counts := <-syncing:
-			equal(t, counts, [2]int{n, n})
+			equal(t, counts, [2]int{writes, syncs})
 		case <-time.After(5 * time.Second):
-			t.Fatalf("timed out waiting for WAL sync %d", n)
+			t.Fatalf("timed out waiting for WAL sync %d", syncs)
 		}
 	}
 
@@ -748,7 +748,7 @@ func TestGroupCommitPublication(t *testing.T) {
 	}
 
 	first := launch(func() error { return put("first") })
-	awaitSync(1)
+	awaitSync(1, 1)
 	work := launch(func() error { return put("batched") })
 	await(1)
 	bad := launch(func() error { return capture(s.PutWork(model.Work{})).err })
@@ -773,7 +773,7 @@ func TestGroupCommitPublication(t *testing.T) {
 	equal(t, s.LSN(), uint64(6))
 	equal(t, len(s.SearchWorks("first", 0)), 0)
 	release <- nil
-	awaitSync(2)
+	awaitSync(2, 2)
 	equal(t, s.LSN(), uint64(7))
 	_, found := s.FindWorkByKey("batched")
 	equal(t, found, false)
@@ -785,12 +785,12 @@ func TestGroupCommitPublication(t *testing.T) {
 		return nil
 	}))
 	release <- nil
-	awaitSync(3)
+	awaitSync(3, 3)
 	equal(t, s.LSN(), uint64(9))
 	_, found = s.GetEdition(2)
 	equal(t, found, false)
 	release <- nil
-	awaitSync(4)
+	awaitSync(4, 4)
 	equal(t, s.LSN(), uint64(11))
 	release <- nil
 	for _, done := range []<-chan error{first, work, log, edition, next, dependent} {
@@ -802,10 +802,12 @@ func TestGroupCommitPublication(t *testing.T) {
 
 	failure := errors.New("injected WAL sync failure")
 	failed := launch(func() error { return put("failed") })
-	awaitSync(5)
+	awaitSync(5, 5)
 	follower := launch(func() error { return put("queued after failure") })
 	await(1)
 	release <- failure
+	awaitSync(5, 6) // Sync the WAL truncation before returning the commit error.
+	release <- nil
 	equal(t, <-failed, failure)
 	equal(t, <-follower, failure)
 	equal(t, s.LSN(), uint64(12))

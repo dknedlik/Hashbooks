@@ -38,12 +38,25 @@ func (s *Store) Compact() error {
 	if err != nil {
 		return err
 	}
-	err = s.writeSnapshot(f, now)
+	if s.fault != nil {
+		err = s.fault("compact.write")
+	}
+	if err == nil {
+		err = s.writeSnapshot(f, now)
+	}
+	if err == nil && s.fault != nil {
+		err = s.fault("compact.sync")
+	}
 	if err == nil {
 		err = f.Sync()
 	}
 	if err = errors.Join(err, f.Close()); err != nil {
 		return err
+	}
+	if s.fault != nil {
+		if err := s.fault("compact.rename"); err != nil {
+			return err
+		}
 	}
 	if err := os.Rename(tmp, filepath.Join(s.dir, "snapshot.bin")); err != nil {
 		return err
@@ -52,7 +65,19 @@ func (s *Store) Compact() error {
 		s.failed = err
 		return err
 	}
-	if err := truncateSync(s.wal, 0); err != nil {
+	if s.fault != nil {
+		err = s.fault("compact.truncate")
+	}
+	if err == nil {
+		err = s.wal.Truncate(0)
+	}
+	if err == nil && s.fault != nil {
+		err = s.fault("compact.wal_sync")
+	}
+	if err == nil {
+		err = s.wal.Sync()
+	}
+	if err != nil {
 		s.failed = err
 		return err
 	}

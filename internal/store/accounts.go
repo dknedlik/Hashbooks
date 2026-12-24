@@ -298,8 +298,11 @@ func (s *Store) putSession(v *model.Session, m mutation) error {
 	if err := v.Validate(); err != nil {
 		return invalid(err)
 	}
-	if old, ok := s.session(v.TokenHash); ok && old.UserID != v.UserID {
-		return ErrConflict
+	if old, ok := s.session(v.TokenHash); ok {
+		if old.UserID != v.UserID {
+			return ErrConflict
+		}
+		v.LastSeenAt = max(v.LastSeenAt, old.LastSeenAt)
 	}
 	if err := s.commit(opSessionPut, v, m); err != nil || m.mode == staging {
 		return err
@@ -413,6 +416,7 @@ func (s *Store) putToken(v *model.AccessToken, m mutation) error {
 		if old.UserID != v.UserID {
 			return ErrForbidden
 		}
+		v.LastUsedAt = max(v.LastUsedAt, old.LastUsedAt)
 		if old.RevokedAt != 0 {
 			v.RevokedAt = old.RevokedAt
 		}

@@ -1,0 +1,376 @@
+package store
+
+import (
+	"bytes"
+	"fmt"
+	"math"
+
+	"pagezero/internal/model"
+)
+
+// VerifyInvariants checks the store's in-memory indexes against their records.
+// Like other methods taking walMu, it must not be called from a LibraryView callback.
+func (s *Store) VerifyInvariants() error {
+	s.walMu.Lock()
+	defer s.walMu.Unlock()
+	s.searchMu.RLock()
+	defer s.searchMu.RUnlock()
+	s.catalogMu.RLock()
+	defer s.catalogMu.RUnlock()
+	s.accountsMu.RLock()
+	defer s.accountsMu.RUnlock()
+	s.libsMu.RLock()
+	defer s.libsMu.RUnlock()
+
+	for _, verify := range []func() error{s.verifyCatalog, s.verifyAccounts, s.verifyLibraries, s.search.verify} {
+		if err := verify(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func invariant(format string, args ...any) error {
+	return fmt.Errorf("%w: %s", ErrCorrupt, fmt.Sprintf(format, args...))
+}
+
+func inSpan(off, size uint32, n int) bool {
+	end := uint64(off) + uint64(size)
+	return end <= uint64(n) && end <= math.MaxUint32
+}
+
+func verifyHash(name string, h idHash, n, count int, optional bool, key func(uint32) []byte) error {
+	if len(h) != 0 && len(h)&(len(h)-1) != 0 {
+		return invariant("%s hash capacity %d", name, len(h))
+	}
+	seen := make([]bool, n)
+	used := 0
+	for slot, id := range h {
+		if id == 0 {
+			continue
+		}
+		if !exists(id, n) || seen[id] || (optional && len(key(id)) == 0) {
+			return invariant("%s hash slot %d has invalid or repeated ID %d", name, slot, id)
+		}
+		seen[id] = true
+		used++
+	}
+	if used != count || used > len(h)/2 {
+		return invariant("%s hash count %d, recorded %d, capacity %d", name, used, count, len(h))
+	}
+	for i := 1; i < n; i++ {
+		id := uint32(i)
+		value := key(id)
+		if optional && len(value) == 0 {
+			continue
+		}
+		if !seen[id] || h.find(string(value), key) != id {
+			return invariant("%s hash cannot resolve ID %d", name, id)
+		}
+	}
+	return nil
+}
+
+func (s *Store) verifyCatalog() error {
+	if len(s.works) == 0 || len(s.authors) == 0 || len(s.editions) == 0 ||
+		len(s.workEdHead) != len(s.works) || len(s.edNext) != len(s.editions) {
+		return invariant("catalog slot or edition link dimensions")
+	}
+	for i, a := range s.authors[1:] {
+		if !inSpan(a.off, a.len, len(s.authorText)) {
+			return invariant("author %d text span", i+1)
+		}
+	}
+	for i, w := range s.works[1:] {
+		if !inSpan(w.keyOff, w.keyLen, len(s.workText)) || !inSpan(w.titleOff, w.titleLen, len(s.workText)) {
+			return invariant("work %d text span", i+1)
+		}
+		off, n := w.authOff, uint32(w.authLen)
+		if n == math.MaxUint16 {
+			if !inSpan(off, 1, len(s.workAuthors)) {
+				return invariant("work %d extended author count offset", i+1)
+			}
+			off, n = off+1, s.workAuthors[off]
+			if n < math.MaxUint16 {
+				return invariant("work %d extended author count %d", i+1, n)
+			}
+		}
+		if !inSpan(off, n, len(s.workAuthors)) || (!w.hasAuthors && n != 0) {
+			return invariant("work %d author span", i+1)
+		}
+		for _, id := range s.workAuthors[off : off+n] {
+			if !exists(id, len(s.authors)) {
+				return invariant("work %d references author %d", i+1, id)
+			}
+		}
+	}
+	if err := verifyHash("work key", s.workKeyHash, len(s.works), s.workKeyCount, true, s.workKeyBytes); err != nil {
+		return err
+	}
+	if err := verifyHash("author", s.authorHash, len(s.authors), len(s.authors)-1, false, s.workAuthorBytes); err != nil {
+		return err
+	}
+	for i, e := range s.editions[1:] {
+		if !exists(e.workID, len(s.works)) {
+			return invariant("edition %d references work %d", i+1, e.workID)
+		}
+		for field, span := range e.text {
+			if !inSpan(span.off, span.len, len(s.editionText)) {
+				return invariant("edition %d text span %d", i+1, field)
+			}
+		}
+	}
+	if err := verifyLinks("work editions", len(s.works), len(s.editions), s.edNext,
+		func(i int) childEnds { return childEnds{first: s.workEdHead[i]} },
+		func(parent, child uint32) bool { return s.editions[child].workID == parent }, false); err != nil {
+		return err
+	}
+	for i, name := range [...]string{"ISBN13", "ISBN10", "ASIN", "OpenLibraryKey", "GoodreadsID"} {
+		if err := verifyHash(name, s.editionIDs[i], len(s.editions), s.editionIDCounts[i], true, s.editionKey(i)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func verifyIndex[R any, K comparable](name string, records []R, index map[K]uint32, key func(R) K, optional bool) error {
+	var zero K
+	count := 0
+	for i, r := range records[1:] {
+		k := key(r)
+		if optional && k == zero {
+			continue
+		}
+		if index[k] != uint32(i+1) {
+			return invariant("%s index cannot resolve ID %d", name, i+1)
+		}
+		count++
+	}
+	if count != len(index) {
+		return invariant("%s index count %d, expected %d", name, len(index), count)
+	}
+	return nil
+}
+
+func verifyOwners[K comparable](name string, byUser map[uint32][]K, users, count int, owner func(K) uint32) error {
+	seen := make(map[K]bool, count)
+	for user, keys := range byUser {
+		if !exists(user, users) {
+			return invariant("%s index references user %d", name, user)
+		}
+		for _, key := range keys {
+			if seen[key] || owner(key) != user {
+				return invariant("%s index for user %d has invalid or repeated key %v", name, user, key)
+			}
+			seen[key] = true
+		}
+	}
+	if len(seen) != count {
+		return invariant("%s index covers %d of %d records", name, len(seen), count)
+	}
+	return nil
+}
+
+func (s *Store) verifyAccounts() error {
+	if len(s.users) == 0 || len(s.tokens) == 0 {
+		return invariant("missing account sentinels")
+	}
+	for i, u := range s.users[1:] {
+		if u.ID != uint32(i+1) {
+			return invariant("user slot %d contains ID %d", i+1, u.ID)
+		}
+	}
+	for _, idx := range []struct {
+		name string
+		data map[string]uint32
+		key  func(model.User) string
+	}{
+		{"user key", s.userKeys, func(u model.User) string { return u.Key }},
+		{"handle", s.handles, func(u model.User) string { return normalizeName(u.Handle) }},
+		{"email", s.emails, func(u model.User) string { return normalizeName(u.Email) }},
+	} {
+		if err := verifyIndex(idx.name, s.users, idx.data, idx.key, idx.name == "email"); err != nil {
+			return err
+		}
+	}
+	if err := verifyOwners("identity", s.identitiesByUser, len(s.users), len(s.identities), func(k identityKey) uint32 {
+		id := s.identities[k]
+		if id.Provider != k.provider || id.SubjectID != k.subject {
+			return 0
+		}
+		return id.UserID
+	}); err != nil {
+		return err
+	}
+	for i, token := range s.tokens[1:] {
+		if token.ID != uint32(i+1) {
+			return invariant("token slot %d contains ID %d", i+1, token.ID)
+		}
+	}
+	if err := verifyIndex("token ID", s.tokens, s.tokenIDs, func(t accessTokenState) [32]byte { return t.TokenHash }, false); err != nil {
+		return err
+	}
+	return verifyOwners("token", s.tokensByUser, len(s.users), len(s.tokens)-1, func(id uint32) uint32 {
+		if !exists(id, len(s.tokens)) {
+			return 0
+		}
+		return s.tokens[id].UserID
+	})
+}
+
+// Coverage plus an exact reverse route for every local record also rules out
+// duplicate, dangling, and out-of-range global routes.
+func verifyRoutes[R any](name string, routes []location, records []R, user uint32, start int, ids func(R) (uint32, uint32)) error {
+	if len(records) < start {
+		return invariant("user %d missing %s sentinel", user, name)
+	}
+	var prev uint32
+	for i := start; i < len(records); i++ {
+		id, owner := ids(records[i])
+		if id <= prev || !exists(id, len(routes)) || routes[id] != (location{user, uint32(i)}) || owner != user {
+			return invariant("user %d %s local slot %d has invalid route for ID %d", user, name, i, id)
+		}
+		prev = id
+	}
+	return nil
+}
+
+func (s *Store) verifyLibraries() error {
+	if len(s.libs) != len(s.users) {
+		return invariant("library/user count mismatch")
+	}
+	var totals [4]int
+	for i, lib := range s.libs[1:] {
+		user := uint32(i + 1)
+		if lib == nil {
+			return invariant("user %d missing library", user)
+		}
+		lib.mu.RLock()
+		err := s.verifyLibrary(user, lib)
+		totals[0] += len(lib.books) - 1
+		totals[1] += len(lib.reads) - 1
+		totals[2] += len(lib.logs) - 1
+		totals[3] += len(lib.jobs)
+		lib.mu.RUnlock()
+		if err != nil {
+			return err
+		}
+	}
+	for i, routes := range [][]location{s.books, s.reads, s.logs, s.jobs} {
+		if len(routes) != totals[i]+1 || routes[0] != (location{}) {
+			return invariant("%s route coverage", [...]string{"book", "read", "log", "job"}[i])
+		}
+	}
+	return nil
+}
+
+func (s *Store) verifyLibrary(user uint32, lib *userLibrary) error {
+	for _, err := range []error{
+		verifyRoutes("book", s.books, lib.books, user, 1, func(b model.UserBook) (uint32, uint32) { return b.ID, b.UserID }),
+		verifyRoutes("read", s.reads, lib.reads, user, 1, func(r model.ReadThrough) (uint32, uint32) { return r.ID, r.UserID }),
+		verifyRoutes("log", s.logs, lib.logs, user, 1, func(p model.ProgressLog) (uint32, uint32) { return p.ID, user }),
+		verifyRoutes("job", s.jobs, lib.jobs, user, 0, func(j model.ImportJob) (uint32, uint32) { return j.ID, j.UserID }),
+	} {
+		if err != nil {
+			return err
+		}
+	}
+	if err := verifyIndex("library book by work", lib.books, lib.byWork, func(b model.UserBook) uint32 { return b.WorkID }, false); err != nil {
+		return err
+	}
+	if err := lib.bookReads.verify("book reads", len(lib.books), len(lib.reads), func(p, c uint32) bool {
+		return lib.reads[c].UserBookID == lib.books[p].ID
+	}); err != nil {
+		return err
+	}
+	if err := lib.readLogs.verify("read logs", len(lib.reads), len(lib.logs), func(p, c uint32) bool {
+		return lib.logs[c].ReadThroughID == lib.reads[p].ID
+	}); err != nil {
+		return err
+	}
+	// Import rows are stored as job -> row index -> record.
+	for job, rows := range lib.rows {
+		if !exists(job, len(s.jobs)) || s.jobs[job].user != user || len(rows) == 0 {
+			return invariant("user %d has orphan or empty import row bucket %d", user, job)
+		}
+		for index, row := range rows {
+			if row.UserID != user || row.JobID != job || row.RowIndex != index {
+				return invariant("user %d job %d row %d has mismatched keys", user, job, index)
+			}
+		}
+	}
+	return nil
+}
+
+func (c children) verify(name string, parents, count int, belongs func(uint32, uint32) bool) error {
+	if len(c.ends) != parents && !(parents == 1 && len(c.ends) == 0) {
+		return invariant("%s parent link count", name)
+	}
+	return verifyLinks(name, parents, count, c.next, func(i int) childEnds { return c.ends[i] }, belongs, true)
+}
+
+func verifyLinks(name string, parents, count int, next []uint32, ends func(int) childEnds, belongs func(uint32, uint32) bool, checkLast bool) error {
+	if len(next) != count && !(count == 1 && len(next) == 0) {
+		return invariant("%s child link count", name)
+	}
+	seen := make([]bool, count)
+	visited := 0
+	for i := 1; i < parents; i++ {
+		link := ends(i)
+		var last uint32
+		for id := link.first; id != 0; id = next[id] {
+			if !exists(id, count) || seen[id] || !belongs(uint32(i), id) {
+				return invariant("%s parent %d has invalid or repeated child %d", name, i, id)
+			}
+			seen[id] = true
+			visited++
+			last = id
+		}
+		if checkLast && last != link.last {
+			return invariant("%s parent %d tail %d, expected %d", name, i, link.last, last)
+		}
+	}
+	if visited != count-1 {
+		return invariant("%s visited %d of %d children", name, visited, count-1)
+	}
+	return nil
+}
+
+func (x *searchIndex) verify() error {
+	var previous []byte
+	var postOff uint32
+	for i, term := range x.baseVocab {
+		if !inSpan(term.termOff, uint32(term.termLen), len(x.baseVocabBytes)) ||
+			term.postOff < postOff || uint64(term.postOff) > uint64(len(x.basePostings)) {
+			return invariant("search vocabulary slot %d offsets", i)
+		}
+		value := x.term(term)
+		if i != 0 && bytes.Compare(previous, value) >= 0 {
+			return invariant("search vocabulary out of order at slot %d", i)
+		}
+		previous, postOff = value, term.postOff
+	}
+	for i := 1; i < len(x.baseExactTitle); i++ {
+		if x.baseExactTitle[i-1].hash > x.baseExactTitle[i].hash {
+			return invariant("search exact-title hashes out of order at slot %d", i)
+		}
+	}
+	for i, entry := range x.baseHighDFIdx {
+		if uint64(entry.vocabIdx) >= uint64(len(x.baseVocab)) ||
+			!inSpan(entry.off, uint32(entry.n), len(x.baseHighDF)) ||
+			(i != 0 && x.baseHighDFIdx[i-1].vocabIdx >= entry.vocabIdx) {
+			return invariant("search high-frequency index slot %d", i)
+		}
+	}
+	for i := 1; i < len(x.baseEytz); i++ {
+		e := x.baseEytz[i]
+		if uint64(e.baseIdx) >= uint64(len(x.baseVocab)) {
+			return invariant("search Eytzinger slot %d references vocabulary %d", i, e.baseIdx)
+		}
+		v := x.baseVocab[e.baseIdx]
+		if e.termOff != v.termOff || e.termLen != v.termLen {
+			return invariant("search Eytzinger slot %d term differs from vocabulary", i)
+		}
+	}
+	return nil
+}

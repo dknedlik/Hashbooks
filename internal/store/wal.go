@@ -372,11 +372,31 @@ func (s *Store) appendFrame(op byte, record any) error {
 }
 
 func (s *Store) flushWAL(frame []byte) error {
-	_, err := s.wal.WriteAt(frame, s.walEnd)
+	var n int
+	var err error
+	if s.fault != nil {
+		err = s.fault("wal.write")
+	}
+	if err == nil {
+		n, err = s.wal.WriteAt(frame, s.walEnd)
+		if err == nil && n != len(frame) {
+			err = io.ErrShortWrite
+		}
+	}
+	if err == nil && s.fault != nil {
+		err = s.fault("wal.sync")
+	}
 	if err == nil && !s.opts.DisableSync {
 		err = s.wal.Sync()
 	}
 	if err != nil {
+		// A failed sync can leave complete, replayable frames in the page
+		// cache. Restore the committed prefix before releasing the store lock.
+		if n != 0 {
+			if rollback := truncateSync(s.wal, s.walEnd); rollback != nil {
+				err = errors.Join(err, fmt.Errorf("WAL rollback: %w", rollback))
+			}
+		}
 		s.failed = err
 		return err
 	}
