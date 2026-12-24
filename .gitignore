@@ -1,0 +1,15 @@
+# Binaries and build artifacts
+/pagezero
+*.exe
+*.test
+*.out
+
+# Local runtime data
+data/
+covers/
+*.wal
+*.bin
+*.tmp
+
+# OS / Editor
+.DS_Store
