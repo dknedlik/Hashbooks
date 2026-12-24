@@ -2,6 +2,7 @@ package store
 
 import (
 	"fmt"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -116,7 +117,8 @@ func TestSearchRankingAndPrefix(t *testing.T) {
 	check(t, s.Compact())
 	equal(t, searchIDs(s, "silver arrow", 20), want)
 	at := s.search.lowerBound("arrows")
-	equal(t, s.search.posting(s.search.baseVocab[at]), []uint32{11, 12})
+	equal(t, s.search.posting(at), []byte{11, 1})
+	equal(t, s.search.baseVocab[at].docCount, uint32(2))
 
 	// Equal normalized matches use original title rune length, then ID.
 	put("Été!")
@@ -269,4 +271,28 @@ func TestConcurrentSearchUpdatesAndCompact(t *testing.T) {
 	wg.Wait()
 	equal(t, searchIDs(s, "alpha writer", 0), []uint32{w.ID})
 	equal(t, searchIDs(s, "beta", 0), []uint32(nil))
+}
+
+func TestSearchRebuildDeterministic(t *testing.T) {
+	s := capture(Open(t.TempDir(), Options{DisableSync: true})).must(t)
+	defer s.Close()
+	seedScale(t, s, scale{works: searchDeltaLimit + 31})
+	check(t, s.Compact())
+	want := s.search
+
+	procs := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(procs)
+	for _, workers := range []int{1, 3, 16} {
+		runtime.GOMAXPROCS(workers)
+		s.rebuildSearch()
+		equal(t, s.search.baseVocab, want.baseVocab)
+		equal(t, s.search.baseVocabBytes, want.baseVocabBytes)
+		equal(t, s.search.basePostings, want.basePostings)
+		equal(t, s.search.baseSkips, want.baseSkips)
+		equal(t, s.search.baseExactTitle, want.baseExactTitle)
+	}
+	// The rare final token drives an intersection with several long
+	// postings, forcing checkpoint seeks past multi-byte deltas.
+	w, _ := s.GetWork(searchDeltaLimit + 31)
+	equal(t, searchIDs(s, w.Title, 0), []uint32{w.ID})
 }

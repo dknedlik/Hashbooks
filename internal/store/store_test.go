@@ -626,3 +626,252 @@ func TestViewLocksOnlyItsLibrary(t *testing.T) {
 		t.Fatal("a view blocked another tenant's writer")
 	}
 }
+
+func TestPackedWorkKeyProbeChainAndReclamation(t *testing.T) {
+	dir := t.TempDir()
+	opts := Options{DisableSync: true}
+	s := capture(Open(dir, opts)).must(t)
+	defer func() { s.Close() }()
+	// Start a probe chain at the final slot, so deletion must repair
+	// lookups on both sides of the wraparound.
+	var keys []string
+	for i := 0; len(keys) < 4; i++ {
+		key := fmt.Sprintf("collision-%d", i)
+		if fnv64a(key)&15 == 15 {
+			keys = append(keys, key)
+		}
+	}
+	var works []model.Work
+	for _, key := range keys[:3] {
+		w := model.Work{Key: key, Title: "Original", Authors: []string{"Writer", "", "Writer"}}
+		works = append(works, capture(s.PutWork(w)).must(t))
+	}
+	equal(t, len(s.authors)-1, 2)
+	first := works[0]
+	first.Key = keys[3]
+	first.Title = "Updated"
+	first.Authors = []string{}
+	capture(s.PutWork(first)).must(t)
+
+	for _, w := range append(works[1:], first) {
+		got, ok := s.FindWorkByKey(w.Key)
+		equal(t, ok, true)
+		equal(t, got, w)
+	}
+	_, ok := s.FindWorkByKey(keys[0])
+	equal(t, ok, false)
+	second := works[1]
+	second.Key = first.Key
+	_, err := s.PutWork(second)
+	equal(t, err, ErrConflict)
+	second.Key = ""
+	capture(s.PutWork(second)).must(t)
+
+	check(t, s.Compact())
+	equal(t, s.deadWorkText, 0)
+	equal(t, s.deadWorkAuthors, 0)
+	check(t, s.Close())
+	s = capture(Open(dir, opts)).must(t)
+	for _, w := range []model.Work{first, second, works[2]} {
+		got, ok := s.GetWork(w.ID)
+		equal(t, ok, true)
+		equal(t, got, w)
+	}
+}
+
+type countedWAL struct {
+	walFile
+	writes, syncs int
+	beforeSync    func() error
+}
+
+func (w *countedWAL) WriteAt(p []byte, off int64) (int, error) {
+	w.writes++
+	return w.walFile.WriteAt(p, off)
+}
+
+func (w *countedWAL) Sync() error {
+	w.syncs++
+	if w.beforeSync != nil {
+		if err := w.beforeSync(); err != nil {
+			return err
+		}
+	}
+	return w.walFile.Sync()
+}
+
+func TestGroupCommitPublication(t *testing.T) {
+	s := capture(Open(t.TempDir(), Options{})).must(t)
+	defer s.Close()
+	f := seedFixture(t, s)
+	syncing := make(chan [2]int, 1)
+	release := make(chan error)
+	stop := make(chan struct{})
+	wal := &countedWAL{walFile: s.wal}
+	wal.beforeSync = func() error {
+		select {
+		case syncing <- [2]int{wal.writes, wal.syncs}:
+		case <-stop:
+			return nil
+		}
+		select {
+		case err := <-release:
+			return err
+		case <-stop:
+			return nil
+		}
+	}
+	s.wal = wal
+	defer close(stop)
+	awaitSync := func(n int) {
+		t.Helper()
+		select {
+		case counts := <-syncing:
+			equal(t, counts, [2]int{n, n})
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for WAL sync %d", n)
+		}
+	}
+
+	launch := func(fn func() error) <-chan error {
+		done := make(chan error, 1)
+		go func() { done <- fn() }()
+		return done
+	}
+	await := func(n int) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			s.groupMu.Lock()
+			queued := len(s.pending)
+			s.groupMu.Unlock()
+			if queued == n {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %d queued writes", n)
+	}
+	put := func(key string) error {
+		return capture(s.PutWork(model.Work{Key: key, Title: key})).err
+	}
+
+	first := launch(func() error { return put("first") })
+	awaitSync(1)
+	work := launch(func() error { return put("batched") })
+	await(1)
+	bad := launch(func() error { return capture(s.PutWork(model.Work{})).err })
+	await(2)
+	log := launch(func() error {
+		return capture(s.AppendProgress(f.user.ID, model.ProgressLog{ReadThroughID: f.read.ID, Value: 99})).err
+	})
+	await(3)
+	dup := launch(func() error { return put("batched") })
+	await(4)
+	edition := launch(func() error {
+		return capture(s.PutEdition(model.Edition{WorkID: 3, ISBN13: "1234567890123"})).err
+	})
+	await(5)
+	next := launch(func() error { return put("next") })
+	await(6)
+	dependent := launch(func() error {
+		return capture(s.PutEdition(model.Edition{WorkID: 4})).err
+	})
+	await(7)
+
+	equal(t, s.LSN(), uint64(6))
+	equal(t, len(s.SearchWorks("first", 0)), 0)
+	release <- nil
+	awaitSync(2)
+	equal(t, s.LSN(), uint64(7))
+	_, found := s.FindWorkByKey("batched")
+	equal(t, found, false)
+	verifyFixture(t, s, f)
+	check(t, s.ViewLibrary(f.user.ID, func(v LibraryView) error {
+		n := 0
+		v.ProgressLogs(f.read.ID, func(model.ProgressLog) bool { n++; return true })
+		equal(t, n, 1)
+		return nil
+	}))
+	release <- nil
+	awaitSync(3)
+	equal(t, s.LSN(), uint64(9))
+	_, found = s.GetEdition(2)
+	equal(t, found, false)
+	release <- nil
+	awaitSync(4)
+	equal(t, s.LSN(), uint64(11))
+	release <- nil
+	for _, done := range []<-chan error{first, work, log, edition, next, dependent} {
+		check(t, <-done)
+	}
+	expect(t, <-bad, ErrInvalid)
+	equal(t, <-dup, ErrConflict)
+	equal(t, s.LSN(), uint64(12))
+
+	failure := errors.New("injected WAL sync failure")
+	failed := launch(func() error { return put("failed") })
+	awaitSync(5)
+	follower := launch(func() error { return put("queued after failure") })
+	await(1)
+	release <- failure
+	equal(t, <-failed, failure)
+	equal(t, <-follower, failure)
+	equal(t, s.LSN(), uint64(12))
+	_, found = s.FindWorkByKey("failed")
+	equal(t, found, false)
+	check(t, s.Close())
+	expect(t, put("closed"), os.ErrClosed)
+}
+
+func TestGroupCommitRecovery(t *testing.T) {
+	for _, compact := range []bool{false, true} {
+		t.Run(fmt.Sprintf("compact=%t", compact), func(t *testing.T) {
+			dir := t.TempDir()
+			s := capture(Open(dir, Options{})).must(t)
+			defer s.Close()
+			const writers = 64
+			var records [writers]fixture
+			var wg sync.WaitGroup
+			start := make(chan struct{})
+			for i := range records {
+				wg.Go(func() {
+					<-start
+					key := fmt.Sprint(i)
+					f := &records[i]
+					f.work = capture(s.PutWork(model.Work{Key: key, Title: "Concurrent " + key})).must(t)
+					f.edition = capture(s.PutEdition(model.Edition{WorkID: f.work.ID, ISBN13: fmt.Sprintf("%013d", i)})).must(t)
+					f.user = capture(s.CreateUser(model.User{Key: key, Handle: "User " + key})).must(t)
+					f.book = capture(s.PutUserBook(f.user.ID, model.UserBook{WorkID: f.work.ID, EditionID: f.edition.ID})).must(t)
+					f.read = capture(s.PutReadThrough(f.user.ID, model.ReadThrough{UserBookID: f.book.ID, WorkID: f.work.ID})).must(t)
+					f.log = capture(s.AppendProgress(f.user.ID, model.ProgressLog{ReadThroughID: f.read.ID, Value: uint32(i)})).must(t)
+					equal(t, capture(s.PutWork(model.Work{Key: key, Title: "Duplicate"})).err, ErrConflict)
+					equal(t, capture(s.PutEdition(model.Edition{WorkID: f.work.ID, ISBN13: f.edition.ISBN13})).err, ErrConflict)
+					equal(t, capture(s.CreateUser(model.User{Key: key, Handle: "Other " + key})).err, ErrConflict)
+					equal(t, capture(s.CreateUser(model.User{Key: "Other " + key, Handle: " USER " + key})).err, ErrConflict)
+					equal(t, capture(s.PutUserBook(f.user.ID, model.UserBook{WorkID: f.work.ID})).err, ErrConflict)
+				})
+			}
+			if compact {
+				wg.Go(func() {
+					<-start
+					for range 12 {
+						check(t, s.Compact())
+					}
+				})
+			}
+			close(start)
+			wg.Wait()
+			equal(t, s.LSN(), uint64(writers*6))
+			check(t, s.Close())
+
+			reopened := capture(Open(dir, Options{})).must(t)
+			defer reopened.Close()
+			equal(t, reopened.LSN(), uint64(writers*6))
+			equal(t, reopened.recordCounts(), counts{writers, writers, writers, writers, writers, writers})
+			for _, f := range records {
+				verifyFixture(t, reopened, f)
+			}
+		})
+	}
+}

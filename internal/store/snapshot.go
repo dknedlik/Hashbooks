@@ -51,7 +51,12 @@ func (s *Store) Compact() error {
 		return err
 	}
 	s.walEnd = 0
-	s.repackSearch()
+	if s.deadWorkText > len(s.workText)/4 || s.deadWorkAuthors > len(s.workAuthors)/4 {
+		s.repackWorkArenas()
+	}
+	if s.search.deltaDocs != 0 {
+		s.rebuildSearch()
+	}
 	return nil
 }
 
@@ -106,7 +111,8 @@ func (s *Store) writeSnapshot(f *os.File) error {
 
 	// walMu freezes writes while the snapshot streams records in dense ID order.
 	for i := 1; i < len(s.works) && w.err == nil; i++ {
-		w.record(opWork, &s.works[i])
+		work, _ := s.getWork(uint32(i))
+		w.record(opWork, &work)
 	}
 	for i := 1; i < len(s.editions) && w.err == nil; i++ {
 		w.record(opEdition, &s.editions[i])
@@ -254,7 +260,7 @@ func (s *Store) reserveSnapshot(total counts, remaining int64) error {
 	if minSize > remaining {
 		return fmt.Errorf("%w: snapshot record counts exceed file size", ErrCorrupt)
 	}
-	s.works = make([]model.Work, 1, int(total[0])+1)
+	s.works = make([]workSlot, 1, int(total[0])+1)
 	s.editions = make([]model.Edition, 1, int(total[1])+1)
 	s.users = make([]model.User, 1, int(total[2])+1)
 	s.libs = make([]*userLibrary, 1, int(total[2])+1)

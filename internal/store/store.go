@@ -30,12 +30,20 @@ var (
 // accountsMu before libsMu. View callbacks may hold a library read lock while
 // reading catalog or accounts; writers never wait on a library under those locks.
 type Store struct {
-	catalogMu      sync.RWMutex
-	works          []model.Work
-	editions       []model.Edition
-	editionsByWork map[uint32][]uint32
-	workKeys       map[string]uint32
-	isbns          map[string]uint32
+	catalogMu       sync.RWMutex
+	works           []workSlot
+	workText        []byte
+	workAuthors     []uint32
+	authors         []textSpan
+	authorText      []byte
+	workKeyHash     idHash
+	authorHash      idHash
+	workKeyCount    int
+	deadWorkText    int
+	deadWorkAuthors int
+	editions        []model.Edition
+	editionsByWork  map[uint32][]uint32
+	isbns           map[string]uint32
 
 	searchMu sync.RWMutex
 	search   searchIndex
@@ -50,16 +58,21 @@ type Store struct {
 
 	walMu   sync.Mutex
 	dir     string
-	wal     *os.File
+	wal     walFile
 	lock    *os.File
 	opts    Options
 	walEnd  int64
 	lsn     atomic.Uint64
 	failed  error
 	scratch []byte
-	books   []location
-	reads   []location
-	logs    []location
+
+	groupMu     sync.Mutex
+	groupActive bool
+	pending     []*commitReq
+
+	books []location
+	reads []location
+	logs  []location
 }
 
 type location struct {
@@ -92,10 +105,10 @@ func Open(dir string, opts Options) (*Store, error) {
 	}
 	s := &Store{
 		dir: dir, opts: opts, lock: lock,
-		works: make([]model.Work, 1), editions: make([]model.Edition, 1),
+		works: make([]workSlot, 1), authors: make([]textSpan, 1), editions: make([]model.Edition, 1),
 		users: make([]model.User, 1), libs: make([]*userLibrary, 1),
 		books: make([]location, 1), reads: make([]location, 1), logs: make([]location, 1),
-		workKeys: make(map[string]uint32), isbns: make(map[string]uint32),
+		isbns:          make(map[string]uint32),
 		editionsByWork: make(map[uint32][]uint32),
 		userKeys:       make(map[string]uint32), handles: make(map[string]uint32),
 	}
@@ -117,7 +130,10 @@ func Open(dir string, opts Options) (*Store, error) {
 			return nil, err
 		}
 	}
-	s.buildSearch()
+	if s.deadWorkText != 0 || s.deadWorkAuthors != 0 {
+		s.repackWorkArenas()
+	}
+	s.rebuildSearch()
 	opened = true
 	return s, nil
 }
@@ -151,51 +167,73 @@ func (s *Store) writable() error {
 }
 
 func (s *Store) put(op byte, record any) error {
+	return s.putForUser(op, record, 0)
+}
+
+func (s *Store) putForUser(op byte, record any, user uint32) error {
+	if !s.opts.DisableSync {
+		return s.groupCommit(op, record, user)
+	}
 	s.walMu.Lock()
 	defer s.walMu.Unlock()
 	if err := s.writable(); err != nil {
 		return err
 	}
-	return s.mutate(op, record, false)
+	return s.mutate(op, record, mutation{user: user})
 }
 
-func (s *Store) mutate(op byte, record any, replay bool) error {
+type mutationMode uint8
+
+const (
+	direct mutationMode = iota
+	staging
+	publishing
+	recovery
+)
+
+type mutation struct {
+	mode  mutationMode
+	user  uint32
+	added int
+}
+
+func (s *Store) mutate(op byte, record any, m mutation) error {
 	switch v := record.(type) {
 	case *model.Work:
-		return s.putWork(op, v, replay)
+		return s.putWork(op, v, m)
 	case *model.Edition:
-		return s.putEdition(op, v, replay)
+		return s.putEdition(op, v, m)
 	case *model.User:
-		return s.putUser(op, v, replay)
+		return s.putUser(op, v, m)
 	case *model.UserBook:
-		return s.putBook(op, v, replay)
+		return s.putBook(op, v, m)
 	case *model.ReadThrough:
-		return s.putRead(op, v, replay)
+		return s.putRead(op, v, m)
 	case *model.ProgressLog:
-		return s.putLog(op, v, replay)
+		return s.putLog(v, m)
 	default:
 		return ErrInvalid
 	}
 }
 
-func (s *Store) commit(op byte, record any, replay bool) error {
-	if replay {
+func (s *Store) commit(op byte, record any, m mutation) error {
+	if m.mode != direct {
 		return nil
 	}
 	return s.appendFrame(op, record)
 }
 
 // Publish the commit before releasing the domain lock that exposes the record.
-func (s *Store) applied(replay bool) {
-	if !replay {
+func (s *Store) applied(m mutation) {
+	if m.mode != recovery {
 		s.lsn.Add(1)
 	}
 }
 
 func exists(id uint32, n int) bool { return id != 0 && uint64(id) < uint64(n) }
 
-func assignID(id *uint32, n int, replay bool) error {
-	if replay {
+func (m mutation) assignID(id *uint32, n int) error {
+	if m.mode == recovery || m.mode == publishing {
 		if *id == 0 || uint64(*id) > uint64(n) {
 			return ErrInvalid
 		}
@@ -207,6 +245,7 @@ func assignID(id *uint32, n int, replay bool) error {
 		}
 		return nil
 	}
+	n += m.added
 	if uint64(n) > uint64(^uint32(0)) {
 		return fmt.Errorf("%w: ID space exhausted", ErrInvalid)
 	}

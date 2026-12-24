@@ -1,11 +1,88 @@
 package store
 
 import (
-	"slices"
+	"math"
 	"strings"
 
 	"pagezero/internal/model"
 )
+
+// The catalog accepts 16 mood bits today. A uint32 leaves room for expansion
+// while keeping the slot at 32 bytes on both 32- and 64-bit platforms.
+type workSlot struct {
+	keyOff, keyLen     uint32
+	titleOff, titleLen uint32
+	authOff            uint32
+	moods              uint32
+	authLen, year      uint16
+	pace               model.Pace
+	hasAuthors         bool
+}
+
+type textSpan struct{ off, len uint32 }
+
+func (t textSpan) bytes(arena []byte) []byte { return arena[t.off : t.off+t.len] }
+
+const fnvOffset = 14695981039346656037
+const fnvPrime = 1099511628211
+
+func fnv64a[T ~string | ~[]byte](value T) uint64 {
+	h := uint64(fnvOffset)
+	for i := 0; i < len(value); i++ {
+		h = (h ^ uint64(value[i])) * fnvPrime
+	}
+	return h
+}
+
+// The table stores only IDs. Callers supply the key bytes from their arena.
+type idHash []uint32
+
+func (h idHash) probe(key string, bytesFor func(uint32) []byte) int {
+	mask := len(h) - 1
+	for i := int(fnv64a(key)) & mask; ; i = (i + 1) & mask {
+		if id := h[i]; id == 0 || string(bytesFor(id)) == key {
+			return i
+		}
+	}
+}
+
+func (h idHash) find(key string, bytesFor func(uint32) []byte) uint32 {
+	if len(h) == 0 {
+		return 0
+	}
+	return h[h.probe(key, bytesFor)]
+}
+
+func (h idHash) insert(id uint32, key string, count int, bytesFor func(uint32) []byte) idHash {
+	if count > len(h)/2 {
+		grown := make(idHash, max(16, 2*len(h)))
+		for _, stored := range h {
+			if stored != 0 {
+				mask := len(grown) - 1
+				i := int(fnv64a(bytesFor(stored))) & mask
+				for grown[i] != 0 {
+					i = (i + 1) & mask
+				}
+				grown[i] = stored
+			}
+		}
+		h = grown
+	}
+	h[h.probe(key, bytesFor)] = id
+	return h
+}
+
+func (h idHash) remove(key string, bytesFor func(uint32) []byte) {
+	hole := h.probe(key, bytesFor)
+	mask := len(h) - 1
+	for i := (hole + 1) & mask; h[i] != 0; i = (i + 1) & mask {
+		home := int(fnv64a(bytesFor(h[i]))) & mask
+		if (hole-home)&mask < (i-home)&mask {
+			h[hole], hole = h[i], i
+		}
+	}
+	h[hole] = 0
+}
 
 func (s *Store) PutWork(w model.Work) (model.Work, error) {
 	if err := s.put(opWork, &w); err != nil {
@@ -14,41 +91,156 @@ func (s *Store) PutWork(w model.Work) (model.Work, error) {
 	return w, nil
 }
 
-func (s *Store) putWork(op byte, w *model.Work, replay bool) error {
-	if err := assignID(&w.ID, len(s.works), replay); err != nil {
+func (s *Store) putWork(op byte, w *model.Work, m mutation) error {
+	if err := m.assignID(&w.ID, len(s.works)); err != nil {
 		return err
 	}
 	if err := w.Validate(); err != nil {
 		return invalid(err)
 	}
-	if id := s.workKeys[w.Key]; id != 0 && id != w.ID {
+	if id := s.workKeyHash.find(w.Key, s.workKeyBytes); id != 0 && id != w.ID {
 		return ErrConflict
 	}
-	if err := s.commit(op, w, replay); err != nil {
-		return err
-	}
-	stored := cloneWork(*w)
-	var old model.Work
-	s.catalogMu.Lock()
+
+	var old workSlot
 	if exists(w.ID, len(s.works)) {
 		old = s.works[w.ID]
-		delete(s.workKeys, old.Key)
 	}
-	saveValue(&s.works, w.ID, stored)
-	if w.Key != "" {
-		s.workKeys[w.Key] = w.ID
+	keyChanged := w.Key != string(old.keySpan().bytes(s.workText))
+	titleChanged := w.Title != string(old.titleSpan().bytes(s.workText))
+	textLen := uint64(len(s.workText))
+	if keyChanged {
+		textLen += uint64(len(w.Key))
 	}
-	s.applied(replay)
+	if titleChanged {
+		textLen += uint64(len(w.Title))
+	}
+	oldAuthors := s.authorIDs(old)
+	authorsChanged := len(w.Authors) != len(oldAuthors)
+	if !authorsChanged {
+		for i, id := range oldAuthors {
+			if w.Authors[i] != string(s.workAuthorBytes(id)) {
+				authorsChanged = true
+				break
+			}
+		}
+	}
+	if textLen > math.MaxUint32 || w.Moods > math.MaxUint32 {
+		return ErrInvalid
+	}
+	if authorsChanged {
+		if uint64(len(s.workAuthors))+uint64(authorSpanSize(len(w.Authors))) > math.MaxUint32 {
+			return ErrInvalid
+		}
+		// Only do the extra lookup near the arena limit. Duplicate new names
+		// within a work share one allocation.
+		maxText := uint64(len(s.authorText))
+		for _, name := range w.Authors {
+			maxText += uint64(len(name))
+		}
+		if maxText > math.MaxUint32 {
+			added := make(map[string]struct{})
+			maxText = uint64(len(s.authorText))
+			for _, name := range w.Authors {
+				if _, seen := added[name]; !seen && s.authorHash.find(name, s.workAuthorBytes) == 0 {
+					added[name] = struct{}{}
+					maxText += uint64(len(name))
+				}
+			}
+			if maxText > math.MaxUint32 {
+				return ErrInvalid
+			}
+		}
+	}
+	if err := s.commit(op, w, m); err != nil || m.mode == staging {
+		return err
+	}
+
+	var previous model.Work
+	searchChanged := m.mode != recovery && (titleChanged || authorsChanged)
+	if searchChanged {
+		s.searchMu.Lock()
+		previous, _ = s.getWork(w.ID)
+	}
+	s.catalogMu.Lock()
+	slot := old
+	slot.year, slot.moods, slot.pace = w.Year, uint32(w.Moods), w.Pace
+	slot.hasAuthors = w.Authors != nil
+	if keyChanged {
+		if old.keyLen != 0 {
+			s.workKeyHash.remove(string(s.workKeyBytes(w.ID)), s.workKeyBytes)
+			s.workKeyCount--
+		}
+		s.deadWorkText += int(old.keyLen)
+		slot.keyOff, slot.keyLen = uint32(len(s.workText)), uint32(len(w.Key))
+		s.workText = append(s.workText, w.Key...)
+	}
+	if titleChanged {
+		s.deadWorkText += int(old.titleLen)
+		slot.titleOff, slot.titleLen = uint32(len(s.workText)), uint32(len(w.Title))
+		s.workText = append(s.workText, w.Title...)
+	}
+	if authorsChanged {
+		s.deadWorkAuthors += authorSpanSize(len(oldAuthors))
+		slot.authOff, slot.authLen = uint32(len(s.workAuthors)), uint16(min(len(w.Authors), math.MaxUint16))
+		if slot.authLen == math.MaxUint16 {
+			s.workAuthors = append(s.workAuthors, uint32(len(w.Authors)))
+		}
+		for _, name := range w.Authors {
+			id := s.authorHash.find(name, s.workAuthorBytes)
+			if id == 0 {
+				id = uint32(len(s.authors))
+				s.authors = append(s.authors, textSpan{uint32(len(s.authorText)), uint32(len(name))})
+				s.authorText = append(s.authorText, name...)
+				s.authorHash = s.authorHash.insert(id, name, len(s.authors)-1, s.workAuthorBytes)
+			}
+			s.workAuthors = append(s.workAuthors, id)
+		}
+	}
+	saveValue(&s.works, w.ID, slot)
+	if keyChanged && w.Key != "" {
+		s.workKeyCount++
+		s.workKeyHash = s.workKeyHash.insert(w.ID, w.Key, s.workKeyCount, s.workKeyBytes)
+	}
+	s.applied(m)
 	s.catalogMu.Unlock()
-	if !replay {
-		s.updateSearch(old, stored)
+	if searchChanged {
+		repack := s.updateSearch(previous, *w)
+		s.searchMu.Unlock()
+		if repack {
+			s.repackSearch()
+		}
 	}
 	return nil
 }
 
-func cloneWork(w model.Work) model.Work {
-	w.Authors = slices.Clone(w.Authors)
-	return w
+func (w workSlot) keySpan() textSpan   { return textSpan{w.keyOff, w.keyLen} }
+func (w workSlot) titleSpan() textSpan { return textSpan{w.titleOff, w.titleLen} }
+
+func (s *Store) workKeyBytes(id uint32) []byte {
+	return s.works[id].keySpan().bytes(s.workText)
+}
+
+func (s *Store) workTitleBytes(id uint32) []byte {
+	return s.works[id].titleSpan().bytes(s.workText)
+}
+
+func (s *Store) workAuthorBytes(id uint32) []byte { return s.authors[id].bytes(s.authorText) }
+
+func authorSpanSize(count int) int {
+	if count >= math.MaxUint16 {
+		return count + 1
+	}
+	return count
+}
+
+func (s *Store) authorIDs(w workSlot) []uint32 {
+	off, n := w.authOff, uint32(w.authLen)
+	if n == math.MaxUint16 {
+		n = s.workAuthors[off]
+		off++
+	}
+	return s.workAuthors[off : off+n]
 }
 
 func (s *Store) GetWork(id uint32) (model.Work, bool) {
@@ -60,14 +252,45 @@ func (s *Store) GetWork(id uint32) (model.Work, bool) {
 func (s *Store) FindWorkByKey(key string) (model.Work, bool) {
 	s.catalogMu.RLock()
 	defer s.catalogMu.RUnlock()
-	return s.getWork(s.workKeys[key])
+	return s.getWork(s.workKeyHash.find(key, s.workKeyBytes))
 }
 
 func (s *Store) getWork(id uint32) (model.Work, bool) {
 	if !exists(id, len(s.works)) {
 		return model.Work{}, false
 	}
-	return cloneWork(s.works[id]), true
+	slot := s.works[id]
+	w := model.Work{ID: id, Key: string(s.workKeyBytes(id)), Title: string(s.workTitleBytes(id)),
+		Year: slot.year, Moods: model.MoodMask(slot.moods), Pace: slot.pace}
+	if slot.hasAuthors {
+		ids := s.authorIDs(slot)
+		w.Authors = make([]string, len(ids))
+		for i, id := range ids {
+			w.Authors[i] = string(s.workAuthorBytes(id))
+		}
+	}
+	return w, true
+}
+
+// walMu excludes writers. catalogMu protects readers while the offsets move.
+func (s *Store) repackWorkArenas() {
+	s.catalogMu.Lock()
+	defer s.catalogMu.Unlock()
+	text := make([]byte, 0, len(s.workText)-s.deadWorkText)
+	authors := make([]uint32, 0, len(s.workAuthors)-s.deadWorkAuthors)
+	for i := 1; i < len(s.works); i++ {
+		slot := &s.works[i]
+		key, title := s.workKeyBytes(uint32(i)), s.workTitleBytes(uint32(i))
+		slot.keyOff = uint32(len(text))
+		text = append(text, key...)
+		slot.titleOff = uint32(len(text))
+		text = append(text, title...)
+		off, size := slot.authOff, authorSpanSize(len(s.authorIDs(*slot)))
+		slot.authOff = uint32(len(authors))
+		authors = append(authors, s.workAuthors[off:off+uint32(size)]...)
+	}
+	s.workText, s.workAuthors = text, authors
+	s.deadWorkText, s.deadWorkAuthors = 0, 0
 }
 
 func (s *Store) PutEdition(e model.Edition) (model.Edition, error) {
@@ -77,8 +300,8 @@ func (s *Store) PutEdition(e model.Edition) (model.Edition, error) {
 	return e, nil
 }
 
-func (s *Store) putEdition(op byte, e *model.Edition, replay bool) error {
-	if err := assignID(&e.ID, len(s.editions), replay); err != nil {
+func (s *Store) putEdition(op byte, e *model.Edition, m mutation) error {
+	if err := m.assignID(&e.ID, len(s.editions)); err != nil {
 		return err
 	}
 	update := exists(e.ID, len(s.editions))
@@ -94,7 +317,7 @@ func (s *Store) putEdition(op byte, e *model.Edition, replay bool) error {
 	if id := s.isbns[e.ISBN13]; id != 0 && id != e.ID {
 		return ErrConflict
 	}
-	if err := s.commit(op, e, replay); err != nil {
+	if err := s.commit(op, e, m); err != nil || m.mode == staging {
 		return err
 	}
 	s.catalogMu.Lock()
@@ -108,7 +331,7 @@ func (s *Store) putEdition(op byte, e *model.Edition, replay bool) error {
 	if e.ISBN13 != "" {
 		s.isbns[e.ISBN13] = e.ID
 	}
-	s.applied(replay)
+	s.applied(m)
 	return nil
 }
 
@@ -155,8 +378,8 @@ func (s *Store) CreateUser(u model.User) (model.User, error) {
 	return u, nil
 }
 
-func (s *Store) putUser(op byte, u *model.User, replay bool) error {
-	if err := assignID(&u.ID, len(s.users), replay); err != nil {
+func (s *Store) putUser(op byte, u *model.User, m mutation) error {
+	if err := m.assignID(&u.ID, len(s.users)); err != nil {
 		return err
 	}
 	if err := u.Validate(); err != nil {
@@ -169,7 +392,7 @@ func (s *Store) putUser(op byte, u *model.User, replay bool) error {
 	if id := s.handles[handle]; id != 0 && id != u.ID {
 		return ErrConflict
 	}
-	if err := s.commit(op, u, replay); err != nil {
+	if err := s.commit(op, u, m); err != nil || m.mode == staging {
 		return err
 	}
 	s.accountsMu.Lock()
@@ -191,7 +414,7 @@ func (s *Store) putUser(op byte, u *model.User, replay bool) error {
 	}
 	saveValue(&s.users, u.ID, *u)
 	s.userKeys[u.Key], s.handles[handle] = u.ID, u.ID
-	s.applied(replay)
+	s.applied(m)
 	return nil
 }
 

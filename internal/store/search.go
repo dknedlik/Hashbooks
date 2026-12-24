@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"cmp"
+	"encoding/binary"
 	"math"
 	"slices"
 	"sort"
@@ -17,14 +18,15 @@ const (
 	searchDeltaLimit   = 4096
 	searchPrefixLimit  = 128
 	maxScoreCandidates = 4096
+	postingSkipStride  = 128
 )
 
 type vocabEntry struct {
-	termOff uint32
-	postOff uint32
-	postLen uint32
-	termLen uint16
-	_       uint16
+	termOff  uint32
+	postOff  uint32
+	docCount uint32
+	termLen  uint16
+	_        uint16
 }
 
 type titleHashEntry struct {
@@ -33,7 +35,8 @@ type titleHashEntry struct {
 }
 
 type searchIndex struct {
-	basePostings    []uint32
+	basePostings    []byte
+	baseSkips       []postSkip
 	baseVocab       []vocabEntry
 	baseVocabBytes  []byte
 	baseExactTitle  []titleHashEntry
@@ -93,7 +96,7 @@ func normalizeRune(r rune) rune {
 	return r
 }
 
-func normalize(dst []byte, s string) []byte {
+func normalize[T ~string | ~[]byte](dst []byte, s T) []byte {
 	dst = dst[:0]
 	var previous byte
 	for i := 0; i < len(s); {
@@ -121,7 +124,7 @@ func normalize(dst []byte, s string) []byte {
 			continue
 		}
 
-		r, width := utf8.DecodeRuneInString(s[i:])
+		r, width := decodeRune(s[i:])
 		i += width
 		switch {
 		case r == 'ـ', unicode.Is(unicode.Mn, r):
@@ -162,21 +165,30 @@ func normalize(dst []byte, s string) []byte {
 	return dst
 }
 
-func eachToken(phrase string, yield func(string)) {
-	for phrase != "" {
-		var field string
-		field, phrase, _ = strings.Cut(phrase, " ")
+func decodeRune[T ~string | ~[]byte](s T) (rune, int) {
+	// DecodeRuneInString reads at most UTFMax bytes.
+	return utf8.DecodeRuneInString(string(s[:min(len(s), utf8.UTFMax)]))
+}
+
+func eachToken[T ~string | ~[]byte](phrase T, yield func(T)) {
+	for len(phrase) > 0 {
+		i := 0
+		for i < len(phrase) && phrase[i] != ' ' {
+			i++
+		}
+		field := phrase[:i]
+		phrase = phrase[min(i+1, len(phrase)):]
 		if field[0] < utf8.RuneSelf {
 			yield(field)
 			continue
 		}
-		r, width := utf8.DecodeRuneInString(field)
+		r, width := decodeRune(field)
 		if !eastern(r) || width == len(field) {
 			yield(field)
 			continue
 		}
 		for start, middle := 0, width; middle < len(field); {
-			_, width = utf8.DecodeRuneInString(field[middle:])
+			_, width = decodeRune(field[middle:])
 			yield(field[start : middle+width])
 			start, middle = middle, middle+width
 		}
@@ -200,17 +212,16 @@ func workTokens(dst []string, title string, authors []string) []string {
 }
 
 // titleHash hashes space-separated normalized tokens using FNV-1a.
-func titleHash(phrase string) uint64 {
-	const prime = 1099511628211
-	h := uint64(14695981039346656037)
+func titleHash[T ~string | ~[]byte](phrase T) uint64 {
+	h := uint64(fnvOffset)
 	space := false
-	eachToken(phrase, func(term string) {
+	eachToken(phrase, func(term T) {
 		if space {
-			h = (h ^ ' ') * prime
+			h = (h ^ ' ') * fnvPrime
 		}
 		space = true
 		for i := range len(term) {
-			h = (h ^ uint64(term[i])) * prime
+			h = (h ^ uint64(term[i])) * fnvPrime
 		}
 	})
 	return h
@@ -234,28 +245,8 @@ func (x *searchIndex) add(term string, id uint32) {
 	x.deltaAdd[strings.Clone(term)] = slices.Insert(ids, i, id)
 }
 
-func (s *Store) buildSearch() {
-	x := &s.search
-	x.deltaAdd = make(map[string][]uint32)
-	x.deltaExactTitle = make(map[uint64][]uint32)
-	x.overridden = make(map[uint32]struct{})
-	x.baseExactTitle = make([]titleHashEntry, 0, len(s.works)-1)
-	var tokens []string
-	for _, w := range s.works[1:] {
-		title := string(normalize(nil, w.Title))
-		x.baseExactTitle = append(x.baseExactTitle, titleHashEntry{titleHash(title), w.ID})
-		tokens = workTokens(tokens, title, w.Authors)
-		for _, term := range tokens {
-			x.add(term, w.ID)
-		}
-	}
-	slices.SortFunc(x.baseExactTitle, compareTitleHashes)
-	s.repackSearch()
-}
-
-// walMu serializes live changes and repacks. Open builds before publication.
-func (s *Store) updateSearch(old, w model.Work) {
-	s.searchMu.Lock()
+// Live updates hold walMu and searchMu.
+func (s *Store) updateSearch(old, w model.Work) bool {
 	x := &s.search
 	if old.ID == 0 {
 		x.deltaDocs++
@@ -293,47 +284,98 @@ func (s *Store) updateSearch(old, w model.Work) {
 	for _, term := range workTokens(nil, title, w.Authors) {
 		x.add(term, w.ID)
 	}
-	repack := x.deltaDocs >= searchDeltaLimit
-	s.searchMu.Unlock()
-	if repack {
-		s.repackSearch()
-	}
+	return x.deltaDocs >= searchDeltaLimit
 }
 
 func (x *searchIndex) term(entry vocabEntry) []byte {
 	return x.baseVocabBytes[entry.termOff : entry.termOff+uint32(entry.termLen)]
 }
 
-func (x *searchIndex) posting(entry vocabEntry) []uint32 {
-	return x.basePostings[entry.postOff : entry.postOff+entry.postLen]
+func (x *searchIndex) posting(i int) []byte {
+	end := uint32(len(x.basePostings))
+	if i+1 < len(x.baseVocab) {
+		end = x.baseVocab[i+1].postOff
+	}
+	return x.basePostings[x.baseVocab[i].postOff:end]
 }
 
-// appendLive appends up to n IDs from two sorted posting lists.
-func (x *searchIndex) appendLive(dst, base, delta []uint32, n int) []uint32 {
-	if len(x.overridden) == 0 && (len(base) == 0 || len(delta) == 0 || base[len(base)-1] < delta[0]) {
-		take := min(n, len(base))
-		return append(append(dst, base[:take]...), delta[:min(n-take, len(delta))]...)
+// Checkpoints are sparse and sorted by byte offset across all posting lists.
+type postSkip struct {
+	off, id uint32 // offset of the next delta and the preceding work ID
+}
+
+func (x *searchIndex) postingSkips(i int, size int) []postSkip {
+	entry := x.baseVocab[i]
+	if entry.docCount <= postingSkipStride {
+		return nil
 	}
-	start := len(dst)
-	for _, id := range base {
-		if len(dst)-start == n {
-			return dst
-		}
-		if _, removed := x.overridden[id]; removed {
-			continue
-		}
-		for len(delta) > 0 && delta[0] < id {
-			dst, delta = append(dst, delta[0]), delta[1:]
-			if len(dst)-start == n {
-				return dst
+	start := sort.Search(len(x.baseSkips), func(j int) bool { return x.baseSkips[j].off > entry.postOff })
+	endOff := entry.postOff + uint32(size)
+	end := sort.Search(len(x.baseSkips)-start, func(j int) bool { return x.baseSkips[start+j].off >= endOff })
+	return x.baseSkips[start : start+end]
+}
+
+type postIter struct {
+	raw []byte
+	id  uint32
+}
+
+func (p *postIter) next() bool {
+	if len(p.raw) == 0 {
+		return false
+	}
+	delta, n := uint64(p.raw[0]), 1
+	if delta >= 128 {
+		delta, n = binary.Uvarint(p.raw)
+	}
+	p.raw = p.raw[n:]
+	p.id += uint32(delta)
+	return true
+}
+
+type livePosts struct {
+	base  postIter
+	skips []postSkip
+	end   uint32
+	delta []uint32
+	id    uint32
+}
+
+func (x *searchIndex) livePosting(at int, delta []uint32) livePosts {
+	p := livePosts{delta: delta}
+	if at >= 0 {
+		p.base.raw = x.posting(at)
+		p.end = x.baseVocab[at].postOff + uint32(len(p.base.raw))
+		p.skips = x.postingSkips(at, len(p.base.raw))
+	}
+	p.next(x.overridden)
+	return p
+}
+
+func (p *livePosts) next(removed map[uint32]struct{}) {
+	if p.id == p.base.id {
+		for {
+			if !p.base.next() {
+				p.base.id = 0
+				break
+			}
+			if _, skip := removed[p.base.id]; !skip {
+				break
 			}
 		}
-		dst = append(dst, id)
 	}
-	return append(dst, delta[:min(n-(len(dst)-start), len(delta))]...)
+	p.id = p.base.id
+	if len(p.delta) > 0 && (p.id == 0 || p.delta[0] <= p.id) {
+		p.id, p.delta = p.delta[0], p.delta[1:]
+	}
 }
 
-func compareTitleHashes(a, b titleHashEntry) int { return cmp.Compare(a.hash, b.hash) }
+func compareTitleHashes(a, b titleHashEntry) int {
+	if a.hash != b.hash {
+		return cmp.Compare(a.hash, b.hash)
+	}
+	return cmp.Compare(a.workID, b.workID)
+}
 
 func (x *searchIndex) repackExactTitles(docs uint32) []titleHashEntry {
 	if len(x.deltaExactTitle) == 0 {
@@ -351,7 +393,7 @@ func (x *searchIndex) repackExactTitles(docs uint32) []titleHashEntry {
 		if _, removed := x.overridden[entry.workID]; removed {
 			continue
 		}
-		for len(delta) > 0 && delta[0].hash < entry.hash {
+		for len(delta) > 0 && compareTitleHashes(delta[0], entry) < 0 {
 			base, delta = append(base, delta[0]), delta[1:]
 		}
 		base = append(base, entry)
@@ -374,12 +416,11 @@ func (x *searchIndex) exactTitles(hash uint64) []uint32 {
 	return ids
 }
 
+// Incremental repacks copy unchanged compressed lists. A full rebuild here
+// would repeatedly tokenize the entire catalog while importing new works.
 func (s *Store) repackSearch() {
 	x := &s.search
 	docs := uint32(len(s.works) - 1)
-	if docs == x.baseDocs && x.deltaDocs == 0 {
-		return
-	}
 	keys := make([]string, 0, len(x.deltaAdd))
 	size, terms, termBytes := len(x.basePostings), len(x.baseVocab), len(x.baseVocabBytes)
 	for term, ids := range x.deltaAdd {
@@ -391,18 +432,14 @@ func (s *Store) repackSearch() {
 		}
 	}
 	slices.Sort(keys)
-	next := searchIndex{
-		baseDocs: docs, baseVocab: make([]vocabEntry, 0, terms), basePostings: make([]uint32, 0, size),
-		baseVocabBytes: make([]byte, 0, termBytes), baseExactTitle: x.repackExactTitles(docs),
-		deltaAdd: make(map[string][]uint32), deltaExactTitle: make(map[uint64][]uint32), overridden: make(map[uint32]struct{}),
-	}
-	base := x.baseVocab
-	for len(base) > 0 || len(keys) > 0 {
-		var entry vocabEntry
+	next := newSearchIndex(docs, terms, termBytes, size)
+	next.baseExactTitle = x.repackExactTitles(docs)
+	for i := 0; i < len(x.baseVocab) || len(keys) > 0; {
+		at := -1
 		var term []byte
-		if len(base) > 0 && (len(keys) == 0 || string(x.term(base[0])) <= keys[0]) {
-			entry, base = base[0], base[1:]
-			term = x.term(entry)
+		if i < len(x.baseVocab) && (len(keys) == 0 || string(x.term(x.baseVocab[i])) <= keys[0]) {
+			at, term = i, x.term(x.baseVocab[i])
+			i++
 		} else {
 			term = []byte(keys[0])
 		}
@@ -410,19 +447,65 @@ func (s *Store) repackSearch() {
 		if len(keys) > 0 && keys[0] == string(term) {
 			delta, keys = x.deltaAdd[keys[0]], keys[1:]
 		}
+		if at >= 0 && len(delta) == 0 && len(x.overridden) == 0 {
+			next.copyPosting(x, at)
+			continue
+		}
 		off := len(next.basePostings)
-		next.basePostings = x.appendLive(next.basePostings, x.posting(entry), delta, math.MaxInt)
-		if n := len(next.basePostings) - off; n > 0 {
-			termOff := len(next.baseVocabBytes)
-			if uint64(termOff)+uint64(len(term)) > math.MaxUint32 || uint64(len(next.basePostings)) > math.MaxUint32 {
-				panic("search index exceeds uint32 arena capacity")
-			}
-			next.baseVocabBytes = append(next.baseVocabBytes, term...)
-			next.baseVocab = append(next.baseVocab, vocabEntry{
-				termOff: uint32(termOff), termLen: uint16(len(term)), postOff: uint32(off), postLen: uint32(n),
-			})
+		var prev, count uint32
+		for p := x.livePosting(at, delta); p.id != 0; p.next(x.overridden) {
+			next.appendDelta(p.id, prev, count)
+			prev = p.id
+			count++
+		}
+		if count > 0 {
+			next.addVocab(term, off, count)
 		}
 	}
+	s.publishSearch(next)
+}
+
+func newSearchIndex(docs uint32, terms, termBytes, postings int) searchIndex {
+	return searchIndex{
+		baseDocs: docs, baseVocab: make([]vocabEntry, 0, terms),
+		baseVocabBytes: make([]byte, 0, termBytes), basePostings: make([]byte, 0, postings),
+		deltaAdd: make(map[string][]uint32), deltaExactTitle: make(map[uint64][]uint32), overridden: make(map[uint32]struct{}),
+	}
+}
+
+func (x *searchIndex) addVocab(term []byte, off int, count uint32) {
+	termOff := len(x.baseVocabBytes)
+	if uint64(termOff)+uint64(len(term)) > math.MaxUint32 || uint64(len(x.basePostings)) > math.MaxUint32 {
+		panic("search index exceeds uint32 arena capacity")
+	}
+	x.baseVocabBytes = append(x.baseVocabBytes, term...)
+	x.baseVocab = append(x.baseVocab, vocabEntry{
+		termOff: uint32(termOff), termLen: uint16(len(term)), postOff: uint32(off), docCount: count,
+	})
+}
+
+func (x *searchIndex) appendDelta(id, prev, count uint32) {
+	if count != 0 && count%postingSkipStride == 0 {
+		if uint64(len(x.basePostings)) > math.MaxUint32 {
+			panic("search postings exceed uint32 arena capacity")
+		}
+		x.baseSkips = append(x.baseSkips, postSkip{uint32(len(x.basePostings)), prev})
+	}
+	x.basePostings = binary.AppendUvarint(x.basePostings, uint64(id-prev))
+}
+
+func (x *searchIndex) copyPosting(src *searchIndex, at int) {
+	off := len(x.basePostings)
+	raw := src.posting(at)
+	entry := src.baseVocab[at]
+	x.basePostings = append(x.basePostings, raw...)
+	x.addVocab(src.term(entry), off, entry.docCount)
+	for _, skip := range src.postingSkips(at, len(raw)) {
+		x.baseSkips = append(x.baseSkips, postSkip{uint32(off) + (skip.off - entry.postOff), skip.id})
+	}
+}
+
+func (s *Store) publishSearch(next searchIndex) {
 	s.searchMu.Lock()
 	s.search = next
 	s.searchMu.Unlock()
@@ -436,25 +519,29 @@ type queryTerm struct {
 	term, prefixEnd string
 }
 
-func (x *searchIndex) candidates(q *queryTerm, last bool, limit int) []uint32 {
+type candidateSet struct {
+	exact    livePosts
+	prefixes []livePosts
+	count    uint64 // upper bound used to pick the intersection driver
+}
+
+func (x *searchIndex) candidates(q *queryTerm, last bool) candidateSet {
 	term := q.term
 	at := x.lowerBound(term)
-	base := x.baseVocab[at:]
-	var ids []uint32
-	if len(base) > 0 && string(x.term(base[0])) == term {
-		ids, base = x.posting(base[0]), base[1:]
-	}
+	exact := -1
 	delta := x.deltaAdd[term]
-	owned := len(x.overridden) != 0 || len(delta) != 0
-	if owned {
-		ids = x.appendLive(nil, ids, delta, limit)
+	set := candidateSet{count: uint64(len(delta))}
+	if at < len(x.baseVocab) && string(x.term(x.baseVocab[at])) == term {
+		exact = at
+		set.count += uint64(x.baseVocab[at].docCount)
+		at++
 	}
-	ids = ids[:min(len(ids), limit)]
-	if (!last && len(ids) > 0) || utf8.RuneCountInString(term) < 3 {
-		return ids
+	set.exact = x.livePosting(exact, delta)
+	if (!last && set.exact.id != 0) || utf8.RuneCountInString(term) < 3 {
+		return set
 	}
 	if r, _ := utf8.DecodeRuneInString(term); eastern(r) {
-		return ids
+		return set
 	}
 	var keys []string
 	for key := range x.deltaAdd {
@@ -464,13 +551,13 @@ func (x *searchIndex) candidates(q *queryTerm, last bool, limit int) []uint32 {
 	}
 	slices.Sort(keys)
 	var end []byte
-	for expanded := 0; expanded < searchPrefixLimit; {
-		var entry vocabEntry
+	for len(set.prefixes) < searchPrefixLimit {
+		entry := -1
 		var word []byte
-		hasBase := len(base) > 0 && bytes.HasPrefix(x.term(base[0]), []byte(term))
-		if hasBase && (len(keys) == 0 || string(x.term(base[0])) <= keys[0]) {
-			entry, base = base[0], base[1:]
-			word = x.term(entry)
+		hasBase := at < len(x.baseVocab) && bytes.HasPrefix(x.term(x.baseVocab[at]), []byte(term))
+		if hasBase && (len(keys) == 0 || string(x.term(x.baseVocab[at])) <= keys[0]) {
+			entry, word = at, x.term(x.baseVocab[at])
+			at++
 		} else if len(keys) > 0 {
 			word = []byte(keys[0])
 		} else {
@@ -480,79 +567,133 @@ func (x *searchIndex) candidates(q *queryTerm, last bool, limit int) []uint32 {
 		if len(keys) > 0 && keys[0] == string(word) {
 			delta, keys = x.deltaAdd[keys[0]], keys[1:]
 		}
-		if len(ids) == limit {
-			// Prefixes can still affect how the selected works score.
-			var scratch [1]uint32
-			if len(x.appendLive(scratch[:0], x.posting(entry), delta, 1)) == 0 {
-				continue
+		p := x.livePosting(entry, delta)
+		if p.id != 0 {
+			set.prefixes = append(set.prefixes, p)
+			set.count += uint64(len(delta))
+			if entry >= 0 {
+				set.count += uint64(x.baseVocab[entry].docCount)
 			}
-		} else {
-			if !owned {
-				ids, owned = slices.Clone(ids), true
-			}
-			n := len(ids)
-			ids = x.appendLive(ids, x.posting(entry), delta, limit)
-			if len(ids) == n {
-				continue
-			}
-			if len(ids) >= limit {
-				slices.Sort(ids)
-				ids = slices.Compact(ids)
-				ids = ids[:min(len(ids), limit)]
+			end = word
+		}
+	}
+	q.prefixEnd = string(end)
+	return set
+}
+
+func (p *livePosts) advance(target uint32, removed map[uint32]struct{}) uint32 {
+	if p.id == 0 || p.id >= target {
+		return p.id
+	}
+	if len(p.delta) != 0 {
+		for p.id != 0 && p.id < target {
+			p.next(removed)
+		}
+		return p.id
+	}
+	if len(p.skips) != 0 && target-p.id > postingSkipStride {
+		i := sort.Search(len(p.skips), func(i int) bool { return p.skips[i].id >= target })
+		if i > 0 && p.skips[i-1].id > p.base.id && p.base.id != 0 {
+			skip := p.skips[i-1]
+			p.base.id = skip.id
+			p.base.raw = p.base.raw[len(p.base.raw)-int(p.end-skip.off):]
+		}
+	}
+	for p.base.id != 0 {
+		if p.base.id >= target {
+			if _, skip := removed[p.base.id]; !skip {
+				p.id = p.base.id
+				return p.id
 			}
 		}
-		end = word
-		expanded++
+		if !p.base.next() {
+			p.base.id = 0
+		}
 	}
-	if end != nil {
-		q.prefixEnd = string(end)
-		if owned && len(ids) < limit {
+	p.id = 0
+	return 0
+}
+
+func (set *candidateSet) advance(target uint32, removed map[uint32]struct{}) uint32 {
+	id := set.exact.advance(target, removed)
+	for i := range set.prefixes {
+		if next := set.prefixes[i].advance(target, removed); next != 0 && (id == 0 || next < id) {
+			id = next
+		}
+	}
+	return id
+}
+
+func (set *candidateSet) collect(limit int, removed map[uint32]struct{}) []uint32 {
+	ids := make([]uint32, 0, min(uint64(limit), set.count))
+	appendPosting := func(p livePosts) {
+		for ; p.id != 0 && len(ids) < limit; p.next(removed) {
+			ids = append(ids, p.id)
+		}
+	}
+	appendPosting(set.exact)
+	for _, p := range set.prefixes {
+		if len(ids) == limit {
+			break
+		}
+		appendPosting(p)
+		if len(ids) == limit {
 			slices.Sort(ids)
 			ids = slices.Compact(ids)
 		}
 	}
+	if len(set.prefixes) != 0 {
+		slices.Sort(ids)
+		ids = slices.Compact(ids)
+	}
+	if len(ids) == 0 {
+		return nil
+	}
 	return ids
 }
 
-func (s *Store) searchCandidates(terms []queryTerm, phrase string, limit int) (ids, exact []uint32) {
-	s.searchMu.RLock()
-	defer s.searchMu.RUnlock()
+func (s *Store) searchCandidates(terms []queryTerm, phrase []byte, limit int) (ids, exact []uint32) {
+	x := &s.search
+	capacity := math.MaxInt
 	if limit > 0 {
-		exact = s.search.exactTitles(titleHash(phrase))
-	}
-	cap := math.MaxInt
-	if limit > 0 {
-		cap = maxScoreCandidates
+		exact = x.exactTitles(titleHash(phrase))
+		capacity = maxScoreCandidates
 	}
 	if len(terms) == 1 {
-		// A borrowed slice always points into the immutable base.
-		return s.search.candidates(&terms[0], true, cap), exact
+		set := x.candidates(&terms[0], true)
+		return set.collect(capacity, x.overridden), exact
 	}
-	sets := make([][]uint32, len(terms))
+	sets := make([]candidateSet, len(terms))
 	for i := range terms {
-		sets[i] = s.search.candidates(&terms[i], i == len(terms)-1, math.MaxInt)
-		if len(sets[i]) == 0 {
+		set := x.candidates(&terms[i], i == len(terms)-1)
+		if set.exact.id == 0 && len(set.prefixes) == 0 {
 			return nil, exact
 		}
+		sets[i] = set
 	}
-	slices.SortFunc(sets, func(a, b []uint32) int { return cmp.Compare(len(a), len(b)) })
-	ids = make([]uint32, 0, min(len(sets[0]), cap))
+	slices.SortFunc(sets, func(a, b candidateSet) int { return cmp.Compare(a.count, b.count) })
+	ids = make([]uint32, 0, min(uint64(capacity), sets[0].count))
 nextID:
-	for _, id := range sets[0] {
+	for target := uint32(1); target != 0; {
+		id := sets[0].advance(target, x.overridden)
+		if id == 0 {
+			break
+		}
 		for i := 1; i < len(sets); i++ {
-			at, found := slices.BinarySearch(sets[i], id)
-			if at == len(sets[i]) {
+			next := sets[i].advance(id, x.overridden)
+			if next == 0 {
 				return ids, exact
 			}
-			sets[i] = sets[i][at:]
-			if !found {
+			if next != id {
+				target = next
 				continue nextID
 			}
 		}
 		ids = append(ids, id)
-		if len(ids) == cap {
+		if len(ids) == capacity {
 			break
 		}
+		target = id + 1
 	}
 	return ids, exact
 }
@@ -600,9 +741,11 @@ func hasWord(text, word []byte) bool {
 	}
 }
 
-func scoreWork(w model.Work, phrase []byte, terms []queryTerm, singleWord bool, title, author []byte, matched []byte) (searchHit, bool) {
-	hit := searchHit{id: w.ID}
-	name := normalize(title, w.Title)
+func (s *Store) scoreWork(id uint32, phrase []byte, terms []queryTerm, singleWord bool, title, author []byte, matched []byte) (searchHit, bool) {
+	hit := searchHit{id: id}
+	rawTitle := s.workTitleBytes(id)
+	name := normalize(title, rawTitle)
+	authors := s.authorIDs(s.works[id])
 	switch {
 	case bytes.Equal(name, phrase):
 		hit.rank[0] = 3
@@ -611,12 +754,12 @@ func scoreWork(w model.Work, phrase []byte, terms []queryTerm, singleWord bool, 
 	case bytes.Contains(name, phrase):
 		hit.rank[0] = 1
 	}
-	hit.rank[4] = -utf8.RuneCountInString(w.Title)
+	hit.rank[4] = -utf8.RuneCount(rawTitle)
 	if singleWord {
 		inTitle := hasWord(name, phrase)
 		var inAuthor bool
-		for _, a := range w.Authors {
-			if hasWord(normalize(author, a), phrase) {
+		for _, a := range authors {
+			if hasWord(normalize(author, s.workAuthorBytes(a)), phrase) {
 				inAuthor = true
 				break
 			}
@@ -632,20 +775,20 @@ func scoreWork(w model.Work, phrase []byte, terms []queryTerm, singleWord bool, 
 	}
 
 	clear(matched)
-	recordMatches := func(text string, field byte) {
-		eachToken(text, func(word string) {
+	recordMatches := func(text []byte, field byte) {
+		eachToken(text, func(word []byte) {
 			for i, q := range terms {
-				if word == q.term {
+				if string(word) == q.term {
 					matched[i] |= field | 4
-				} else if word <= q.prefixEnd && strings.HasPrefix(word, q.term) {
+				} else if string(word) <= q.prefixEnd && bytes.HasPrefix(word, []byte(q.term)) {
 					matched[i] |= field
 				}
 			}
 		})
 	}
-	recordMatches(string(name), 1)
-	for _, a := range w.Authors {
-		recordMatches(string(normalize(author, a)), 2)
+	recordMatches(name, 1)
+	for _, a := range authors {
+		recordMatches(normalize(author, s.workAuthorBytes(a)), 2)
 	}
 	var fields byte
 	for _, m := range matched {
@@ -667,8 +810,7 @@ func scoreWork(w model.Work, phrase []byte, terms []queryTerm, singleWord bool, 
 // A query without tokens returns works in ID order.
 func (s *Store) SearchWorks(query string, limit int) []model.Work {
 	phrase := normalize(nil, query)
-	normalized := string(phrase)
-	tokens := appendTokens(nil, normalized)
+	tokens := appendTokens(nil, string(phrase))
 	if len(tokens) == 0 {
 		s.catalogMu.RLock()
 		defer s.catalogMu.RUnlock()
@@ -680,8 +822,8 @@ func (s *Store) SearchWorks(query string, limit int) []model.Work {
 			return nil
 		}
 		found := make([]model.Work, len(works))
-		for i, w := range works {
-			found[i] = cloneWork(w)
+		for i := range works {
+			found[i], _ = s.getWork(uint32(i + 1))
 		}
 		return found
 	}
@@ -692,7 +834,9 @@ func (s *Store) SearchWorks(query string, limit int) []model.Work {
 		}
 		terms[i].term = term
 	}
-	ids, exact := s.searchCandidates(terms, normalized, limit)
+	s.searchMu.RLock()
+	defer s.searchMu.RUnlock()
+	ids, exact := s.searchCandidates(terms, phrase, limit)
 	count := len(ids) + len(exact)
 	if count == 0 {
 		return nil
@@ -712,7 +856,7 @@ func (s *Store) SearchWorks(query string, limit int) []model.Work {
 		if !exists(id, len(s.works)) {
 			return false
 		}
-		hit, ok := scoreWork(s.works[id], phrase, terms, singleWord, title[:], author[:], matched)
+		hit, ok := s.scoreWork(id, phrase, terms, singleWord, title[:], author[:], matched)
 		if !ok || (exactOnly && hit.rank[0] != 3) {
 			return false
 		}
@@ -745,7 +889,7 @@ func (s *Store) SearchWorks(query string, limit int) []model.Work {
 	if len(hits) > 0 {
 		found = make([]model.Work, len(hits))
 		for i, hit := range hits {
-			found[i] = cloneWork(s.works[hit.id])
+			found[i], _ = s.getWork(hit.id)
 		}
 	}
 	return found

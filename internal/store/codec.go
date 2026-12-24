@@ -222,42 +222,42 @@ func (s *Store) applyPayload(op byte, payload []byte, snapshot bool) error {
 		if c.bad || (snapshot && uint64(v.ID) != uint64(len(s.works))) {
 			return ErrCorrupt
 		}
-		return s.putWork(op, &v, true)
+		return s.putWork(op, &v, mutation{mode: recovery})
 	case opEdition:
 		var v model.Edition
 		c.edition(&v)
 		if c.bad || (snapshot && uint64(v.ID) != uint64(len(s.editions))) {
 			return ErrCorrupt
 		}
-		return s.putEdition(op, &v, true)
+		return s.putEdition(op, &v, mutation{mode: recovery})
 	case opUser:
 		var v model.User
 		c.user(&v)
 		if c.bad || (snapshot && uint64(v.ID) != uint64(len(s.users))) {
 			return ErrCorrupt
 		}
-		return s.putUser(op, &v, true)
+		return s.putUser(op, &v, mutation{mode: recovery})
 	case opBook:
 		var v model.UserBook
 		c.book(&v)
 		if c.bad || (snapshot && uint64(v.ID) != uint64(len(s.books))) {
 			return ErrCorrupt
 		}
-		return s.putBook(op, &v, true)
+		return s.putBook(op, &v, mutation{mode: recovery})
 	case opRead:
 		var v model.ReadThrough
 		c.read(&v)
 		if c.bad || (snapshot && uint64(v.ID) != uint64(len(s.reads))) {
 			return ErrCorrupt
 		}
-		return s.putRead(op, &v, true)
+		return s.putRead(op, &v, mutation{mode: recovery})
 	case opLog:
 		var v model.ProgressLog
 		c.log(&v)
 		if c.bad || (snapshot && uint64(v.ID) != uint64(len(s.logs))) {
 			return ErrCorrupt
 		}
-		return s.putLog(op, &v, true)
+		return s.putLog(&v, mutation{mode: recovery})
 	default:
 		return ErrCorrupt
 	}

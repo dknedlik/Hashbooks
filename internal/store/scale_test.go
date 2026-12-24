@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -141,8 +142,10 @@ func TestScaleProfile(t *testing.T) {
 	runtime.GC()
 	runtime.ReadMemStats(&mem)
 	x := &s.search
-	t.Logf("search_index terms=%d postings=%d vocab_bytes=%d term_bytes=%d postings_bytes=%d exact_title_bytes=%d gc_num=%d gc_pause_ms=%.3f cold_heap_alloc=%d cold_heap_inuse=%d cold_sys=%d",
-		len(x.baseVocab), len(x.basePostings), len(x.baseVocab)*16, len(x.baseVocabBytes), len(x.basePostings)*4,
+	t.Logf("catalog_text_bytes=%d author_text_bytes=%d unique_authors=%d",
+		len(s.workText), len(s.authorText), len(s.authors)-1)
+	t.Logf("search_index terms=%d vocab_bytes=%d term_bytes=%d postings_bytes=%d exact_title_bytes=%d gc_num=%d gc_pause_ms=%.3f cold_heap_alloc=%d cold_heap_inuse=%d cold_sys=%d",
+		len(x.baseVocab), len(x.baseVocab)*16, len(x.baseVocabBytes), len(x.basePostings),
 		len(x.baseExactTitle)*16, mem.NumGC, float64(mem.PauseTotalNs)/float64(time.Millisecond), mem.HeapAlloc, mem.HeapInuse, mem.Sys)
 
 	const samples = 256
@@ -230,6 +233,72 @@ func benchmarkProgress(b *testing.B, opts Options) {
 	}
 }
 
+func TestGroupCommitThroughput(t *testing.T) {
+	s := capture(Open(t.TempDir(), Options{})).must(t)
+	defer s.Close()
+	f := seedFixture(t, s)
+	wal := &countedWAL{walFile: s.wal}
+	s.wal = wal
+	const writes = 4096
+	latencies := make([]time.Duration, writes)
+	start := time.Now()
+	appendProgressParallel(t, s, f, latencies)
+	elapsed := time.Since(start)
+	p50, p95, p99 := progressPercentiles(latencies)
+	if wal.syncs >= writes || wal.writes != wal.syncs {
+		t.Fatalf("%d writes used %d WriteAt calls and %d syncs", writes, wal.writes, wal.syncs)
+	}
+	t.Logf("%.0f durable writes/s, p50=%s p95=%s p99=%s, %.2f writes/batch",
+		writes/elapsed.Seconds(), p50, p95, p99, float64(writes)/float64(wal.syncs))
+}
+
+func BenchmarkAppendProgressSyncParallel(b *testing.B) {
+	s := benchmarkStore(b, Options{})
+	f := seedFixture(b, s)
+	wal := &countedWAL{walFile: s.wal}
+	s.wal = wal
+	latencies := make([]time.Duration, b.N)
+	b.ResetTimer()
+	appendProgressParallel(b, s, f, latencies)
+	b.StopTimer()
+	p50, p95, p99 := progressPercentiles(latencies)
+	b.ReportMetric(float64(b.N)/b.Elapsed().Seconds(), "writes/s")
+	b.ReportMetric(float64(p50.Nanoseconds()), "p50-ns")
+	b.ReportMetric(float64(p95.Nanoseconds()), "p95-ns")
+	b.ReportMetric(float64(p99.Nanoseconds()), "p99-ns")
+	b.ReportMetric(float64(b.N)/float64(wal.syncs), "writes/batch")
+}
+
+func appendProgressParallel(t testing.TB, s *Store, f fixture, latencies []time.Duration) {
+	t.Helper()
+	const workers = 64
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for worker := range workers {
+		wg.Go(func() {
+			<-start
+			p := model.ProgressLog{ReadThroughID: f.read.ID, Value: 60}
+			for i := worker; i < len(latencies); i += workers {
+				start := time.Now()
+				_, err := s.AppendProgress(f.user.ID, p)
+				latencies[i] = time.Since(start)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+}
+
+func progressPercentiles(latencies []time.Duration) (p50, p95, p99 time.Duration) {
+	slices.Sort(latencies)
+	at := func(p int) time.Duration { return latencies[(len(latencies)*p+99)/100-1] }
+	return at(50), at(95), at(99)
+}
+
 func BenchmarkViewLibrary(b *testing.B) {
 	s := benchmarkStore(b, Options{DisableSync: true})
 	seedScale(b, s, scale{works: 200, editions: 300, users: 20, booksPerUser: 50, logsPerBook: 4})
@@ -261,7 +330,8 @@ func BenchmarkColdLoad(b *testing.B) {
 func scaleQueries(s *Store, works int, query func(model.Work) string) []string {
 	queries := make([]string, 256)
 	for i := range queries {
-		queries[i] = query(s.works[1+i*1789%works])
+		w, _ := s.GetWork(uint32(1 + i*1789%works))
+		queries[i] = query(w)
 	}
 	return queries
 }

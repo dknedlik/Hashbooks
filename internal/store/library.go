@@ -141,12 +141,7 @@ func (s *Store) PutReadThrough(userID uint32, r model.ReadThrough) (model.ReadTh
 }
 
 func (s *Store) AppendProgress(userID uint32, p model.ProgressLog) (model.ProgressLog, error) {
-	s.walMu.Lock()
-	defer s.walMu.Unlock()
-	if err := s.writable(); err != nil {
-		return model.ProgressLog{}, err
-	}
-	if err := s.putLogForUser(&p, userID, false); err != nil {
+	if err := s.putForUser(opLog, &p, userID); err != nil {
 		return model.ProgressLog{}, err
 	}
 	return p, nil
@@ -164,7 +159,7 @@ func owned(routes []location, id, user uint32) (uint32, error) {
 }
 
 func updateIndex(routes []location, id, user uint32) (uint32, error) {
-	if uint64(id) == uint64(len(routes)) {
+	if uint64(id) >= uint64(len(routes)) {
 		return 0, nil
 	}
 	return owned(routes, id, user)
@@ -185,11 +180,11 @@ func (s *Store) checkWorkEdition(work, edition uint32) error {
 	return nil
 }
 
-func (s *Store) putBook(op byte, b *model.UserBook, replay bool) error {
+func (s *Store) putBook(op byte, b *model.UserBook, m mutation) error {
 	if !exists(b.UserID, len(s.libs)) {
 		return ErrNotFound
 	}
-	if err := assignID(&b.ID, len(s.books), replay); err != nil {
+	if err := m.assignID(&b.ID, len(s.books)); err != nil {
 		return err
 	}
 	i, err := updateIndex(s.books, b.ID, b.UserID)
@@ -209,7 +204,7 @@ func (s *Store) putBook(op byte, b *model.UserBook, replay bool) error {
 	if i != 0 && lib.books[i].WorkID != b.WorkID && lib.bookReads.ends[i].first != 0 {
 		return ErrConflict
 	}
-	if err := s.commit(op, b, replay); err != nil {
+	if err := s.commit(op, b, m); err != nil || m.mode == staging {
 		return err
 	}
 	lib.mu.Lock()
@@ -223,15 +218,15 @@ func (s *Store) putBook(op byte, b *model.UserBook, replay bool) error {
 	}
 	saveValue(&lib.books, i, *b)
 	lib.byWork[b.WorkID] = i
-	s.applied(replay)
+	s.applied(m)
 	return nil
 }
 
-func (s *Store) putRead(op byte, r *model.ReadThrough, replay bool) error {
+func (s *Store) putRead(op byte, r *model.ReadThrough, m mutation) error {
 	if !exists(r.UserID, len(s.libs)) {
 		return ErrNotFound
 	}
-	if err := assignID(&r.ID, len(s.reads), replay); err != nil {
+	if err := m.assignID(&r.ID, len(s.reads)); err != nil {
 		return err
 	}
 	i, err := updateIndex(s.reads, r.ID, r.UserID)
@@ -255,7 +250,7 @@ func (s *Store) putRead(op byte, r *model.ReadThrough, replay bool) error {
 	if err := s.checkWorkEdition(r.WorkID, r.EditionID); err != nil {
 		return err
 	}
-	if err := s.commit(op, r, replay); err != nil {
+	if err := s.commit(op, r, m); err != nil || m.mode == staging {
 		return err
 	}
 	lib.mu.Lock()
@@ -267,22 +262,22 @@ func (s *Store) putRead(op byte, r *model.ReadThrough, replay bool) error {
 		lib.readLogs.addParent()
 	}
 	saveValue(&lib.reads, i, *r)
-	s.applied(replay)
+	s.applied(m)
 	return nil
 }
 
-func (s *Store) putLog(op byte, p *model.ProgressLog, replay bool) error {
-	if !exists(p.ReadThroughID, len(s.reads)) {
-		return ErrNotFound
+func (s *Store) putLog(p *model.ProgressLog, m mutation) error {
+	user := m.user
+	if m.mode == recovery {
+		if !exists(p.ReadThroughID, len(s.reads)) {
+			return ErrNotFound
+		}
+		user = s.reads[p.ReadThroughID].user
 	}
-	return s.putLogForUser(p, s.reads[p.ReadThroughID].user, replay)
-}
-
-func (s *Store) putLogForUser(p *model.ProgressLog, user uint32, replay bool) error {
 	if !exists(user, len(s.libs)) {
 		return ErrNotFound
 	}
-	if err := assignID(&p.ID, len(s.logs), replay); err != nil {
+	if err := m.assignID(&p.ID, len(s.logs)); err != nil {
 		return err
 	}
 	i, err := updateIndex(s.logs, p.ID, user)
@@ -300,7 +295,7 @@ func (s *Store) putLogForUser(p *model.ProgressLog, user uint32, replay bool) er
 	if err != nil {
 		return err
 	}
-	if err := s.commit(opLog, p, replay); err != nil {
+	if err := s.commit(opLog, p, m); err != nil || m.mode == staging {
 		return err
 	}
 	lib.mu.Lock()
@@ -311,6 +306,6 @@ func (s *Store) putLogForUser(p *model.ProgressLog, user uint32, replay bool) er
 		lib.readLogs.append(parent, i)
 	}
 	saveValue(&lib.logs, i, *p)
-	s.applied(replay)
+	s.applied(m)
 	return nil
 }
