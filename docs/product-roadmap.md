@@ -1,0 +1,94 @@
+# HashBooks — Product Direction & Post-MVP Roadmap
+
+> **Positioning:** Personal data ownership, literary depth, a permanent visual reading journal, and sub-millisecond zero-JS performance — without social-network bloat.
+
+| Platform | Primary Appeal |
+|---|---|
+| Goodreads | Community & comprehensive review history |
+| StoryGraph | Analytics & mood/pace discovery |
+| Fable | Social identity & visually rewarding reading wraps |
+| Hardcover | Modern cataloging & discovery |
+| **HashBooks** | **Personal ownership, literary depth, beautiful reading journal & analytics, extraordinary speed** |
+
+All features below preserve the non-negotiable constraints in [plan.md](plan.md): **0 external Go dependencies**, **0 bytes of client JS** (`CSP: script-src 'none'`), **100% clean build/lint gate**, and **\$5 VPS efficiency**.
+
+---
+
+## 1. Permanent Reading Journal & Monthly/Annual Wraps *(Very High Priority)*
+
+Make statistics an aesthetic, browsable journal — not just a dashboard — and make it work **immediately upon importing** a Goodreads or StoryGraph CSV (retroactively covering every historical month and year).
+
+- **Routes:**
+  - `GET /journal` → current year & month overview with quick switcher to all historical years/months
+  - `GET /journal/{year}` → Annual Reading Retrospective
+  - `GET /journal/{year}/{month}` → Monthly Reading Wrap (e.g., *December 2026 — Your Month in Literature*)
+- **Metrics & Visuals (100% server-rendered from L1 RAM in `< 2 ms`):**
+  - Books completed, pages read, audiobook hours, average rating (quarter-star precision)
+  - Longest book, favorite / highest-rated book, most-read author
+  - **Original publication centuries** (derived cleanly from signed `int16` `Work.Year`, including BCE/Ancient)
+  - Reading activity calendar for the period
+  - **Cover collage** of every completed book using cached local covers from `data/covers/`
+- **Selectable visual themes / bookplate styles** via pure CSS classes (zero JS).
+
+---
+
+## 2. Opt-In Public Share Cards & Social Preview Links *(High Priority)*
+
+Capture the organic sharing loop of Fable wraps **without building a social network, follower graph, or moderation surface**.
+
+- **Opt-In & Revocable Public URLs:**
+  - Every library stays 100% private by default.
+  - Users can click **"Create share link"** on any Monthly Wrap, Annual Wrap, 5-Star Reads, Currently Reading, Favorite Authors, or Smart Shelf / Custom Collection.
+  - Mints an unguessable 128-bit base64url token (`https://hashbooks.org/s/<token>`) with 1-click revoke/regenerate.
+- **Rich Social Preview Cards (Open Graph / Twitter Cards):**
+  - `GET /s/{token}` renders a fast, zero-JS public showcase page with `<meta property="og:image" content="https://hashbooks.org/s/{token}/card.jpg">`, `og:title`, `og:description`, and `twitter:card="summary_large_image"`.
+  - Pasting the link into iMessage, Discord, Bluesky, X, Reddit, or Slack renders a crisp **1200×630** preview card automatically; clicking it opens the live showcase with a discreet `hashbooks.org` colophon.
+  - Same `/s/{token}/card.jpg` endpoint powers a 1-click **"Download card image"** button for platforms that don't expand links (e.g., Instagram Stories).
+- **Pure-Go Stdlib Raster Card Generator (0 External Deps):**
+  - Social scrapers require raster PNG/JPEG (not SVG) for `og:image`.
+  - Composite cached book covers from `data/covers/` onto a `1200×630` `image.RGBA` canvas using the existing bilinear scaler + editorial framing, with anti-aliased typography rendered from a tiny embedded alpha-bitmap glyph atlas (~12 KB, 2× supersampled downscale).
+  - Cache rendered JPEGs keyed by `(shareToken, libraryVersion)` so viral link previews cost near-zero CPU on a \$5 VPS.
+- **Strict Privacy Boundary:**
+  - Public share views expose only public catalog metadata (title, author, cover), status/finish dates, wrap totals, and optional user-approved rating/review excerpts.
+  - **Never** expose `PrivateNotes`, `ContentWarningNote`, email, unshared books, or other shelves.
+
+---
+
+## 3. Longitudinal Book Record & Literary Depth *(High Priority)*
+
+Turn `/book/{id}` into a 10-year record of your relationship with a book — and directly outperform Fable/Goodreads on classical & literary metadata.
+
+- **"Also reading at the same time" (zero schema change):** Computed live in `< 5 µs` from overlapping `[StartedDate, EndedDate]` intervals across other `ReadThrough`s.
+- **Quotes & favorite passages:** Allow tagging progress notes as *Thought* vs *Quote / Passage* (with page/timestamp) so key passages live alongside reading history.
+- **Per-read-through rating & reflection:** Optionally record a rating/short reflection per `ReadThrough` so re-reads show how your opinion changed over the years (*e.g., 3.5★ in 2021 → 5★ in 2029*).
+- **First-class literary metadata on `/book/{id}`:**
+  - Surface **Translators** and **Narrators** from `Edition.Contributors` as clickable collection links (matching clickable Authors & Series).
+  - Clearly distinguish **Original publication year** (`Work.Year`) vs **Edition publication year** (`Edition.PublishYear`), and **Abridged vs Unabridged** editions.
+  - Visual bookshelves with cover-centric default + optional compact/table view.
+
+---
+
+## 4. Reading Goals & Gentle Activity Rhythm *(Medium Priority)*
+
+Inspired by Apple Books' calm visual restraint, without single-ecosystem streak frustration:
+
+- **Annual reading goals:** Configurable personal targets (books, pages, or listening hours) with a clean server-rendered SVG progress arc.
+- **Format-agnostic weekly activity strip (`S M T W T F S`):** Driven by `ProgressLog` and `ReadThrough` dates across print, ebook, and audio together, with retroactive/backdated logging supported.
+- **Optional reading streaks:** Opt-in (toggleable in Settings) and retroactive-friendly, alongside the existing 365-day reading calendar heatmap so readers never get penalized for switching formats or skipping a weekday.
+
+---
+
+## 5. Deliberate Non-Goals (Keep HashBooks Lean)
+
+- **No social feed, follower graphs, or engagement algorithms.**
+- **No buddy-read / chapter-based UGC discussions or book clubs** (avoids moderation, spam, notifications, and multi-user UGC complexity on a \$5 VPS).
+- **No auto-guessed "Countries represented" map** until a clean, accurate dataset exists (Open Library author nationality/setting metadata is too sparse/noisy; prefer accurate **Original Publication Centuries**, **Translators**, and **Languages**).
+
+---
+
+## 6. Upcoming Engineering & Launch Milestones
+
+- **Mobile-First Visual UI Pass:** Mobile-first base styles with `min-width` breakpoints, thumb-friendly mobile navigation, `≥ 44 px` touch targets, cover-centric + compact shelf view toggle, and optional `<datalist>` search autocomplete.
+- **\$5 VPS Concurrency Load Test:** Benchmark sustained multi-user RPS, p50/p95/p99 latency, GC pauses, and peak RSS under `GOMAXPROCS=1` / `GOMEMLIMIT=512MiB` with 90/10 read/write mix through the group-commit WAL.
+- **Production Auth Flag:** `-disable-local-auth` (`PZ_DISABLE_LOCAL_AUTH`) for OAuth-only public deployments.
+- **Brand & Seed Tooling:** Rename `pagezero` → `hashbooks` (`hashbooks.org`), build `cmd/pz-seed` offline Open Library bulk dump seeder (top 500k–1M works into a pre-warmed `snapshot.bin`), and optionally add secondary L2 metadata fallback adapters (Google Books / Audnexus) behind explicit config.

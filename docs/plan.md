@@ -51,3 +51,9 @@ Zero compiler warnings, formatting diffs, vet issues, or static-analysis finding
 3. `go test -race ./...` passes cleanly.
 4. Zero external deps: `go.mod` contains zero `require` directives (enforced by test).
 5. Zero client JS (Module 6): every HTTP response enforces `Content-Security-Policy: ... script-src 'none'` and zero `<script` tags.
+
+---
+
+## 5. Post-MVP Product Roadmap
+
+See [product-roadmap.md](product-roadmap.md) for the HashBooks positioning and post-MVP roadmap covering the **Reading Journal & Monthly/Annual Wraps**, **Opt-In Public Share Cards (`og:image` 1200×630 JPEG)**, **Longitudinal Book Records**, **Reading Goals**, and launch milestones.
