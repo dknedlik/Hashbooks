@@ -16,12 +16,13 @@ import (
 )
 
 const (
-	defaultBucketWorkSpan  uint64 = 64_000_000
-	bucketIOBufBytes              = 64 * 1024
-	bucketChunkTargetBytes        = 16 * 1024 * 1024
-	maxRetainedChunkCap           = 64 * 1024 * 1024
-	maxEditionsPerWork            = 2000
-	arenaSlabCap                  = 4096
+	defaultBucketWorkSpan   uint64 = 64_000_000
+	bucketIOBufBytes               = 64 * 1024
+	bucketChunkTargetBytes         = 16 * 1024 * 1024
+	maxRetainedChunkCap            = 64 * 1024 * 1024
+	maxEditionsPerWork             = 2000
+	arenaSlabCap                   = 4096
+	maxPlausiblePublishYear int16  = 2028
 
 	edRefHasISBN10 uint8 = 1 << 0
 )
@@ -530,6 +531,7 @@ type bucketArena struct {
 	workEdBuf   []olarchive.EditionRecord
 	edCounts    []int
 	edOffsets   []int
+	edYears     []int16
 	frameBuf    []byte
 	chunkBuf    []byte
 	chunkSpans  []lineSpan
@@ -561,6 +563,7 @@ func (a *bucketArena) reset() {
 	a.workEdBuf = a.workEdBuf[:0]
 	a.edCounts = a.edCounts[:0]
 	a.edOffsets = a.edOffsets[:0]
+	a.edYears = a.edYears[:0]
 	if cap(a.frameBuf) > maxRetainedChunkCap {
 		a.frameBuf = nil
 	} else {
@@ -801,6 +804,15 @@ func prepareBucket(b int, workPath, edPath string, arena *bucketArena) {
 		arena.edOffsets[wi] = pos + 1
 	}
 
+	// Derive missing FirstPublishYear from joined editions before archiving or
+	// selecting L1 candidates, using arena.edYears to avoid per-work allocs.
+	for i := range arena.works {
+		rec := &arena.works[i].rec
+		if rec.FirstPublishYear == 0 && len(rec.Editions) > 0 {
+			rec.FirstPublishYear, arena.edYears = deriveFirstPublishYear(rec.Editions, arena.edYears)
+		}
+	}
+
 	// Drop chunk slice references now that workEdBuf holds only the surviving
 	// records' substrings (GC retains only chunks referenced by live strings).
 	clear(arena.edChunks)
@@ -822,8 +834,24 @@ func compareTempWorks(a, b tempWork) int {
 	if c := cmp.Compare(a.rec.Subtitle, b.rec.Subtitle); c != 0 {
 		return c
 	}
+	aHasYear := a.rec.FirstPublishYear != 0
+	bHasYear := b.rec.FirstPublishYear != 0
+	if aHasYear != bHasYear {
+		if aHasYear {
+			return -1
+		}
+		return 1
+	}
 	if c := cmp.Compare(a.rec.FirstPublishYear, b.rec.FirstPublishYear); c != 0 {
 		return c
+	}
+	aHasCover := a.rec.CoverID != 0
+	bHasCover := b.rec.CoverID != 0
+	if aHasCover != bHasCover {
+		if aHasCover {
+			return -1
+		}
+		return 1
 	}
 	if c := cmp.Compare(a.rec.CoverID, b.rec.CoverID); c != 0 {
 		return c

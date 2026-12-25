@@ -1164,8 +1164,11 @@ func TestPathologicalDumpTorture(t *testing.T) {
 	if len(hot.Description) > maxDescriptionBytes {
 		t.Fatalf("expected description truncated to <=%d bytes, got %d", maxDescriptionBytes, len(hot.Description))
 	}
-	if hot.FirstPublishYear != 0 {
-		t.Fatalf("expected FirstPublishYear=0 for 'c1845' (non-word-boundary prefix), got %d", hot.FirstPublishYear)
+	if y := parseYear("c1845"); y != 0 {
+		t.Fatalf("expected parseYear('c1845')=0 (non-word-boundary prefix), got %d", y)
+	}
+	if hot.FirstPublishYear != -750 {
+		t.Fatalf("expected FirstPublishYear=-750 derived from earliest edition ('c. 750 BCE'), got %d", hot.FirstPublishYear)
 	}
 	if y := parseYear("430 B.C."); y != -430 {
 		t.Fatalf("expected -430 for '430 B.C.', got %d", y)
@@ -1187,6 +1190,498 @@ func TestPathologicalDumpTorture(t *testing.T) {
 	}
 	if hot.Editions[0].OLEditionNum != 1 || hot.Editions[0].Title != "Hot Ed 1 Rich" {
 		t.Fatalf("expected richer duplicate OL1M to win deterministically, got OL%dM %q", hot.Editions[0].OLEditionNum, hot.Editions[0].Title)
+	}
+}
+
+func TestDeriveFirstPublishYear(t *testing.T) {
+	eds := func(years ...int16) []olarchive.EditionRecord {
+		out := make([]olarchive.EditionRecord, len(years))
+		for i, y := range years {
+			out[i].PublishYear = y
+		}
+		return out
+	}
+
+	tests := []struct {
+		name string
+		eds  []olarchive.EditionRecord
+		want int16
+	}{
+		{name: "no dated editions", eds: eds(0, 0), want: 0},
+		{name: "ignores implausible future", eds: eds(2029, 2099, 1965), want: 1965},
+		{name: "only implausible future", eds: eds(2029, 2099), want: 0},
+		{name: "ancient BCE single edition", eds: eds(-750), want: -750},
+		{name: "ancient BCE multiple editions", eds: eds(-750, -700, -500), want: -750},
+		{name: "19th century work", eds: eds(1813, 1850, 1920), want: 1813},
+		{name: "19th century work ignores <1400 typo", eds: eds(100, 1813, 1850, 1890), want: 1813},
+		{name: "modern book ignores typo 100", eds: eds(1965, 1977, 1990, 100), want: 1965},
+		{name: "modern book ignores typo 965", eds: eds(965, 1965, 1977), want: 1965},
+		{name: "corroborated historical editions preserved", eds: eds(1605, 1605, 1950, 1975, 2005), want: 1605},
+		{name: "two editions take minimum without outlier guard", eds: eds(100, 1965), want: 100},
+		{name: "all outliers below cutoff fall back to min", eds: eds(100, 200, 1950), want: 100},
+	}
+
+	var scratch []int16
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var got int16
+			got, scratch = deriveFirstPublishYear(tc.eds, scratch)
+			if got != tc.want {
+				t.Fatalf("deriveFirstPublishYear() = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestFirstPublishYearFallbackEndToEnd(t *testing.T) {
+	dir := t.TempDir()
+	authorsPath := filepath.Join(dir, "authors.txt.gz")
+	worksPath := filepath.Join(dir, "works.txt.gz")
+	editionsPath := filepath.Join(dir, "editions.txt.gz")
+	outArchive := filepath.Join(dir, "ol-archive.bin")
+	outL1 := filepath.Join(dir, "l1")
+
+	writeGzipLines(t, authorsPath, []string{
+		`/type/author	/authors/OL1A	1	2024-01-01	{"name":"Frank Herbert"}`,
+		`/type/author	/authors/OL2A	1	2024-01-01	{"name":"Homer"}`,
+		`/type/author	/authors/OL3A	1	2024-01-01	{"name":"Jane Austen"}`,
+		`/type/author	/authors/OL4A	1	2024-01-01	{"name":"George Orwell"}`,
+	})
+
+	writeGzipLines(t, worksPath, []string{
+		// Blank year -> derives 1965 from editions, ignoring typo 100 and future 2050.
+		`/type/work	/works/OL10W	1	2024-01-01	{"title":"Dune","authors":[{"author":{"key":"/authors/OL1A"}}]}`,
+		// Non-zero work year must remain untouched even with earlier editions.
+		`/type/work	/works/OL20W	1	2024-01-01	{"title":"1984","authors":[{"author":{"key":"/authors/OL4A"}}],"first_publish_date":"1949"}`,
+		// Ancient BCE work with blank work year.
+		`/type/work	/works/OL30W	1	2024-01-01	{"title":"Iliad","authors":[{"author":{"key":"/authors/OL2A"}}]}`,
+		// 19th-century work with blank work year.
+		`/type/work	/works/OL40W	1	2024-01-01	{"title":"Pride and Prejudice","authors":[{"author":{"key":"/authors/OL3A"}}]}`,
+	})
+
+	writeGzipLines(t, editionsPath, []string{
+		`/type/edition	/books/OL101M	1	2024-01-01	{"title":"Dune","works":[{"key":"/works/OL10W"}],"isbn_13":["9780441172719"],"publish_date":"1965","number_of_pages":412}`,
+		`/type/edition	/books/OL102M	1	2024-01-01	{"title":"Dune","works":[{"key":"/works/OL10W"}],"publish_date":"1977"}`,
+		`/type/edition	/books/OL103M	1	2024-01-01	{"title":"Dune","works":[{"key":"/works/OL10W"}],"publish_date":"1990"}`,
+		`/type/edition	/books/OL104M	1	2024-01-01	{"title":"Dune typo","works":[{"key":"/works/OL10W"}],"publish_date":"100"}`,
+		`/type/edition	/books/OL105M	1	2024-01-01	{"title":"Dune future","works":[{"key":"/works/OL10W"}],"publish_date":"2050"}`,
+		`/type/edition	/books/OL201M	1	2024-01-01	{"title":"1984","works":[{"key":"/works/OL20W"}],"isbn_13":["9780451524935"],"publish_date":"1948","number_of_pages":328}`,
+		`/type/edition	/books/OL301M	1	2024-01-01	{"title":"Iliad","works":[{"key":"/works/OL30W"}],"isbn_13":["9780140275360"],"publish_date":"750 BCE","number_of_pages":683}`,
+		`/type/edition	/books/OL401M	1	2024-01-01	{"title":"Pride and Prejudice","works":[{"key":"/works/OL40W"}],"isbn_13":["9780141439518"],"publish_date":"1813","number_of_pages":432}`,
+	})
+
+	if _, err := run(Config{
+		AuthorsPath:    authorsPath,
+		WorksPath:      worksPath,
+		EditionsPath:   editionsPath,
+		OutArchive:     outArchive,
+		OutL1Dir:       outL1,
+		L1MaxWorks:     10,
+		Buckets:        2,
+		Workers:        2,
+		bucketWorkSpan: 100,
+	}); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+
+	wantYears := map[uint32]int16{
+		10: 1965,
+		20: 1949,
+		30: -750,
+		40: 1813,
+	}
+
+	reader, err := olarchive.Open(outArchive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reader.Close() }()
+	for wn, want := range wantYears {
+		rec, found, err := reader.LookupWork(wn)
+		if err != nil || !found {
+			t.Fatalf("archive LookupWork(%d): found=%v err=%v", wn, found, err)
+		}
+		if rec.FirstPublishYear != want {
+			t.Fatalf("archive OL%dW FirstPublishYear = %d, want %d", wn, rec.FirstPublishYear, want)
+		}
+	}
+
+	st, err := store.Open(outL1, store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	foundYears := make(map[string]int16, len(wantYears))
+	for id := uint32(1); id <= uint32(len(wantYears)); id++ {
+		w, ok := st.GetWork(id)
+		if !ok {
+			t.Fatalf("L1 work ID %d not found", id)
+		}
+		foundYears[w.Key] = w.Year
+	}
+	for wn, want := range wantYears {
+		key := fmt.Sprintf("/works/OL%dW", wn)
+		got, ok := foundYears[key]
+		if !ok {
+			t.Fatalf("L1 work %s not found", key)
+		}
+		if got != want {
+			t.Fatalf("L1 %s Year = %d, want %d", key, got, want)
+		}
+	}
+}
+
+func TestCoverMetaTableAndSelection(t *testing.T) {
+	if got := classifyCoverDimensions(0, 500); got != coverTierDead {
+		t.Fatalf("0x500 tier = %d, want 0", got)
+	}
+	if got := classifyCoverDimensions(-1, 500); got != coverTierDead {
+		t.Fatalf("-1x500 tier = %d, want 0", got)
+	}
+	if got := classifyCoverDimensions(1, 1); got != coverTierLow {
+		t.Fatalf("1x1 tier = %d, want 1", got)
+	}
+	if got := classifyCoverDimensions(80, 120); got != coverTierLow {
+		t.Fatalf("80x120 tier = %d, want 1", got)
+	}
+	if got := classifyCoverDimensions(800, 200); got != coverTierLow {
+		t.Fatalf("800x200 banner tier = %d, want 1", got)
+	}
+	if got := classifyCoverDimensions(150, 500); got != coverTierLow {
+		t.Fatalf("150x500 skinny tier = %d, want 1", got)
+	}
+	if got := classifyCoverDimensions(150, 200); got != coverTierGood {
+		t.Fatalf("150x200 tier = %d, want 2", got)
+	}
+	if got := classifyCoverDimensions(400, 600); got != coverTierHighRes {
+		t.Fatalf("400x600 tier = %d, want 3", got)
+	}
+
+	// Parse validation.
+	if _, _, _, ok := parseCoverMetaLine([]byte("id\twidth\theight\tcreated")); ok {
+		t.Fatal("expected header line to be rejected")
+	}
+	if id, w, h, ok := parseCoverMetaLine([]byte("12345\t400\t600\t2024-01-01")); !ok || id != 12345 || w != 400 || h != 600 {
+		t.Fatalf("unexpected parseCoverMetaLine: id=%d w=%d h=%d ok=%v", id, w, h, ok)
+	}
+	if id, w, h, ok := parseCoverMetaLine([]byte("32000042\t0\t0\t2024-01-01")); !ok || id != 32000042 || w != 0 || h != 0 {
+		t.Fatalf("unexpected zero-dim parseCoverMetaLine: id=%d w=%d h=%d ok=%v", id, w, h, ok)
+	}
+
+	meta := newCoverMetaTable()
+	const (
+		deadID       uint32 = 100
+		placeholder  uint32 = 101
+		tinyID       uint32 = 102
+		bannerID     uint32 = 103
+		goodID       uint32 = 104
+		goodID2      uint32 = 105
+		highResID    uint32 = 106
+		overflowHigh uint32 = maxDenseCoverID + 77
+		overflowDead uint32 = maxDenseCoverID + 88
+	)
+	meta.set(placeholder, classifyCoverDimensions(1, 1))
+	meta.set(tinyID, classifyCoverDimensions(80, 120))
+	meta.set(bannerID, classifyCoverDimensions(800, 200))
+	meta.set(goodID, classifyCoverDimensions(200, 300))
+	meta.set(goodID2, classifyCoverDimensions(220, 330))
+	meta.set(highResID, classifyCoverDimensions(400, 600))
+	meta.set(overflowHigh, classifyCoverDimensions(400, 600))
+	meta.set(overflowDead, classifyCoverDimensions(0, 0))
+	// Overwriting a live overflow ID with dead must clear it.
+	meta.set(maxDenseCoverID+99, coverTierHighRes)
+	meta.set(maxDenseCoverID+99, coverTierDead)
+	if got := meta.tier(maxDenseCoverID + 99); got != coverTierDead {
+		t.Fatalf("cleared overflow tier = %d, want 0", got)
+	}
+
+	authors := newAuthorArena()
+	authors.add(1, "Author One")
+
+	ws := workParseScratch{covers: meta}
+	// All dead -> dropped.
+	twDead, ok := ws.parseWorkLine([]byte(`/type/work	/works/OL1W	1	2024-01-01	{"title":"Dead","authors":[{"author":{"key":"/authors/OL1A"}}],"covers":[100,32000088]}`), authors)
+	if !ok || twDead.rec.CoverID != 0 || !ws.droppedDeadCover {
+		t.Fatalf("expected dead cover dropped on work: ok=%v cover=%d dropped=%v", ok, twDead.rec.CoverID, ws.droppedDeadCover)
+	}
+	// Placeholder, tiny, banner lose to high-res portrait.
+	twBest, ok := ws.parseWorkLine([]byte(`/type/work	/works/OL2W	1	2024-01-01	{"title":"Best","authors":[{"author":{"key":"/authors/OL1A"}}],"covers":[101,102,103,104,106]}`), authors)
+	if !ok || twBest.rec.CoverID != highResID || ws.droppedDeadCover {
+		t.Fatalf("expected high-res cover %d on work, got %d dropped=%v", highResID, twBest.rec.CoverID, ws.droppedDeadCover)
+	}
+	// Tier tie keeps first encountered.
+	twTie, ok := ws.parseWorkLine([]byte(`/type/work	/works/OL3W	1	2024-01-01	{"title":"Tie","authors":[{"author":{"key":"/authors/OL1A"}}],"covers":[105,104]}`), authors)
+	if !ok || twTie.rec.CoverID != goodID2 {
+		t.Fatalf("expected first good cover %d on tie, got %d", goodID2, twTie.rec.CoverID)
+	}
+	// Overflow high-res ID beats dense low/good IDs.
+	twOvf, ok := ws.parseWorkLine([]byte(`/type/work	/works/OL4W	1	2024-01-01	{"title":"Overflow","authors":[{"author":{"key":"/authors/OL1A"}}],"covers":[101,104,32000077]}`), authors)
+	if !ok || twOvf.rec.CoverID != overflowHigh {
+		t.Fatalf("expected overflow high-res cover %d, got %d", overflowHigh, twOvf.rec.CoverID)
+	}
+	// droppedDeadCover must reset on subsequent malformed line.
+	if _, ok := ws.parseWorkLine([]byte("malformed"), authors); ok || ws.droppedDeadCover {
+		t.Fatalf("expected droppedDeadCover reset on malformed work line")
+	}
+
+	es := editionParseScratch{covers: meta}
+	teDead, out, _ := es.parseEditionLine([]byte(`/type/edition	/books/OL1M	1	2024-01-01	{"title":"Dead Ed","works":[{"key":"/works/OL1W"}],"covers":[100,999999]}`))
+	if out != editionParsed || teDead.rec.CoverID != 0 || !es.droppedDeadCover {
+		t.Fatalf("expected dead cover dropped on edition: out=%d cover=%d dropped=%v", out, teDead.rec.CoverID, es.droppedDeadCover)
+	}
+	teBest, out, _ := es.parseEditionLine([]byte(`/type/edition	/books/OL2M	1	2024-01-01	{"title":"Best Ed","works":[{"key":"/works/OL1W"}],"covers":[101,103,102,106]}`))
+	if out != editionParsed || teBest.rec.CoverID != highResID || es.droppedDeadCover {
+		t.Fatalf("expected high-res cover %d on edition, got %d dropped=%v", highResID, teBest.rec.CoverID, es.droppedDeadCover)
+	}
+	if _, _, _ = es.parseEditionLine([]byte("malformed")); es.droppedDeadCover {
+		t.Fatalf("expected droppedDeadCover reset on malformed edition line")
+	}
+
+	// Verify same-revision work dedup prefers live cover & non-zero year over 0.
+	dups := []tempWork{
+		{rev: 5, rec: olarchive.WorkRecord{OLWorkNum: 42, Title: "Same", FirstPublishYear: 0, CoverID: 0}},
+		{rev: 5, rec: olarchive.WorkRecord{OLWorkNum: 42, Title: "Same", FirstPublishYear: 1965, CoverID: 10}},
+	}
+	deduped, dupCnt := sortAndDedupeWorks(dups)
+	if dupCnt != 1 || len(deduped) != 1 || deduped[0].rec.CoverID != 10 || deduped[0].rec.FirstPublishYear != 1965 {
+		t.Fatalf("expected live cover 10 and year 1965 to win same-rev dedup, got %+v (dups=%d)", deduped, dupCnt)
+	}
+	coverOnlyDups := []tempWork{
+		{rev: 5, rec: olarchive.WorkRecord{OLWorkNum: 43, Title: "Same", CoverID: 0}},
+		{rev: 5, rec: olarchive.WorkRecord{OLWorkNum: 43, Title: "Same", CoverID: 10}},
+	}
+	deduped, dupCnt = sortAndDedupeWorks(coverOnlyDups)
+	if dupCnt != 1 || len(deduped) != 1 || deduped[0].rec.CoverID != 10 {
+		t.Fatalf("expected live cover 10 to beat stripped cover 0 on same-rev dedup, got %+v (dups=%d)", deduped, dupCnt)
+	}
+
+	// Verify rankCanonicalEditions prefers high-res portrait over tiny/banner/good.
+	eds := []olarchive.EditionRecord{
+		{OLEditionNum: 1, ISBN13: 9780441172719, CoverID: tinyID, Pages: 300, Language: "eng", Format: olarchive.FormatPrint, PublishYear: 1990},
+		{OLEditionNum: 2, ISBN13: 9780441172719, CoverID: goodID, Pages: 300, Language: "eng", Format: olarchive.FormatPrint, PublishYear: 1990},
+		{OLEditionNum: 3, ISBN13: 9780441172719, CoverID: overflowHigh, Pages: 300, Language: "eng", Format: olarchive.FormatPrint, PublishYear: 1990},
+	}
+	ranked := rankCanonicalEditions(eds, nil, meta)
+	if len(ranked) != 3 || eds[ranked[0].idx].OLEditionNum != 3 || eds[ranked[1].idx].OLEditionNum != 2 || eds[ranked[2].idx].OLEditionNum != 1 {
+		t.Fatalf("unexpected ranked order with covers-meta: %+v", ranked)
+	}
+	// With nil meta, smallest OLEditionNum wins tie as before.
+	rankedNoMeta := rankCanonicalEditions(eds, nil, nil)
+	if len(rankedNoMeta) != 3 || eds[rankedNoMeta[0].idx].OLEditionNum != 1 {
+		t.Fatalf("unexpected ranked order without covers-meta: %+v", rankedNoMeta)
+	}
+	_ = deadID
+	_ = overflowDead
+}
+
+func TestCoversMetaEndToEndDeterminism(t *testing.T) {
+	dir := t.TempDir()
+	authorsPath := filepath.Join(dir, "authors.txt.gz")
+	worksPath := filepath.Join(dir, "works.txt.gz")
+	editionsPath := filepath.Join(dir, "editions.txt.gz")
+	coversPlainPath := filepath.Join(dir, "covers.txt")
+	coversGzPath := filepath.Join(dir, "covers.txt.gz")
+
+	writeGzipLines(t, authorsPath, []string{
+		`/type/author	/authors/OL1A	1	2024-01-01	{"name":"Ursula K. Le Guin"}`,
+	})
+	workLines := []string{
+		// Work 10: dead cover stripped; editions provide covers.
+		`/type/work	/works/OL10W	1	2024-01-01	{"title":"The Left Hand of Darkness","authors":[{"author":{"key":"/authors/OL1A"}}],"covers":[500]}`,
+		// Work 20: placeholder loses to overflow high-res portrait.
+		`/type/work	/works/OL20W	1	2024-01-01	{"title":"The Dispossessed","authors":[{"author":{"key":"/authors/OL1A"}}],"covers":[501,32000123]}`,
+		// Same-revision duplicate for work 30: dead cover 500 (becomes 0) must lose to live cover 503.
+		`/type/work	/works/OL30W	2	2024-01-01	{"title":"Earthsea","authors":[{"author":{"key":"/authors/OL1A"}}],"covers":[500]}`,
+		`/type/work	/works/OL30W	2	2024-01-01	{"title":"Earthsea","authors":[{"author":{"key":"/authors/OL1A"}}],"covers":[503]}`,
+	}
+	edLines := []string{
+		// Edition 1: smaller OLEditionNum, tiny cover.
+		`/type/edition	/books/OL101M	1	2024-01-01	{"title":"Left Hand Tiny","works":[{"key":"/works/OL10W"}],"isbn_13":["9780441478125"],"number_of_pages":304,"languages":[{"key":"/languages/eng"}],"physical_format":"Paperback","publish_date":"1969","covers":[502]}`,
+		// Edition 2: larger OLEditionNum, crisp high-res cover -> must win L1 canonical pick!
+		`/type/edition	/books/OL102M	1	2024-01-01	{"title":"Left Hand HighRes","works":[{"key":"/works/OL10W"}],"isbn_13":["9780441007318"],"number_of_pages":304,"languages":[{"key":"/languages/eng"}],"physical_format":"Paperback","publish_date":"1987","covers":[503]}`,
+		// Edition 3: only dead cover -> stripped to 0.
+		`/type/edition	/books/OL103M	1	2024-01-01	{"title":"Left Hand Dead","works":[{"key":"/works/OL10W"}],"isbn_13":["9780441478132"],"number_of_pages":304,"covers":[500]}`,
+		// Work 20 edition with banner + overflow high-res.
+		`/type/edition	/books/OL201M	1	2024-01-01	{"title":"The Dispossessed","works":[{"key":"/works/OL20W"}],"isbn_13":["9780061054884"],"number_of_pages":387,"languages":[{"key":"/languages/eng"}],"physical_format":"Paperback","publish_date":"1974","covers":[504,32000123]}`,
+	}
+	// Populate >2,200 additional works and editions so -workers 4 genuinely
+	// executes multiple lineBatchMaxLines (1,024-line) batches concurrently.
+	const extraWorks = 2250
+	expectedDeadDropped := uint64(3) // OL10W + OL30W(dup) + OL103M
+	coverChoices := []string{"500", "501,503", "502", "504,32000123", "500,502"}
+	for i := 0; i < extraWorks; i++ {
+		wn := 100 + i
+		wCover := coverChoices[i%len(coverChoices)]
+		if wCover == "500" {
+			expectedDeadDropped++
+		}
+		workLines = append(workLines, fmt.Sprintf(`/type/work	/works/OL%dW	1	2024-01-01	{"title":"Batch Work %d","authors":[{"author":{"key":"/authors/OL1A"}}],"covers":[%s]}`, wn, wn, wCover))
+
+		en := 1000 + i
+		eCover := coverChoices[(i+2)%len(coverChoices)]
+		if eCover == "500" {
+			expectedDeadDropped++
+		}
+		edLines = append(edLines, fmt.Sprintf(`/type/edition	/books/OL%dM	1	2024-01-01	{"title":"Batch Ed %d","works":[{"key":"/works/OL%dW"}],"number_of_pages":200,"publish_date":"2001","covers":[%s]}`, en, en, wn, eCover))
+	}
+	writeGzipLines(t, worksPath, workLines)
+	writeGzipLines(t, editionsPath, edLines)
+
+	coverLines := []string{
+		"id\twidth\theight\tcreated",
+		"500\t0\t0\t2024-01-01",
+		"501\t1\t1\t2024-01-01",
+		"502\t80\t120\t2024-01-01",
+		"503\t400\t600\t2024-01-01",
+		"504\t800\t200\t2024-01-01",
+		"32000123\t450\t700\t2024-01-01",
+	}
+	if err := os.WriteFile(coversPlainPath, []byte(strings.Join(coverLines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeGzipLines(t, coversGzPath, coverLines)
+
+	// Header-only or malformed covers-meta must fail fast before Pass 3.
+	emptyCoversPath := filepath.Join(dir, "covers-empty.txt")
+	if err := os.WriteFile(emptyCoversPath, []byte("id\twidth\theight\tcreated\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := run(Config{
+		AuthorsPath:    authorsPath,
+		WorksPath:      worksPath,
+		EditionsPath:   editionsPath,
+		CoversMetaPath: emptyCoversPath,
+		OutArchive:     filepath.Join(dir, "should-not-exist.bin"),
+		Buckets:        2,
+		Workers:        2,
+	}); err == nil || !strings.Contains(err.Error(), "0 live covers") {
+		t.Fatalf("expected error rejecting header-only covers-meta, got %v", err)
+	}
+
+	runOnce := func(name, coversPath string, workers int) (Manifest, string, string) {
+		outDir := filepath.Join(dir, name)
+		archPath := filepath.Join(outDir, "ol-archive.bin")
+		l1Dir := filepath.Join(outDir, "l1")
+		m, err := run(Config{
+			AuthorsPath:    authorsPath,
+			WorksPath:      worksPath,
+			EditionsPath:   editionsPath,
+			CoversMetaPath: coversPath,
+			OutArchive:     archPath,
+			OutL1Dir:       l1Dir,
+			L1MaxWorks:     50,
+			Buckets:        4,
+			Workers:        workers,
+			bucketWorkSpan: 2500,
+		})
+		if err != nil {
+			t.Fatalf("run(%s): %v", name, err)
+		}
+		return m, archPath, l1Dir
+	}
+
+	m1, arch1, l1Dir1 := runOnce("plain-w1", coversPlainPath, 1)
+	m4, arch4, l1Dir4 := runOnce("gz-w4", coversGzPath, 4)
+
+	if m1.ParseStats != m4.ParseStats {
+		t.Fatalf("ParseStats mismatch:\n  w1=%+v\n  w4=%+v", m1.ParseStats, m4.ParseStats)
+	}
+	if m1.ParseStats.CoversMetaRead != 7 || m1.ParseStats.CoversMetaAccepted != 5 || m1.ParseStats.DeadCoversDropped != expectedDeadDropped {
+		t.Fatalf("unexpected cover stats: %+v (want dead=%d)", m1.ParseStats, expectedDeadDropped)
+	}
+
+	// Verify seed-manifest.json contains covers_meta input & parse counts.
+	rawManifest, err := os.ReadFile(filepath.Join(l1Dir1, "seed-manifest.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var diskManifest Manifest
+	if err := json.Unmarshal(rawManifest, &diskManifest); err != nil {
+		t.Fatal(err)
+	}
+	if diskManifest.Inputs["covers_meta"].Path != coversPlainPath || diskManifest.Inputs["covers_meta"].Bytes == 0 {
+		t.Fatalf("unexpected manifest covers_meta input: %+v", diskManifest.Inputs["covers_meta"])
+	}
+	if diskManifest.ParseStats.DeadCoversDropped != expectedDeadDropped || diskManifest.ParseStats.CoversMetaAccepted != 5 {
+		t.Fatalf("unexpected manifest cover stats: %+v", diskManifest.ParseStats)
+	}
+
+	snap1, err := os.ReadFile(filepath.Join(l1Dir1, "snapshot.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap4, err := os.ReadFile(filepath.Join(l1Dir4, "snapshot.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(snap1, snap4) {
+		t.Fatalf("L1 snapshot.bin mismatch between plain/w1 and gz/w4")
+	}
+
+	r1, err := olarchive.Open(arch1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = r1.Close() }()
+	r4, err := olarchive.Open(arch4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = r4.Close() }()
+	for _, wn := range []uint32{10, 20, 30, 100, 1500, 2349} {
+		w1, ok1, err1 := r1.LookupWork(wn)
+		w4, ok4, err4 := r4.LookupWork(wn)
+		if err1 != nil || err4 != nil || ok1 != ok4 || !reflect.DeepEqual(w1, w4) {
+			t.Fatalf("archive work %d mismatch between w1 and w4", wn)
+		}
+	}
+
+	// Verify L2 archive stripped dead covers, kept live same-rev cover, and chose high-res portrait covers.
+	w10, _, _ := r1.LookupWork(10)
+	if w10.CoverID != 0 {
+		t.Fatalf("expected dead work cover stripped to 0, got %d", w10.CoverID)
+	}
+	if w10.FirstPublishYear != 1969 {
+		t.Fatalf("expected derived FirstPublishYear=1969, got %d", w10.FirstPublishYear)
+	}
+	w20, _, _ := r1.LookupWork(20)
+	if w20.CoverID != 32000123 {
+		t.Fatalf("expected overflow high-res cover 32000123, got %d", w20.CoverID)
+	}
+	w30, _, _ := r1.LookupWork(30)
+	if w30.CoverID != 503 {
+		t.Fatalf("expected live cover 503 to win same-rev dedup on OL30W, got %d", w30.CoverID)
+	}
+
+	// Verify L1 canonical edition chose high-res portrait cover 503 and overflow cover 32000123.
+	st, err := store.Open(l1Dir1, store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	worksByKey := make(map[string]model.Work, 50)
+	for id := uint32(1); id <= 50; id++ {
+		w, ok := st.GetWork(id)
+		if !ok {
+			break
+		}
+		worksByKey[w.Key] = w
+	}
+	lw10, found := worksByKey["/works/OL10W"]
+	if !found {
+		t.Fatal("OL10W missing from L1")
+	}
+	eds := st.ListEditions(lw10.ID)
+	if len(eds) != 1 || eds[0].OpenLibraryCoverID != 503 {
+		t.Fatalf("expected canonical L1 edition with high-res cover 503, got %+v", eds)
+	}
+	lw20, found := worksByKey["/works/OL20W"]
+	if !found {
+		t.Fatal("OL20W missing from L1")
+	}
+	eds20 := st.ListEditions(lw20.ID)
+	if len(eds20) != 1 || eds20[0].OpenLibraryCoverID != 32000123 {
+		t.Fatalf("expected canonical L1 edition with overflow cover 32000123, got %+v", eds20)
 	}
 }
 

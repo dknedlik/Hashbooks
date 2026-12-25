@@ -70,11 +70,12 @@ func releaseLineBatch(b *lineBatch) {
 }
 
 type partitionStats struct {
-	read         uint64
-	accepted     uint64
-	skipped      uint64
-	unlinked     uint64
-	invalidISBNs uint64
+	read              uint64
+	accepted          uint64
+	skipped           uint64
+	unlinked          uint64
+	invalidISBNs      uint64
+	deadCoversDropped uint64
 }
 
 // runParallelPartition streams lines from path on 1 reader goroutine into pooled
@@ -194,6 +195,7 @@ func runParallelPartition(
 		total.skipped += perWorker[i].skipped
 		total.unlinked += perWorker[i].unlinked
 		total.invalidISBNs += perWorker[i].invalidISBNs
+		total.deadCoversDropped += perWorker[i].deadCoversDropped
 	}
 	return fileSize, total, firstErr
 }
@@ -205,6 +207,7 @@ type Config struct {
 	EditionsPath   string
 	RatingsPath    string
 	ReadingLogPath string
+	CoversMetaPath string
 	OutArchive     string
 	OutL1Dir       string
 	L1MaxWorks     int
@@ -244,6 +247,9 @@ type ParseStats struct {
 	AuthorsRead         uint64 `json:"authors_read"`
 	AuthorsAccepted     uint64 `json:"authors_accepted"`
 	AuthorsArenaBytes   int    `json:"authors_arena_bytes"`
+	CoversMetaRead      uint64 `json:"covers_meta_read"`
+	CoversMetaAccepted  uint64 `json:"covers_meta_accepted"`
+	DeadCoversDropped   uint64 `json:"dead_covers_dropped"`
 	WorksRead           uint64 `json:"works_read"`
 	WorksAccepted       uint64 `json:"works_accepted"`
 	WorksSkipped        uint64 `json:"works_skipped"`
@@ -310,6 +316,7 @@ func main() {
 	flag.StringVar(&cfg.EditionsPath, "editions", "", "path to ol_dump_editions_latest.txt.gz (required)")
 	flag.StringVar(&cfg.RatingsPath, "ratings", "", "path to ol_dump_ratings_latest.txt.gz (optional)")
 	flag.StringVar(&cfg.ReadingLogPath, "reading-log", "", "path to ol_dump_reading-log_latest.txt.gz (optional)")
+	flag.StringVar(&cfg.CoversMetaPath, "covers-meta", "", "path to Open Library covers metadata dump .txt or .txt.gz (optional)")
 	flag.StringVar(&cfg.OutArchive, "out-archive", "", "output path for L2 ol-archive.bin")
 	flag.StringVar(&cfg.OutL1Dir, "out-l1", "", "output directory for L1 snapshot.bin + wal.log + seed-manifest.json")
 	flag.IntVar(&cfg.L1MaxWorks, "l1-max-works", 1_000_000, "maximum works to include in L1 RAM seed")
@@ -513,6 +520,36 @@ func run(cfg Config) (Manifest, error) {
 			m.ParseStats.AuthorsAccepted, m.ParseStats.AuthorsRead, float64(authors.bytes())/(1024*1024))
 	}
 
+	// Optional Pass 2B: Covers metadata quality index (pointer-free, read-only across Pass 3 & 5).
+	var covers *coverMetaTable
+	if cfg.CoversMetaPath != "" {
+		covers = newCoverMetaTable()
+		sz, err := forEachTSVLine(cfg.CoversMetaPath, func(line []byte) error {
+			m.ParseStats.CoversMetaRead++
+			logProg("covers-meta", m.ParseStats.CoversMetaRead)
+			id, w, h, ok := parseCoverMetaLine(line)
+			if !ok {
+				return nil
+			}
+			tier := classifyCoverDimensions(w, h)
+			covers.set(id, tier)
+			if tier > coverTierDead {
+				m.ParseStats.CoversMetaAccepted++
+			}
+			return nil
+		})
+		if err != nil {
+			return Manifest{}, fmt.Errorf("pass 2 (covers-meta): %w", err)
+		}
+		if m.ParseStats.CoversMetaAccepted == 0 {
+			return Manifest{}, fmt.Errorf("pass 2 (covers-meta): refused to apply empty or invalid covers metadata file %q (%d rows read, 0 live covers)",
+				cfg.CoversMetaPath, m.ParseStats.CoversMetaRead)
+		}
+		m.Inputs["covers_meta"] = InputFileInfo{Path: cfg.CoversMetaPath, Bytes: sz}
+		log.Printf("hb-seed: pass 2B covers-meta done (%d/%d live, %.1f MiB dense table)",
+			m.ParseStats.CoversMetaAccepted, m.ParseStats.CoversMetaRead, float64(covers.bytes())/(1024*1024))
+	}
+
 	// Pass 3A: Partition works into ascending OLWorkNum range buckets in parallel.
 	workWriters, err := openBucketWriters(workBucketDir, "work", cfg.Buckets)
 	if err != nil {
@@ -521,6 +558,7 @@ func run(cfg Config) (Manifest, error) {
 	workScratches := make([]workParseScratch, cfg.Workers)
 	workStageBufs := make([][][]byte, cfg.Workers)
 	for w := range cfg.Workers {
+		workScratches[w].covers = covers
 		workStageBufs[w] = make([][]byte, cfg.Buckets)
 	}
 	worksSize, workStats, err := runParallelPartition(cfg.WorksPath, "works", cfg.Workers, cfg.Progress,
@@ -534,6 +572,9 @@ func run(cfg Config) (Manifest, error) {
 				if !valid {
 					st.skipped++
 					continue
+				}
+				if scratch.droppedDeadCover {
+					st.deadCoversDropped++
 				}
 				b := bucketForWork(tw.rec.OLWorkNum, cfg.Buckets, cfg.bucketWorkSpan)
 				stage[b] = appendFramedTempWork(stage[b], tw)
@@ -591,6 +632,7 @@ func run(cfg Config) (Manifest, error) {
 	edScratches := make([]editionParseScratch, cfg.Workers)
 	edStageBufs := make([][][]byte, cfg.Workers)
 	for w := range cfg.Workers {
+		edScratches[w].covers = covers
 		edStageBufs[w] = make([][]byte, cfg.Buckets)
 	}
 	editionsSize, edStats, err := runParallelPartition(cfg.EditionsPath, "editions", cfg.Workers, cfg.Progress,
@@ -610,6 +652,9 @@ func run(cfg Config) (Manifest, error) {
 					st.unlinked++
 					st.skipped++
 					continue
+				}
+				if scratch.droppedDeadCover {
+					st.deadCoversDropped++
 				}
 				b := bucketForWork(te.olWorkNum, cfg.Buckets, cfg.bucketWorkSpan)
 				stage[b] = appendFramedTempEdition(stage[b], te)
@@ -653,7 +698,11 @@ func run(cfg Config) (Manifest, error) {
 	m.ParseStats.EditionsSkipped = edStats.skipped
 	m.ParseStats.UnlinkedEditions = edStats.unlinked
 	m.ParseStats.InvalidISBNs = edStats.invalidISBNs
+	m.ParseStats.DeadCoversDropped = workStats.deadCoversDropped + edStats.deadCoversDropped
 	m.Inputs["editions"] = InputFileInfo{Path: cfg.EditionsPath, Bytes: editionsSize}
+	if cfg.OutL1Dir == "" {
+		covers = nil
+	}
 	log.Printf("hb-seed: pass 3B editions done (%d/%d accepted, %d unlinked, %d invalid ISBNs, %d workers)",
 		m.ParseStats.EditionsAccepted, m.ParseStats.EditionsRead, m.ParseStats.UnlinkedEditions, m.ParseStats.InvalidISBNs, cfg.Workers)
 
@@ -806,7 +855,7 @@ func run(cfg Config) (Manifest, error) {
 			}
 			return Manifest{}, errors.New("pass 5 (build L1): 0 eligible L1 works; refusing to publish empty L1 snapshot")
 		}
-		l1Stats, skippedDupEds, err := buildL1Snapshot(archivePath, cfg.OutL1Dir, topK.sortedDesc())
+		l1Stats, skippedDupEds, err := buildL1Snapshot(archivePath, cfg.OutL1Dir, topK.sortedDesc(), covers)
 		if err != nil {
 			return Manifest{}, fmt.Errorf("pass 5 (build L1): %w", err)
 		}
@@ -830,7 +879,7 @@ type stagedL1Edition struct {
 	ed model.Edition
 }
 
-func buildL1Snapshot(archivePath, outDir string, candidates []l1Candidate) (*L1ManifestStats, uint64, error) {
+func buildL1Snapshot(archivePath, outDir string, candidates []l1Candidate, covers *coverMetaTable) (*L1ManifestStats, uint64, error) {
 	reader, err := olarchive.Open(archivePath)
 	if err != nil {
 		return nil, 0, err
@@ -879,7 +928,7 @@ func buildL1Snapshot(archivePath, outDir string, candidates []l1Candidate) (*L1M
 			return nil, 0, fmt.Errorf("AddWork OL%dW: %w", rec.OLWorkNum, err)
 		}
 
-		ranked = rankCanonicalEditions(rec.Editions, ranked)
+		ranked = rankCanonicalEditions(rec.Editions, ranked, covers)
 		if len(ranked) == 0 {
 			worksWithoutEd++
 			continue

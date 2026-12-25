@@ -32,7 +32,208 @@ const (
 	maxPlausiblePages   = 50000
 	minPlausibleYear    = -5000
 	maxPlausibleYear    = 2100
+
+	maxDenseCoverID = 32_000_000
+
+	coverTierDead    uint8 = 0
+	coverTierLow     uint8 = 1
+	coverTierGood    uint8 = 2
+	coverTierHighRes uint8 = 3
 )
+
+// coverMetaTable stores 2-bit cover quality tiers indexed by Open Library cover ID.
+// IDs below maxDenseCoverID use a flat 2-bit-packed byte slice (~7.6 MiB, O(1),
+// lock-free, noscan); higher IDs spill into a pointer-free map[uint32]uint8.
+type coverMetaTable struct {
+	dense    []uint8
+	overflow map[uint32]uint8
+}
+
+func newCoverMetaTable() *coverMetaTable {
+	return &coverMetaTable{
+		dense: make([]uint8, maxDenseCoverID/4),
+	}
+}
+
+func (t *coverMetaTable) set(id uint32, tier uint8) {
+	if id == 0 {
+		return
+	}
+	if id < maxDenseCoverID {
+		idx := id >> 2
+		shift := (id & 3) << 1
+		mask := uint8(0x03) << shift
+		t.dense[idx] = (t.dense[idx] &^ mask) | ((tier & 0x03) << shift)
+		return
+	}
+	if tier == coverTierDead {
+		if t.overflow != nil {
+			delete(t.overflow, id)
+		}
+		return
+	}
+	if t.overflow == nil {
+		t.overflow = make(map[uint32]uint8)
+	}
+	t.overflow[id] = tier
+}
+
+func (t *coverMetaTable) tier(id uint32) uint8 {
+	if t == nil || id == 0 {
+		return coverTierDead
+	}
+	if id < maxDenseCoverID {
+		return (t.dense[id>>2] >> ((id & 3) << 1)) & 0x03
+	}
+	if t.overflow == nil {
+		return coverTierDead
+	}
+	return t.overflow[id]
+}
+
+func (t *coverMetaTable) bytes() int {
+	if t == nil {
+		return 0
+	}
+	return len(t.dense)
+}
+
+func classifyCoverDimensions(width, height int) uint8 {
+	if width <= 0 || height <= 0 {
+		return coverTierDead
+	}
+	w := int64(width)
+	h := int64(height)
+	if w < 150 || h < 200 || w*100 < h*40 || w*100 > h*98 {
+		return coverTierLow
+	}
+	if w >= 300 && h >= 450 {
+		return coverTierHighRes
+	}
+	return coverTierGood
+}
+
+func parseNonNegIntBytes(b []byte) (int, bool) {
+	if len(b) == 0 {
+		return 0, false
+	}
+	var v int64
+	for _, c := range b {
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		v = v*10 + int64(c-'0')
+		if v > math.MaxInt32 {
+			return 0, false
+		}
+	}
+	return int(v), true
+}
+
+// parseCoverMetaLine parses one row of Open Library's covers metadata dump
+// (cover_id \t width \t height \t created) with zero heap allocations.
+func parseCoverMetaLine(line []byte) (id uint32, width, height int, ok bool) {
+	i1 := bytes.IndexByte(line, '\t')
+	if i1 <= 0 {
+		return 0, 0, 0, false
+	}
+	id = parseUint32Bytes(line[:i1])
+	if id == 0 {
+		return 0, 0, 0, false
+	}
+	rest := line[i1+1:]
+	i2 := bytes.IndexByte(rest, '\t')
+	if i2 <= 0 {
+		return 0, 0, 0, false
+	}
+	w, wOK := parseNonNegIntBytes(rest[:i2])
+	if !wOK {
+		return 0, 0, 0, false
+	}
+	rest = rest[i2+1:]
+	i3 := bytes.IndexByte(rest, '\t')
+	hBytes := rest
+	if i3 >= 0 {
+		hBytes = rest[:i3]
+	}
+	h, hOK := parseNonNegIntBytes(hBytes)
+	if !hOK {
+		return 0, 0, 0, false
+	}
+	return id, w, h, true
+}
+
+func pickBestCover(covers []int64, meta *coverMetaTable) (coverID uint32, droppedDead bool) {
+	if meta == nil {
+		return firstPositiveCover(covers), false
+	}
+	var bestID uint32
+	var bestTier uint8
+	sawPositive := false
+	for _, raw := range covers {
+		if raw <= 0 || raw > math.MaxUint32 {
+			continue
+		}
+		sawPositive = true
+		id := uint32(raw)
+		tier := meta.tier(id)
+		if tier > bestTier {
+			bestTier = tier
+			bestID = id
+			if bestTier == coverTierHighRes {
+				break
+			}
+		}
+	}
+	if sawPositive && bestID == 0 {
+		return 0, true
+	}
+	return bestID, false
+}
+
+// deriveFirstPublishYear computes a fallback FirstPublishYear from dated
+// editions using scratch to avoid per-work heap allocations. It applies a
+// typo-outlier guard so a single corrupted year cannot skew modern works while
+// preserving genuine BCE and early-modern works.
+func deriveFirstPublishYear(eds []olarchive.EditionRecord, scratch []int16) (int16, []int16) {
+	years := scratch[:0]
+	for i := range eds {
+		y := eds[i].PublishYear
+		if y != 0 && y <= maxPlausiblePublishYear {
+			years = append(years, y)
+		}
+	}
+	if len(years) == 0 {
+		return 0, years
+	}
+	slices.Sort(years)
+	if len(years) >= 3 {
+		median := years[len(years)/2]
+		var minAllowed int16 = math.MinInt16
+		switch {
+		case median >= 1900:
+			minAllowed = 1800
+		case median >= 1800:
+			minAllowed = 1400
+		}
+		if minAllowed != math.MinInt16 {
+			belowCount := 0
+			for _, y := range years {
+				if y < minAllowed {
+					belowCount++
+				} else {
+					break
+				}
+			}
+			// Only drop an isolated single-edition typo; corroborated historical
+			// dates (belowCount >= 2) are preserved.
+			if belowCount == 1 && belowCount < len(years) {
+				return years[1], years
+			}
+		}
+	}
+	return years[0], years
+}
 
 // openTSV opens a plain or gzip-compressed TSV dump file and streams lines
 // without bufio.Scanner's 64 KiB token cap.
@@ -696,9 +897,11 @@ func (d *olWorkDoc) reset() {
 }
 
 type workParseScratch struct {
-	doc      olWorkDoc
-	authors  []string
-	subjects []string
+	doc              olWorkDoc
+	authors          []string
+	subjects         []string
+	covers           *coverMetaTable
+	droppedDeadCover bool
 }
 
 type tempWork struct {
@@ -707,6 +910,7 @@ type tempWork struct {
 }
 
 func (s *workParseScratch) parseWorkLine(line []byte, authors *authorArena) (tempWork, bool) {
+	s.droppedDeadCover = false
 	_, key, rev, payload, ok := splitDumpTSV(line)
 	if !ok {
 		return tempWork{}, false
@@ -719,6 +923,7 @@ func (s *workParseScratch) parseWorkLine(line []byte, authors *authorArena) (tem
 }
 
 func (s *workParseScratch) parseWorkPayload(workNum, rev uint32, payload []byte, authors *authorArena) (tempWork, bool) {
+	s.droppedDeadCover = false
 	s.doc.reset()
 	if err := json.Unmarshal(payload, &s.doc); err != nil {
 		return tempWork{}, false
@@ -762,6 +967,9 @@ func (s *workParseScratch) parseWorkPayload(workNum, rev uint32, payload []byte,
 	s.authors = resolved
 	s.subjects = cleanSubjectsInto(s.doc.Subjects, s.subjects)
 
+	coverID, droppedDead := pickBestCover(s.doc.Covers, s.covers)
+	s.droppedDeadCover = droppedDead
+
 	return tempWork{
 		rev: rev,
 		rec: olarchive.WorkRecord{
@@ -770,7 +978,7 @@ func (s *workParseScratch) parseWorkPayload(workNum, rev uint32, payload []byte,
 			Subtitle:         truncateUTF8(normalizeWhitespace(s.doc.Subtitle), maxTitleBytes),
 			Authors:          s.authors,
 			FirstPublishYear: parseYear(s.doc.FirstPublish),
-			CoverID:          firstPositiveCover(s.doc.Covers),
+			CoverID:          coverID,
 			SeriesName:       s.doc.Series.Value,
 			Description:      s.doc.Description.Value,
 			Subjects:         s.subjects,
@@ -821,8 +1029,10 @@ func (d *olEditionDoc) reset() {
 }
 
 type editionParseScratch struct {
-	doc      olEditionDoc
-	contribs []olarchive.Contributor
+	doc              olEditionDoc
+	contribs         []olarchive.Contributor
+	covers           *coverMetaTable
+	droppedDeadCover bool
 }
 
 type editionParseOutcome uint8
@@ -839,6 +1049,7 @@ type tempEdition struct {
 }
 
 func (s *editionParseScratch) parseEditionLine(line []byte) (ed tempEdition, outcome editionParseOutcome, invalidISBNs int) {
+	s.droppedDeadCover = false
 	_, key, _, payload, splitOK := splitDumpTSV(line)
 	if !splitOK {
 		return tempEdition{}, editionMalformed, 0
@@ -855,6 +1066,7 @@ func (s *editionParseScratch) parseEditionLine(line []byte) (ed tempEdition, out
 }
 
 func (s *editionParseScratch) parseEditionPayload(edNum uint32, payload []byte) (ed tempEdition, ok bool, invalidISBNs int) {
+	s.droppedDeadCover = false
 	s.doc.reset()
 	if err := json.Unmarshal(payload, &s.doc); err != nil {
 		return tempEdition{}, false, 0
@@ -945,6 +1157,9 @@ func (s *editionParseScratch) parseEditionPayload(edNum uint32, payload []byte) 
 	}
 	s.contribs = contribs
 
+	coverID, droppedDead := pickBestCover(s.doc.Covers, s.covers)
+	s.droppedDeadCover = droppedDead
+
 	return tempEdition{
 		olWorkNum: parentWorkNum,
 		rec: olarchive.EditionRecord{
@@ -957,7 +1172,7 @@ func (s *editionParseScratch) parseEditionPayload(edNum uint32, payload []byte) 
 			PublishYear:  parseYear(s.doc.PublishDate),
 			Publisher:    publisher,
 			Language:     lang,
-			CoverID:      firstPositiveCover(s.doc.Covers),
+			CoverID:      coverID,
 			Contributors: s.contribs,
 			Abridged:     detectAbridged(s.doc.PhysicalFormat, rawTitle),
 		},
@@ -1032,8 +1247,9 @@ type scoredEdition struct {
 
 // rankCanonicalEditions returns reliable edition indices ordered from best to
 // worst candidate for L1 hot RAM (preferring valid checksummed ISBN-13 + cover
-// ID + plausible page count, breaking ties by smaller OLEditionNum).
-func rankCanonicalEditions(eds []olarchive.EditionRecord, dst []scoredEdition) []scoredEdition {
+// ID + plausible page count, breaking ties by smaller OLEditionNum). When
+// covers is non-nil, higher-tier portrait covers receive a quality bonus.
+func rankCanonicalEditions(eds []olarchive.EditionRecord, dst []scoredEdition, covers *coverMetaTable) []scoredEdition {
 	dst = dst[:0]
 	for i, ed := range eds {
 		if ed.OLEditionNum == 0 {
@@ -1052,6 +1268,16 @@ func rankCanonicalEditions(eds []olarchive.EditionRecord, dst []scoredEdition) [
 		}
 		if hasCover {
 			score += 40
+			if covers != nil {
+				switch covers.tier(ed.CoverID) {
+				case coverTierHighRes:
+					score += 25
+				case coverTierGood:
+					score += 15
+				case coverTierLow:
+					score += 3
+				}
+			}
 		}
 		if hasPages {
 			score += 20
