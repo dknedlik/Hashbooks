@@ -8,7 +8,7 @@
       <input type="hidden" name="csrf" value="{{.AnonCSRF}}">
       <div class="field">
         <label for="handle">Handle</label>
-        <input id="handle" name="handle" type="text" required pattern="[a-z0-9][a-z0-9_\-]{0,31}" autocomplete="username" value="{{.Handle}}" placeholder="jane-reader">
+        <input id="handle" name="handle" type="text" required pattern="[A-Za-z0-9]([A-Za-z0-9_-]{0,30}[A-Za-z0-9])?" title="1–32 letters, numbers, hyphens, or underscores (no leading or trailing - or _)" autocomplete="username" value="{{.Handle}}" placeholder="jane-reader">
       </div>
       <div class="field">
         <label for="display_name">Display name</label>
