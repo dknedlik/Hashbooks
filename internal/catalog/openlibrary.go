@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"pagezero/internal/model"
 	"pagezero/internal/store"
@@ -22,10 +23,11 @@ type SearchOptions struct {
 }
 
 type SearchHit struct {
-	Work       model.Work
-	Edition    model.Edition
-	InLibrary  bool
-	UserStatus model.Status
+	Work         model.Work
+	Edition      model.Edition
+	EditionCount int
+	InLibrary    bool
+	UserStatus   model.Status
 }
 
 type SearchResults struct {
@@ -121,6 +123,187 @@ func workName(w model.Work) [2]string {
 
 func normalized(s string) string { return strings.ToLower(model.NormalizeWhitespace(s)) }
 
+func foldRune(r rune) (string, bool) {
+	switch r {
+	case 'à', 'á', 'â', 'ã', 'ä', 'å', 'ā', 'ă', 'ą', 'ǎ':
+		return "a", true
+	case 'æ':
+		return "ae", true
+	case 'ç', 'ć', 'ĉ', 'ċ', 'č':
+		return "c", true
+	case 'ď', 'đ', 'ð':
+		return "d", true
+	case 'è', 'é', 'ê', 'ë', 'ē', 'ĕ', 'ė', 'ę', 'ě':
+		return "e", true
+	case 'ĝ', 'ğ', 'ġ', 'ģ':
+		return "g", true
+	case 'ĥ', 'ħ':
+		return "h", true
+	case 'ì', 'í', 'î', 'ï', 'ĩ', 'ī', 'ĭ', 'į', 'ı':
+		return "i", true
+	case 'ĵ':
+		return "j", true
+	case 'ķ':
+		return "k", true
+	case 'ĺ', 'ļ', 'ľ', 'ŀ', 'ł':
+		return "l", true
+	case 'ñ', 'ń', 'ņ', 'ň':
+		return "n", true
+	case 'ò', 'ó', 'ô', 'õ', 'ö', 'ø', 'ō', 'ŏ', 'ő', 'ǒ':
+		return "o", true
+	case 'œ':
+		return "oe", true
+	case 'ŕ', 'ŗ', 'ř':
+		return "r", true
+	case 'ś', 'ŝ', 'ş', 'š', 'ș':
+		return "s", true
+	case 'ß':
+		return "ss", true
+	case 'ţ', 'ť', 'ŧ', 'ț':
+		return "t", true
+	case 'ù', 'ú', 'û', 'ü', 'ũ', 'ū', 'ŭ', 'ů', 'ű', 'ų', 'ǔ':
+		return "u", true
+	case 'ŵ':
+		return "w", true
+	case 'ý', 'ÿ', 'ŷ':
+		return "y", true
+	case 'ź', 'ż', 'ž':
+		return "z", true
+	case 'þ':
+		return "th", true
+	default:
+		return "", false
+	}
+}
+
+func foldMatch(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	lastSpace := true
+	for _, r := range strings.ToLower(s) {
+		if unicode.Is(unicode.Mn, r) {
+			continue
+		}
+		switch r {
+		case '\'', '\u2019', '\u2018', '\u02bc', '`':
+			continue
+		}
+		if rep, ok := foldRune(r); ok {
+			b.WriteString(rep)
+			lastSpace = false
+			continue
+		}
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			b.WriteRune(r)
+			lastSpace = false
+		} else if !lastSpace {
+			b.WriteByte(' ')
+			lastSpace = true
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func mainTitle(s string) string {
+	s = model.NormalizeWhitespace(s)
+	lower := strings.ToLower(s)
+	cut := len(s)
+	for _, sep := range []string{":", ", or ", ", or,", "; or ", "; or,", " or,"} {
+		if idx := strings.Index(lower, sep); idx > 0 && idx < cut {
+			cut = idx
+		}
+	}
+	return strings.TrimSpace(s[:cut])
+}
+
+func authorPairMatch(a, b string) bool {
+	fa, fb := foldMatch(a), foldMatch(b)
+	if fa == "" || fb == "" {
+		return false
+	}
+	if fa == fb {
+		return true
+	}
+	ta, tb := strings.Fields(fa), strings.Fields(fb)
+	if len(ta) == 0 || len(tb) == 0 {
+		return false
+	}
+	// Handle extra trailing surnames such as "Miguel de Cervantes Saavedra" vs "Miguel de Cervantes".
+	short, long := ta, tb
+	if len(short) > len(long) {
+		short, long = long, short
+	}
+	if len(short) >= 2 && slices.Equal(short, long[:len(short)]) {
+		return true
+	}
+	// Handle same surname with matching first initial or first-token prefix.
+	lastA, lastB := ta[len(ta)-1], tb[len(tb)-1]
+	if lastA != lastB {
+		return false
+	}
+	firstA, firstB := ta[0], tb[0]
+	if firstA == "" || firstB == "" {
+		return false
+	}
+	ra, _ := utf8Rune(firstA)
+	rb, _ := utf8Rune(firstB)
+	return ra == rb || strings.HasPrefix(firstA, firstB) || strings.HasPrefix(firstB, firstA)
+}
+
+func utf8Rune(s string) (rune, int) {
+	for _, r := range s {
+		return r, len(string(r))
+	}
+	return 0, 0
+}
+
+func authorsMatch(a, b []string) bool {
+	for _, xa := range a {
+		for _, xb := range b {
+			if authorPairMatch(xa, xb) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isbn13To10(isbn13 string) (string, bool) {
+	isbn13 = model.CleanISBN(isbn13)
+	if len(isbn13) != 13 || !strings.HasPrefix(isbn13, "978") {
+		return "", false
+	}
+	for i := range len(isbn13) {
+		if isbn13[i] < '0' || isbn13[i] > '9' {
+			return "", false
+		}
+	}
+	stem := isbn13[3:12]
+	sum := 0
+	for i := range 9 {
+		sum += (10 - i) * int(stem[i]-'0')
+	}
+	rem := (11 - sum%11) % 11
+	check := byte('0' + rem)
+	if rem == 10 {
+		check = 'X'
+	}
+	return stem + string(check), true
+}
+
+func alternateISBN(isbn string) string {
+	switch len(isbn) {
+	case 13:
+		alt, _ := isbn13To10(isbn)
+		return alt
+	case 10:
+		alt, _ := model.ISBN10To13(isbn)
+		return alt
+	default:
+		return ""
+	}
+}
+
 func validISBN(s string) string {
 	s = model.CleanISBN(s)
 	if _, ok := model.ISBN10To13(s); ok {
@@ -163,6 +346,42 @@ func (c *Catalog) remoteSearch(ctx context.Context, query, isbn string, limit in
 	if isbn == "" {
 		key = strconv.Itoa(limit) + ":" + normalized(query)
 	}
+	return c.remoteSearchKey(ctx, key, func(searchCtx context.Context) ([]SearchHit, error) {
+		if isbn != "" {
+			hit, _, err := c.remoteBook(searchCtx, "", "", isbn)
+			if err == nil {
+				return []SearchHit{hit}, nil
+			}
+			if err == remoteStatus(http.StatusNotFound) {
+				return nil, nil
+			}
+			return nil, err
+		}
+		return c.searchTitles(searchCtx, query, limit)
+	})
+}
+
+func (c *Catalog) searchStructured(ctx context.Context, title, author string, limit int) ([]SearchHit, error) {
+	title = model.NormalizeWhitespace(title)
+	author = model.NormalizeWhitespace(author)
+	if title == "" {
+		return nil, nil
+	}
+	key := "struct:" + strconv.Itoa(limit) + ":" + foldMatch(title) + "\x00" + foldMatch(author)
+	return c.remoteSearchKey(ctx, key, func(searchCtx context.Context) ([]SearchHit, error) {
+		q := url.Values{
+			"title":  {title},
+			"limit":  {strconv.Itoa(limit)},
+			"fields": {olSearchFields},
+		}
+		if author != "" {
+			q.Set("author", author)
+		}
+		return c.searchOL(searchCtx, q, limit)
+	})
+}
+
+func (c *Catalog) remoteSearchKey(ctx context.Context, key string, fn func(context.Context) ([]SearchHit, error)) ([]SearchHit, error) {
 	if ctx.Value(importLookup{}) == nil {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, c.opts.SearchTimeout)
@@ -178,19 +397,7 @@ func (c *Catalog) remoteSearch(ctx context.Context, query, isbn string, limit in
 			searchCtx, cancel = context.WithTimeout(flightCtx, c.opts.SearchTimeout)
 			defer cancel()
 		}
-		var hits []SearchHit
-		var err error
-		if isbn != "" {
-			var hit SearchHit
-			hit, _, err = c.remoteBook(searchCtx, "", "", isbn)
-			if err == nil {
-				hits = []SearchHit{hit}
-			} else if err == remoteStatus(http.StatusNotFound) {
-				err = nil
-			}
-		} else {
-			hits, err = c.searchTitles(searchCtx, query, limit)
-		}
+		hits, err := fn(searchCtx)
 		if err == nil {
 			c.remember(key, hits)
 		}
@@ -202,6 +409,81 @@ func (c *Catalog) remoteSearch(ctx context.Context, query, isbn string, limit in
 		hits[i].Edition.Contributors = slices.Clone(hits[i].Edition.Contributors)
 	}
 	return hits, err
+}
+
+// FindRemoteCandidates looks up up to limit deduplicated Open Library candidates
+// for an unresolved import row without modifying the local catalog.
+func (c *Catalog) FindRemoteCandidates(ctx context.Context, query, author, isbn string, limit int) ([]SearchHit, error) {
+	if c.opts.DisableRemote {
+		return nil, errOffline
+	}
+	limit = searchLimit(limit, 5)
+	query = model.NormalizeWhitespace(query)
+	author = model.NormalizeWhitespace(author)
+	if idx := strings.IndexByte(author, ','); idx > 0 {
+		author = model.NormalizeWhitespace(author[:idx])
+	}
+	isbn = validISBN(isbn)
+
+	var candidates []SearchHit
+	var firstErr error
+	seen := make(map[string]int)
+	add := func(h SearchHit) {
+		if h.Work.Key == "" && foldMatch(h.Work.Title) == "" {
+			return
+		}
+		k := h.Work.Key
+		if k == "" {
+			var primary string
+			if len(h.Work.Authors) > 0 {
+				primary = foldMatch(h.Work.Authors[0])
+			}
+			k = "t:" + foldMatch(h.Work.Title) + "\x00" + primary
+		}
+		if idx, exists := seen[k]; exists {
+			if h.EditionCount > candidates[idx].EditionCount ||
+				(candidates[idx].Edition.OpenLibraryKey == "" && h.Edition.OpenLibraryKey != "") {
+				candidates[idx] = h
+			}
+			return
+		}
+		seen[k] = len(candidates)
+		candidates = append(candidates, h)
+	}
+
+	if isbn != "" {
+		hits, err := c.remoteSearch(ctx, isbn, isbn, 1)
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+		for _, h := range hits {
+			add(h)
+		}
+	}
+	if len(candidates) < limit && query != "" {
+		fetchLimit := max(limit*2, 10)
+		hits, err := c.searchStructured(ctx, mainTitle(query), author, fetchLimit)
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+		if len(hits) == 0 && ctx.Err() == nil {
+			q := model.NormalizeWhitespace(query + " " + author)
+			hits, err = c.remoteSearch(ctx, q, "", fetchLimit)
+			if err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+		for _, h := range hits {
+			add(h)
+		}
+	}
+	if len(candidates) > limit {
+		candidates = candidates[:limit]
+	}
+	if len(candidates) == 0 && firstErr != nil {
+		return nil, firstErr
+	}
+	return candidates, nil
 }
 
 type olKey struct {
@@ -239,12 +521,15 @@ type olBook struct {
 	MedianPages    uint32 `json:"number_of_pages_median"`
 }
 
+const olSearchFields = "key,title,author_name,edition_key,first_publish_year,number_of_pages_median,cover_i,cover_edition_key,subject,edition_count"
+
 type olSearchDoc struct {
 	Key          string
 	Title        string
 	Authors      []string `json:"author_name"`
 	EditionKeys  []string `json:"edition_key"`
 	CoverEdition string   `json:"cover_edition_key"`
+	EditionCount int      `json:"edition_count"`
 	Year         int16    `json:"first_publish_year"`
 	MedianPages  uint32   `json:"number_of_pages_median"`
 	Cover        int64    `json:"cover_i"`
@@ -261,9 +546,14 @@ func (c *Catalog) getJSON(ctx context.Context, path string, dst any) error {
 
 func (c *Catalog) searchTitles(ctx context.Context, query string, limit int) ([]SearchHit, error) {
 	q := url.Values{
-		"q": {query}, "limit": {strconv.Itoa(limit)},
-		"fields": {"key,title,author_name,edition_key,first_publish_year,number_of_pages_median,cover_i,cover_edition_key,subject"},
+		"q":      {query},
+		"limit":  {strconv.Itoa(limit)},
+		"fields": {olSearchFields},
 	}
+	return c.searchOL(ctx, q, limit)
+}
+
+func (c *Catalog) searchOL(ctx context.Context, q url.Values, limit int) ([]SearchHit, error) {
 	var result struct{ Docs []olSearchDoc }
 	if err := c.getJSON(ctx, "/search.json?"+q.Encode(), &result); err != nil {
 		return nil, err
@@ -284,7 +574,8 @@ func (c *Catalog) searchTitles(ctx context.Context, query string, limit int) ([]
 		hits = append(hits, SearchHit{
 			Work: model.Work{Key: key, Title: model.NormalizeWhitespace(doc.Title), Authors: cleanStrings(doc.Authors),
 				Year: doc.Year, MedianPages: doc.MedianPages, GenreThemes: MapSubjectsToGenres(doc.Subjects)},
-			Edition: model.Edition{OpenLibraryKey: editionKey, Title: doc.Title, OpenLibraryCoverID: coverID(doc.Cover)},
+			Edition:      model.Edition{OpenLibraryKey: editionKey, Title: doc.Title, OpenLibraryCoverID: coverID(doc.Cover)},
+			EditionCount: doc.EditionCount,
 		})
 	}
 	return hits, nil
@@ -305,6 +596,9 @@ func olID(key, kind string, suffix byte) string {
 }
 
 func (c *Catalog) remoteBook(ctx context.Context, workKey, editionKey, isbn string) (SearchHit, model.WorkMeta, error) {
+	if editionKey == "" && isbn == "" && workKey != "" {
+		return c.remoteWorkOnly(ctx, workKey)
+	}
 	var ed, work olBook
 	path := editionKey
 	if path == "" && isbn != "" {
@@ -313,7 +607,19 @@ func (c *Catalog) remoteBook(ctx context.Context, workKey, editionKey, isbn stri
 	if path == "" {
 		return SearchHit{}, model.WorkMeta{}, store.ErrInvalid
 	}
-	if err := c.getJSON(ctx, path+".json", &ed); err != nil {
+	err := c.getJSON(ctx, path+".json", &ed)
+	if err == remoteStatus(http.StatusNotFound) && editionKey == "" && isbn != "" {
+		if alt := alternateISBN(isbn); alt != "" {
+			altErr := c.getJSON(ctx, "/isbn/"+alt+".json", &ed)
+			if altErr == nil {
+				isbn = alt
+				err = nil
+			} else if altErr != remoteStatus(http.StatusNotFound) {
+				err = altErr
+			}
+		}
+	}
+	if err != nil {
 		return SearchHit{}, model.WorkMeta{}, err
 	}
 	if key := olID(ed.Key, "books", 'M'); key != "" {
@@ -393,6 +699,54 @@ func (c *Catalog) remoteBook(ctx context.Context, workKey, editionKey, isbn stri
 		w.MedianPages = ed.MedianPages
 	}
 	return SearchHit{Work: w, Edition: edition}, meta, w.Validate()
+}
+
+func (c *Catalog) remoteWorkOnly(ctx context.Context, workKey string) (SearchHit, model.WorkMeta, error) {
+	var work olBook
+	if err := c.getJSON(ctx, workKey+".json", &work); err != nil {
+		return SearchHit{}, model.WorkMeta{}, err
+	}
+	subjects := cleanStrings(work.Subjects)
+	meta := model.WorkMeta{
+		Subtitle:    work.Subtitle,
+		Description: description(work.Description),
+		Subjects:    subjects,
+	}
+	edition := model.Edition{
+		Title:              model.NormalizeWhitespace(work.Title),
+		Format:             model.FormatUnknown,
+		OpenLibraryCoverID: firstCover(work.Covers),
+	}
+	if local, ok := c.st.FindWorkByKey(workKey); ok {
+		return SearchHit{Work: local, Edition: edition}, meta, nil
+	}
+	names, err := c.fetchAuthorNames(ctx, work.Authors)
+	if err != nil {
+		return SearchHit{}, model.WorkMeta{}, err
+	}
+	w := model.Work{
+		Key:         workKey,
+		Title:       model.NormalizeWhitespace(work.Title),
+		Authors:     cleanStrings(names),
+		Year:        year(work.FirstPublish),
+		MedianPages: work.MedianPages,
+		GenreThemes: MapSubjectsToGenres(subjects),
+	}
+	return SearchHit{Work: w, Edition: edition}, meta, w.Validate()
+}
+
+func (c *Catalog) fetchAuthorNames(ctx context.Context, authors []olAuthor) ([]string, error) {
+	var names []string
+	for _, a := range authors[:min(len(authors), 16)] {
+		if key := olID(first(a.Author.Key, a.Key), "authors", 'A'); key != "" {
+			var author struct{ Name string }
+			if err := c.getJSON(ctx, key+".json", &author); err != nil && err != remoteStatus(http.StatusNotFound) {
+				return nil, err
+			}
+			names = append(names, author.Name)
+		}
+	}
+	return names, nil
 }
 
 type remoteBookError struct{ error }

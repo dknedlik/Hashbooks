@@ -2,6 +2,7 @@ package web
 
 import (
 	"bytes"
+	"context"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -26,6 +27,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -989,5 +991,220 @@ func TestQREncoderAllSizes(t *testing.T) {
 	}
 	if _, err := RenderQRSVG(strings.Repeat("X", 300)); err == nil {
 		t.Errorf("expected error when exceeding QR v10-M capacity")
+	}
+}
+
+func TestImportRematchAndRemoteCandidatePicker(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "db"), store.Options{})
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	svc := service.New(st, service.Options{
+		Now:              func() time.Time { return now },
+		PBKDF2Iterations: 1000,
+	})
+	var olCalls atomic.Int32
+	var failCover atomic.Bool
+	olClient := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if strings.HasPrefix(r.URL.Path, "/b/id/") {
+				if failCover.Load() {
+					return nil, context.DeadlineExceeded
+				}
+				return &http.Response{StatusCode: http.StatusNotFound, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(""))}, nil
+			}
+			olCalls.Add(1)
+			switch r.URL.Path {
+			case "/search.json":
+				switch r.URL.Query().Get("title") {
+				case "Shōgun":
+					return jsonResponse(http.StatusOK, map[string]any{
+						"docs": []map[string]any{
+							{"key": "OL101W", "title": "Shogun", "author_name": []string{"James Clavell"}, "edition_key": []string{"OL101M"}, "edition_count": 42},
+							{"key": "OL102W", "title": "Shogun", "author_name": []string{"James Clavell"}, "edition_key": []string{"OL102M"}, "edition_count": 1},
+						},
+					}), nil
+				case "Rare Title":
+					return jsonResponse(http.StatusOK, map[string]any{
+						"docs": []map[string]any{
+							{"key": "OL201W", "title": "Different Translation", "author_name": []string{"Mystery Writer"}, "first_publish_year": 1995, "edition_key": []string{"OL201M"}, "edition_count": 3},
+						},
+					}), nil
+				default:
+					return jsonResponse(http.StatusOK, map[string]any{"docs": []any{}}), nil
+				}
+			case "/books/OL101M.json":
+				return jsonResponse(http.StatusOK, map[string]any{"key": "/books/OL101M", "title": "Shogun", "works": []map[string]string{{"key": "/works/OL101W"}}}), nil
+			case "/works/OL101W.json":
+				return jsonResponse(http.StatusOK, map[string]any{"title": "Shogun", "authors": []map[string]any{{"author": map[string]string{"key": "/authors/OL101A"}}}}), nil
+			case "/authors/OL101A.json":
+				return jsonResponse(http.StatusOK, map[string]any{"name": "James Clavell"}), nil
+			case "/books/OL201M.json":
+				return jsonResponse(http.StatusOK, map[string]any{"key": "/books/OL201M", "title": "Different Translation", "works": []map[string]string{{"key": "/works/OL201W"}}}), nil
+			case "/works/OL201W.json":
+				return jsonResponse(http.StatusOK, map[string]any{"title": "Different Translation", "authors": []map[string]any{{"author": map[string]string{"key": "/authors/OL201A"}}}}), nil
+			case "/authors/OL201A.json":
+				return jsonResponse(http.StatusOK, map[string]any{"name": "Mystery Writer"}), nil
+			default:
+				return jsonResponse(http.StatusNotFound, map[string]any{}), nil
+			}
+		}),
+	}
+	cat := catalog.New(st, svc, catalog.Options{
+		CoverDir:         filepath.Join(dir, "covers"),
+		HTTPClient:       olClient,
+		RemoteRatePerSec: 1000,
+		Now:              func() time.Time { return now },
+	})
+	srv, err := New(st, svc, cat, nil, Options{
+		InsecureHTTP:     true,
+		Now:              func() time.Time { return now },
+		DisableRateLimit: true,
+	})
+	if err != nil {
+		t.Fatalf("new server: %v", err)
+	}
+	env := &testEnv{t: t, dir: dir, now: now, st: st, svc: svc, cat: cat, srv: srv}
+
+	alice, err := svc.RegisterLocal(service.RegisterInput{Handle: "alice", Email: "alice@example.test", Password: "password123"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = svc.RegisterLocal(service.RegisterInput{Handle: "bob", Email: "bob@example.test", Password: "password123"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliceLogin := env.postAnonForm(t, "/login", url.Values{"identifier": {"alice@example.test"}, "password": {"password123"}})
+	aliceCookie := findCookie(aliceLogin, env.srv.sessionCookieName())
+	bobLogin := env.postAnonForm(t, "/login", url.Values{"identifier": {"bob@example.test"}, "password": {"password123"}})
+	bobCookie := findCookie(bobLogin, env.srv.sessionCookieName())
+	if aliceCookie == nil || bobCookie == nil {
+		t.Fatalf("expected session cookies for alice and bob")
+	}
+
+	job, err := st.PutImportJob(alice.ID, model.ImportJob{
+		UserID: alice.ID, Source: model.ImportGoodreadsCSV, Status: model.ImportNeedsReview, TotalRows: 2, NeedsReviewRows: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, item := range []struct {
+		title, author string
+		status        model.ImportRowStatus
+	}{
+		{"Shōgun", "James Clavell", model.ImportRowAmbiguous},
+		{"Rare Title", "Mystery Writer", model.ImportRowUnmatched},
+	} {
+		raw, _ := json.Marshal(map[string]any{
+			"Work":    map[string]any{"Title": item.title, "Authors": []string{item.author}},
+			"Edition": map[string]any{"Title": item.title},
+			"Reading": map[string]any{"Book": map[string]any{"Status": model.StatusTBR}},
+		})
+		if err := st.PutImportRow(alice.ID, model.ImportRow{
+			UserID: alice.ID, JobID: job.ID, RowIndex: uint32(i + 1), Status: item.status,
+			RawTitle: item.title, RawAuthor: item.author, RawJSON: string(raw),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Normal GET /import/{jobID} must NOT hit Open Library.
+	detailURL := fmt.Sprintf("/import/%d", job.ID)
+	detailRec := env.get(detailURL, aliceCookie)
+	if detailRec.Code != http.StatusOK {
+		t.Fatalf("GET %s = %d", detailURL, detailRec.Code)
+	}
+	assertZeroJSAndCSP(t, detailURL, detailRec, true)
+	if olCalls.Load() != 0 {
+		t.Fatalf("normal import detail should not call Open Library, got %d calls", olCalls.Load())
+	}
+
+	rematchAction := fmt.Sprintf("/import/%d/rematch", job.ID)
+	rematchCSRF := extractCSRFForAction(t, detailRec.Body.String(), rematchAction)
+
+	// Missing CSRF rejected with 403.
+	badCSRF := env.postForm(rematchAction, url.Values{}, aliceCookie)
+	if badCSRF.Code != http.StatusForbidden {
+		t.Fatalf("missing CSRF rematch = %d, want 403", badCSRF.Code)
+	}
+
+	// Cross-user rematch rejected with 404.
+	bobDetail := env.get(detailURL, bobCookie)
+	if bobDetail.Code != http.StatusNotFound {
+		t.Fatalf("cross-user GET %s = %d, want 404", detailURL, bobDetail.Code)
+	}
+	bobSess, _, _ := svc.AuthenticateSession(bobCookie.Value)
+	bobCSRF := service.SignCSRF(bobSess.CSRFSecret, fmt.Sprintf("import:%d:rematch", job.ID))
+	crossRec := env.postForm(rematchAction, url.Values{"csrf": {bobCSRF}}, bobCookie)
+	if crossRec.Code != http.StatusNotFound {
+		t.Fatalf("cross-user POST %s = %d, want 404", rematchAction, crossRec.Code)
+	}
+
+	// Owner rematch resolves Shōgun and leaves Rare Title needing review.
+	rematchRec := env.postForm(rematchAction, url.Values{"csrf": {rematchCSRF}}, aliceCookie)
+	if rematchRec.Code != http.StatusSeeOther || rematchRec.Header().Get("Location") != detailURL {
+		t.Fatalf("POST %s = %d (%s)", rematchAction, rematchRec.Code, rematchRec.Header().Get("Location"))
+	}
+	flashCookies := rematchRec.Result().Cookies()
+	afterRematch := env.get(detailURL, append([]*http.Cookie{aliceCookie}, flashCookies...)...)
+	assertZeroJSAndCSP(t, detailURL, afterRematch, true)
+	if !strings.Contains(afterRematch.Body.String(), "Re-matched 1 books; 1 still need review.") {
+		t.Fatalf("missing rematch flash message in %s", afterRematch.Body.String())
+	}
+
+	// On-demand Open Library candidate picker for row 2.
+	lookupURL := fmt.Sprintf("/import/%d?lookup=2", job.ID)
+	lookupRec := env.get(lookupURL, aliceCookie)
+	if lookupRec.Code != http.StatusOK {
+		t.Fatalf("GET %s = %d", lookupURL, lookupRec.Code)
+	}
+	assertZeroJSAndCSP(t, lookupURL, lookupRec, true)
+	lookupBody := lookupRec.Body.String()
+	for _, want := range []string{"Different Translation", "Mystery Writer", "1995", "3 editions", "Pick this book", `name="work_key" value="/works/OL201W"`, `name="edition_key" value="/books/OL201M"`} {
+		if !strings.Contains(lookupBody, want) {
+			t.Errorf("lookup page missing %q", want)
+		}
+	}
+
+	// Picking a remote Open Library candidate materializes the work and completes the job.
+	resolveAction := fmt.Sprintf("/import/%d/resolve", job.ID)
+	resolveCSRF := extractCSRFForAction(t, lookupBody, resolveAction)
+	pickRec := env.postForm(resolveAction, url.Values{
+		"csrf":        {resolveCSRF},
+		"row_index":   {"2"},
+		"action":      {"pick_work"},
+		"work_key":    {"/works/OL201W"},
+		"edition_key": {"/books/OL201M"},
+	}, aliceCookie)
+	if pickRec.Code != http.StatusSeeOther || pickRec.Header().Get("Location") != detailURL {
+		t.Fatalf("remote pick resolve = %d (%s)", pickRec.Code, pickRec.Header().Get("Location"))
+	}
+	finalDetail := env.get(detailURL, aliceCookie)
+	if !strings.Contains(finalDetail.Body.String(), "All rows resolved") {
+		t.Fatalf("expected all rows resolved after remote pick")
+	}
+
+	// Cover handler: transient error serves non-cached SVG fallback; normal miss serves max-age=300 SVG.
+	w, err := st.PutWork(model.Work{Title: "Cover Test", Authors: []string{"Artist"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ed, err := st.PutEdition(model.Edition{WorkID: w.ID, OpenLibraryCoverID: 555})
+	if err != nil {
+		t.Fatal(err)
+	}
+	failCover.Store(true)
+	transientRec := env.get(fmt.Sprintf("/covers/edition/%d", ed.ID))
+	if transientRec.Code != http.StatusOK || transientRec.Header().Get("Cache-Control") != "no-store" || !strings.Contains(transientRec.Header().Get("Content-Type"), "image/svg+xml") {
+		t.Fatalf("transient cover = %d, CC=%q, CT=%q", transientRec.Code, transientRec.Header().Get("Cache-Control"), transientRec.Header().Get("Content-Type"))
+	}
+	failCover.Store(false)
+	missRec := env.get(fmt.Sprintf("/covers/edition/%d", ed.ID))
+	if missRec.Code != http.StatusOK || missRec.Header().Get("Cache-Control") != "public, max-age=300" || !strings.Contains(missRec.Header().Get("Content-Type"), "image/svg+xml") {
+		t.Fatalf("normal fallback cover = %d, CC=%q, CT=%q", missRec.Code, missRec.Header().Get("Cache-Control"), missRec.Header().Get("Content-Type"))
 	}
 }

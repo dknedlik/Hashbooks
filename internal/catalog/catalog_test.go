@@ -437,7 +437,11 @@ func TestGoodreadsImportReviewAndReplay(t *testing.T) {
 	)
 	var progress []ImportProgress
 	job := checked(c.RunImport(ctx, alice, 0, strings.NewReader(csv), func(p ImportProgress) { progress = append(progress, p) }))(t)
-	if job.Status != model.ImportNeedsReview || job.NeedsReviewRows != 2 || len(progress) != 2 || progress[1].RowIndex != 2 {
+	seenRows := make(map[uint32]bool)
+	for _, p := range progress {
+		seenRows[p.RowIndex] = true
+	}
+	if job.Status != model.ImportNeedsReview || job.NeedsReviewRows != 2 || len(progress) != 2 || !seenRows[1] || !seenRows[2] {
 		t.Fatalf("import job = %+v, progress = %+v", job, progress)
 	}
 	if err := c.ResolveImportRow(ctx, bob, job.ID, 1, ResolveAction{Kind: ResolveCreateLocal}); !errors.Is(err, store.ErrNotFound) {
@@ -543,13 +547,15 @@ func TestImportRemoteMatchAndPrivacy(t *testing.T) {
 		paths = append(paths, r.URL.String())
 		pathsMu.Unlock()
 		switch r.URL.Path {
-		case "/isbn/9780140449136.json":
+		case "/isbn/9780140449136.json", "/isbn/0140449132.json":
 			http.NotFound(w, r)
 		case "/search.json":
-			switch r.URL.Query().Get("q") {
-			case "Unique Writer":
+			title, author := r.URL.Query().Get("title"), r.URL.Query().Get("author")
+			q := r.URL.Query().Get("q")
+			switch {
+			case (title == "Unique" && author == "Writer") || q == "Unique Writer":
 				respond(w, `{"docs":[{"key":"OL13W","title":"Unique","author_name":["Writer"],"edition_key":["OL14M"]}]}`)
-			case "Ambiguous Writer":
+			case (title == "Ambiguous" && author == "Writer") || q == "Ambiguous Writer":
 				respond(w, `{"docs":[{"key":"OL15W","title":"Ambiguous","author_name":["Writer"],"edition_key":["OL16M"]},
 					{"key":"OL17W","title":"Ambiguous","author_name":["Writer"],"edition_key":["OL18M"]}]}`)
 			default:
@@ -898,5 +904,352 @@ func TestResolveImportRowPreservesImportFailed(t *testing.T) {
 	got, _ := jobRows(t, st, alice, job.ID)
 	if got.Status != model.ImportFailed || got.ErrorText != errMsg || got.TotalRows != 1 || got.MatchedRows != 1 || got.NeedsReviewRows != 0 {
 		t.Fatalf("failed job after resolve = %+v", got)
+	}
+}
+
+type rtFunc func(*http.Request) (*http.Response, error)
+
+func (f rtFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func mockResp(status int, contentType string, body []byte) *http.Response {
+	return &http.Response{
+		StatusCode: status,
+		Header:     http.Header{"Content-Type": {contentType}},
+		Body:       io.NopCloser(bytes.NewReader(body)),
+	}
+}
+
+func mockJSON(status int, body string) *http.Response {
+	return mockResp(status, "application/json", []byte(body))
+}
+
+func TestFoldedTitleAndAuthorMatching(t *testing.T) {
+	foldCases := [][2]string{
+		{"Shōgun", "shogun"},
+		{"'Salem's Lot", "salems lot"},
+		{"Moby-Dick", "moby dick"},
+		{"Café Façade", "cafe facade"},
+		{"Señor Résumé", "senor resume"},
+		{"Über Naïve", "uber naive"},
+		{"J.R.R. Tolkien", "j r r tolkien"},
+		{"J. R. R. Tolkien", "j r r tolkien"},
+	}
+	for _, tc := range foldCases {
+		if got := foldMatch(tc[0]); got != tc[1] {
+			t.Errorf("foldMatch(%q) = %q, want %q", tc[0], got, tc[1])
+		}
+	}
+
+	mainCases := [][2]string{
+		{"The Orthodox Church: An Introduction to Eastern Christianity", "The Orthodox Church"},
+		{"Blood Meridian, or, the Evening Redness in the West", "Blood Meridian"},
+		{"Moby-Dick or, The Whale", "Moby-Dick"},
+		{"Frankenstein; or, The Modern Prometheus", "Frankenstein"},
+		{"Dune", "Dune"},
+	}
+	for _, tc := range mainCases {
+		if got := mainTitle(tc[0]); got != tc[1] {
+			t.Errorf("mainTitle(%q) = %q, want %q", tc[0], got, tc[1])
+		}
+	}
+
+	if !authorsMatch([]string{"Miguel de Cervantes Saavedra"}, []string{"Miguel de Cervantes"}) {
+		t.Error("expected Cervantes variant to match")
+	}
+	if !authorsMatch([]string{"J.R.R. Tolkien"}, []string{"J. R. R. Tolkien"}) {
+		t.Error("expected Tolkien initials spacing variant to match")
+	}
+	if !authorsMatch([]string{"J.K. Rowling"}, []string{"J. K. Rowling"}) {
+		t.Error("expected Rowling initials spacing variant to match")
+	}
+	if !authorsMatch([]string{"C.S. Lewis"}, []string{"Clive Staples Lewis"}) {
+		t.Error("expected Lewis initial+surname variant to match")
+	}
+	if authorsMatch([]string{"Stephen King"}, []string{"Joe King"}) {
+		t.Error("did not expect different first initials with same surname to match")
+	}
+}
+
+func TestSmartImportEditionCountAndTranslatedClassics(t *testing.T) {
+	var sawISBN10 atomic.Bool
+	client := &http.Client{
+		Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
+			switch r.URL.Path {
+			case "/isbn/9780140449266.json":
+				return mockJSON(http.StatusNotFound, `{}`), nil
+			case "/isbn/0140449264.json", "/books/OL50M.json":
+				if strings.HasPrefix(r.URL.Path, "/isbn/") {
+					sawISBN10.Store(true)
+				}
+				return mockJSON(http.StatusOK, `{"key":"/books/OL50M","title":"The Odyssey","works":[{"key":"/works/OL50W"}],"isbn_10":["0140449264"]}`), nil
+			case "/works/OL50W.json":
+				return mockJSON(http.StatusOK, `{"title":"The Odyssey","authors":[{"author":{"key":"/authors/OL50A"}}]}`), nil
+			case "/authors/OL50A.json":
+				return mockJSON(http.StatusOK, `{"name":"Homer"}`), nil
+			case "/search.json":
+				title := r.URL.Query().Get("title")
+				switch title {
+				case "Shōgun":
+					return mockJSON(http.StatusOK, `{"docs":[
+						{"key":"OL101W","title":"Shogun","author_name":["James Clavell"],"edition_key":["OL101M"],"edition_count":42},
+						{"key":"OL102W","title":"Shogun","author_name":["James Clavell"],"edition_key":["OL102M"],"edition_count":1}
+					]}`), nil
+				case "The Count of Monte Cristo":
+					return mockJSON(http.StatusOK, `{"docs":[
+						{"key":"OL201W","title":"Le Comte de Monte-Cristo","author_name":["Alexandre Dumas"],"edition_key":["OL201M"],"edition_count":742},
+						{"key":"OL202W","title":"Minor Essay","author_name":["Alexandre Dumas"],"edition_count":2}
+					]}`), nil
+				case "The Orthodox Church":
+					return mockJSON(http.StatusOK, `{"docs":[
+						{"key":"OL301W","title":"The Orthodox Church","author_name":["Timothy Ware"],"edition_count":18}
+					]}`), nil
+				default:
+					return mockJSON(http.StatusOK, `{"docs":[]}`), nil
+				}
+			case "/books/OL101M.json":
+				return mockJSON(http.StatusOK, `{"key":"/books/OL101M","title":"Shogun","works":[{"key":"/works/OL101W"}]}`), nil
+			case "/works/OL101W.json":
+				return mockJSON(http.StatusOK, `{"title":"Shogun","authors":[{"author":{"key":"/authors/OL101A"}}]}`), nil
+			case "/authors/OL101A.json":
+				return mockJSON(http.StatusOK, `{"name":"James Clavell"}`), nil
+			case "/books/OL201M.json":
+				return mockJSON(http.StatusOK, `{"key":"/books/OL201M","title":"Le Comte de Monte-Cristo","works":[{"key":"/works/OL201W"}]}`), nil
+			case "/works/OL201W.json":
+				return mockJSON(http.StatusOK, `{"title":"Le Comte de Monte-Cristo","authors":[{"author":{"key":"/authors/OL201A"}}]}`), nil
+			case "/authors/OL201A.json":
+				return mockJSON(http.StatusOK, `{"name":"Alexandre Dumas"}`), nil
+			case "/works/OL301W.json":
+				return mockJSON(http.StatusOK, `{"title":"The Orthodox Church","authors":[{"author":{"key":"/authors/OL301A"}}]}`), nil
+			case "/authors/OL301A.json":
+				return mockJSON(http.StatusOK, `{"name":"Timothy Ware"}`), nil
+			default:
+				return mockJSON(http.StatusNotFound, `{}`), nil
+			}
+		}),
+	}
+	c, st, _, alice, _ := setup(t, Options{HTTPClient: client, RemoteRatePerSec: 1000})
+	csvData := csvFixture(t,
+		[]string{"Book Id", "Title", "Author", "ISBN13", "Exclusive Shelf"},
+		[]string{"1", "The Odyssey", "Homer", "9780140449266", "read"},
+		[]string{"2", "Shōgun", "James Clavell", "", "read"},
+		[]string{"3", "The Count of Monte Cristo", "Alexandre Dumas", "", "read"},
+		[]string{"4", "The Orthodox Church: An Introduction to Eastern Christianity", "Timothy Ware", "", "to-read"},
+	)
+	job := checked(c.RunImport(t.Context(), alice, 0, strings.NewReader(csvData), nil))(t)
+	_, rows := jobRows(t, st, alice, job.ID)
+	if job.Status != model.ImportCompleted || job.MatchedRows != 4 || job.NeedsReviewRows != 0 {
+		t.Fatalf("smart import = %+v, rows = %+v", job, rows)
+	}
+	if !sawISBN10.Load() {
+		t.Fatal("expected ISBN-13 404 to fall back to ISBN-10 lookup")
+	}
+	if rows[3].ResolvedWorkID == 0 || rows[3].ResolvedEditionID == 0 {
+		t.Fatalf("expected work-only hit (no cover_edition_key) to materialize work and edition: %+v", rows[3])
+	}
+}
+
+func TestReRunImportReviewAndCrossUserIsolation(t *testing.T) {
+	client := &http.Client{
+		Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
+			switch r.URL.Path {
+			case "/search.json":
+				if r.URL.Query().Get("title") == "Moby-Dick" {
+					return mockJSON(http.StatusOK, `{"docs":[
+						{"key":"OL401W","title":"Moby-Dick","author_name":["Herman Melville"],"edition_key":["OL401M"],"edition_count":500},
+						{"key":"OL402W","title":"Moby-Dick","author_name":["Herman Melville"],"edition_key":["OL402M"],"edition_count":1}
+					]}`), nil
+				}
+				return mockJSON(http.StatusOK, `{"docs":[]}`), nil
+			case "/books/OL401M.json":
+				return mockJSON(http.StatusOK, `{"key":"/books/OL401M","title":"Moby-Dick","works":[{"key":"/works/OL401W"}]}`), nil
+			case "/works/OL401W.json":
+				return mockJSON(http.StatusOK, `{"title":"Moby-Dick","authors":[{"author":{"key":"/authors/OL401A"}}]}`), nil
+			case "/authors/OL401A.json":
+				return mockJSON(http.StatusOK, `{"name":"Herman Melville"}`), nil
+			default:
+				return mockJSON(http.StatusNotFound, `{}`), nil
+			}
+		}),
+	}
+	c, st, _, alice, bob := setup(t, Options{HTTPClient: client, RemoteRatePerSec: 1000})
+	job := checked(st.PutImportJob(alice, model.ImportJob{
+		UserID: alice, Source: model.ImportGoodreadsCSV, Status: model.ImportNeedsReview, TotalRows: 2, NeedsReviewRows: 2,
+	}))(t)
+	d1 := normalizeImport(model.ImportGoodreadsCSV, mapGetter(map[string]string{
+		"title": "Moby-Dick, or, The Whale", "author": "Herman Melville", "exclusive shelf": "read",
+	}))
+	raw1 := checked(json.Marshal(d1))(t)
+	ok(t, st.PutImportRow(alice, model.ImportRow{
+		UserID: alice, JobID: job.ID, RowIndex: 1, Status: model.ImportRowAmbiguous,
+		RawTitle: d1.Work.Title, RawAuthor: "Herman Melville", RawJSON: string(raw1),
+	}))
+	d2 := normalizeImport(model.ImportGoodreadsCSV, mapGetter(map[string]string{
+		"title": "Mystery Unknown", "author": "Anon", "exclusive shelf": "to-read",
+	}))
+	raw2 := checked(json.Marshal(d2))(t)
+	ok(t, st.PutImportRow(alice, model.ImportRow{
+		UserID: alice, JobID: job.ID, RowIndex: 2, Status: model.ImportRowUnmatched,
+		RawTitle: d2.Work.Title, RawAuthor: "Anon", RawJSON: string(raw2),
+	}))
+
+	if _, err := c.ReRunImportReview(t.Context(), bob, job.ID, nil); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("cross-user rematch err = %v, want ErrNotFound", err)
+	}
+	updated, err := c.ReRunImportReview(t.Context(), alice, job.ID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.MatchedRows != 1 || updated.NeedsReviewRows != 1 || updated.Status != model.ImportNeedsReview {
+		t.Fatalf("rematched job = %+v", updated)
+	}
+	_, rows := jobRows(t, st, alice, job.ID)
+	if rows[0].Status != model.ImportRowMatched || rows[1].Status != model.ImportRowUnmatched {
+		t.Fatalf("rematched rows = %+v", rows)
+	}
+}
+
+func TestConcurrentImportFourWorkers(t *testing.T) {
+	var inFlight, maxInFlight atomic.Int32
+	client := &http.Client{
+		Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/search.json" {
+				cur := inFlight.Add(1)
+				for {
+					prev := maxInFlight.Load()
+					if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				time.Sleep(30 * time.Millisecond)
+				inFlight.Add(-1)
+				title := r.URL.Query().Get("title")
+				idx := strings.TrimPrefix(title, "Book ")
+				return mockJSON(http.StatusOK, fmt.Sprintf(
+					`{"docs":[{"key":"OL%sW","title":%q,"author_name":["Author"],"edition_count":10}]}`,
+					idx, title,
+				)), nil
+			}
+			if strings.HasPrefix(r.URL.Path, "/works/OL") {
+				return mockJSON(http.StatusOK, `{"title":"Concurrent Book","authors":[]}`), nil
+			}
+			return mockJSON(http.StatusNotFound, `{}`), nil
+		}),
+	}
+	c, _, _, alice, _ := setup(t, Options{HTTPClient: client, RemoteRatePerSec: 1000})
+	rows := [][]string{{"Book Id", "Title", "Author", "Exclusive Shelf"}}
+	for i := 1; i <= 8; i++ {
+		rows = append(rows, []string{strconv.Itoa(i), fmt.Sprintf("Book %d", i), "Author", "read"})
+	}
+	csvData := csvFixture(t, rows...)
+	var progressCount atomic.Int32
+	job := checked(c.RunImport(t.Context(), alice, 0, strings.NewReader(csvData), func(ImportProgress) {
+		progressCount.Add(1)
+	}))(t)
+	if job.MatchedRows != 8 || progressCount.Load() != 8 {
+		t.Fatalf("concurrent import = %+v, progress = %d", job, progressCount.Load())
+	}
+	if maxInFlight.Load() < 2 {
+		t.Fatalf("expected concurrent worker overlap (maxInFlight >= 2), got %d", maxInFlight.Load())
+	}
+}
+
+func TestCoverArchiveRedirectAndMultiPathFallback(t *testing.T) {
+	img := image.NewRGBA(image.Rect(0, 0, 120, 180))
+	img.SetRGBA(10, 10, color.RGBA{R: 60, G: 120, B: 180, A: 255})
+	var jpgBuf bytes.Buffer
+	ok(t, jpeg.Encode(&jpgBuf, img, &jpeg.Options{Quality: 85}))
+
+	client := &http.Client{
+		Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
+			switch r.URL.Host + r.URL.Path {
+			case "covers.openlibrary.org/b/isbn/9780140449266-M.jpg":
+				resp := mockResp(http.StatusFound, "text/plain", nil)
+				resp.Header.Set("Location", "https://archive.org/download/m_covers_0014/cover.jpg")
+				return resp, nil
+			case "archive.org/download/m_covers_0014/cover.jpg":
+				resp := mockResp(http.StatusFound, "text/plain", nil)
+				resp.Header.Set("Location", "https://ia601601.us.archive.org/view_archive.php?file=cover.jpg")
+				return resp, nil
+			case "ia601601.us.archive.org/view_archive.php":
+				return mockResp(http.StatusOK, "image/jpeg", jpgBuf.Bytes()), nil
+			case "covers.openlibrary.org/b/id/999-M.jpg":
+				return mockResp(http.StatusNotFound, "text/plain", nil), nil
+			case "covers.openlibrary.org/b/isbn/9780140449136-M.jpg":
+				return mockResp(http.StatusNotFound, "text/plain", nil), nil
+			case "covers.openlibrary.org/b/isbn/0140449132-M.jpg":
+				return mockResp(http.StatusOK, "image/jpeg", jpgBuf.Bytes()), nil
+			case "openlibrary.org/works/OL777W.json":
+				return mockJSON(http.StatusOK, `{"title":"Lazy Work","covers":[77701]}`), nil
+			case "covers.openlibrary.org/b/id/77701-M.jpg":
+				return mockResp(http.StatusOK, "image/jpeg", jpgBuf.Bytes()), nil
+			case "covers.openlibrary.org/b/id/666-M.jpg":
+				resp := mockResp(http.StatusFound, "text/plain", nil)
+				resp.Header.Set("Location", "https://evilarchive.org/steal.jpg")
+				return resp, nil
+			default:
+				return mockResp(http.StatusNotFound, "text/plain", nil), nil
+			}
+		}),
+	}
+
+	c, st, _, _, _ := setup(t, Options{HTTPClient: client})
+	// 1. Validate URL allowlist strictly permits archive.org / *.archive.org over HTTPS without port.
+	for _, allowed := range []string{
+		"https://covers.openlibrary.org/b/isbn/1-M.jpg",
+		"https://archive.org/download/x/y.jpg",
+		"https://ia601601.us.archive.org/view_archive.php?x=1",
+	} {
+		u, err := http.NewRequest(http.MethodGet, allowed, nil)
+		ok(t, err)
+		if err := validateURL(u.URL, nil); err != nil {
+			t.Errorf("expected %s to be allowed, got %v", allowed, err)
+		}
+	}
+	for _, blocked := range []string{
+		"https://evilarchive.org/cover.jpg",
+		"https://example.com/cover.jpg",
+		"http://archive.org/cover.jpg",
+		"https://archive.org:8443/cover.jpg",
+	} {
+		u, err := http.NewRequest(http.MethodGet, blocked, nil)
+		ok(t, err)
+		if err := validateURL(u.URL, nil); err == nil {
+			t.Errorf("expected %s to be blocked", blocked)
+		}
+	}
+
+	// 2. Open Library -> archive.org -> ia601601.us.archive.org redirect chain succeeds.
+	w1 := checked(st.PutWork(model.Work{Title: "Odyssey", Authors: []string{"Homer"}}))(t)
+	e1 := checked(st.PutEdition(model.Edition{WorkID: w1.ID, ISBN13: "9780140449266"}))(t)
+	res1 := checked(c.ResolveCover(t.Context(), e1.ID))(t)
+	if res1.FilePath == "" || res1.ContentType != "image/jpeg" {
+		t.Fatalf("archive redirect cover failed: %+v", res1)
+	}
+
+	// 3. Blocked redirect host does not leak.
+	eBlocked := checked(st.PutEdition(model.Edition{WorkID: w1.ID, OpenLibraryCoverID: 666}))(t)
+	resBlocked := checked(c.ResolveCover(t.Context(), eBlocked.ID))(t)
+	if resBlocked.ContentType != "image/svg+xml" {
+		t.Fatalf("blocked host should fall back to SVG, got %+v", resBlocked)
+	}
+
+	// 4. Multi-path fallback: cover ID 404 -> ISBN13 404 -> ISBN10 200.
+	w2 := checked(st.PutWork(model.Work{Title: "Crime", Authors: []string{"Dostoevsky"}}))(t)
+	e2 := checked(st.PutEdition(model.Edition{WorkID: w2.ID, OpenLibraryCoverID: 999, ISBN13: "9780140449136", ISBN10: "0140449132"}))(t)
+	res2 := checked(c.ResolveCover(t.Context(), e2.ID))(t)
+	if res2.FilePath == "" || res2.ContentType != "image/jpeg" {
+		t.Fatalf("multi-path ISBN-10 fallback failed: %+v", res2)
+	}
+
+	// 5. Lazy Work cover recovery persists OpenLibraryCoverID and downloads cover.
+	w3 := checked(st.PutWork(model.Work{Key: "/works/OL777W", Title: "Lazy Work", Authors: []string{"Writer"}}))(t)
+	e3 := checked(st.PutEdition(model.Edition{WorkID: w3.ID, Title: "Lazy Work"}))(t)
+	res3 := checked(c.ResolveCover(t.Context(), e3.ID))(t)
+	if res3.FilePath == "" || res3.ContentType != "image/jpeg" {
+		t.Fatalf("lazy work cover recovery failed: %+v", res3)
+	}
+	e3Reload, _ := st.GetEdition(e3.ID)
+	if e3Reload.OpenLibraryCoverID != 77701 {
+		t.Fatalf("expected persisted OpenLibraryCoverID 77701, got %d", e3Reload.OpenLibraryCoverID)
 	}
 }

@@ -5,7 +5,15 @@
       <h1>Import #{{.Job.ID}}</h1>
       <p class="muted small">{{.Job.SourceLabel}} &middot; {{.Job.StatusLabel}} &middot; {{.Job.TotalRows}} rows ({{.Job.MatchedRows}} matched, {{.Job.NeedsReviewRows}} need review, {{.Job.SkippedRows}} skipped)</p>
     </div>
-    <a class="btn btn-sm" href="/import">Back to imports</a>
+    <div class="row">
+      {{if .ReviewRows}}
+        <form method="post" action="/import/{{.Job.ID}}/rematch">
+          <input type="hidden" name="csrf" value="{{.RematchCSRF}}">
+          <button class="btn btn-primary btn-sm" type="submit">Re-match all unresolved</button>
+        </form>
+      {{end}}
+      <a class="btn btn-sm" href="/import">Back to imports</a>
+    </div>
   </div>
 
   {{if .Job.ErrorText}}
@@ -17,7 +25,7 @@
       <h2>Needs Review ({{len .ReviewRows}})</h2>
       {{range .ReviewRows}}
         {{$rowIndex := .RowIndex}}
-        <article class="card">
+        <article class="card" id="row-{{.RowIndex}}">
           <div class="row-between">
             <div>
               <strong>{{.RawTitle}}</strong>
@@ -44,7 +52,31 @@
             </div>
           {{end}}
 
+          {{if .LookupDone}}
+            <div class="stack">
+              {{if .LookupErr}}
+                <p class="tiny muted">{{.LookupErr}}</p>
+              {{else if .RemoteCandidates}}
+                <p class="tiny muted">Open Library matches:</p>
+                {{range .RemoteCandidates}}
+                  <form method="post" action="/import/{{$.Job.ID}}/resolve" class="row">
+                    <input type="hidden" name="csrf" value="{{$.ResolveCSRF}}">
+                    <input type="hidden" name="row_index" value="{{$rowIndex}}">
+                    <input type="hidden" name="action" value="pick_work">
+                    <input type="hidden" name="work_key" value="{{.Work.Key}}">
+                    {{if .Edition.OpenLibraryKey}}<input type="hidden" name="edition_key" value="{{.Edition.OpenLibraryKey}}">{{end}}
+                    <span class="small">{{.Work.Title}}{{if .Work.Authors}} — {{join .Work.Authors ", "}}{{end}}{{if .Work.Year}} ({{yearStr .Work.Year}}){{end}}{{if .EditionCount}} &middot; {{.EditionCount}} editions{{end}}</span>
+                    <button class="btn btn-primary btn-sm" type="submit">Pick this book</button>
+                  </form>
+                {{end}}
+              {{else}}
+                <p class="tiny muted">No Open Library matches found.</p>
+              {{end}}
+            </div>
+          {{end}}
+
           <div class="row">
+            <a class="btn btn-sm" href="/import/{{$.Job.ID}}?lookup={{.RowIndex}}#row-{{.RowIndex}}">Find on Open Library</a>
             <form method="post" action="/import/{{$.Job.ID}}/resolve">
               <input type="hidden" name="csrf" value="{{$.ResolveCSRF}}">
               <input type="hidden" name="row_index" value="{{.RowIndex}}">

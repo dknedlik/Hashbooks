@@ -95,7 +95,7 @@
     {{range .Cards}}
       <a class="book-card" href="/book/{{.Work.ID}}">
         <div class="book-cover-frame">
-          {{if .CoverURL}}<img src="{{.CoverURL}}" alt="Cover of {{.Work.Title}}" loading="lazy">{{end}}
+          {{if .CoverURL}}<img src="{{.CoverURL}}" alt="Cover of {{.Work.Title}}" loading="lazy" decoding="async">{{end}}
         </div>
         <div class="book-card-title">{{.Work.Title}}</div>
         {{if .Work.Authors}}<div class="book-card-author">{{join .Work.Authors ", "}}</div>{{end}}

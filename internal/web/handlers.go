@@ -382,7 +382,25 @@ func (s *Server) handleEditionCover(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := s.cat.ResolveCover(r.Context(), editionID)
 	if err != nil {
-		s.renderError(w, r, http.StatusNotFound, "Cover not found.")
+		if errors.Is(err, store.ErrNotFound) {
+			s.renderError(w, r, http.StatusNotFound, "Cover not found.")
+			return
+		}
+		ed, edOK := s.st.GetEdition(editionID)
+		if !edOK {
+			s.renderError(w, r, http.StatusNotFound, "Cover not found.")
+			return
+		}
+		work, _ := s.st.GetWork(ed.WorkID)
+		title := ed.Title
+		if title == "" {
+			title = work.Title
+		}
+		svg := catalog.RenderFallbackSVG(title, work.Authors, work.ID, ed.Format)
+		w.Header().Set("Content-Type", "image/svg+xml; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(svg)
 		return
 	}
 	if res.FilePath != "" {
@@ -392,7 +410,7 @@ func (s *Server) handleEditionCover(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "image/svg+xml; charset=utf-8")
-	w.Header().Set("Cache-Control", "public, max-age=3600")
+	w.Header().Set("Cache-Control", "public, max-age=300")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(res.SVGFallback)
 }
@@ -1822,8 +1840,11 @@ func (s *Server) handleImportPost(w http.ResponseWriter, r *http.Request) {
 
 type importRowView struct {
 	model.ImportRow
-	StatusLabel string
-	Candidates  []model.Work
+	StatusLabel      string
+	Candidates       []model.Work
+	LookupDone       bool
+	LookupErr        string
+	RemoteCandidates []catalog.SearchHit
 }
 
 func (s *Server) handleImportDetail(w http.ResponseWriter, r *http.Request) {
@@ -1835,6 +1856,12 @@ func (s *Server) handleImportDetail(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		s.renderError(w, r, http.StatusNotFound, "Import job not found.")
 		return
+	}
+	var lookupRow uint32
+	if raw := strings.TrimSpace(r.URL.Query().Get("lookup")); raw != "" {
+		if v, err := strconv.ParseUint(raw, 10, 32); err == nil {
+			lookupRow = uint32(v)
+		}
 	}
 	var job model.ImportJob
 	var reviewRows []importRowView
@@ -1873,23 +1900,93 @@ func (s *Server) handleImportDetail(w http.ResponseWriter, r *http.Request) {
 		s.renderError(w, r, http.StatusNotFound, "Import job not found.")
 		return
 	}
+	if lookupRow != 0 {
+		for i := range reviewRows {
+			if reviewRows[i].RowIndex != lookupRow {
+				continue
+			}
+			hits, err := s.cat.FindRemoteCandidates(r.Context(), reviewRows[i].RawTitle, reviewRows[i].RawAuthor, reviewRows[i].RawISBN, 5)
+			reviewRows[i].LookupDone = true
+			if err != nil {
+				reviewRows[i].LookupErr = "Could not look up candidates on Open Library right now."
+			} else {
+				reviewRows[i].RemoteCandidates = hits
+			}
+			break
+		}
+	}
+	resolveAction := fmt.Sprintf("import:%d:resolve", job.ID)
+	rematchAction := fmt.Sprintf("import:%d:rematch", job.ID)
 	data := struct {
 		pageBase
 		Job         importJobView
 		ReviewRows  []importRowView
 		ResolveCSRF string
+		RematchCSRF string
 	}{
-		pageBase: s.baseData(w, r, fmt.Sprintf("Import #%d — PageZero", job.ID), "import", &user, &sess, "logout", fmt.Sprintf("import:%d:resolve", job.ID)),
+		pageBase: s.baseData(w, r, fmt.Sprintf("Import #%d — PageZero", job.ID), "import", &user, &sess, "logout", resolveAction, rematchAction),
 		Job: importJobView{
 			ImportJob:   job,
 			SourceLabel: importSourceLabel(job.Source),
 			StatusLabel: importJobStatusLabel(job.Status),
 		},
-		ReviewRows:  reviewRows,
-		ResolveCSRF: "",
+		ReviewRows: reviewRows,
 	}
-	data.ResolveCSRF = data.CSRF[fmt.Sprintf("import:%d:resolve", job.ID)]
+	data.ResolveCSRF = data.CSRF[resolveAction]
+	data.RematchCSRF = data.CSRF[rematchAction]
 	s.render(w, "import_detail.html", http.StatusOK, data)
+}
+
+func (s *Server) handleImportRematch(w http.ResponseWriter, r *http.Request) {
+	sess, user, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	jobID, ok := parseUint32Path(r, "jobID")
+	if !ok {
+		s.renderError(w, r, http.StatusNotFound, "Import job not found.")
+		return
+	}
+	if !s.requireCSRF(w, r, sess, fmt.Sprintf("import:%d:rematch", jobID)) {
+		return
+	}
+	var prevMatched uint32
+	var found bool
+	_ = s.st.ViewLibrary(user.ID, func(v store.LibraryView) error {
+		v.ImportJobs(func(j model.ImportJob) bool {
+			if j.ID == jobID {
+				prevMatched = j.MatchedRows
+				found = true
+				return false
+			}
+			return true
+		})
+		return nil
+	})
+	if !found {
+		s.renderError(w, r, http.StatusNotFound, "Import job not found.")
+		return
+	}
+	updated, err := s.cat.ReRunImportReview(r.Context(), user.ID, jobID, nil)
+	if err != nil {
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			s.renderError(w, r, http.StatusNotFound, "Import job not found.")
+		case errors.Is(err, store.ErrConflict):
+			s.setFlash(w, "err", "This import is currently running. Please wait and try again.")
+			http.Redirect(w, r, fmt.Sprintf("/import/%d", jobID), http.StatusSeeOther)
+		default:
+			s.setFlash(w, "err", "Could not re-match unresolved rows right now.")
+			http.Redirect(w, r, fmt.Sprintf("/import/%d", jobID), http.StatusSeeOther)
+		}
+		return
+	}
+	rematched := 0
+	if updated.MatchedRows > prevMatched {
+		rematched = int(updated.MatchedRows - prevMatched)
+	}
+	s.setFlash(w, "msg", fmt.Sprintf("Re-matched %d books; %d still need review.", rematched, updated.NeedsReviewRows))
+	http.Redirect(w, r, fmt.Sprintf("/import/%d", jobID), http.StatusSeeOther)
 }
 
 func (s *Server) handleImportResolve(w http.ResponseWriter, r *http.Request) {
@@ -1914,13 +2011,23 @@ func (s *Server) handleImportResolve(w http.ResponseWriter, r *http.Request) {
 	var action catalog.ResolveAction
 	switch r.FormValue("action") {
 	case "pick_work":
-		wID, err := strconv.ParseUint(strings.TrimSpace(r.FormValue("work_id")), 10, 32)
-		if err != nil || wID == 0 {
-			s.setFlash(w, "err", "Select a valid work to match.")
-			http.Redirect(w, r, fmt.Sprintf("/import/%d", jobID), http.StatusSeeOther)
-			return
+		workKey := strings.TrimSpace(r.FormValue("work_key"))
+		editionKey := strings.TrimSpace(r.FormValue("edition_key"))
+		if workKey != "" || editionKey != "" {
+			action = catalog.ResolveAction{
+				Kind:       catalog.ResolvePickWork,
+				WorkKey:    workKey,
+				EditionKey: editionKey,
+			}
+		} else {
+			wID, err := strconv.ParseUint(strings.TrimSpace(r.FormValue("work_id")), 10, 32)
+			if err != nil || wID == 0 {
+				s.setFlash(w, "err", "Select a valid work to match.")
+				http.Redirect(w, r, fmt.Sprintf("/import/%d", jobID), http.StatusSeeOther)
+				return
+			}
+			action = catalog.ResolveAction{Kind: catalog.ResolvePickWork, WorkID: uint32(wID)}
 		}
-		action = catalog.ResolveAction{Kind: catalog.ResolvePickWork, WorkID: uint32(wID)}
 	case "create_local":
 		action = catalog.ResolveAction{Kind: catalog.ResolveCreateLocal}
 	case "skip":

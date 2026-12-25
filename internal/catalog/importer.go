@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"encoding/csv"
 	"encoding/json"
@@ -13,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -27,6 +29,7 @@ const (
 	maxCSVColumns     = 128
 	maxCSVRecordBytes = 256 << 10
 	maxImportedReads  = 100
+	importWorkers     = 4
 )
 
 var errCSVRecordTooLarge = fmt.Errorf("%w: CSV record exceeds 256 KiB", store.ErrInvalid)
@@ -179,15 +182,21 @@ func readCSV(reader *csv.Reader, record *recordLimitReader, bounded *io.LimitedR
 	return fields, nil
 }
 
+type parsedImportRow struct {
+	row  model.ImportRow
+	data importData
+}
+
 func (c *Catalog) importRows(ctx context.Context, reader *csv.Reader, record *recordLimitReader, bounded *io.LimitedReader, input *bufio.Reader,
 	columns map[string]int, job *model.ImportJob, onProgress func(ImportProgress)) error {
+	var items []parsedImportRow
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		fields, err := readCSV(reader, record, bounded, input)
 		if err == io.EOF {
-			return nil
+			break
 		}
 		if err != nil {
 			return err
@@ -210,27 +219,191 @@ func (c *Catalog) importRows(ctx context.Context, reader *csv.Reader, record *re
 			return err
 		}
 		job.TotalRows++
-		work, ed, status, err := c.matchImport(ctx, data)
-		if err != nil {
-			job.NeedsReviewRows++ // The durable pending row can be retried.
-			return err
-		}
-		if work.ID != 0 {
-			if err := c.mergeImport(ctx, job.UserID, work, ed, data); err != nil {
-				job.NeedsReviewRows++
-				return err
-			}
-		}
-		row.Status, row.ResolvedWorkID, row.ResolvedEditionID, row.RawJSON = status, work.ID, ed.ID, ""
-		if err := c.st.PutImportRow(job.UserID, row); err != nil {
-			job.NeedsReviewRows++
-			return err
-		}
-		countImportRow(job, status)
-		if onProgress != nil {
-			onProgress(ImportProgress{*job, row.RowIndex, status})
+		row.RawJSON = ""
+		items = append(items, parsedImportRow{row: row, data: data})
+	}
+	err := c.processImportItems(ctx, job, items, false, onProgress)
+	if err != nil {
+		if recountErr := c.recountImportJob(job.UserID, job); recountErr != nil {
+			return errors.Join(err, recountErr)
 		}
 	}
+	return err
+}
+
+func (c *Catalog) processImportItems(ctx context.Context, job *model.ImportJob, items []parsedImportRow, rematch bool, onProgress func(ImportProgress)) error {
+	if len(items) == 0 {
+		return nil
+	}
+	workerCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	jobsCh := make(chan parsedImportRow)
+	var mu sync.Mutex
+	var firstErr error
+	setErr := func(err error) {
+		mu.Lock()
+		if firstErr == nil {
+			firstErr = err
+			cancel()
+		}
+		mu.Unlock()
+	}
+
+	workerCount := min(importWorkers, len(items))
+	var wg sync.WaitGroup
+	for range workerCount {
+		wg.Go(func() {
+			for item := range jobsCh {
+				if workerCtx.Err() != nil {
+					setErr(workerCtx.Err())
+					continue
+				}
+				work, ed, status, err := c.matchImport(workerCtx, item.data)
+				if err != nil {
+					setErr(err)
+					continue
+				}
+				if work.ID != 0 {
+					if err := c.mergeImport(workerCtx, job.UserID, work, ed, item.data); err != nil {
+						setErr(err)
+						continue
+					}
+				}
+				row := item.row
+				prevStatus := row.Status
+				row.Status, row.ResolvedWorkID, row.ResolvedEditionID, row.RawJSON = status, work.ID, ed.ID, ""
+				if err := c.st.PutImportRow(job.UserID, row); err != nil {
+					setErr(err)
+					continue
+				}
+				mu.Lock()
+				if rematch {
+					if prevStatus != model.ImportRowMatched && prevStatus != model.ImportRowSkipped {
+						if job.NeedsReviewRows > 0 {
+							job.NeedsReviewRows--
+						}
+					}
+				}
+				countImportRow(job, status)
+				snap := *job
+				if onProgress != nil {
+					onProgress(ImportProgress{snap, row.RowIndex, status})
+				}
+				mu.Unlock()
+			}
+		})
+	}
+
+feed:
+	for _, item := range items {
+		select {
+		case <-workerCtx.Done():
+			break feed
+		case jobsCh <- item:
+		}
+	}
+	close(jobsCh)
+	wg.Wait()
+	return firstErr
+}
+
+func (c *Catalog) recountImportJob(userID uint32, job *model.ImportJob) error {
+	job.TotalRows, job.MatchedRows, job.NeedsReviewRows, job.SkippedRows = 0, 0, 0, 0
+	return c.st.ViewLibrary(userID, func(v store.LibraryView) error {
+		v.ImportRows(job.ID, func(r model.ImportRow) bool {
+			job.TotalRows++
+			countImportRow(job, r.Status)
+			return true
+		})
+		return nil
+	})
+}
+
+func fallbackImportData(row model.ImportRow) importData {
+	var data importData
+	data.Work.Title = model.NormalizeWhitespace(row.RawTitle)
+	if row.RawAuthor != "" {
+		data.Work.Authors = cleanStrings(strings.Split(row.RawAuthor, ","))
+	}
+	data.RawISBN = model.CleanISBN(row.RawISBN)
+	setImportISBN(&data.Edition, data.RawISBN)
+	data.Edition.Title = data.Work.Title
+	data.RawFormat = row.RawFormat
+	data.Edition.Format = bookFormat(row.RawFormat)
+	data.RawStatus = row.RawStatus
+	data.Reading.Book.Status = importStatus(row.RawStatus)
+	return data
+}
+
+// ReRunImportReview re-runs the smart matcher across all unresolved rows
+// (unmatched, ambiguous, or pending) in an existing stored import job using
+// concurrent Open Library workers.
+func (c *Catalog) ReRunImportReview(ctx context.Context, userID, jobID uint32, onProgress func(ImportProgress)) (model.ImportJob, error) {
+	lock := &c.jobs[jobID%uint32(len(c.jobs))]
+	lock.Lock()
+	defer lock.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return model.ImportJob{}, err
+	}
+	c.writeMu.Lock()
+	if _, running := c.imports.Load(jobID); running {
+		c.writeMu.Unlock()
+		return model.ImportJob{}, store.ErrConflict
+	}
+	var job model.ImportJob
+	var items []parsedImportRow
+	err := c.st.ViewLibrary(userID, func(v store.LibraryView) error {
+		v.ImportJobs(func(j model.ImportJob) bool {
+			if j.ID == jobID {
+				job = j
+				return false
+			}
+			return true
+		})
+		if job.ID == 0 {
+			return store.ErrNotFound
+		}
+		v.ImportRows(jobID, func(r model.ImportRow) bool {
+			if r.Status != model.ImportRowUnmatched && r.Status != model.ImportRowAmbiguous && r.Status != model.ImportRowPending {
+				return true
+			}
+			var data importData
+			if r.RawJSON == "" || json.Unmarshal([]byte(r.RawJSON), &data) != nil {
+				data = fallbackImportData(r)
+			}
+			r.RawJSON = ""
+			items = append(items, parsedImportRow{row: r, data: data})
+			return true
+		})
+		return nil
+	})
+	if err != nil {
+		c.writeMu.Unlock()
+		return model.ImportJob{}, err
+	}
+	c.imports.Store(jobID, true)
+	c.writeMu.Unlock()
+	defer c.imports.Delete(jobID)
+
+	lookupCtx := context.WithValue(ctx, importLookup{}, true)
+	runErr := c.processImportItems(lookupCtx, &job, items, true, onProgress)
+
+	recountErr := c.recountImportJob(userID, &job)
+	if job.Status != model.ImportFailed && job.ErrorText == "" {
+		if job.NeedsReviewRows == 0 {
+			job.Status = model.ImportCompleted
+			job.CompletedAt = c.opts.Now().Unix()
+		} else {
+			job.Status = model.ImportNeedsReview
+		}
+	}
+	saved, saveErr := c.st.PutImportJob(userID, job)
+	if saveErr == nil {
+		job = saved
+	}
+	return job, errors.Join(runErr, recountErr, saveErr)
 }
 
 func countImportRow(job *model.ImportJob, status model.ImportRowStatus) {
@@ -263,22 +436,129 @@ func (c *Catalog) importIdentifier(ed model.Edition) (model.Edition, bool) {
 	return model.Edition{}, false
 }
 
+func sortHitsByEditionCount(hits []SearchHit) {
+	slices.SortStableFunc(hits, func(a, b SearchHit) int {
+		if c := cmp.Compare(b.EditionCount, a.EditionCount); c != 0 {
+			return c
+		}
+		aHasEd, bHasEd := a.Edition.OpenLibraryKey != "", b.Edition.OpenLibraryKey != ""
+		switch {
+		case aHasEd && !bHasEd:
+			return -1
+		case !aHasEd && bHasEd:
+			return 1
+		default:
+			return 0
+		}
+	})
+}
+
+func resolveCandidateGroup(group []SearchHit) (SearchHit, bool, bool) {
+	if len(group) == 0 {
+		return SearchHit{}, false, false
+	}
+	if len(group) == 1 {
+		return group[0], true, false
+	}
+	sortHitsByEditionCount(group)
+	best, second := group[0], group[1]
+	if best.EditionCount > 0 {
+		if best.EditionCount >= 2*second.EditionCount {
+			return best, true, false
+		}
+		if foldMatch(best.Work.Title) == foldMatch(second.Work.Title) && authorsMatch(best.Work.Authors, second.Work.Authors) {
+			return best, true, false
+		}
+	}
+	return SearchHit{}, false, true
+}
+
+func pickCanonicalHit(hits []SearchHit, targetTitle string, targetAuthors []string) (SearchHit, bool) {
+	// Deduplicate by work key, keeping highest edition count / edition key.
+	seen := make(map[string]int, len(hits))
+	dedup := make([]SearchHit, 0, len(hits))
+	for _, h := range hits {
+		if h.Work.Key == "" {
+			continue
+		}
+		if idx, ok := seen[h.Work.Key]; ok {
+			if h.EditionCount > dedup[idx].EditionCount ||
+				(dedup[idx].Edition.OpenLibraryKey == "" && h.Edition.OpenLibraryKey != "") {
+				dedup[idx] = h
+			}
+			continue
+		}
+		seen[h.Work.Key] = len(dedup)
+		dedup = append(dedup, h)
+	}
+
+	foldedFull := foldMatch(targetTitle)
+	foldedMain := foldMatch(mainTitle(targetTitle))
+	var authorHits, exactHits, mainHits []SearchHit
+	for _, cand := range dedup {
+		if !authorsMatch(cand.Work.Authors, targetAuthors) {
+			continue
+		}
+		authorHits = append(authorHits, cand)
+		candFull := foldMatch(cand.Work.Title)
+		candMain := foldMatch(mainTitle(cand.Work.Title))
+		if foldedFull != "" && candFull == foldedFull {
+			exactHits = append(exactHits, cand)
+		} else if foldedMain != "" && (candMain == foldedMain || candFull == foldedMain || (foldedFull != "" && candMain == foldedFull)) {
+			mainHits = append(mainHits, cand)
+		}
+	}
+	if len(exactHits) > 0 {
+		hit, _, amb := resolveCandidateGroup(exactHits)
+		return hit, amb
+	}
+	if len(mainHits) > 0 {
+		hit, _, amb := resolveCandidateGroup(mainHits)
+		return hit, amb
+	}
+	// Translated classics fallback (e.g., "The Count of Monte Cristo" -> "Le Comte de Monte-Cristo").
+	if len(authorHits) > 0 {
+		sortHitsByEditionCount(authorHits)
+		top := authorHits[0]
+		if top.EditionCount >= 5 && (len(authorHits) == 1 || top.EditionCount >= 3*authorHits[1].EditionCount) {
+			return top, false
+		}
+	}
+	return SearchHit{}, false
+}
+
 func (c *Catalog) matchImport(ctx context.Context, data importData) (model.Work, model.Edition, model.ImportRowStatus, error) {
 	if ed, ok := c.importIdentifier(data.Edition); ok {
 		w, _ := c.st.GetWork(ed.WorkID)
 		return w, ed, model.ImportRowMatched, nil
 	}
-	name := workName(data.Work)
+	foldedFull := foldMatch(data.Work.Title)
+	foldedMain := foldMatch(mainTitle(data.Work.Title))
 	var local model.Work
-	if name[0] != "" {
-		for _, w := range c.st.SearchWorks(data.Work.Title, 100) {
-			if workName(w) != name {
+	if foldedFull != "" {
+		searchTitle := mainTitle(data.Work.Title)
+		var exactLocal, mainLocal []model.Work
+		for _, w := range c.st.SearchWorks(searchTitle, 100) {
+			if len(data.Work.Authors) > 0 && !authorsMatch(w.Authors, data.Work.Authors) {
 				continue
 			}
-			if local.ID != 0 {
-				return model.Work{}, model.Edition{}, model.ImportRowAmbiguous, nil
+			wf := foldMatch(w.Title)
+			wm := foldMatch(mainTitle(w.Title))
+			if wf == foldedFull {
+				exactLocal = append(exactLocal, w)
+			} else if foldedMain != "" && (wm == foldedMain || wf == foldedMain || wm == foldedFull) {
+				mainLocal = append(mainLocal, w)
 			}
-			local = w
+		}
+		matched := exactLocal
+		if len(matched) == 0 {
+			matched = mainLocal
+		}
+		if len(matched) > 1 {
+			return model.Work{}, model.Edition{}, model.ImportRowAmbiguous, nil
+		}
+		if len(matched) == 1 {
+			local = matched[0]
 		}
 	}
 	if local.ID != 0 {
@@ -295,19 +575,16 @@ func (c *Catalog) matchImport(ctx context.Context, data importData) (model.Work,
 				return hits[0], false
 			}
 		}
-		if name[0] == "" || name[1] == "" {
+		if foldedFull == "" || len(data.Work.Authors) == 0 {
 			return SearchHit{}, false
 		}
-		hits, _ := c.remoteSearch(ctx, data.Work.Title+" "+data.Work.Authors[0], "", 20)
-		for _, candidate := range hits {
-			if workName(candidate.Work) == name {
-				if hit.Work.Key != "" && hit.Work.Key != candidate.Work.Key {
-					return SearchHit{}, true
-				}
-				hit = candidate
-			}
+		primaryAuthor := data.Work.Authors[0]
+		queryMain := mainTitle(data.Work.Title)
+		hits, _ := c.searchStructured(ctx, queryMain, primaryAuthor, 20)
+		if len(hits) == 0 && ctx.Err() == nil {
+			hits, _ = c.remoteSearch(ctx, data.Work.Title+" "+primaryAuthor, "", 20)
 		}
-		return hit, false
+		return pickCanonicalHit(hits, data.Work.Title, data.Work.Authors)
 	}
 	hit, ambiguous := lookup()
 	if err := ctx.Err(); err != nil {
@@ -316,7 +593,7 @@ func (c *Catalog) matchImport(ctx context.Context, data importData) (model.Work,
 	if ambiguous {
 		return model.Work{}, model.Edition{}, model.ImportRowAmbiguous, nil
 	}
-	if hit.Edition.OpenLibraryKey != "" {
+	if hit.Work.Key != "" || hit.Edition.OpenLibraryKey != "" {
 		// Only forward a queried ISBN when the ISBN lookup actually found the edition.
 		w, ed, err := c.materialize(ctx, hit.Work.Key, hit.Edition.OpenLibraryKey,
 			first(hit.Edition.ISBN13, hit.Edition.ISBN10), hit)

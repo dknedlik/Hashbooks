@@ -14,12 +14,16 @@ import (
 	_ "image/png" // Register PNG covers with image.Decode.
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"time"
 	"unicode"
 
 	"pagezero/internal/model"
 	"pagezero/internal/store"
 )
+
+const coverQueueTimeout = 20 * time.Second
 
 type CoverResult struct {
 	FilePath    string
@@ -72,12 +76,13 @@ func (c *Catalog) ResolveCover(ctx context.Context, editionID uint32) (CoverResu
 				if result, ok := c.cachedCover(sibling.CoverSHA256); ok {
 					return result, nil
 				}
-				if sibling.OpenLibraryCoverID > 0 {
+				if len(coverPaths(sibling)) > 0 {
 					siblings = append(siblings, sibling)
 				}
 			}
 		}
 	}
+	work, _ := c.st.GetWork(ed.WorkID)
 	if !c.opts.DisableRemote {
 		for _, candidate := range append(siblings, ed) {
 			result, ok, err := c.resolveRemoteCover(ctx, candidate)
@@ -85,55 +90,107 @@ func (c *Catalog) ResolveCover(ctx context.Context, editionID uint32) (CoverResu
 				return result, err
 			}
 		}
+		if olID(work.Key, "works", 'W') != "" && ed.OpenLibraryCoverID == 0 {
+			coverID, err := c.lazyWorkCoverID(ctx, work)
+			if err != nil {
+				return CoverResult{}, err
+			}
+			if coverID > 0 {
+				c.persistCoverID(ed.ID, coverID)
+				ed.OpenLibraryCoverID = coverID
+				result, ok, err := c.resolveRemoteCover(ctx, ed)
+				if ok || err != nil {
+					return result, err
+				}
+			}
+		}
 	}
-	work, _ := c.st.GetWork(ed.WorkID)
 	return CoverResult{SVGFallback: RenderFallbackSVG(first(ed.Title, work.Title), work.Authors, work.ID, ed.Format),
 		ContentType: "image/svg+xml"}, nil
 }
 
-func coverRequest(ed model.Edition) string {
+func coverPaths(ed model.Edition) []string {
+	var paths []string
+	add := func(p string) {
+		if p != "" && !slices.Contains(paths, p) {
+			paths = append(paths, p)
+		}
+	}
 	if ed.OpenLibraryCoverID > 0 {
-		return fmt.Sprintf("/b/id/%d-M.jpg?default=false", ed.OpenLibraryCoverID)
+		add(fmt.Sprintf("/b/id/%d-M.jpg?default=false", ed.OpenLibraryCoverID))
 	}
 	if isbn := validISBN(ed.ISBN13); isbn != "" {
-		return "/b/isbn/" + isbn + "-M.jpg?default=false"
+		add("/b/isbn/" + isbn + "-M.jpg?default=false")
 	}
-	return ""
+	if isbn := validISBN(ed.ISBN10); isbn != "" {
+		add("/b/isbn/" + isbn + "-M.jpg?default=false")
+	}
+	return paths
+}
+
+func (c *Catalog) lazyWorkCoverID(ctx context.Context, work model.Work) (uint32, error) {
+	workKey := olID(work.Key, "works", 'W')
+	if workKey == "" {
+		return 0, nil
+	}
+	return c.workCovers.do(ctx, workKey, func(flightCtx context.Context) (uint32, error) {
+		var ol olBook
+		err := c.getJSON(flightCtx, workKey+".json", &ol)
+		if err != nil {
+			return 0, flightCtx.Err()
+		}
+		return firstCover(ol.Covers), nil
+	})
+}
+
+func (c *Catalog) persistCoverID(editionID, coverID uint32) {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	current, ok := c.st.GetEdition(editionID)
+	if !ok || current.OpenLibraryCoverID != 0 {
+		return
+	}
+	current.OpenLibraryCoverID = coverID
+	_, _ = c.st.PutEdition(current)
 }
 
 func (c *Catalog) resolveRemoteCover(ctx context.Context, ed model.Edition) (CoverResult, bool, error) {
-	path := coverRequest(ed)
-	if path == "" {
+	paths := coverPaths(ed)
+	if len(paths) == 0 {
 		return CoverResult{}, false, nil
 	}
-	digest, err := c.covers.do(ctx, path, func(flightCtx context.Context) ([32]byte, error) {
-		if current, ok := c.st.GetEdition(ed.ID); ok && coverRequest(current) == path {
-			if _, ok := c.cachedCover(current.CoverSHA256); ok {
-				return current.CoverSHA256, nil
+	for _, path := range paths {
+		digest, err := c.covers.do(ctx, path, func(flightCtx context.Context) ([32]byte, error) {
+			if current, ok := c.st.GetEdition(ed.ID); ok && slices.Contains(coverPaths(current), path) {
+				if _, ok := c.cachedCover(current.CoverSHA256); ok {
+					return current.CoverSHA256, nil
+				}
 			}
+			digest, err := c.downloadCover(flightCtx, path)
+			if err != nil || digest == ([32]byte{}) {
+				return digest, err
+			}
+			return c.recordCover(ed.ID, path, digest)
+		})
+		if err != nil {
+			return CoverResult{}, false, err
 		}
-		coverCtx, cancel := context.WithTimeout(flightCtx, c.opts.CoverTimeout)
-		defer cancel()
-		digest, err := c.downloadCover(coverCtx, path)
-		if err != nil || digest == ([32]byte{}) {
-			return digest, err
+		if digest == ([32]byte{}) {
+			continue
 		}
-		return c.recordCover(ed.ID, path, digest)
-	})
-	if err != nil || digest == ([32]byte{}) {
-		return CoverResult{}, false, err
+		// Followers can refer to a different edition with the same upstream cover.
+		digest, err = c.recordCover(ed.ID, path, digest)
+		result, ok := c.cachedCover(digest)
+		return result, ok, err
 	}
-	// Followers can refer to a different edition with the same upstream cover.
-	digest, err = c.recordCover(ed.ID, path, digest)
-	result, ok := c.cachedCover(digest)
-	return result, ok, err
+	return CoverResult{}, false, nil
 }
 
 func (c *Catalog) recordCover(editionID uint32, path string, digest [32]byte) ([32]byte, error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	current, found := c.st.GetEdition(editionID)
-	if found && coverRequest(current) == path && current.CoverSHA256 != digest {
+	if found && slices.Contains(coverPaths(current), path) && current.CoverSHA256 != digest {
 		if _, cached := c.cachedCover(current.CoverSHA256); cached {
 			return current.CoverSHA256, nil
 		}
@@ -146,15 +203,27 @@ func (c *Catalog) recordCover(editionID uint32, path string, digest [32]byte) ([
 
 func (c *Catalog) downloadCover(ctx context.Context, path string) ([32]byte, error) {
 	var zero [32]byte
+	// Wait on the dedicated cover semaphore with a generous queue timeout so
+	// bursty shelf loads do not expire before acquiring a download slot.
+	queueCtx, cancelQueue := context.WithTimeout(ctx, coverQueueTimeout)
+	defer cancelQueue()
 	select {
-	case c.slots <- struct{}{}:
-		defer func() { <-c.slots }()
-	case <-ctx.Done():
-		return zero, ctx.Err()
+	case c.coverSlots <- struct{}{}:
+		defer func() { <-c.coverSlots }()
+	case <-queueCtx.Done():
+		return zero, queueCtx.Err()
 	}
-	raw, err := c.fetch(ctx, c.opts.CoversBaseURL, path, c.opts.CoverTimeout, maxCover)
+	coverCtx, cancel := context.WithTimeout(ctx, c.opts.CoverTimeout)
+	defer cancel()
+	raw, err := c.fetch(coverCtx, c.opts.CoversBaseURL, path, c.opts.CoverTimeout, maxCover)
 	if err != nil {
-		return zero, ctx.Err()
+		if coverCtx.Err() != nil {
+			return zero, coverCtx.Err()
+		}
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			return zero, err
+		}
+		return zero, nil
 	}
 	cfg, format, err := image.DecodeConfig(bytes.NewReader(raw))
 	if err != nil || (format != "jpeg" && format != "png") ||

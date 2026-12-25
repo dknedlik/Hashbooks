@@ -39,10 +39,11 @@ type Catalog struct {
 	opts Options
 	http http.Client
 
-	searches flight[[]SearchHit]
-	covers   flight[[32]byte]
-	classes  flight[model.Classification]
-	slots    chan struct{}
+	searches   flight[[]SearchHit]
+	covers     flight[[32]byte]
+	workCovers flight[uint32]
+	classes    flight[model.Classification]
+	coverSlots chan struct{}
 
 	cacheMu sync.Mutex
 	cache   map[string]*list.Element
@@ -112,7 +113,7 @@ func New(st *store.Store, svc *service.Service, opts Options) *Catalog {
 	client.Jar = nil
 	checkRedirect := client.CheckRedirect
 	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if len(via) > 3 {
+		if len(via) > 5 {
 			return errors.New("too many Open Library redirects")
 		}
 		if err := validateURL(req.URL, explicit); err != nil {
@@ -132,7 +133,7 @@ func New(st *store.Store, svc *service.Service, opts Options) *Catalog {
 	}
 	client.Transport = guardedTransport{transport, explicit}
 	return &Catalog{st: st, svc: svc, opts: opts, http: client,
-		slots: make(chan struct{}, 4), cache: make(map[string]*list.Element)}
+		coverSlots: make(chan struct{}, 12), cache: make(map[string]*list.Element)}
 }
 
 type guardedTransport struct {
@@ -143,8 +144,12 @@ type guardedTransport struct {
 func validateURL(u *url.URL, hosts map[string]bool) error {
 	if u != nil && u.User == nil && u.Opaque == "" {
 		host := strings.ToLower(u.Host)
-		if (hosts[host] && (u.Scheme == "http" || u.Scheme == "https")) ||
-			(u.Scheme == "https" && (host == "openlibrary.org" || host == "covers.openlibrary.org")) {
+		if hosts[host] && (u.Scheme == "http" || u.Scheme == "https") {
+			return nil
+		}
+		if u.Scheme == "https" && u.Port() == "" &&
+			(host == "openlibrary.org" || host == "covers.openlibrary.org" ||
+				host == "archive.org" || strings.HasSuffix(host, ".archive.org")) {
 			return nil
 		}
 	}

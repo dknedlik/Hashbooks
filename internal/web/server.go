@@ -426,6 +426,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /import", s.handleImportPost)
 	s.mux.HandleFunc("GET /import/{jobID}", s.handleImportDetail)
 	s.mux.HandleFunc("POST /import/{jobID}/resolve", s.handleImportResolve)
+	s.mux.HandleFunc("POST /import/{jobID}/rematch", s.handleImportRematch)
 
 	// Analytics
 	s.mux.HandleFunc("GET /stats", s.handleStats)
