@@ -78,15 +78,42 @@ Inspired by Apple Books' calm visual restraint, without single-ecosystem streak 
 
 ---
 
-## 5. Deliberate Non-Goals (Keep HashBooks Lean)
+## 5. Collective Reader Intelligence (Without Social Media) *(Medium Priority)*
 
-- **No social feed, follower graphs, or engagement algorithms.**
+Surface the shared signal of a community of readers — ratings, consensus moods/pacing, collaborative discovery, and thoughtful reviews — while keeping **zero social-media features** (no feeds, followers, likes/upvotes, DMs, or reply/comment threads).
+
+- **Anonymous Aggregate Ratings & Mood/Pace/Focus Consensus:** Aggregate user ratings and private facet overrides into public work-level rating averages/distributions and mood/pace/focus percentages (zero moderation surface, zero PII).
+- **Collaborative Recommendations ("Readers who loved this also loved…"):** Run a periodic background item-to-item lift/PMI sweep across ≥4.25★ ratings, caching the top-12 neighbor `WorkID`s per work (`~48 B/work`, sub-µs lookup) alongside the existing content-based `SimilarWorks`.
+- **Opt-In Public Reviews:** Reviews stay private by default with an explicit **"Share review publicly"** toggle, pure-CSS `<details>` spoiler hiding, no likes/replies/public profiles, a verified-account gate, and a simple admin report flag.
+
+---
+
+## 6. Deliberate Non-Goals (Keep HashBooks Lean)
+
+- **No social feed, follower graphs, likes/upvotes, DMs, reply threads, or engagement algorithms.**
 - **No buddy-read / chapter-based UGC discussions or book clubs** (avoids moderation, spam, notifications, and multi-user UGC complexity on a \$5 VPS).
 - **No auto-guessed "Countries represented" map** until a clean, accurate dataset exists (Open Library author nationality/setting metadata is too sparse/noisy; prefer accurate **Original Publication Centuries**, **Translators**, and **Languages**).
 
 ---
 
-## 6. Upcoming Engineering & Launch Milestones
+## 7. Storage Scaling Path: Lazy Per-User Files & Incremental Backups *(Superseding Tier 2 B-Tree)*
+
+Keep Tier 1 (pointer-free in-RAM structures + group-commit TLV WAL + atomic snapshots) as the permanent production storage engine rather than building and maintaining a pure-Go on-disk B-tree.
+
+- **Lazy Load & Idle Eviction (~350–450 LOC when scale warrants):**
+  - Keep `Catalog` and `Accounts` (sessions and access tokens) always hot in RAM.
+  - Persist per-user libraries in `users/<bucket>/<id>.bin` TLV files and transparently `singleflight`-load evicted users (`~0.3 ms`) on login, persisted PWA/iPhone session, or MCP token access.
+  - Flush and evict idle user libraries after ~30 minutes, guarding WAL truncation with `minFlushedLSN` so no unflushed mutations can be lost.
+- **Incremental & Single-User Backups:**
+  - Hot hardlink staging (`os.Link`) of `users/*.bin` paired with a copy of `catalog.bin`, `wal.log`, and `totp.key` (crash-consistent via `flushedLSN` + WAL replay).
+  - Enables tiny daily incremental uploads to R2/B2 (e.g., `restic`) and fast single-user point-in-time restore.
+- **Long-Term Horizontal Path (250k → 5M+ users):**
+  - Start with streaming WAL replication to a warm standby for HA and fast failover.
+  - Scale beyond a single node via tenant-sharded cells, each holding a local `~1 GB` read-only replica of the central Catalog Authority.
+
+---
+
+## 8. Upcoming Engineering & Launch Milestones
 
 - **Mobile-First Visual UI Pass:** Mobile-first base styles with `min-width` breakpoints, thumb-friendly mobile navigation, `≥ 44 px` touch targets, cover-centric + compact shelf view toggle, and optional `<datalist>` search autocomplete.
 - **\$5 VPS Concurrency Load Test:** Benchmark sustained multi-user RPS, p50/p95/p99 latency, GC pauses, and peak RSS under `GOMAXPROCS=1` / `GOMEMLIMIT=512MiB` with 90/10 read/write mix through the group-commit WAL.
