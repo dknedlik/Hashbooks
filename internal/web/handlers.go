@@ -387,6 +387,33 @@ func (s *Server) handleEditionCover(w http.ResponseWriter, r *http.Request) {
 		s.renderError(w, r, http.StatusNotFound, "Cover not found.")
 		return
 	}
+	if r.URL.Query().Get("local") == "1" {
+		ed, edOK := s.st.GetEdition(editionID)
+		if !edOK {
+			s.renderError(w, r, http.StatusNotFound, "Cover not found.")
+			return
+		}
+		if ed.CoverSHA256 != [32]byte{} {
+			h := hex.EncodeToString(ed.CoverSHA256[:])
+			if fullPath, found := s.cat.CoverFilePath(h); found {
+				w.Header().Set("Content-Type", "image/jpeg")
+				w.Header().Set("Cache-Control", "public, max-age=86400")
+				http.ServeFile(w, r, fullPath)
+				return
+			}
+		}
+		work, _ := s.st.GetWork(ed.WorkID)
+		title := ed.Title
+		if title == "" {
+			title = work.Title
+		}
+		svg := catalog.RenderFallbackSVG(title, work.Authors, work.ID, ed.Format)
+		w.Header().Set("Content-Type", "image/svg+xml; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(svg)
+		return
+	}
 	res, err := s.cat.ResolveCover(r.Context(), editionID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -1039,11 +1066,16 @@ func (s *Server) handleShelf(w http.ResponseWriter, r *http.Request) {
 		{Key: "dnf", Label: "DNF", Count: statusCounts[model.StatusDNF], Active: activeStatus == "dnf"},
 	}
 
+	isLive := r.Header.Get("X-HB-Live") == "1"
 	cards := make([]shelfCard, 0, len(visibleBooks))
 	for _, bs := range visibleBooks {
+		cover := s.coverURL(bs.Edition)
+		if isLive {
+			cover = s.coverURLLocalOnly(bs.Edition)
+		}
 		card := shelfCard{
 			BookSummary: bs,
-			CoverURL:    s.coverURL(bs.Edition),
+			CoverURL:    cover,
 			StatusKey:   statusKey(bs.UserBook.Status),
 		}
 		if p, found := progressMap[bs.Work.ID]; found {
@@ -1054,7 +1086,6 @@ func (s *Server) handleShelf(w http.ResponseWriter, r *http.Request) {
 		cards = append(cards, card)
 	}
 
-	isLive := r.Header.Get("X-HB-Live") == "1"
 	var msg, errMsg string
 	if !isLive {
 		msg, errMsg = s.popFlash(w, r)
@@ -1252,6 +1283,19 @@ func (s *Server) coverURL(ed model.Edition) string {
 	}
 	if ed.ID != 0 {
 		return "/covers/edition/" + strconv.FormatUint(uint64(ed.ID), 10)
+	}
+	return ""
+}
+
+func (s *Server) coverURLLocalOnly(ed model.Edition) string {
+	if ed.CoverSHA256 != [32]byte{} {
+		h := hex.EncodeToString(ed.CoverSHA256[:])
+		if _, ok := s.cat.CoverFilePath(h); ok {
+			return "/covers/" + h + ".jpg"
+		}
+	}
+	if ed.ID != 0 {
+		return "/covers/edition/" + strconv.FormatUint(uint64(ed.ID), 10) + "?local=1"
 	}
 	return ""
 }
@@ -1896,7 +1940,7 @@ func (s *Server) handleAddGet(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				searchErr = "Remote Open Library search had an error; showing available matches."
 			}
-			hits = s.toAddHitViews(res.Hits)
+			hits = s.toAddHitViews(res.Hits, isLive)
 		} else {
 			// L1-first local search (<10 µs, never touches network).
 			works := s.st.SearchWorks(query, 24)
@@ -1917,7 +1961,7 @@ func (s *Server) handleAddGet(w http.ResponseWriter, r *http.Request) {
 				}
 				return nil
 			})
-			hits = s.toAddHitViews(raw)
+			hits = s.toAddHitViews(raw, isLive)
 		}
 	}
 
@@ -1964,7 +2008,7 @@ func (s *Server) handleAddGet(w http.ResponseWriter, r *http.Request) {
 	s.render(w, "add.html", http.StatusOK, data)
 }
 
-func (s *Server) toAddHitViews(raw []catalog.SearchHit) []addHitView {
+func (s *Server) toAddHitViews(raw []catalog.SearchHit, localOnly bool) []addHitView {
 	out := make([]addHitView, 0, len(raw))
 	for _, h := range raw {
 		v := addHitView{
@@ -1979,7 +2023,11 @@ func (s *Server) toAddHitViews(raw []catalog.SearchHit) []addHitView {
 					ed = eds[0]
 				}
 			}
-			v.CoverURL = s.coverURL(ed)
+			if localOnly {
+				v.CoverURL = s.coverURLLocalOnly(ed)
+			} else {
+				v.CoverURL = s.coverURL(ed)
+			}
 			v.Edition = ed
 		}
 		out = append(out, v)
@@ -2231,18 +2279,6 @@ func (s *Server) handleImportPost(w http.ResponseWriter, r *http.Request) {
 	defer func() { _ = file.Close() }()
 
 	const maxCSVBytes = 25 << 20
-	raw, err := io.ReadAll(io.LimitReader(file, maxCSVBytes+1))
-	if err != nil {
-		s.setFlash(w, "err", "Could not read uploaded CSV file.")
-		http.Redirect(w, r, "/import", http.StatusSeeOther)
-		return
-	}
-	if len(raw) > maxCSVBytes {
-		s.setFlash(w, "err", "CSV file exceeds the 25 MiB limit.")
-		http.Redirect(w, r, "/import", http.StatusSeeOther)
-		return
-	}
-
 	var source model.ImportSource
 	switch strings.ToLower(strings.TrimSpace(r.FormValue("source"))) {
 	case "goodreads":
@@ -2251,9 +2287,14 @@ func (s *Server) handleImportPost(w http.ResponseWriter, r *http.Request) {
 		source = model.ImportStoryGraphCSV
 	}
 
-	detected, err := s.cat.ValidateImportCSV(source, bytes.NewReader(raw))
+	detected, err := s.cat.ValidateImportCSV(source, file)
 	if err != nil {
 		s.setFlash(w, "err", "Unrecognized or invalid CSV header. Please upload a Goodreads or StoryGraph CSV export.")
+		http.Redirect(w, r, "/import", http.StatusSeeOther)
+		return
+	}
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		s.setFlash(w, "err", "Could not read uploaded CSV file.")
 		http.Redirect(w, r, "/import", http.StatusSeeOther)
 		return
 	}
@@ -2282,14 +2323,18 @@ func (s *Server) handleImportPost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	csvPath, err := s.imports.stageCSV(job.ID, raw)
+	csvPath, err := s.imports.stageCSVFromReader(job.ID, file, maxCSVBytes)
 	if err != nil {
 		s.imports.releaseUser(user.ID, 0)
+		errMsg := "Could not stage uploaded CSV file."
+		if errors.Is(err, errCSVTooLarge) {
+			errMsg = "CSV file exceeds the 25 MiB limit."
+		}
 		job.Status = model.ImportFailed
-		job.ErrorText = "Could not stage uploaded CSV file."
+		job.ErrorText = errMsg
 		job.CompletedAt = s.now().Unix()
 		_, _ = s.st.PutImportJob(user.ID, job)
-		s.setFlash(w, "err", "Could not stage uploaded CSV file.")
+		s.setFlash(w, "err", errMsg)
 		http.Redirect(w, r, "/import", http.StatusSeeOther)
 		return
 	}
@@ -2348,7 +2393,7 @@ func (s *Server) handleImportDetail(w http.ResponseWriter, r *http.Request) {
 			}
 			return true
 		})
-		if job.ID == 0 {
+		if job.ID == 0 || job.Status == model.ImportPending || job.Status == model.ImportRunning {
 			return nil
 		}
 		v.ImportRows(jobID, func(row model.ImportRow) bool {
@@ -2453,6 +2498,7 @@ func (s *Server) handleImportRematch(w http.ResponseWriter, r *http.Request) {
 	}
 	var job model.ImportJob
 	var found bool
+	var unresolvedTotal uint32
 	_ = s.st.ViewLibrary(user.ID, func(v store.LibraryView) error {
 		v.ImportJobs(func(j model.ImportJob) bool {
 			if j.ID == jobID {
@@ -2462,10 +2508,29 @@ func (s *Server) handleImportRematch(w http.ResponseWriter, r *http.Request) {
 			}
 			return true
 		})
+		if !found {
+			return nil
+		}
+		v.ImportRows(jobID, func(row model.ImportRow) bool {
+			if row.Status == model.ImportRowUnmatched || row.Status == model.ImportRowAmbiguous || row.Status == model.ImportRowPending {
+				unresolvedTotal++
+			}
+			return true
+		})
 		return nil
 	})
 	if !found {
 		s.renderError(w, r, http.StatusNotFound, "Import job not found.")
+		return
+	}
+	if job.Status == model.ImportFailed {
+		s.setFlash(w, "err", "Incomplete failed imports cannot be re-matched; please re-upload the CSV.")
+		http.Redirect(w, r, fmt.Sprintf("/import/%d", jobID), http.StatusSeeOther)
+		return
+	}
+	if job.Status == model.ImportCompleted {
+		s.setFlash(w, "msg", "This import is already completed.")
+		http.Redirect(w, r, fmt.Sprintf("/import/%d", jobID), http.StatusSeeOther)
 		return
 	}
 	if job.Status == model.ImportPending || job.Status == model.ImportRunning {
@@ -2494,9 +2559,10 @@ func (s *Server) handleImportRematch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.imports.enqueueReserved(importTask{
-		userID:  user.ID,
-		jobID:   jobID,
-		rematch: true,
+		userID:          user.ID,
+		jobID:           jobID,
+		rematch:         true,
+		unresolvedTotal: unresolvedTotal,
 	}); err != nil {
 		job.Status = prevStatus
 		job.ErrorText = prevErr

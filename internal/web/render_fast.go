@@ -394,8 +394,113 @@ func renderShelfFast(w http.ResponseWriter, data *shelfPageData) {
 	}
 	buf.WriteString(`</h1>
   <a class="btn btn-primary btn-sm" href="/add">+ Add book</a>
-</div>
-<nav class="tabs" aria-label="Reading status">`)
+</div>`)
+	writeShelfTabs(buf, data)
+	writeShelfSmartBar(buf, data)
+
+	buf.WriteString(`
+<section class="shelf-toolbar" aria-label="Search and filters">
+  <form method="get" action="/shelf" class="shelf-search-form" data-live-search="#shelf-results,#shelf-tabs,#shelf-filters,#shelf-smart">`)
+	writeHiddenInput(buf, "status", p.Status)
+	writeHiddenInput(buf, "shelf", p.Shelf)
+	writeHiddenInput(buf, "format", p.Format)
+	writeHiddenInput(buf, "year", p.Year)
+	writeHiddenInput(buf, "mood", p.Mood)
+	writeHiddenInput(buf, "pace", p.Pace)
+	writeHiddenInput(buf, "focus", p.Focus)
+	writeHiddenInput(buf, "genre", p.Genre)
+	writeHiddenInput(buf, "min_rating", p.MinRating)
+	writeHiddenInput(buf, "max_rating", p.MaxRating)
+	writeHiddenInput(buf, "owned", p.Owned)
+	writeHiddenInput(buf, "min_pages", p.MinPages)
+	writeHiddenInput(buf, "max_pages", p.MaxPages)
+	writeHiddenInput(buf, "min_pub_year", p.MinPubYear)
+	writeHiddenInput(buf, "max_pub_year", p.MaxPubYear)
+	writeHiddenInput(buf, "author", p.Author)
+	writeHiddenInput(buf, "series", p.Series)
+	writeHiddenInput(buf, "sort", p.Sort)
+	writeHiddenInput(buf, "show", p.Show)
+	buf.WriteString(`    <label class="sr-only" for="f-q">Search shelf</label>
+    <input id="f-q" name="q" type="search" autocomplete="off" value="`)
+	buf.WriteString(html.EscapeString(p.Q))
+	buf.WriteString(`" placeholder="Search title or author…">
+    <button class="btn btn-sm" type="submit">Search</button>
+  </form>
+
+  `)
+	writeShelfFilterBar(buf, data)
+
+	if p.Author != "" || p.Series != "" || p.MinPubYear != "" || p.MaxPubYear != "" {
+		buf.WriteString(`<div class="filter-chips" aria-label="Active collection filters">`)
+		if p.Author != "" {
+			writeFilterChip(buf, p, "Author", p.Author, "author", "")
+		}
+		if p.Series != "" {
+			writeFilterChip(buf, p, "Series", p.Series, "series", "")
+		}
+		if p.MinPubYear != "" || p.MaxPubYear != "" {
+			pubLabel := ""
+			switch {
+			case p.MinPubYear != "" && p.MaxPubYear != "":
+				pubLabel = p.MinPubYear + "–" + p.MaxPubYear
+			case p.MinPubYear != "":
+				pubLabel = p.MinPubYear + "+"
+			default:
+				pubLabel = "Pre-" + p.MaxPubYear
+			}
+			writeFilterChip(buf, p, "Published", pubLabel, "min_pub_year", "max_pub_year")
+		}
+		buf.WriteString(`</div>`)
+	}
+
+	buf.WriteString(`
+</section>
+`)
+
+	writeShelfResults(buf, data)
+
+	buf.WriteString(`
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <span>HashBooks — quiet, private, zero-JS reading log.</span>
+      <span>Your library, exportable anytime.</span>
+    </div>
+  </footer>
+</body>
+</html>
+`)
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(buf.Bytes())
+}
+
+func renderShelfLiveFast(w http.ResponseWriter, data *shelfPageData) {
+	buf := shelfBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	defer func() {
+		if buf.Cap() <= maxPooledShelfBuf {
+			buf.Reset()
+			shelfBufPool.Put(buf)
+		}
+	}()
+
+	writeShelfTabs(buf, data)
+	writeShelfSmartBar(buf, data)
+	writeShelfFilterBar(buf, data)
+	writeShelfResults(buf, data)
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(buf.Bytes())
+}
+
+func writeShelfTabs(buf *bytes.Buffer, data *shelfPageData) {
+	p := data.Params
+	buf.WriteString(`<nav id="shelf-tabs" class="tabs" aria-label="Reading status">`)
 	for _, tab := range data.Tabs {
 		buf.WriteString(`<a class="tab`)
 		if tab.Active {
@@ -410,9 +515,12 @@ func renderShelfFast(w http.ResponseWriter, data *shelfPageData) {
 		buf.WriteString(`</span></a>`)
 	}
 	buf.WriteString(`</nav>`)
+}
 
-	// Smart Shelves row (only shown when the user has saved shelves, is viewing a filter, or has an active smart shelf).
+func writeShelfSmartBar(buf *bytes.Buffer, data *shelfPageData) {
+	p := data.Params
 	canSaveSmart := data.ActiveSmartID == 0 && (data.HasAnyFilters || p.Status != "")
+	buf.WriteString(`<div id="shelf-smart">`)
 	if len(data.SmartShelves) > 0 || canSaveSmart || data.ActiveSmartID != 0 {
 		buf.WriteString(`<div class="smart-shelf-bar" aria-label="Smart shelves">`)
 		for _, sh := range data.SmartShelves {
@@ -459,37 +567,12 @@ func renderShelfFast(w http.ResponseWriter, data *shelfPageData) {
 		}
 		buf.WriteString(`</div>`)
 	}
+	buf.WriteString(`</div>`)
+}
 
-	buf.WriteString(`
-<section class="shelf-toolbar" aria-label="Search and filters">
-  <form method="get" action="/shelf" class="shelf-search-form" data-live-search="#shelf-results,#shelf-count">`)
-	writeHiddenInput(buf, "status", p.Status)
-	writeHiddenInput(buf, "shelf", p.Shelf)
-	writeHiddenInput(buf, "format", p.Format)
-	writeHiddenInput(buf, "year", p.Year)
-	writeHiddenInput(buf, "mood", p.Mood)
-	writeHiddenInput(buf, "pace", p.Pace)
-	writeHiddenInput(buf, "focus", p.Focus)
-	writeHiddenInput(buf, "genre", p.Genre)
-	writeHiddenInput(buf, "min_rating", p.MinRating)
-	writeHiddenInput(buf, "max_rating", p.MaxRating)
-	writeHiddenInput(buf, "owned", p.Owned)
-	writeHiddenInput(buf, "min_pages", p.MinPages)
-	writeHiddenInput(buf, "max_pages", p.MaxPages)
-	writeHiddenInput(buf, "min_pub_year", p.MinPubYear)
-	writeHiddenInput(buf, "max_pub_year", p.MaxPubYear)
-	writeHiddenInput(buf, "author", p.Author)
-	writeHiddenInput(buf, "series", p.Series)
-	writeHiddenInput(buf, "sort", p.Sort)
-	writeHiddenInput(buf, "show", p.Show)
-	buf.WriteString(`    <label class="sr-only" for="f-q">Search shelf</label>
-    <input id="f-q" name="q" type="search" autocomplete="off" value="`)
-	buf.WriteString(html.EscapeString(p.Q))
-	buf.WriteString(`" placeholder="Search title or author…">
-    <button class="btn btn-sm" type="submit">Search</button>
-  </form>
-
-  <div class="filter-bar">`)
+func writeShelfFilterBar(buf *bytes.Buffer, data *shelfPageData) {
+	p := data.Params
+	buf.WriteString(`<div id="shelf-filters" class="filter-bar">`)
 
 	if len(data.Shelves) > 0 {
 		shelfOpts := make([]optionItem, len(data.Shelves))
@@ -555,71 +638,6 @@ func renderShelfFast(w http.ResponseWriter, data *shelfPageData) {
 	writeShelfCount(buf, data)
 	buf.WriteString(`
   </div>`)
-
-	if p.Author != "" || p.Series != "" || p.MinPubYear != "" || p.MaxPubYear != "" {
-		buf.WriteString(`<div class="filter-chips" aria-label="Active collection filters">`)
-		if p.Author != "" {
-			writeFilterChip(buf, p, "Author", p.Author, "author", "")
-		}
-		if p.Series != "" {
-			writeFilterChip(buf, p, "Series", p.Series, "series", "")
-		}
-		if p.MinPubYear != "" || p.MaxPubYear != "" {
-			pubLabel := ""
-			switch {
-			case p.MinPubYear != "" && p.MaxPubYear != "":
-				pubLabel = p.MinPubYear + "–" + p.MaxPubYear
-			case p.MinPubYear != "":
-				pubLabel = p.MinPubYear + "+"
-			default:
-				pubLabel = "Pre-" + p.MaxPubYear
-			}
-			writeFilterChip(buf, p, "Published", pubLabel, "min_pub_year", "max_pub_year")
-		}
-		buf.WriteString(`</div>`)
-	}
-
-	buf.WriteString(`
-</section>
-`)
-
-	writeShelfResults(buf, data)
-
-	buf.WriteString(`
-    </div>
-  </main>
-
-  <footer class="site-footer">
-    <div class="container footer-inner">
-      <span>HashBooks — quiet, private, zero-JS reading log.</span>
-      <span>Your library, exportable anytime.</span>
-    </div>
-  </footer>
-</body>
-</html>
-`)
-
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(buf.Bytes())
-}
-
-func renderShelfLiveFast(w http.ResponseWriter, data *shelfPageData) {
-	buf := shelfBufPool.Get().(*bytes.Buffer)
-	buf.Reset()
-	defer func() {
-		if buf.Cap() <= maxPooledShelfBuf {
-			buf.Reset()
-			shelfBufPool.Put(buf)
-		}
-	}()
-
-	writeShelfCount(buf, data)
-	writeShelfResults(buf, data)
-
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(buf.Bytes())
 }
 
 func writeShelfCount(buf *bytes.Buffer, data *shelfPageData) {

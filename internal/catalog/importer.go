@@ -157,15 +157,16 @@ func (c *Catalog) RunImport(ctx context.Context, userID uint32, source model.Imp
 func (c *Catalog) RunImportForJob(ctx context.Context, userID, jobID uint32, r io.Reader, onProgress func(ImportProgress)) (model.ImportJob, error) {
 	lock := &c.jobs[jobID%uint32(len(c.jobs))]
 	lock.Lock()
-	defer lock.Unlock()
 
 	if err := ctx.Err(); err != nil {
+		lock.Unlock()
 		return model.ImportJob{}, err
 	}
 
 	c.writeMu.Lock()
 	if _, running := c.imports.Load(jobID); running {
 		c.writeMu.Unlock()
+		lock.Unlock()
 		return model.ImportJob{}, store.ErrConflict
 	}
 	var job model.ImportJob
@@ -184,10 +185,12 @@ func (c *Catalog) RunImportForJob(ctx context.Context, userID, jobID uint32, r i
 	})
 	if err != nil {
 		c.writeMu.Unlock()
+		lock.Unlock()
 		return model.ImportJob{}, err
 	}
 	if job.Status != model.ImportPending && job.Status != model.ImportRunning {
 		c.writeMu.Unlock()
+		lock.Unlock()
 		return model.ImportJob{}, store.ErrConflict
 	}
 	detected, headers, reader, record, bounded, input, err := openCSVHeader(r, job.Source)
@@ -197,6 +200,7 @@ func (c *Catalog) RunImportForJob(ctx context.Context, userID, jobID uint32, r i
 		job.CompletedAt = c.opts.Now().Unix()
 		saved, saveErr := c.st.PutImportJob(userID, job)
 		c.writeMu.Unlock()
+		lock.Unlock()
 		if saveErr == nil {
 			job = saved
 		}
@@ -208,11 +212,13 @@ func (c *Catalog) RunImportForJob(ctx context.Context, userID, jobID uint32, r i
 	saved, saveErr := c.st.PutImportJob(userID, job)
 	if saveErr != nil {
 		c.writeMu.Unlock()
+		lock.Unlock()
 		return job, saveErr
 	}
 	job = saved
 	c.imports.Store(job.ID, true)
 	c.writeMu.Unlock()
+	lock.Unlock()
 	defer c.imports.Delete(job.ID)
 
 	return c.finishImportJob(ctx, job, reader, record, bounded, input, headers, onProgress)
@@ -558,6 +564,10 @@ func (c *Catalog) ReRunImportReview(ctx context.Context, userID, jobID uint32, o
 	if err != nil {
 		c.writeMu.Unlock()
 		return model.ImportJob{}, err
+	}
+	if job.Status == model.ImportFailed || job.Status == model.ImportCompleted {
+		c.writeMu.Unlock()
+		return model.ImportJob{}, store.ErrConflict
 	}
 	job.Status = model.ImportRunning
 	job.ErrorText = ""

@@ -538,22 +538,24 @@ func (s *Server) clientIP(r *http.Request) string {
 	if !s.opts.TrustProxy || (!remoteAddr.IsLoopback() && !remoteAddr.IsPrivate()) {
 		return host
 	}
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		parts := strings.Split(xff, ",")
+	if values := r.Header.Values("X-Forwarded-For"); len(values) > 0 {
 		var leftmostValid netip.Addr
-		for i := len(parts) - 1; i >= 0; i-- {
-			cand := strings.TrimSpace(parts[i])
-			if cand == "" {
-				continue
-			}
-			addr, err := netip.ParseAddr(cand)
-			if err != nil {
-				continue
-			}
-			addr = addr.Unmap()
-			leftmostValid = addr
-			if !addr.IsLoopback() && !addr.IsPrivate() {
-				return addr.String()
+		for vi := len(values) - 1; vi >= 0; vi-- {
+			parts := strings.Split(values[vi], ",")
+			for i := len(parts) - 1; i >= 0; i-- {
+				cand := strings.TrimSpace(parts[i])
+				if cand == "" {
+					continue
+				}
+				addr, err := netip.ParseAddr(cand)
+				if err != nil {
+					continue
+				}
+				addr = addr.Unmap()
+				leftmostValid = addr
+				if !addr.IsLoopback() && !addr.IsPrivate() {
+					return addr.String()
+				}
 			}
 		}
 		if leftmostValid.IsValid() {

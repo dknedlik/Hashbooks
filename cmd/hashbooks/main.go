@@ -273,6 +273,7 @@ func runServeContext(ctx context.Context, args []string, stdout, stderr io.Write
 		_, _ = fmt.Fprintf(stderr, "error initializing web server: %v\n", err)
 		return 1
 	}
+	defer webSrv.Close()
 
 	srv := &http.Server{
 		Addr:              *addr,

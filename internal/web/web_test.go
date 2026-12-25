@@ -16,6 +16,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"html"
 	"image"
@@ -1273,6 +1274,48 @@ func TestImportRematchAndRemoteCandidatePicker(t *testing.T) {
 		t.Fatalf("expected all rows resolved after remote pick")
 	}
 
+	// 4. Verify ImportFailed partial CSV cannot be re-matched via HTTP or Catalog.
+	failedJob, err := st.PutImportJob(alice.ID, model.ImportJob{
+		UserID: alice.ID, Source: model.ImportGoodreadsCSV, Status: model.ImportFailed,
+		ErrorText: "partial csv failure", TotalRows: 2, MatchedRows: 1, NeedsReviewRows: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutImportRow(alice.ID, model.ImportRow{
+		UserID: alice.ID, JobID: failedJob.ID, RowIndex: 1, Status: model.ImportRowUnmatched, RawTitle: "Partial Row",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	failedDetailURL := fmt.Sprintf("/import/%d", failedJob.ID)
+	failedDetailBody := env.get(failedDetailURL, aliceCookie).Body.String()
+	failedRematchAction := fmt.Sprintf("/import/%d/rematch", failedJob.ID)
+	failedRematchCSRF := extractCSRFForAction(t, failedDetailBody, failedRematchAction)
+	failedRematchRec := env.postForm(failedRematchAction, url.Values{"csrf": {failedRematchCSRF}}, aliceCookie)
+	if failedRematchRec.Code != http.StatusSeeOther || failedRematchRec.Header().Get("Location") != failedDetailURL {
+		t.Fatalf("failed job rematch = %d (%q), want 303 %s", failedRematchRec.Code, failedRematchRec.Header().Get("Location"), failedDetailURL)
+	}
+	var gotFailed model.ImportJob
+	_ = st.ViewLibrary(alice.ID, func(v store.LibraryView) error {
+		v.ImportJobs(func(j model.ImportJob) bool {
+			if j.ID == failedJob.ID {
+				gotFailed = j
+				return false
+			}
+			return true
+		})
+		return nil
+	})
+	if gotFailed.Status != model.ImportFailed || gotFailed.ErrorText != "partial csv failure" {
+		t.Fatalf("failed job after rematch = %+v, want ImportFailed with preserved ErrorText", gotFailed)
+	}
+	if _, err := cat.ReRunImportReview(t.Context(), alice.ID, failedJob.ID, nil); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("ReRunImportReview on failed job = %v, want store.ErrConflict", err)
+	}
+	if _, err := cat.ReRunImportReview(t.Context(), alice.ID, job.ID, nil); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("ReRunImportReview on completed job = %v, want store.ErrConflict", err)
+	}
+
 	// Cover handler: transient error serves non-cached SVG fallback; normal miss serves max-age=300 SVG.
 	w, err := st.PutWork(model.Work{Title: "Cover Test", Authors: []string{"Artist"}})
 	if err != nil {
@@ -1841,7 +1884,7 @@ func TestAppJSGzipBudgetAndSafety(t *testing.T) {
 		t.Fatalf("read static/app.js: %v", err)
 	}
 	var gzBuf bytes.Buffer
-	gw, err := gzip.NewWriterLevel(&gzBuf, gzip.DefaultCompression)
+	gw, err := gzip.NewWriterLevel(&gzBuf, gzip.BestSpeed)
 	if err != nil {
 		t.Fatalf("gzip writer: %v", err)
 	}
@@ -1851,9 +1894,31 @@ func TestAppJSGzipBudgetAndSafety(t *testing.T) {
 	if err := gw.Close(); err != nil {
 		t.Fatalf("gzip close: %v", err)
 	}
-	t.Logf("app.js size: %d bytes raw, %d bytes gzipped (budget: 1024)", len(raw), gzBuf.Len())
+
+	env := newTestEnv(t, Options{InsecureHTTP: true, DisableRateLimit: true})
+	httpRec := env.do(http.MethodGet, "/static/app.js", nil, "", nil, map[string]string{"Accept-Encoding": "gzip"})
+	if httpRec.Code != http.StatusOK {
+		t.Fatalf("GET /static/app.js = %d, want 200", httpRec.Code)
+	}
+	if httpRec.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("GET /static/app.js Content-Encoding = %q, want gzip", httpRec.Header().Get("Content-Encoding"))
+	}
+	gr, err := gzip.NewReader(bytes.NewReader(httpRec.Body.Bytes()))
+	if err != nil {
+		t.Fatalf("decompress served app.js: %v", err)
+	}
+	servedRaw, err := io.ReadAll(gr)
+	_ = gr.Close()
+	if err != nil || !bytes.Equal(servedRaw, raw) {
+		t.Fatalf("served app.js mismatch after gunzip: err=%v len=%d/%d", err, len(servedRaw), len(raw))
+	}
+
+	t.Logf("app.js size: %d bytes raw, %d bytes gzip.BestSpeed, %d bytes HTTP served gzipped (budget: 1024)", len(raw), gzBuf.Len(), httpRec.Body.Len())
 	if gzBuf.Len() > 1024 {
-		t.Fatalf("app.js exceeds 1,024 byte gzipped budget: %d bytes", gzBuf.Len())
+		t.Fatalf("app.js exceeds 1,024 byte gzip.BestSpeed budget: %d bytes", gzBuf.Len())
+	}
+	if httpRec.Body.Len() > 1024 {
+		t.Fatalf("served /static/app.js exceeds 1,024 byte gzip budget: %d bytes", httpRec.Body.Len())
 	}
 	src := string(raw)
 	for _, forbidden := range []string{"eval(", "new Function", "javascript:", "document.write"} {
@@ -1865,6 +1930,7 @@ func TestAppJSGzipBudgetAndSafety(t *testing.T) {
 
 func TestLiveSearchAndStrictZeroJSMode(t *testing.T) {
 	var remoteSearchCalls atomic.Int32
+	var remoteOtherCalls atomic.Int32
 	dir := t.TempDir()
 	st, err := store.Open(filepath.Join(dir, "db"), store.Options{})
 	if err != nil {
@@ -1887,6 +1953,7 @@ func TestLiveSearchAndStrictZeroJSMode(t *testing.T) {
 					},
 				}), nil
 			}
+			remoteOtherCalls.Add(1)
 			return jsonResponse(http.StatusNotFound, map[string]any{}), nil
 		}),
 	}
@@ -1918,7 +1985,7 @@ func TestLiveSearchAndStrictZeroJSMode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ed, err := st.PutEdition(model.Edition{WorkID: work.ID, Title: work.Title, Format: model.FormatPaperback, PageCount: 304})
+	ed, err := st.PutEdition(model.Edition{WorkID: work.ID, Title: work.Title, Format: model.FormatPaperback, PageCount: 304, OpenLibraryCoverID: 99999})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1926,7 +1993,7 @@ func TestLiveSearchAndStrictZeroJSMode(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Live /shelf search returns fragment without full chrome and does NOT consume flash cookie.
+	// 1. Live /shelf search returns all 4 query-dependent fragments without full chrome and does NOT consume flash cookie.
 	flashCookie := &http.Cookie{Name: srv.flashCookieName("msg"), Value: url.QueryEscape("Keep this flash"), Path: "/"}
 	liveShelf := env.do(http.MethodGet, "/shelf?q=left", nil, "", []*http.Cookie{sid, flashCookie}, map[string]string{"X-HB-Live": "1"})
 	if liveShelf.Code != http.StatusOK {
@@ -1934,24 +2001,33 @@ func TestLiveSearchAndStrictZeroJSMode(t *testing.T) {
 	}
 	assertZeroJSAndCSP(t, "live-shelf", liveShelf, true)
 	lsBody := liveShelf.Body.String()
-	for _, want := range []string{`id="shelf-results"`, `id="shelf-count"`, "The Left Hand of Darkness"} {
+	for _, want := range []string{`id="shelf-tabs"`, `id="shelf-smart"`, `id="shelf-filters"`, `id="shelf-results"`, `id="shelf-count"`, "The Left Hand of Darkness", "q=left"} {
 		if !strings.Contains(lsBody, want) {
 			t.Errorf("live shelf fragment missing %q", want)
 		}
 	}
-	for _, unwanted := range []string{"<!DOCTYPE html>", "<main>", "site-header"} {
+	for _, unwanted := range []string{"<!DOCTYPE html>", "<main>", "site-header", `id="f-q"`, "shelf-search-form"} {
 		if strings.Contains(lsBody, unwanted) {
 			t.Errorf("live shelf fragment must not include %q", unwanted)
 		}
 	}
+	if !strings.Contains(lsBody, `href="/shelf?status=reading&amp;q=left"`) {
+		t.Errorf("live shelf tabs missing updated q=left href: %s", lsBody)
+	}
+	if !strings.Contains(lsBody, `href="/shelf?q=left&amp;owned=1"`) {
+		t.Errorf("live shelf filter bar missing updated q=left href: %s", lsBody)
+	}
 	if cleared := findCookie(liveShelf, srv.flashCookieName("msg")); cleared != nil {
 		t.Errorf("live shelf must not consume flash cookie, got Set-Cookie: %+v", cleared)
 	}
-	// Normal /shelf still receives and displays the flash.
+	// Normal /shelf still receives and displays the flash and wires data-live-search to all 4 containers.
 	fullShelf := env.get("/shelf", sid, flashCookie)
 	assertZeroJSAndCSP(t, "/shelf", fullShelf, true)
 	if !strings.Contains(fullShelf.Body.String(), "Keep this flash") {
 		t.Errorf("expected pending flash to survive live search")
+	}
+	if !strings.Contains(fullShelf.Body.String(), `data-live-search="#shelf-results,#shelf-tabs,#shelf-filters,#shelf-smart"`) {
+		t.Errorf("shelf search form missing updated data-live-search attribute")
 	}
 
 	// 2. Live /add search with remote=1 strictly uses L1 RAM (0 OL calls).
@@ -1968,6 +2044,28 @@ func TestLiveSearchAndStrictZeroJSMode(t *testing.T) {
 	}
 	if got := remoteSearchCalls.Load(); got != 0 {
 		t.Fatalf("live /add?remote=1 made %d Open Library calls, want 0", got)
+	}
+
+	// Cover URLs emitted by both live /shelf and live /add must be local-only (0 remote cover/work fetches).
+	coverRe := regexp.MustCompile(`src="(/covers/[^"]+)"`)
+	for label, body := range map[string]string{"live-shelf": lsBody, "live-add": laBody} {
+		matches := coverRe.FindAllStringSubmatch(body, -1)
+		if len(matches) == 0 {
+			t.Fatalf("%s emitted no /covers/ URLs to verify", label)
+		}
+		for _, m := range matches {
+			coverURL := html.UnescapeString(m[1])
+			if !strings.Contains(coverURL, "local=1") {
+				t.Errorf("%s uncached cover URL %q missing local=1", label, coverURL)
+			}
+			covRec := env.get(coverURL, sid)
+			if covRec.Code != http.StatusOK || !strings.Contains(covRec.Header().Get("Content-Type"), "image/svg+xml") || covRec.Header().Get("Cache-Control") != "no-store" {
+				t.Errorf("%s cover GET %s = %d CT=%q CC=%q, want 200 svg no-store", label, coverURL, covRec.Code, covRec.Header().Get("Content-Type"), covRec.Header().Get("Cache-Control"))
+			}
+		}
+	}
+	if got := remoteOtherCalls.Load(); got != 0 {
+		t.Fatalf("live cover fetches made %d remote HTTP calls, want 0", got)
 	}
 
 	// Normal /add?q=left&remote=1 (without X-HB-Live) DOES call Open Library.
@@ -2114,6 +2212,24 @@ func TestClientIPTrustProxy(t *testing.T) {
 			}
 		})
 	}
+
+	// Verify multiple X-Forwarded-For header fields are walked in wire order right-to-left.
+	t.Run("multiple XFF header lines in wire order", func(t *testing.T) {
+		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		r.RemoteAddr = "127.0.0.1:8080"
+		r.Header.Add("X-Forwarded-For", "198.51.100.1, 203.0.113.5")
+		r.Header.Add("X-Forwarded-For", "10.0.0.2, 127.0.0.1")
+		if got := trusted.clientIP(r); got != "203.0.113.5" {
+			t.Fatalf("clientIP (multi-header) = %q, want %q", got, "203.0.113.5")
+		}
+		r2 := httptest.NewRequest(http.MethodGet, "/", nil)
+		r2.RemoteAddr = "127.0.0.1:8080"
+		r2.Header.Add("X-Forwarded-For", "198.51.100.1")
+		r2.Header.Add("X-Forwarded-For", "203.0.113.9, 10.0.0.1")
+		if got := trusted.clientIP(r2); got != "203.0.113.9" {
+			t.Fatalf("clientIP (multi-header public in second) = %q, want %q", got, "203.0.113.9")
+		}
+	})
 
 	// Verify rate limiter actually separates clients behind trusted proxy.
 	trusted.authLimit = newIPLimiter(0.001, 1, trusted.now)
@@ -2406,11 +2522,19 @@ func TestImportQueueLifecycleGuardsAndRecovery(t *testing.T) {
 		t.Fatalf("duplicate user import = %d (%q), want 303 %s", dupRec.Code, dupRec.Header().Get("Location"), locs[0])
 	}
 
-	// 4. While running/pending, detail pages emit <meta http-equiv="refresh" content="2"> and hide rematch button.
+	// 4. While running/pending, detail pages emit <meta http-equiv="refresh" content="2">, skip ImportRows, and hide rematch button.
+	if err := st.PutImportRow(users[0].ID, model.ImportRow{
+		UserID: users[0].ID, JobID: 1, RowIndex: 99, Status: model.ImportRowUnmatched, RawTitle: "HiddenWhileRunning",
+	}); err != nil {
+		t.Fatal(err)
+	}
 	runningHTML := env.get(locs[0], cookies[0]).Body.String()
 	queuedHTML := env.get(locs[3], cookies[3]).Body.String()
 	if !strings.Contains(runningHTML, `<meta http-equiv="refresh" content="2">`) || !strings.Contains(runningHTML, "<progress") {
 		t.Fatalf("running import page missing meta-refresh or progress bar:\n%s", runningHTML)
+	}
+	if strings.Contains(runningHTML, "HiddenWhileRunning") {
+		t.Fatalf("running import detail should skip ImportRows while polling")
 	}
 	if !strings.Contains(queuedHTML, `<meta http-equiv="refresh" content="2">`) || !strings.Contains(queuedHTML, "Queued for import") {
 		t.Fatalf("queued import page missing meta-refresh or queued notice:\n%s", queuedHTML)
@@ -2447,11 +2571,29 @@ func TestImportQueueLifecycleGuardsAndRecovery(t *testing.T) {
 		t.Fatalf("completed import should stop auto-refreshing")
 	}
 
-	// 6. Startup recovery: mark orphaned running + missing-CSV pending failed; re-enqueue pending with staged CSV.
+	// 6. Startup recovery: mark orphaned running + missing-CSV pending failed (with recounted rows); re-enqueue pending with staged CSV.
 	orphRunning, err := st.PutImportJob(users[0].ID, model.ImportJob{
 		UserID: users[0].ID, Source: model.ImportGoodreadsCSV, Status: model.ImportRunning, CreatedAt: now.Unix(),
 	})
 	if err != nil {
+		t.Fatal(err)
+	}
+	doneWork, err := st.PutWork(model.Work{Key: "work:recovery-done", Title: "Done Row", Authors: []string{"Author"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutImportRow(users[0].ID, model.ImportRow{
+		UserID: users[0].ID, JobID: orphRunning.ID, RowIndex: 1, Status: model.ImportRowMatched, RawTitle: "Done Row", ResolvedWorkID: doneWork.ID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutImportRow(users[0].ID, model.ImportRow{
+		UserID: users[0].ID, JobID: orphRunning.ID, RowIndex: 2, Status: model.ImportRowUnmatched, RawTitle: "Pending Row",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	orphRunningCSV := filepath.Join(importDir, fmt.Sprintf("job-%d.csv", orphRunning.ID))
+	if err := os.WriteFile(orphRunningCSV, []byte("Book Id,Title,Author,ISBN,ISBN13,My Rating,Binding,Exclusive Shelf\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	orphPending, err := st.PutImportJob(users[1].ID, model.ImportJob{
@@ -2482,8 +2624,8 @@ func TestImportQueueLifecycleGuardsAndRecovery(t *testing.T) {
 	t.Cleanup(srv2.Close)
 
 	jRun := waitForImportJob(t, st, users[0].ID, orphRunning.ID)
-	if jRun.Status != model.ImportFailed || jRun.ErrorText != restartInterruptedMsg {
-		t.Fatalf("orphaned running job = %+v, want Failed restart message", jRun)
+	if jRun.Status != model.ImportFailed || jRun.ErrorText != restartInterruptedMsg || jRun.TotalRows != 2 || jRun.MatchedRows != 1 || jRun.NeedsReviewRows != 1 {
+		t.Fatalf("orphaned running job = %+v, want Failed restart message with recounted rows (2 total, 1 matched, 1 review)", jRun)
 	}
 	jMiss := waitForImportJob(t, st, users[1].ID, orphPending.ID)
 	if jMiss.Status != model.ImportFailed || jMiss.ErrorText != restartInterruptedMsg {
@@ -2497,4 +2639,18 @@ func TestImportQueueLifecycleGuardsAndRecovery(t *testing.T) {
 	if _, err := os.Stat(recoverCSV); !os.IsNotExist(err) {
 		t.Fatalf("expected recovered CSV %s to be deleted, stat err=%v", recoverCSV, err)
 	}
+
+	// 7. Re-match live progress counts only unresolved rows (0 -> N), not existing matched totals.
+	task := importTask{userID: users[0].ID, jobID: 99, rematch: true, unresolvedTotal: 2}
+	srv.imports.markRunning(task)
+	_, st0 := srv.imports.status(99)
+	if st0.Processed != 0 || st0.Total != 2 {
+		t.Fatalf("initial rematch progress = %+v, want 0/2", st0)
+	}
+	srv.imports.updateRematchProgress(99, 1, 2, catalog.ImportProgress{ImportJob: model.ImportJob{TotalRows: 100, MatchedRows: 99, NeedsReviewRows: 1}})
+	_, st1 := srv.imports.status(99)
+	if st1.Processed != 1 || st1.Total != 2 {
+		t.Fatalf("mid rematch progress = %+v, want 1/2", st1)
+	}
+	srv.imports.clearTask(task)
 }
