@@ -43,41 +43,46 @@
     </form>
   {{else}}
     <h1>Sign in</h1>
-    <p class="muted small">Welcome back to your shelf.</p>
-    {{if .FormError}}<div class="flash flash-err" role="alert">{{.FormError}}</div>{{end}}
-    <form method="post" action="/login">
-      <input type="hidden" name="csrf" value="{{.AnonCSRF}}">
-      <div class="field">
-        <label for="identifier">Email or handle</label>
-        <input id="identifier" name="identifier" type="text" required autocomplete="username" value="{{.Identifier}}">
-      </div>
-      <div class="field">
-        <label for="password">Password</label>
-        <input id="password" name="password" type="password" required autocomplete="current-password">
-      </div>
-      {{if .NeedTOTP}}
-      <div class="field">
-        <label for="totp">Authenticator code (6 digits)</label>
-        <input id="totp" name="totp" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" required placeholder="123456">
-      </div>
-      {{else}}
-      <details class="small muted">
-        <summary>Have two-factor authentication enabled?</summary>
+    {{if .DisableLocalAuth}}
+      <p class="muted small">Sign in using an external provider.</p>
+      {{if .FormError}}<div class="flash flash-err" role="alert">{{.FormError}}</div>{{end}}
+    {{else}}
+      <p class="muted small">Welcome back to your shelf.</p>
+      {{if .FormError}}<div class="flash flash-err" role="alert">{{.FormError}}</div>{{end}}
+      <form method="post" action="/login">
+        <input type="hidden" name="csrf" value="{{.AnonCSRF}}">
         <div class="field">
-          <label for="totp">Authenticator code (optional)</label>
-          <input id="totp" name="totp" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" placeholder="123456">
+          <label for="identifier">Email or handle</label>
+          <input id="identifier" name="identifier" type="text" required autocomplete="username" value="{{.Identifier}}">
         </div>
-      </details>
-      {{end}}
-      <div class="row">
-        <button class="btn btn-primary" type="submit">Sign in</button>
-      </div>
-    </form>
-    <p class="small muted">New to HashBooks? <a href="/register">Create an account</a>.</p>
+        <div class="field">
+          <label for="password">Password</label>
+          <input id="password" name="password" type="password" required autocomplete="current-password">
+        </div>
+        {{if .NeedTOTP}}
+        <div class="field">
+          <label for="totp">Authenticator code (6 digits)</label>
+          <input id="totp" name="totp" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" required placeholder="123456">
+        </div>
+        {{else}}
+        <details class="small muted">
+          <summary>Have two-factor authentication enabled?</summary>
+          <div class="field">
+            <label for="totp">Authenticator code (optional)</label>
+            <input id="totp" name="totp" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" placeholder="123456">
+          </div>
+        </details>
+        {{end}}
+        <div class="row">
+          <button class="btn btn-primary" type="submit">Sign in</button>
+        </div>
+      </form>
+      <p class="small muted">New to HashBooks? <a href="/register">Create an account</a>.</p>
+    {{end}}
   {{end}}
 
   {{if .Providers}}
-    <div class="divider">or continue with</div>
+    {{if not (and .DisableLocalAuth (eq .Mode "login") (not .TOTPChallenge))}}<div class="divider">or continue with</div>{{end}}
     <div class="row">
       {{range .Providers}}
         <form method="post" action="/auth/{{.ID}}">

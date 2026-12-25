@@ -8,11 +8,12 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"html"
 	"html/template"
+	"io"
 	"io/fs"
 	"net/http"
 	"net/url"
+	"os"
 	"path"
 	"slices"
 	"strconv"
@@ -563,6 +564,10 @@ func (s *Server) handleAuthTOTPPost(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLoginPost(w http.ResponseWriter, r *http.Request) {
+	if s.opts.DisableLocalAuth {
+		s.renderError(w, r, http.StatusForbidden, "Local password sign-in is disabled. Use an external provider.")
+		return
+	}
 	if !s.allowRate(r, true) {
 		s.renderError(w, r, http.StatusTooManyRequests, "Too many sign-in attempts. Please wait a minute and try again.")
 		return
@@ -598,6 +603,10 @@ func (s *Server) handleLoginPost(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRegisterGet(w http.ResponseWriter, r *http.Request) {
+	if s.opts.DisableLocalAuth {
+		s.renderError(w, r, http.StatusForbidden, "Local account registration is disabled.")
+		return
+	}
 	if _, _, ok := s.currentSession(r); ok {
 		http.Redirect(w, r, "/shelf", http.StatusSeeOther)
 		return
@@ -611,6 +620,10 @@ func (s *Server) handleRegisterGet(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRegisterPost(w http.ResponseWriter, r *http.Request) {
+	if s.opts.DisableLocalAuth {
+		s.renderError(w, r, http.StatusForbidden, "Local account registration is disabled.")
+		return
+	}
 	if !s.allowRate(r, true) {
 		s.renderError(w, r, http.StatusTooManyRequests, "Too many registration attempts. Please wait a minute and try again.")
 		return
@@ -2217,6 +2230,19 @@ func (s *Server) handleImportPost(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() { _ = file.Close() }()
 
+	const maxCSVBytes = 25 << 20
+	raw, err := io.ReadAll(io.LimitReader(file, maxCSVBytes+1))
+	if err != nil {
+		s.setFlash(w, "err", "Could not read uploaded CSV file.")
+		http.Redirect(w, r, "/import", http.StatusSeeOther)
+		return
+	}
+	if len(raw) > maxCSVBytes {
+		s.setFlash(w, "err", "CSV file exceeds the 25 MiB limit.")
+		http.Redirect(w, r, "/import", http.StatusSeeOther)
+		return
+	}
+
 	var source model.ImportSource
 	switch strings.ToLower(strings.TrimSpace(r.FormValue("source"))) {
 	case "goodreads":
@@ -2225,57 +2251,66 @@ func (s *Server) handleImportPost(w http.ResponseWriter, r *http.Request) {
 		source = model.ImportStoryGraphCSV
 	}
 
-	// Prepare template data before WriteHeader so flash cookies clear properly.
-	headData := struct {
-		pageBase
-		Heading  string
-		Subtitle string
-	}{
-		pageBase: s.baseData(w, r, "Importing Library — HashBooks", "import", &user, &sess, "logout"),
+	detected, err := s.cat.ValidateImportCSV(source, bytes.NewReader(raw))
+	if err != nil {
+		s.setFlash(w, "err", "Unrecognized or invalid CSV header. Please upload a Goodreads or StoryGraph CSV export.")
+		http.Redirect(w, r, "/import", http.StatusSeeOther)
+		return
 	}
 
-	// Stream live chunked HTML progress with zero JavaScript.
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("X-Accel-Buffering", "no")
-	w.WriteHeader(http.StatusOK)
-
-	flusher, canFlush := w.(http.Flusher)
-	_ = s.importHeadTmpl.Execute(w, headData)
-	if canFlush {
-		flusher.Flush()
+	if existingID, reserved := s.imports.tryReserveUser(user.ID); !reserved {
+		if existingID != 0 {
+			s.setFlash(w, "err", fmt.Sprintf("You already have an import in progress (#%d).", existingID))
+			http.Redirect(w, r, fmt.Sprintf("/import/%d", existingID), http.StatusSeeOther)
+			return
+		}
+		s.setFlash(w, "err", "An import is already being queued. Please try again in a moment.")
+		http.Redirect(w, r, "/import", http.StatusSeeOther)
+		return
 	}
 
-	job, runErr := s.cat.RunImport(r.Context(), user.ID, source, file, func(p catalog.ImportProgress) {
-		statusText := "matched"
-		switch p.RowStatus {
-		case model.ImportRowAmbiguous:
-			statusText = "ambiguous (needs review)"
-		case model.ImportRowUnmatched:
-			statusText = "unmatched (needs review)"
-		case model.ImportRowSkipped:
-			statusText = "skipped"
-		}
-		_, _ = fmt.Fprintf(w, "<li>Row %d — %s (matched: %d, review: %d)</li>\n",
-			p.RowIndex, statusText, p.MatchedRows, p.NeedsReviewRows)
-		if canFlush {
-			flusher.Flush()
-		}
+	job, err := s.st.PutImportJob(user.ID, model.ImportJob{
+		UserID:    user.ID,
+		Source:    detected,
+		Status:    model.ImportPending,
+		CreatedAt: s.now().Unix(),
 	})
+	if err != nil {
+		s.imports.releaseUser(user.ID, 0)
+		s.setFlash(w, "err", "Could not create import job.")
+		http.Redirect(w, r, "/import", http.StatusSeeOther)
+		return
+	}
 
-	footData := struct {
-		Job     model.ImportJob
-		ErrMsg  string
-		Summary string
-	}{
-		Job: job,
+	csvPath, err := s.imports.stageCSV(job.ID, raw)
+	if err != nil {
+		s.imports.releaseUser(user.ID, 0)
+		job.Status = model.ImportFailed
+		job.ErrorText = "Could not stage uploaded CSV file."
+		job.CompletedAt = s.now().Unix()
+		_, _ = s.st.PutImportJob(user.ID, job)
+		s.setFlash(w, "err", "Could not stage uploaded CSV file.")
+		http.Redirect(w, r, "/import", http.StatusSeeOther)
+		return
 	}
-	if runErr != nil {
-		footData.ErrMsg = runErr.Error()
+
+	if err := s.imports.enqueueReserved(importTask{
+		userID:  user.ID,
+		jobID:   job.ID,
+		csvPath: csvPath,
+	}); err != nil {
+		_ = os.Remove(csvPath)
+		job.Status = model.ImportFailed
+		job.ErrorText = "Import queue is full; please try again shortly."
+		job.CompletedAt = s.now().Unix()
+		_, _ = s.st.PutImportJob(user.ID, job)
+		s.setFlash(w, "err", "Import queue is busy right now. Please try again shortly.")
+		http.Redirect(w, r, "/import", http.StatusSeeOther)
+		return
 	}
-	_ = s.importFootTmpl.Execute(w, footData)
-	if canFlush {
-		flusher.Flush()
-	}
+
+	s.setFlash(w, "msg", "Import queued! This page refreshes automatically until complete.")
+	http.Redirect(w, r, fmt.Sprintf("/import/%d", job.ID), http.StatusSeeOther)
 }
 
 type importRowView struct {
@@ -2343,7 +2378,18 @@ func (s *Server) handleImportDetail(w http.ResponseWriter, r *http.Request) {
 		s.renderError(w, r, http.StatusNotFound, "Import job not found.")
 		return
 	}
-	if lookupRow != 0 {
+	isPending := job.Status == model.ImportPending
+	isRunning := job.Status == model.ImportRunning
+	var queuePos int
+	var live importLiveState
+	if isPending || isRunning {
+		queuePos, live = s.imports.status(job.ID)
+		if live.Running {
+			isPending = false
+			isRunning = true
+		}
+	}
+	if lookupRow != 0 && !isPending && !isRunning {
 		for i := range reviewRows {
 			if reviewRows[i].RowIndex != lookupRow {
 				continue
@@ -2360,20 +2406,32 @@ func (s *Server) handleImportDetail(w http.ResponseWriter, r *http.Request) {
 	}
 	resolveAction := fmt.Sprintf("import:%d:resolve", job.ID)
 	rematchAction := fmt.Sprintf("import:%d:rematch", job.ID)
+	pb := s.baseData(w, r, fmt.Sprintf("Import #%d — HashBooks", job.ID), "import", &user, &sess, "logout", resolveAction, rematchAction)
+	if isPending || isRunning {
+		pb.RefreshSec = 2
+	}
 	data := struct {
 		pageBase
 		Job         importJobView
 		ReviewRows  []importRowView
 		ResolveCSRF string
 		RematchCSRF string
+		IsPending   bool
+		IsRunning   bool
+		QueuePos    int
+		Live        importLiveState
 	}{
-		pageBase: s.baseData(w, r, fmt.Sprintf("Import #%d — HashBooks", job.ID), "import", &user, &sess, "logout", resolveAction, rematchAction),
+		pageBase: pb,
 		Job: importJobView{
 			ImportJob:   job,
 			SourceLabel: importSourceLabel(job.Source),
 			StatusLabel: importJobStatusLabel(job.Status),
 		},
 		ReviewRows: reviewRows,
+		IsPending:  isPending,
+		IsRunning:  isRunning,
+		QueuePos:   queuePos,
+		Live:       live,
 	}
 	data.ResolveCSRF = data.CSRF[resolveAction]
 	data.RematchCSRF = data.CSRF[rematchAction]
@@ -2394,25 +2452,13 @@ func (s *Server) handleImportRematch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var job model.ImportJob
-	var prevMatched uint32
-	rowTitles := make(map[uint32]string)
 	var found bool
 	_ = s.st.ViewLibrary(user.ID, func(v store.LibraryView) error {
 		v.ImportJobs(func(j model.ImportJob) bool {
 			if j.ID == jobID {
 				job = j
-				prevMatched = j.MatchedRows
 				found = true
 				return false
-			}
-			return true
-		})
-		if !found {
-			return nil
-		}
-		v.ImportRows(jobID, func(row model.ImportRow) bool {
-			if row.Status == model.ImportRowAmbiguous || row.Status == model.ImportRowUnmatched {
-				rowTitles[row.RowIndex] = row.RawTitle
 			}
 			return true
 		})
@@ -2422,79 +2468,45 @@ func (s *Server) handleImportRematch(w http.ResponseWriter, r *http.Request) {
 		s.renderError(w, r, http.StatusNotFound, "Import job not found.")
 		return
 	}
-
-	totalRows := max(1, len(rowTitles))
-	headData := struct {
-		pageBase
-		Heading  string
-		Subtitle string
-	}{
-		pageBase: s.baseData(w, r, fmt.Sprintf("Re-matching Import #%d — HashBooks", jobID), "import", &user, &sess, "logout"),
-		Heading:  fmt.Sprintf("Re-matching %d unresolved rows…", len(rowTitles)),
-		Subtitle: "Keep this tab open while rows are re-checked against Open Library. No JavaScript required.",
+	if job.Status == model.ImportPending || job.Status == model.ImportRunning {
+		s.setFlash(w, "msg", "This import is already queued or running.")
+		http.Redirect(w, r, fmt.Sprintf("/import/%d", jobID), http.StatusSeeOther)
+		return
 	}
-
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("X-Accel-Buffering", "no")
-	w.WriteHeader(http.StatusOK)
-
-	flusher, canFlush := w.(http.Flusher)
-	_ = s.importHeadTmpl.Execute(w, headData)
-	if canFlush {
-		flusher.Flush()
+	if existingID, reserved := s.imports.tryReserveUser(user.ID); !reserved {
+		if existingID != 0 {
+			s.setFlash(w, "err", fmt.Sprintf("You already have an import in progress (#%d).", existingID))
+			http.Redirect(w, r, fmt.Sprintf("/import/%d", existingID), http.StatusSeeOther)
+			return
+		}
+		s.setFlash(w, "err", "An import is already being queued. Please try again in a moment.")
+		http.Redirect(w, r, "/import", http.StatusSeeOther)
+		return
 	}
-
-	done := 0
-	updated, err := s.cat.ReRunImportReview(r.Context(), user.ID, jobID, func(p catalog.ImportProgress) {
-		done++
-		statusText := "matched"
-		switch p.RowStatus {
-		case model.ImportRowAmbiguous:
-			statusText = "ambiguous (needs review)"
-		case model.ImportRowUnmatched:
-			statusText = "unmatched (needs review)"
-		case model.ImportRowSkipped:
-			statusText = "skipped"
-		}
-		title := html.EscapeString(rowTitles[p.RowIndex])
-		if title != "" {
-			_, _ = fmt.Fprintf(w, "<li><progress value=\"%d\" max=\"%d\"></progress> Row %d — %s: %s (matched: %d, review: %d)</li>\n",
-				min(done, totalRows), totalRows, p.RowIndex, title, statusText, p.MatchedRows, p.NeedsReviewRows)
-		} else {
-			_, _ = fmt.Fprintf(w, "<li><progress value=\"%d\" max=\"%d\"></progress> Row %d — %s (matched: %d, review: %d)</li>\n",
-				min(done, totalRows), totalRows, p.RowIndex, statusText, p.MatchedRows, p.NeedsReviewRows)
-		}
-		if canFlush {
-			flusher.Flush()
-		}
-	})
-
-	footData := struct {
-		Job     model.ImportJob
-		ErrMsg  string
-		Summary string
-	}{
-		Job: job,
+	prevStatus := job.Status
+	prevErr := job.ErrorText
+	job.Status = model.ImportPending
+	job.ErrorText = ""
+	if _, err := s.st.PutImportJob(user.ID, job); err != nil {
+		s.imports.releaseUser(user.ID, 0)
+		s.setFlash(w, "err", "Could not queue re-match job.")
+		http.Redirect(w, r, fmt.Sprintf("/import/%d", jobID), http.StatusSeeOther)
+		return
 	}
-	if err != nil {
-		switch {
-		case errors.Is(err, store.ErrConflict):
-			footData.ErrMsg = "This import is currently running. Please wait and try again."
-		default:
-			footData.ErrMsg = "Could not re-match unresolved rows right now."
-		}
-	} else {
-		footData.Job = updated
-		rematched := 0
-		if updated.MatchedRows > prevMatched {
-			rematched = int(updated.MatchedRows - prevMatched)
-		}
-		footData.Summary = fmt.Sprintf("Re-matched %d books; %d still need review.", rematched, updated.NeedsReviewRows)
+	if err := s.imports.enqueueReserved(importTask{
+		userID:  user.ID,
+		jobID:   jobID,
+		rematch: true,
+	}); err != nil {
+		job.Status = prevStatus
+		job.ErrorText = prevErr
+		_, _ = s.st.PutImportJob(user.ID, job)
+		s.setFlash(w, "err", "Import queue is busy right now. Please try again shortly.")
+		http.Redirect(w, r, fmt.Sprintf("/import/%d", jobID), http.StatusSeeOther)
+		return
 	}
-	_ = s.importFootTmpl.Execute(w, footData)
-	if canFlush {
-		flusher.Flush()
-	}
+	s.setFlash(w, "msg", "Re-match queued! This page refreshes automatically until complete.")
+	http.Redirect(w, r, fmt.Sprintf("/import/%d", jobID), http.StatusSeeOther)
 }
 
 func (s *Server) handleImportResolve(w http.ResponseWriter, r *http.Request) {
@@ -2988,6 +3000,10 @@ func (s *Server) handleSettingsPreferences(w http.ResponseWriter, r *http.Reques
 }
 
 func (s *Server) handleSettingsPassword(w http.ResponseWriter, r *http.Request) {
+	if s.opts.DisableLocalAuth {
+		s.renderError(w, r, http.StatusForbidden, "Local password management is disabled.")
+		return
+	}
 	sess, user, ok := s.requireSession(w, r)
 	if !ok {
 		return

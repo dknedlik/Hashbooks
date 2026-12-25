@@ -60,11 +60,6 @@ func isGzipEligibleRequest(r *http.Request) bool {
 	if r.Method == http.MethodHead {
 		return false
 	}
-	// Never wrap streaming chunked HTML progress output.
-	if r.Method == http.MethodPost &&
-		(r.URL.Path == "/import" || (strings.HasPrefix(r.URL.Path, "/import/") && strings.HasSuffix(r.URL.Path, "/rematch"))) {
-		return false
-	}
 	if strings.HasPrefix(r.URL.Path, "/covers/") {
 		return false
 	}

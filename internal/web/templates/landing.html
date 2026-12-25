@@ -6,8 +6,8 @@
     Track what you read, re-read, and set aside. Rate in quarter-stars, write spoiler-safe notes, import from Goodreads or StoryGraph, and export everything in open JSON or CSV.
   </p>
   <div class="row">
-    <a class="btn btn-primary" href="/register">Start your shelf</a>
-    <a class="btn" href="/login">Sign in</a>
+    {{if not .DisableLocalAuth}}<a class="btn btn-primary" href="/register">Start your shelf</a>
+    <a class="btn" href="/login">Sign in</a>{{else}}<a class="btn btn-primary" href="/login">Sign in</a>{{end}}
   </div>
   {{if .Providers}}
   <div class="row">

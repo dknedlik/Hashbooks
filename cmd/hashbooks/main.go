@@ -160,6 +160,8 @@ func runServeContext(ctx context.Context, args []string, stdout, stderr io.Write
 	baseURL := fs.String("base-url", envString("HB_BASE_URL", "PZ_BASE_URL", ""), "Public base URL for OAuth callbacks and Origin checks")
 	insecureHTTP := fs.Bool("insecure-http", envBool("HB_INSECURE_HTTP", "PZ_INSECURE_HTTP"), "Allow plain HTTP cookies (local development only)")
 	disableRemote := fs.Bool("disable-remote", envBool("HB_DISABLE_REMOTE", "PZ_DISABLE_REMOTE"), "Disable remote Open Library lookups and cover fetches")
+	trustProxy := fs.Bool("trust-proxy", envBool("HB_TRUST_PROXY", ""), "Trust CF-Connecting-IP / X-Forwarded-For from loopback or private proxy peers")
+	disableLocalAuth := fs.Bool("disable-local-auth", envBool("HB_DISABLE_LOCAL_AUTH", "PZ_DISABLE_LOCAL_AUTH"), "Disable local registration, password sign-in, and password changes")
 	memLimitStr := fs.String("mem-limit", envString("HB_MEM_LIMIT", "PZ_MEM_LIMIT", ""), "Go runtime memory limit (e.g. 3200MiB, 4GiB)")
 	adminSockFlag := fs.String("admin-sock", envString("HB_ADMIN_SOCK", "", ""), "Unix socket path for live backup/compact (default <data>/admin.sock, \"none\" to disable)")
 	compactIntervalStr := fs.String("compact-interval", envString("HB_COMPACT_INTERVAL", "", defaultCompactInterval.String()), "Maximum interval between WAL compactions when non-empty (0 disables)")
@@ -235,6 +237,11 @@ func runServeContext(ctx context.Context, args []string, stdout, stderr io.Write
 		providers = append(providers, "apple")
 	}
 
+	if *disableLocalAuth && len(providers) == 0 {
+		_, _ = fmt.Fprintln(stderr, "error: -disable-local-auth requires at least one configured OAuth provider (Google, GitHub, or Apple)")
+		return 2
+	}
+
 	st, err := store.Open(*dataDir, store.Options{})
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "error opening store %q: %v\n", *dataDir, err)
@@ -253,11 +260,14 @@ func runServeContext(ctx context.Context, args []string, stdout, stderr io.Write
 	})
 	mcpSrv := mcp.New(svc, cat)
 	webSrv, err := web.New(st, svc, cat, mcpSrv, web.Options{
-		InsecureHTTP: *insecureHTTP,
-		BaseURL:      strings.TrimSpace(*baseURL),
-		Google:       googleCfg,
-		GitHub:       githubCfg,
-		Apple:        appleCfg,
+		InsecureHTTP:     *insecureHTTP,
+		BaseURL:          strings.TrimSpace(*baseURL),
+		Google:           googleCfg,
+		GitHub:           githubCfg,
+		Apple:            appleCfg,
+		TrustProxy:       *trustProxy,
+		DisableLocalAuth: *disableLocalAuth,
+		ImportDir:        filepath.Join(*dataDir, "imports"),
 	})
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "error initializing web server: %v\n", err)
@@ -289,6 +299,7 @@ func runServeContext(ctx context.Context, args []string, stdout, stderr io.Write
 	waitCompact := startCompactionLoop(compactCtx, st, logger, compactInterval, defaultCompactPoll, compactWALBytes)
 
 	cleanupBg := func() {
+		webSrv.Close()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		if err := adminSrv.Close(shutdownCtx); err != nil {
@@ -310,6 +321,8 @@ func runServeContext(ctx context.Context, args []string, stdout, stderr io.Write
 		"mem_limit_bytes", memLimitBytes,
 		"insecure_http", *insecureHTTP,
 		"disable_remote", *disableRemote,
+		"trust_proxy", *trustProxy,
+		"disable_local_auth", *disableLocalAuth,
 	)
 
 	if onListen != nil {

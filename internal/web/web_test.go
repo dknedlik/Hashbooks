@@ -30,6 +30,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -97,13 +98,41 @@ func newTestEnv(t *testing.T, opts Options) *testEnv {
 	if opts.Now == nil {
 		opts.Now = func() time.Time { return env.now }
 	}
+	if opts.ImportDir == "" {
+		opts.ImportDir = filepath.Join(dir, "imports")
+	}
 	opts.DisableRateLimit = true
 	srv, err := New(st, env.svc, env.cat, env.mcpSrv, opts)
 	if err != nil {
 		t.Fatalf("new web server: %v", err)
 	}
+	t.Cleanup(srv.Close)
 	env.srv = srv
 	return env
+}
+
+func waitForImportJob(t *testing.T, st *store.Store, userID, jobID uint32) model.ImportJob {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		var job model.ImportJob
+		_ = st.ViewLibrary(userID, func(v store.LibraryView) error {
+			v.ImportJobs(func(j model.ImportJob) bool {
+				if j.ID == jobID {
+					job = j
+					return false
+				}
+				return true
+			})
+			return nil
+		})
+		if job.ID != 0 && job.Status != model.ImportPending && job.Status != model.ImportRunning {
+			return job
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for import job %d to finish", jobID)
+	return model.ImportJob{}
 }
 
 func (e *testEnv) do(method, target string, body io.Reader, contentType string, cookies []*http.Cookie, headers map[string]string) *httptest.ResponseRecorder {
@@ -574,7 +603,7 @@ func TestEndToEndFlowsAndImportAndMCPToken(t *testing.T) {
 		t.Fatalf("expected DNF reason & percent in timeline")
 	}
 
-	// 6. Chunked streaming CSV Import + Review Queue resolve.
+	// 6. Queued background CSV Import + Zero-JS meta-refresh + Review Queue resolve.
 	importHTML := env.get("/import", sid).Body.String()
 	impCSRF := extractCSRFForAction(t, importHTML, "/import")
 	var mp bytes.Buffer
@@ -587,18 +616,24 @@ func TestEndToEndFlowsAndImportAndMCPToken(t *testing.T) {
 	_ = mw.Close()
 
 	impRec := env.do(http.MethodPost, "/import", &mp, mw.FormDataContentType(), []*http.Cookie{sid}, map[string]string{"Sec-Fetch-Site": "same-origin"})
-	if impRec.Code != http.StatusOK {
-		t.Fatalf("import stream: expected 200, got %d", impRec.Code)
+	if impRec.Code != http.StatusSeeOther || impRec.Header().Get("Location") != "/import/1" {
+		t.Fatalf("import queue: expected 303 /import/1, got %d (%q)", impRec.Code, impRec.Header().Get("Location"))
 	}
-	assertZeroJSAndCSP(t, "/import-stream", impRec, true)
-	impBody := impRec.Body.String()
-	if !strings.Contains(impBody, "Row 1") || !strings.Contains(impBody, "Row 2") || !strings.Contains(impBody, "/import/1") {
-		t.Fatalf("expected streaming progress rows & link in import response: %s", impBody)
+	_, sessUser, err := env.svc.AuthenticateSession(sid.Value)
+	if err != nil {
+		t.Fatalf("auth session: %v", err)
+	}
+	doneJob := waitForImportJob(t, env.st, sessUser.ID, 1)
+	if doneJob.Status != model.ImportNeedsReview || doneJob.MatchedRows != 1 || doneJob.NeedsReviewRows != 1 {
+		t.Fatalf("unexpected completed import job: %+v", doneJob)
 	}
 
 	detailRec := env.get("/import/1", sid)
 	if detailRec.Code != http.StatusOK || !strings.Contains(detailRec.Body.String(), "Mystery Novel Unknown") {
 		t.Fatalf("expected unmatched row in /import/1: %d", detailRec.Code)
+	}
+	if strings.Contains(detailRec.Body.String(), `http-equiv="refresh"`) {
+		t.Fatalf("completed import detail should not emit meta refresh")
 	}
 	assertZeroJSAndCSP(t, "/import/1", detailRec, true)
 	resCSRF := extractCSRFForAction(t, detailRec.Body.String(), "/import/1/resolve")
@@ -1101,10 +1136,12 @@ func TestImportRematchAndRemoteCandidatePicker(t *testing.T) {
 		InsecureHTTP:     true,
 		Now:              func() time.Time { return now },
 		DisableRateLimit: true,
+		ImportDir:        filepath.Join(dir, "imports"),
 	})
 	if err != nil {
 		t.Fatalf("new server: %v", err)
 	}
+	t.Cleanup(srv.Close)
 	env := &testEnv{t: t, dir: dir, now: now, st: st, svc: svc, cat: cat, srv: srv}
 
 	alice, err := svc.RegisterLocal(service.RegisterInput{Handle: "alice", Email: "alice@example.test", Password: "password123"})
@@ -1181,31 +1218,27 @@ func TestImportRematchAndRemoteCandidatePicker(t *testing.T) {
 		t.Fatalf("cross-user POST %s = %d, want 404", rematchAction, crossRec.Code)
 	}
 
-	// Owner rematch streams live chunked HTML progress (bypasses gzip) and resolves Shōgun.
+	// Owner rematch enqueues job and redirects 303 to detail page, resolving Shōgun in background.
 	rematchRec := env.do(http.MethodPost, rematchAction,
 		strings.NewReader(url.Values{"csrf": {rematchCSRF}}.Encode()),
 		"application/x-www-form-urlencoded",
 		[]*http.Cookie{aliceCookie},
 		map[string]string{"Sec-Fetch-Site": "same-origin", "Accept-Encoding": "gzip"},
 	)
-	if rematchRec.Code != http.StatusOK {
-		t.Fatalf("POST %s = %d, want 200 streaming HTML", rematchAction, rematchRec.Code)
+	if rematchRec.Code != http.StatusSeeOther || rematchRec.Header().Get("Location") != detailURL {
+		t.Fatalf("POST %s = %d (%q), want 303 %s", rematchAction, rematchRec.Code, rematchRec.Header().Get("Location"), detailURL)
 	}
-	if rematchRec.Header().Get("Content-Encoding") != "" {
-		t.Fatalf("POST %s should bypass gzip, got Content-Encoding=%q", rematchAction, rematchRec.Header().Get("Content-Encoding"))
+	rematched := waitForImportJob(t, st, alice.ID, job.ID)
+	if rematched.Status != model.ImportNeedsReview || rematched.MatchedRows != 1 || rematched.NeedsReviewRows != 1 {
+		t.Fatalf("unexpected rematched job: %+v", rematched)
 	}
-	assertZeroJSAndCSP(t, rematchAction, rematchRec, true)
-	rematchBody := rematchRec.Body.String()
-	for _, want := range []string{
-		"<progress",
-		"Shōgun",
-		"matched",
-		"Re-matched 1 books; 1 still need review.",
-		fmt.Sprintf(`href="/import/%d"`, job.ID),
-	} {
-		if !strings.Contains(rematchBody, want) {
-			t.Errorf("streaming rematch missing %q", want)
-		}
+	rematchDoneRec := env.get(detailURL, aliceCookie)
+	assertZeroJSAndCSP(t, detailURL, rematchDoneRec, true)
+	if strings.Contains(rematchDoneRec.Body.String(), "Shōgun") {
+		t.Errorf("expected Shōgun to be resolved and removed from review list")
+	}
+	if !strings.Contains(rematchDoneRec.Body.String(), "Rare Title") {
+		t.Errorf("expected Rare Title to remain in review list")
 	}
 
 	// On-demand Open Library candidate picker for row 2.
@@ -1471,10 +1504,12 @@ func TestRemoteEditionsAndCoverPreviewAndGzip(t *testing.T) {
 		InsecureHTTP:     true,
 		DisableRateLimit: true,
 		Now:              func() time.Time { return now },
+		ImportDir:        filepath.Join(dir, "imports"),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(srv.Close)
 	env := &testEnv{t: t, dir: dir, now: now, st: st, svc: svc, cat: cat, srv: srv}
 
 	alice, err := svc.RegisterLocal(service.RegisterInput{Handle: "alice", Email: "alice@example.test", Password: "password123"})
@@ -1620,7 +1655,7 @@ func TestRemoteEditionsAndCoverPreviewAndGzip(t *testing.T) {
 		t.Fatalf("tiny redirect should not be gzipped, got %q", redirRec.Header().Get("Content-Encoding"))
 	}
 
-	// Gzip middleware does NOT wrap streaming POST /import.
+	// POST /import validates and queues cleanly, redirecting 303 to /import/{id}.
 	importPage := env.get("/import", aliceCookie)
 	importCSRF := extractCSRFForAction(t, importPage.Body.String(), "/import")
 	var mp bytes.Buffer
@@ -1634,12 +1669,14 @@ func TestRemoteEditionsAndCoverPreviewAndGzip(t *testing.T) {
 		"Accept-Encoding": "gzip",
 		"Sec-Fetch-Site":  "same-origin",
 	})
-	if impRec.Code != http.StatusOK || impRec.Header().Get("Content-Encoding") != "" {
-		t.Fatalf("POST /import streaming = %d CE=%q", impRec.Code, impRec.Header().Get("Content-Encoding"))
+	if impRec.Code != http.StatusSeeOther || !strings.HasPrefix(impRec.Header().Get("Location"), "/import/") {
+		t.Fatalf("POST /import queue = %d loc=%q", impRec.Code, impRec.Header().Get("Location"))
 	}
-	if !strings.Contains(impRec.Body.String(), "Row 1") {
-		t.Fatalf("streaming import missing progress output")
+	var queuedJobID uint32
+	if _, err := fmt.Sscanf(impRec.Header().Get("Location"), "/import/%d", &queuedJobID); err != nil || queuedJobID == 0 {
+		t.Fatalf("unexpected import location %q", impRec.Header().Get("Location"))
 	}
+	waitForImportJob(t, st, alice.ID, queuedJobID)
 
 	// Pending import row appears in /import/{jobID} review list with "Pending" label.
 	pendingJob, _ := st.PutImportJob(alice.ID, model.ImportJob{UserID: alice.ID, Source: model.ImportGoodreadsCSV, Status: model.ImportNeedsReview, TotalRows: 1, NeedsReviewRows: 1})
@@ -1863,10 +1900,12 @@ func TestLiveSearchAndStrictZeroJSMode(t *testing.T) {
 		InsecureHTTP:     true,
 		DisableRateLimit: true,
 		Now:              func() time.Time { return now },
+		ImportDir:        filepath.Join(dir, "imports"),
 	})
 	if err != nil {
 		t.Fatalf("new server: %v", err)
 	}
+	t.Cleanup(srv.Close)
 	env := &testEnv{t: t, dir: dir, now: now, st: st, svc: svc, cat: cat, srv: srv}
 
 	alice, err := svc.RegisterLocal(service.RegisterInput{Handle: "alice", Email: "alice@example.test", Password: "password123"})
@@ -2003,5 +2042,459 @@ func TestLiveSearchAndStrictZeroJSMode(t *testing.T) {
 	assertZeroJSAndCSP(t, "/ (restored)", landingRestored, true)
 	if !strings.Contains(landingRestored.Body.String(), allowedAppScriptTag) {
 		t.Errorf("/ (restored): missing %s", allowedAppScriptTag)
+	}
+}
+
+func TestClientIPTrustProxy(t *testing.T) {
+	reqWith := func(remoteAddr string, headers map[string]string) *http.Request {
+		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		r.RemoteAddr = remoteAddr
+		for k, v := range headers {
+			r.Header.Set(k, v)
+		}
+		return r
+	}
+
+	untrusted := newTestEnv(t, Options{InsecureHTTP: true, TrustProxy: false}).srv
+	if got := untrusted.clientIP(reqWith("127.0.0.1:8080", map[string]string{
+		"CF-Connecting-IP": "198.51.100.7",
+		"X-Forwarded-For":  "203.0.113.5",
+	})); got != "127.0.0.1" {
+		t.Fatalf("TrustProxy=false should ignore proxy headers, got %q", got)
+	}
+
+	trusted := newTestEnv(t, Options{InsecureHTTP: true, TrustProxy: true}).srv
+	cases := []struct {
+		name    string
+		remote  string
+		headers map[string]string
+		want    string
+	}{
+		{
+			name:    "loopback ignores spoofable CF-Connecting-IP and uses rightmost public XFF",
+			remote:  "127.0.0.1:1234",
+			headers: map[string]string{"CF-Connecting-IP": "198.51.100.77", "X-Forwarded-For": "198.51.100.1, 203.0.113.9"},
+			want:    "203.0.113.9",
+		},
+		{
+			name:    "private proxy walks XFF right to left skipping private hops",
+			remote:  "10.0.0.5:4321",
+			headers: map[string]string{"X-Forwarded-For": "198.51.100.1, 203.0.113.2, 10.2.0.1, 127.0.0.1"},
+			want:    "203.0.113.2",
+		},
+		{
+			name:    "ipv4-mapped ipv6 loopback trusts XFF",
+			remote:  "[::ffff:127.0.0.1]:9000",
+			headers: map[string]string{"X-Forwarded-For": "spoof, 198.51.100.42, 192.168.1.1"},
+			want:    "198.51.100.42",
+		},
+		{
+			name:    "all private/loopback XFF returns leftmost valid",
+			remote:  "127.0.0.1:9000",
+			headers: map[string]string{"X-Forwarded-For": "192.168.1.10, 10.0.0.2, 127.0.0.1"},
+			want:    "192.168.1.10",
+		},
+		{
+			name:    "public remote addr ignores spoofed headers",
+			remote:  "203.0.113.99:5555",
+			headers: map[string]string{"CF-Connecting-IP": "198.51.100.7", "X-Forwarded-For": "198.51.100.8"},
+			want:    "203.0.113.99",
+		},
+		{
+			name:    "trusted proxy with no headers falls back to remote host",
+			remote:  "172.16.0.10:3333",
+			headers: nil,
+			want:    "172.16.0.10",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := trusted.clientIP(reqWith(tc.remote, tc.headers)); got != tc.want {
+				t.Fatalf("clientIP = %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	// Verify rate limiter actually separates clients behind trusted proxy.
+	trusted.authLimit = newIPLimiter(0.001, 1, trusted.now)
+	r1 := reqWith("127.0.0.1:8000", map[string]string{"X-Forwarded-For": "198.51.100.1"})
+	r2 := reqWith("127.0.0.1:8000", map[string]string{"X-Forwarded-For": "198.51.100.2"})
+	trusted.opts.DisableRateLimit = false
+	if !trusted.allowRate(r1, true) || trusted.allowRate(r1, true) {
+		t.Fatalf("expected client 1 to consume its own bucket")
+	}
+	if !trusted.allowRate(r2, true) {
+		t.Fatalf("expected client 2 behind same proxy to have an independent bucket")
+	}
+}
+
+func TestDisableLocalAuth(t *testing.T) {
+	oauthClient := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch r.URL.Host {
+			case "github.com":
+				return jsonResponse(200, map[string]any{"access_token": "gho_test"}), nil
+			case "api.github.com":
+				switch r.URL.Path {
+				case "/user":
+					return jsonResponse(200, map[string]any{"id": 999, "login": "oauth-only", "name": "OAuth Reader"}), nil
+				case "/user/emails":
+					return jsonResponse(200, []map[string]any{{"email": "oauth@example.com", "verified": true, "primary": true}}), nil
+				}
+			}
+			return jsonResponse(404, map[string]any{}), nil
+		}),
+	}
+	env := newTestEnv(t, Options{
+		InsecureHTTP:     true,
+		DisableLocalAuth: true,
+		HTTPClient:       oauthClient,
+		GitHub: OAuthConfig{
+			ClientID:     "gh-id",
+			ClientSecret: "gh-secret",
+		},
+	})
+
+	// Local auth endpoints return 403.
+	if rec := env.get("/register"); rec.Code != http.StatusForbidden {
+		t.Fatalf("GET /register = %d, want 403", rec.Code)
+	}
+	if rec := env.postAnonForm(t, "/register", url.Values{"handle": {"x"}, "email": {"x@example.com"}, "password": {"password123"}}); rec.Code != http.StatusForbidden {
+		t.Fatalf("POST /register = %d, want 403", rec.Code)
+	}
+	if rec := env.postAnonForm(t, "/login", url.Values{"identifier": {"x"}, "password": {"password123"}}); rec.Code != http.StatusForbidden {
+		t.Fatalf("POST /login = %d, want 403", rec.Code)
+	}
+
+	// Landing hides /register CTA and nav "Create account", keeps Sign in + OAuth.
+	landing := env.get("/")
+	if landing.Code != http.StatusOK {
+		t.Fatalf("GET / = %d", landing.Code)
+	}
+	landingBody := landing.Body.String()
+	if strings.Contains(landingBody, `href="/register"`) || strings.Contains(landingBody, "Start your shelf") || strings.Contains(landingBody, "Create account") {
+		t.Fatalf("landing should hide register links when DisableLocalAuth is true")
+	}
+	if !strings.Contains(landingBody, `href="/login"`) || !strings.Contains(landingBody, "GitHub") {
+		t.Fatalf("landing should keep Sign in and OAuth provider button")
+	}
+
+	// /login hides password form and register link, keeps OAuth button.
+	loginPage := env.get("/login")
+	if loginPage.Code != http.StatusOK {
+		t.Fatalf("GET /login = %d", loginPage.Code)
+	}
+	loginBody := loginPage.Body.String()
+	if strings.Contains(loginBody, `action="/login"`) || strings.Contains(loginBody, `href="/register"`) || strings.Contains(loginBody, `type="password"`) {
+		t.Fatalf("/login should hide local password form and register link when DisableLocalAuth is true")
+	}
+	if !strings.Contains(loginBody, `action="/auth/github"`) {
+		t.Fatalf("/login should show GitHub OAuth button")
+	}
+
+	// OAuth login still works.
+	startRec := env.postAnonForm(t, "/auth/github", nil)
+	if startRec.Code != http.StatusFound {
+		t.Fatalf("POST /auth/github = %d, want 302", startRec.Code)
+	}
+	loc, _ := url.Parse(startRec.Header().Get("Location"))
+	state := loc.Query().Get("state")
+	oauthCookies := startRec.Result().Cookies()
+	cbRec := env.get("/auth/github/callback?code=ok&state="+url.QueryEscape(state), oauthCookies...)
+	if cbRec.Code != http.StatusSeeOther || cbRec.Header().Get("Location") != "/shelf" {
+		t.Fatalf("OAuth callback = %d (%q)", cbRec.Code, cbRec.Header().Get("Location"))
+	}
+	sid := findCookie(cbRec, env.srv.sessionCookieName())
+	if sid == nil {
+		t.Fatal("expected session cookie after OAuth login")
+	}
+
+	// Settings hides Change Password form and POST /settings/password returns 403.
+	settingsBody := env.get("/settings", sid).Body.String()
+	if strings.Contains(settingsBody, `action="/settings/password"`) || !strings.Contains(settingsBody, "Local password management is disabled.") {
+		t.Fatalf("settings should hide password form and show disabled note")
+	}
+	pwRec := env.postForm("/settings/password", url.Values{
+		"old_password": {"password123"}, "new_password": {"newpassword123"},
+	}, sid)
+	if pwRec.Code != http.StatusForbidden {
+		t.Fatalf("POST /settings/password = %d, want 403", pwRec.Code)
+	}
+
+	// Enroll TOTP on the OAuth user and verify /auth/totp challenge still works.
+	_, user, ok := env.srv.svc.AuthenticateSession(sid.Value)
+	if ok != nil {
+		t.Fatalf("AuthenticateSession: %v", ok)
+	}
+	secret := []byte("01234567890123456789")
+	if err := env.svc.EnableTOTP(user.ID, secret, service.TOTPCode(secret, env.now)); err != nil {
+		t.Fatal(err)
+	}
+	env.now = env.now.Add(60 * time.Second)
+	startRec2 := env.postAnonForm(t, "/auth/github", nil)
+	loc2, _ := url.Parse(startRec2.Header().Get("Location"))
+	cbRec2 := env.get("/auth/github/callback?code=ok&state="+url.QueryEscape(loc2.Query().Get("state")), startRec2.Result().Cookies()...)
+	if cbRec2.Code != http.StatusSeeOther || !strings.HasPrefix(cbRec2.Header().Get("Location"), "/login?totp_challenge=") {
+		t.Fatalf("OAuth 2FA callback = %d (%q)", cbRec2.Code, cbRec2.Header().Get("Location"))
+	}
+	chalRec := env.get(cbRec2.Header().Get("Location"))
+	chalBody := chalRec.Body.String()
+	if !strings.Contains(chalBody, `action="/auth/totp"`) {
+		t.Fatalf("expected TOTP challenge form on /login even when DisableLocalAuth is true")
+	}
+	reChal := regexp.MustCompile(`name="totp_challenge"\s+value="([^"]+)"`)
+	cm := reChal.FindStringSubmatch(chalBody)
+	if len(cm) != 2 {
+		t.Fatalf("missing totp_challenge hidden field")
+	}
+	totpCSRF := extractCSRFForAction(t, chalBody, "/auth/totp")
+	anonCookie := findCookie(chalRec, env.srv.anonCSRFCookieName())
+	totpRec := env.postForm("/auth/totp", url.Values{
+		"csrf":           {totpCSRF},
+		"totp_challenge": {cm[1]},
+		"totp":           {service.TOTPCode(secret, env.now)},
+	}, anonCookie)
+	if totpRec.Code != http.StatusSeeOther || totpRec.Header().Get("Location") != "/shelf" {
+		t.Fatalf("POST /auth/totp = %d (%q)", totpRec.Code, totpRec.Header().Get("Location"))
+	}
+
+	// MCP Bearer token still works when DisableLocalAuth is true.
+	rawTok, _, err := env.svc.CreateAccessToken(user.ID, "mcp", model.ScopeRead)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mcpRec := env.do(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`), "application/json", nil, map[string]string{
+		"Authorization": "Bearer " + rawTok,
+	})
+	if mcpRec.Code != http.StatusOK {
+		t.Fatalf("MCP request = %d body=%s", mcpRec.Code, mcpRec.Body.String())
+	}
+
+	// Logout still works.
+	logoutCSRF := extractCSRFForAction(t, env.get("/settings", sid).Body.String(), "/logout")
+	logoutRec := env.postForm("/logout", url.Values{"csrf": {logoutCSRF}}, sid)
+	if logoutRec.Code != http.StatusSeeOther || logoutRec.Header().Get("Location") != "/" {
+		t.Fatalf("POST /logout = %d (%q)", logoutRec.Code, logoutRec.Header().Get("Location"))
+	}
+}
+
+func TestImportQueueLifecycleGuardsAndRecovery(t *testing.T) {
+	gate := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseGate := func() { releaseOnce.Do(func() { close(gate) }) }
+	defer releaseGate()
+
+	dir := t.TempDir()
+	importDir := filepath.Join(dir, "imports")
+	st, err := store.Open(filepath.Join(dir, "db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	svc := service.New(st, service.Options{Now: func() time.Time { return now }, PBKDF2Iterations: 100})
+
+	var inRemote atomic.Int32
+	var maxRemote atomic.Int32
+	olClient := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			n := inRemote.Add(1)
+			for {
+				prev := maxRemote.Load()
+				if n <= prev || maxRemote.CompareAndSwap(prev, n) {
+					break
+				}
+			}
+			<-gate
+			inRemote.Add(-1)
+			return jsonResponse(404, map[string]any{}), nil
+		}),
+	}
+	cat := catalog.New(st, svc, catalog.Options{
+		CoverDir:           filepath.Join(dir, "covers"),
+		OpenLibraryBaseURL: "http://ol.test",
+		CoversBaseURL:      "http://covers.test",
+		HTTPClient:         olClient,
+		RemoteRatePerSec:   100,
+		SearchTimeout:      5 * time.Second,
+		Now:                func() time.Time { return now },
+	})
+	srv, err := New(st, svc, cat, mcp.New(svc, cat), Options{
+		InsecureHTTP:     true,
+		DisableRateLimit: true,
+		ImportDir:        importDir,
+		ImportWorkers:    2,
+		ImportQueueSize:  8,
+		Now:              func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(srv.Close)
+
+	env := &testEnv{t: t, dir: dir, now: now, st: st, svc: svc, cat: cat, srv: srv}
+	// Seed users and sessions.
+	users := make([]model.User, 4)
+	cookies := make([]*http.Cookie, 4)
+	for i := range 4 {
+		u, err := svc.RegisterLocal(service.RegisterInput{
+			Handle: fmt.Sprintf("q%d", i), Email: fmt.Sprintf("q%d@example.com", i), Password: "password123",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tok, _, err := svc.CreateSession(u.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		users[i] = u
+		cookies[i] = &http.Cookie{Name: srv.sessionCookieName(), Value: tok}
+	}
+
+	upload := func(c *http.Cookie, csvBody string) *httptest.ResponseRecorder {
+		csrf := extractCSRFForAction(t, env.get("/import", c).Body.String(), "/import")
+		var mp bytes.Buffer
+		mw := multipart.NewWriter(&mp)
+		_ = mw.WriteField("csrf", csrf)
+		fw, _ := mw.CreateFormFile("file", "export.csv")
+		_, _ = fw.Write([]byte(csvBody))
+		_ = mw.Close()
+		return env.do(http.MethodPost, "/import", &mp, mw.FormDataContentType(), []*http.Cookie{c}, map[string]string{
+			"Sec-Fetch-Site": "same-origin",
+		})
+	}
+
+	// 1. Invalid CSV rejected immediately without queuing.
+	badRec := upload(cookies[0], "NotA,Valid,Header\n1,2,3\n")
+	if badRec.Code != http.StatusSeeOther || badRec.Header().Get("Location") != "/import" {
+		t.Fatalf("bad CSV = %d (%q), want 303 /import", badRec.Code, badRec.Header().Get("Location"))
+	}
+	var u0Jobs int
+	_ = st.ViewLibrary(users[0].ID, func(v store.LibraryView) error {
+		v.ImportJobs(func(model.ImportJob) bool { u0Jobs++; return true })
+		return nil
+	})
+	if u0Jobs != 0 {
+		t.Fatalf("bad CSV should not create a job, got %d", u0Jobs)
+	}
+
+	// 2. Queue 4 users simultaneously through 2-worker pool with distinct titles (avoid singleflight coalescing).
+	csvFor := func(i int) string {
+		return fmt.Sprintf("Book Id,Title,Author,ISBN,ISBN13,My Rating,Binding,Exclusive Shelf\n1,Blocked Book %d,Author Name %d,,,4,Paperback,read\n", i, i)
+	}
+	locs := make([]string, 4)
+	for i := range 4 {
+		rec := upload(cookies[i], csvFor(i))
+		if rec.Code != http.StatusSeeOther || !strings.HasPrefix(rec.Header().Get("Location"), "/import/") {
+			t.Fatalf("user %d import = %d (%q)", i, rec.Code, rec.Header().Get("Location"))
+		}
+		locs[i] = rec.Header().Get("Location")
+	}
+
+	// Wait until 2 workers are blocked inside remote lookup.
+	deadline := time.Now().Add(3 * time.Second)
+	for inRemote.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if inRemote.Load() != 2 {
+		t.Fatalf("expected 2 active workers, got %d", inRemote.Load())
+	}
+
+	// 3. Per-user single-active-import guard redirects user 0 to their existing job.
+	dupRec := upload(cookies[0], csvFor(99))
+	if dupRec.Code != http.StatusSeeOther || dupRec.Header().Get("Location") != locs[0] {
+		t.Fatalf("duplicate user import = %d (%q), want 303 %s", dupRec.Code, dupRec.Header().Get("Location"), locs[0])
+	}
+
+	// 4. While running/pending, detail pages emit <meta http-equiv="refresh" content="2"> and hide rematch button.
+	runningHTML := env.get(locs[0], cookies[0]).Body.String()
+	queuedHTML := env.get(locs[3], cookies[3]).Body.String()
+	if !strings.Contains(runningHTML, `<meta http-equiv="refresh" content="2">`) || !strings.Contains(runningHTML, "<progress") {
+		t.Fatalf("running import page missing meta-refresh or progress bar:\n%s", runningHTML)
+	}
+	if !strings.Contains(queuedHTML, `<meta http-equiv="refresh" content="2">`) || !strings.Contains(queuedHTML, "Queued for import") {
+		t.Fatalf("queued import page missing meta-refresh or queued notice:\n%s", queuedHTML)
+	}
+
+	// Release workers and verify all 4 jobs finish and clean up staged CSVs.
+	releaseGate()
+	for i := range 4 {
+		jobID := uint32(i + 1)
+		j := waitForImportJob(t, st, users[i].ID, jobID)
+		if j.Status != model.ImportNeedsReview {
+			t.Fatalf("job %d status = %v, want NeedsReview", jobID, j.Status)
+		}
+		if _, err := os.Stat(filepath.Join(importDir, fmt.Sprintf("job-%d.csv", jobID))); !os.IsNotExist(err) {
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				if _, err = os.Stat(filepath.Join(importDir, fmt.Sprintf("job-%d.csv", jobID))); os.IsNotExist(err) {
+					break
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			if !os.IsNotExist(err) {
+				t.Fatalf("expected staged job-%d.csv to be deleted, stat err=%v", jobID, err)
+			}
+		}
+	}
+	if maxRemote.Load() > 2 {
+		t.Fatalf("max concurrent import workers = %d, want <= 2", maxRemote.Load())
+	}
+
+	// 5. Completed detail page stops refreshing.
+	afterHTML := env.get(locs[0], cookies[0]).Body.String()
+	if strings.Contains(afterHTML, `http-equiv="refresh"`) {
+		t.Fatalf("completed import should stop auto-refreshing")
+	}
+
+	// 6. Startup recovery: mark orphaned running + missing-CSV pending failed; re-enqueue pending with staged CSV.
+	orphRunning, err := st.PutImportJob(users[0].ID, model.ImportJob{
+		UserID: users[0].ID, Source: model.ImportGoodreadsCSV, Status: model.ImportRunning, CreatedAt: now.Unix(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	orphPending, err := st.PutImportJob(users[1].ID, model.ImportJob{
+		UserID: users[1].ID, Source: model.ImportGoodreadsCSV, Status: model.ImportPending, CreatedAt: now.Unix(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recoverJob, err := st.PutImportJob(users[2].ID, model.ImportJob{
+		UserID: users[2].ID, Source: model.ImportGoodreadsCSV, Status: model.ImportPending, CreatedAt: now.Unix(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recoverCSV := filepath.Join(importDir, fmt.Sprintf("job-%d.csv", recoverJob.ID))
+	if err := os.WriteFile(recoverCSV, []byte("Book Id,Title,Author,ISBN,ISBN13,My Rating,Binding,Exclusive Shelf\n1,Recovered Book,Jane Doe,,,5,Hardcover,read\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srv2, err := New(st, svc, cat, mcp.New(svc, cat), Options{
+		InsecureHTTP:     true,
+		DisableRateLimit: true,
+		ImportDir:        importDir,
+		Now:              func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(srv2.Close)
+
+	jRun := waitForImportJob(t, st, users[0].ID, orphRunning.ID)
+	if jRun.Status != model.ImportFailed || jRun.ErrorText != restartInterruptedMsg {
+		t.Fatalf("orphaned running job = %+v, want Failed restart message", jRun)
+	}
+	jMiss := waitForImportJob(t, st, users[1].ID, orphPending.ID)
+	if jMiss.Status != model.ImportFailed || jMiss.ErrorText != restartInterruptedMsg {
+		t.Fatalf("missing-CSV pending job = %+v, want Failed restart message", jMiss)
+	}
+	jRec := waitForImportJob(t, st, users[2].ID, recoverJob.ID)
+	if jRec.Status != model.ImportNeedsReview || jRec.TotalRows != 1 {
+		t.Fatalf("recovered pending job = %+v, want NeedsReview with 1 row", jRec)
+	}
+	srv2.Close()
+	if _, err := os.Stat(recoverCSV); !os.IsNotExist(err) {
+		t.Fatalf("expected recovered CSV %s to be deleted, stat err=%v", recoverCSV, err)
 	}
 }

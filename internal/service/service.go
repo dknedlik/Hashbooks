@@ -3,6 +3,7 @@ package service
 
 import (
 	"errors"
+	"runtime"
 	"sync"
 	"time"
 
@@ -22,9 +23,10 @@ var (
 )
 
 type Options struct {
-	Now              func() time.Time
-	PBKDF2Iterations int
-	SessionTTL       time.Duration
+	Now               func() time.Time
+	PBKDF2Iterations  int
+	SessionTTL        time.Duration
+	MaxConcurrentHash int
 }
 
 type Service struct {
@@ -32,6 +34,7 @@ type Service struct {
 	opts      Options
 	totpKey   func() ([32]byte, error)
 	dummyHash []byte
+	hashSem   chan struct{}
 	totpMu    sync.Mutex
 	totpSteps map[uint32]int64
 	// Serialize service-level read/modify/write sequences independently of store locks.
@@ -49,8 +52,32 @@ func New(st *store.Store, opts Options) *Service {
 	if opts.SessionTTL <= 0 {
 		opts.SessionTTL = 30 * 24 * time.Hour
 	}
+	if opts.MaxConcurrentHash <= 0 {
+		opts.MaxConcurrentHash = max(2, runtime.NumCPU())
+	}
 	dummy, _ := hashPassword("hashbooks-dummy-password", opts.PBKDF2Iterations)
-	return &Service{st: st, opts: opts, totpKey: sync.OnceValues(st.TOTPKey), dummyHash: dummy, totpSteps: make(map[uint32]int64)}
+	return &Service{
+		st:        st,
+		opts:      opts,
+		totpKey:   sync.OnceValues(st.TOTPKey),
+		dummyHash: dummy,
+		hashSem:   make(chan struct{}, opts.MaxConcurrentHash),
+		totpSteps: make(map[uint32]int64),
+	}
+}
+
+func (s *Service) withHashSlot(fn func()) {
+	s.hashSem <- struct{}{}
+	defer func() { <-s.hashSem }()
+	fn()
+}
+
+func (s *Service) verifyPassword(hash []byte, password string) bool {
+	var ok bool
+	s.withHashSlot(func() {
+		ok = VerifyPassword(hash, password)
+	})
+	return ok
 }
 
 func (s *Service) lockUser(id uint32) func() {

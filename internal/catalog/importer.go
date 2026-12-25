@@ -108,7 +108,7 @@ type importData struct {
 	RawISBN, RawFormat, RawStatus string
 }
 
-func (c *Catalog) RunImport(ctx context.Context, userID uint32, source model.ImportSource, r io.Reader, onProgress func(ImportProgress)) (model.ImportJob, error) {
+func openCSVHeader(r io.Reader, source model.ImportSource) (model.ImportSource, []string, *csv.Reader, *recordLimitReader, *io.LimitedReader, *bufio.Reader, error) {
 	bounded := &io.LimitedReader{R: r, N: maxCSV + 1}
 	input := bufio.NewReader(bounded)
 	if bom, _ := input.Peek(3); string(bom) == "\xef\xbb\xbf" {
@@ -119,24 +119,109 @@ func (c *Catalog) RunImport(ctx context.Context, userID uint32, source model.Imp
 	reader.FieldsPerRecord, reader.LazyQuotes = -1, true
 	headers, err := readCSV(reader, record, bounded, input)
 	if err != nil {
-		return model.ImportJob{}, err
+		return 0, nil, nil, nil, nil, nil, err
 	}
-	if detected, ok := DetectCSVSource(headers); !ok || (source != 0 && source != detected) {
-		return model.ImportJob{}, fmt.Errorf("%w: unrecognized import headers", store.ErrInvalid)
-	} else {
-		source = detected
+	detected, ok := DetectCSVSource(headers)
+	if !ok || (source != 0 && source != detected) {
+		return 0, nil, nil, nil, nil, nil, fmt.Errorf("%w: unrecognized import headers", store.ErrInvalid)
+	}
+	return detected, headers, reader, record, bounded, input, nil
+}
+
+// ValidateImportCSV checks the bounded CSV header (stripping UTF-8 BOM) and
+// returns the detected/verified ImportSource using the same rules as RunImport.
+func (c *Catalog) ValidateImportCSV(source model.ImportSource, r io.Reader) (model.ImportSource, error) {
+	detected, _, _, _, _, _, err := openCSVHeader(r, source)
+	return detected, err
+}
+
+func (c *Catalog) RunImport(ctx context.Context, userID uint32, source model.ImportSource, r io.Reader, onProgress func(ImportProgress)) (model.ImportJob, error) {
+	detected, headers, reader, record, bounded, input, err := openCSVHeader(r, source)
+	if err != nil {
+		return model.ImportJob{}, err
 	}
 	if err := ctx.Err(); err != nil {
 		return model.ImportJob{}, err
 	}
-	job, err := c.startImport(userID, source)
+	job, err := c.startImport(userID, detected)
 	if err != nil {
 		return job, err
 	}
 	defer c.imports.Delete(job.ID)
+	return c.finishImportJob(ctx, job, reader, record, bounded, input, headers, onProgress)
+}
+
+// RunImportForJob executes an existing queued (ImportPending) import job from r,
+// transitioning it to ImportRunning while processing and persisting its final
+// terminal status (ImportCompleted, ImportNeedsReview, or ImportFailed).
+func (c *Catalog) RunImportForJob(ctx context.Context, userID, jobID uint32, r io.Reader, onProgress func(ImportProgress)) (model.ImportJob, error) {
+	lock := &c.jobs[jobID%uint32(len(c.jobs))]
+	lock.Lock()
+	defer lock.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return model.ImportJob{}, err
+	}
+
+	c.writeMu.Lock()
+	if _, running := c.imports.Load(jobID); running {
+		c.writeMu.Unlock()
+		return model.ImportJob{}, store.ErrConflict
+	}
+	var job model.ImportJob
+	err := c.st.ViewLibrary(userID, func(v store.LibraryView) error {
+		v.ImportJobs(func(j model.ImportJob) bool {
+			if j.ID == jobID {
+				job = j
+				return false
+			}
+			return true
+		})
+		if job.ID == 0 {
+			return store.ErrNotFound
+		}
+		return nil
+	})
+	if err != nil {
+		c.writeMu.Unlock()
+		return model.ImportJob{}, err
+	}
+	if job.Status != model.ImportPending && job.Status != model.ImportRunning {
+		c.writeMu.Unlock()
+		return model.ImportJob{}, store.ErrConflict
+	}
+	detected, headers, reader, record, bounded, input, err := openCSVHeader(r, job.Source)
+	if err != nil {
+		job.Status = model.ImportFailed
+		job.ErrorText = err.Error()
+		job.CompletedAt = c.opts.Now().Unix()
+		saved, saveErr := c.st.PutImportJob(userID, job)
+		c.writeMu.Unlock()
+		if saveErr == nil {
+			job = saved
+		}
+		return job, errors.Join(err, saveErr)
+	}
+	job.Source = detected
+	job.Status = model.ImportRunning
+	job.ErrorText = ""
+	saved, saveErr := c.st.PutImportJob(userID, job)
+	if saveErr != nil {
+		c.writeMu.Unlock()
+		return job, saveErr
+	}
+	job = saved
+	c.imports.Store(job.ID, true)
+	c.writeMu.Unlock()
+	defer c.imports.Delete(job.ID)
+
+	return c.finishImportJob(ctx, job, reader, record, bounded, input, headers, onProgress)
+}
+
+func (c *Catalog) finishImportJob(ctx context.Context, job model.ImportJob, reader *csv.Reader, record *recordLimitReader, bounded *io.LimitedReader, input *bufio.Reader, headers []string, onProgress func(ImportProgress)) (model.ImportJob, error) {
 	columns := headerColumns(headers)
 	lookup := context.WithValue(ctx, importLookup{}, true)
-	err = c.importRows(lookup, reader, record, bounded, input, columns, &job, onProgress)
+	err := c.importRows(lookup, reader, record, bounded, input, columns, &job, onProgress)
 	job.CompletedAt = c.opts.Now().Unix()
 	switch {
 	case err != nil:
@@ -146,7 +231,7 @@ func (c *Catalog) RunImport(ctx context.Context, userID uint32, source model.Imp
 	default:
 		job.Status = model.ImportCompleted
 	}
-	saved, saveErr := c.st.PutImportJob(userID, job)
+	saved, saveErr := c.st.PutImportJob(job.UserID, job)
 	if saveErr == nil {
 		job = saved
 	}
@@ -474,6 +559,14 @@ func (c *Catalog) ReRunImportReview(ctx context.Context, userID, jobID uint32, o
 		c.writeMu.Unlock()
 		return model.ImportJob{}, err
 	}
+	job.Status = model.ImportRunning
+	job.ErrorText = ""
+	if saved, saveErr := c.st.PutImportJob(userID, job); saveErr == nil {
+		job = saved
+	} else {
+		c.writeMu.Unlock()
+		return model.ImportJob{}, saveErr
+	}
 	c.imports.Store(jobID, true)
 	c.writeMu.Unlock()
 	defer c.imports.Delete(jobID)
@@ -482,13 +575,16 @@ func (c *Catalog) ReRunImportReview(ctx context.Context, userID, jobID uint32, o
 	runErr := c.processImportItems(lookupCtx, &job, items, true, onProgress)
 
 	recountErr := c.recountImportJob(userID, &job)
-	if job.Status != model.ImportFailed && job.ErrorText == "" {
-		if job.NeedsReviewRows == 0 {
-			job.Status = model.ImportCompleted
-			job.CompletedAt = c.opts.Now().Unix()
-		} else {
-			job.Status = model.ImportNeedsReview
-		}
+	switch {
+	case runErr != nil:
+		job.Status = model.ImportFailed
+		job.ErrorText = runErr.Error()
+		job.CompletedAt = c.opts.Now().Unix()
+	case job.NeedsReviewRows == 0:
+		job.Status = model.ImportCompleted
+		job.CompletedAt = c.opts.Now().Unix()
+	default:
+		job.Status = model.ImportNeedsReview
 	}
 	saved, saveErr := c.st.PutImportJob(userID, job)
 	if saveErr == nil {

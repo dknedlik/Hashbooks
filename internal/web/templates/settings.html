@@ -44,7 +44,9 @@
     <section class="card stack">
       <div>
         <h2>Change Password</h2>
-        {{if .HasPassword}}
+        {{if .DisableLocalAuth}}
+        <p class="small muted">Local password management is disabled.</p>
+        {{else if .HasPassword}}
         <form method="post" action="/settings/password">
           <input type="hidden" name="csrf" value="{{index .CSRF "settings:password"}}">
           <div class="field">

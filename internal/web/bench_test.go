@@ -37,10 +37,12 @@ func seedBench500(b *testing.B) (*Server, *http.Cookie, uint32) {
 		InsecureHTTP:     true,
 		DisableRateLimit: true,
 		Now:              func() time.Time { return now },
+		ImportDir:        filepath.Join(dir, "imports"),
 	})
 	if err != nil {
 		b.Fatalf("new server: %v", err)
 	}
+	b.Cleanup(srv.Close)
 
 	user, err := svc.RegisterLocal(service.RegisterInput{
 		Handle:      "benchreader",

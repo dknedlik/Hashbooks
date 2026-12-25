@@ -14,6 +14,7 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync"
@@ -62,6 +63,13 @@ type Options struct {
 	GitHub OAuthConfig
 	Apple  AppleOAuthConfig
 
+	TrustProxy       bool
+	DisableLocalAuth bool
+
+	ImportDir       string
+	ImportWorkers   int
+	ImportQueueSize int
+
 	// DisableRateLimit disables IP token-bucket limiting (useful for benchmarks/tests).
 	DisableRateLimit bool
 }
@@ -75,12 +83,12 @@ type Server struct {
 	opts   Options
 	mux    *http.ServeMux
 
-	pages          map[string]*template.Template
-	importHeadTmpl *template.Template
-	importFootTmpl *template.Template
-	staticSub      fs.FS
-	htmlCSP        string
-	strictHTMLCSP  string
+	pages         map[string]*template.Template
+	staticSub     fs.FS
+	htmlCSP       string
+	strictHTMLCSP string
+
+	imports *importQueue
 
 	oauthKey  [32]byte
 	appleJWKS appleJWKSCache
@@ -269,11 +277,32 @@ func New(st *store.Store, svc *service.Service, cat *catalog.Catalog, mcpSrv *mc
 		s.genLimit = newIPLimiter(20, 60, opts.Now)
 		s.authLimit = newIPLimiter(2, 10, opts.Now)
 	}
+	hadExplicitImportDir := opts.ImportDir != ""
+	importDir := opts.ImportDir
+	if importDir == "" {
+		importDir = defaultImportDir()
+	}
+	iq, err := newImportQueue(st, cat, importDir, opts.ImportWorkers, opts.ImportQueueSize, opts.Now)
+	if err != nil {
+		return nil, err
+	}
+	s.imports = iq
 	if err := s.parseTemplates(); err != nil {
+		iq.close()
 		return nil, err
 	}
 	s.registerRoutes()
+	if hadExplicitImportDir {
+		iq.recoverPendingImports()
+	}
 	return s, nil
+}
+
+// Close gracefully stops background import workers and waits for them to exit.
+func (s *Server) Close() {
+	if s != nil && s.imports != nil {
+		s.imports.close()
+	}
 }
 
 func (s *Server) now() time.Time { return s.opts.Now().UTC() }
@@ -374,16 +403,6 @@ func (s *Server) parseTemplates() error {
 			return fmt.Errorf("parse template %s: %w", name, err)
 		}
 		s.pages[name] = t
-	}
-
-	var err error
-	s.importHeadTmpl, err = template.New("import_stream_head.html").Funcs(funcs).ParseFS(templateFS, "templates/import_stream_head.html")
-	if err != nil {
-		return err
-	}
-	s.importFootTmpl, err = template.New("import_stream_foot.html").Funcs(funcs).ParseFS(templateFS, "templates/import_stream_foot.html")
-	if err != nil {
-		return err
 	}
 	return nil
 }
@@ -506,10 +525,40 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	withGzip(w, r, s.mux.ServeHTTP)
 }
 
-func clientIP(r *http.Request) string {
+func (s *Server) clientIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
-		return r.RemoteAddr
+		host = r.RemoteAddr
+	}
+	remoteAddr, err := netip.ParseAddr(host)
+	if err != nil {
+		return host
+	}
+	remoteAddr = remoteAddr.Unmap()
+	if !s.opts.TrustProxy || (!remoteAddr.IsLoopback() && !remoteAddr.IsPrivate()) {
+		return host
+	}
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		parts := strings.Split(xff, ",")
+		var leftmostValid netip.Addr
+		for i := len(parts) - 1; i >= 0; i-- {
+			cand := strings.TrimSpace(parts[i])
+			if cand == "" {
+				continue
+			}
+			addr, err := netip.ParseAddr(cand)
+			if err != nil {
+				continue
+			}
+			addr = addr.Unmap()
+			leftmostValid = addr
+			if !addr.IsLoopback() && !addr.IsPrivate() {
+				return addr.String()
+			}
+		}
+		if leftmostValid.IsValid() {
+			return leftmostValid.String()
+		}
 	}
 	return host
 }
@@ -518,7 +567,7 @@ func (s *Server) allowRate(r *http.Request, strict bool) bool {
 	if s.opts.DisableRateLimit {
 		return true
 	}
-	ip := clientIP(r)
+	ip := s.clientIP(r)
 	if strict {
 		return s.authLimit.allow(ip)
 	}
@@ -821,14 +870,16 @@ func (s *Server) isStrictZeroJS(r *http.Request) bool {
 }
 
 type pageBase struct {
-	Title        string
-	Nav          string
-	User         *model.User
-	CSRF         map[string]string
-	FlashMsg     string
-	FlashErr     string
-	BodyClass    string
-	StrictZeroJS bool
+	Title            string
+	Nav              string
+	User             *model.User
+	CSRF             map[string]string
+	FlashMsg         string
+	FlashErr         string
+	BodyClass        string
+	StrictZeroJS     bool
+	DisableLocalAuth bool
+	RefreshSec       int
 }
 
 func (s *Server) baseData(w http.ResponseWriter, r *http.Request, title, nav string, user *model.User, sess *model.Session, actions ...string) pageBase {
@@ -841,13 +892,14 @@ func (s *Server) baseData(w http.ResponseWriter, r *http.Request, title, nav str
 		}
 	}
 	return pageBase{
-		Title:        title,
-		Nav:          nav,
-		User:         user,
-		CSRF:         csrf,
-		FlashMsg:     msg,
-		FlashErr:     errMsg,
-		StrictZeroJS: s.isStrictZeroJS(r),
+		Title:            title,
+		Nav:              nav,
+		User:             user,
+		CSRF:             csrf,
+		FlashMsg:         msg,
+		FlashErr:         errMsg,
+		StrictZeroJS:     s.isStrictZeroJS(r),
+		DisableLocalAuth: s.opts.DisableLocalAuth,
 	}
 }
 

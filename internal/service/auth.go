@@ -31,7 +31,12 @@ func HashPassword(password string) ([]byte, error) {
 }
 
 func (s *Service) HashPassword(password string) ([]byte, error) {
-	return hashPassword(password, s.opts.PBKDF2Iterations)
+	var hash []byte
+	var err error
+	s.withHashSlot(func() {
+		hash, err = hashPassword(password, s.opts.PBKDF2Iterations)
+	})
+	return hash, err
 }
 
 func hashPassword(password string, iterations int) ([]byte, error) {
@@ -209,10 +214,10 @@ func (s *Service) LoginLocal(emailOrHandle, password, totpCode string) (AuthResu
 	}
 	u, ok := find(emailOrHandle)
 	if !ok {
-		VerifyPassword(s.dummyHash, password)
+		s.verifyPassword(s.dummyHash, password)
 		return AuthResult{}, ErrUnauthorized
 	}
-	if !VerifyPassword(u.PasswordHash, password) {
+	if !s.verifyPassword(u.PasswordHash, password) {
 		return AuthResult{}, ErrUnauthorized
 	}
 	defer s.lockUser(u.ID)()
@@ -303,7 +308,7 @@ func (s *Service) DisableTOTP(userID uint32, password string) error {
 	if err != nil {
 		return err
 	}
-	if !VerifyPassword(u.PasswordHash, password) {
+	if !s.verifyPassword(u.PasswordHash, password) {
 		return ErrUnauthorized
 	}
 	u.TOTPSecretEnc = nil
@@ -364,7 +369,7 @@ func (s *Service) ChangePassword(userID uint32, oldPassword, newPassword string)
 	if err != nil {
 		return err
 	}
-	if !VerifyPassword(u.PasswordHash, oldPassword) {
+	if !s.verifyPassword(u.PasswordHash, oldPassword) {
 		return ErrUnauthorized
 	}
 	hash, err := s.HashPassword(newPassword)

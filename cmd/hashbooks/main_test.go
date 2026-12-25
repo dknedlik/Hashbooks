@@ -483,3 +483,73 @@ func TestPeriodicCompactionLoop(t *testing.T) {
 	cancel2()
 	wait2()
 }
+
+func TestServeDisableLocalAuthRequiresOAuth(t *testing.T) {
+	t.Setenv("HB_GOOGLE_CLIENT_ID", "")
+	t.Setenv("HB_GOOGLE_CLIENT_SECRET", "")
+	t.Setenv("PZ_GOOGLE_CLIENT_ID", "")
+	t.Setenv("PZ_GOOGLE_CLIENT_SECRET", "")
+	t.Setenv("HB_GITHUB_CLIENT_ID", "")
+	t.Setenv("HB_GITHUB_CLIENT_SECRET", "")
+	t.Setenv("PZ_GITHUB_CLIENT_ID", "")
+	t.Setenv("PZ_GITHUB_CLIENT_SECRET", "")
+	t.Setenv("HB_APPLE_CLIENT_ID", "")
+	t.Setenv("HB_APPLE_TEAM_ID", "")
+	t.Setenv("HB_APPLE_KEY_ID", "")
+	t.Setenv("HB_APPLE_PRIVATE_KEY_PATH", "")
+	t.Setenv("PZ_APPLE_CLIENT_ID", "")
+	t.Setenv("PZ_APPLE_TEAM_ID", "")
+	t.Setenv("PZ_APPLE_KEY_ID", "")
+	t.Setenv("PZ_APPLE_PRIVATE_KEY_PATH", "")
+	t.Setenv("HB_DISABLE_LOCAL_AUTH", "")
+	t.Setenv("PZ_DISABLE_LOCAL_AUTH", "")
+
+	var out, errBuf bytes.Buffer
+	code := run([]string{"serve", "-data", t.TempDir(), "-disable-local-auth"}, &out, &errBuf)
+	if code != 2 {
+		t.Fatalf("expected exit 2 when -disable-local-auth has no OAuth providers, got %d (stderr=%q)", code, errBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "OAuth") {
+		t.Fatalf("expected clear OAuth error message, got %q", errBuf.String())
+	}
+
+	// Legacy PZ_DISABLE_LOCAL_AUTH env fallback also triggers lockout guard.
+	t.Setenv("PZ_DISABLE_LOCAL_AUTH", "1")
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"serve", "-data", t.TempDir()}, &out, &errBuf); code != 2 {
+		t.Fatalf("expected exit 2 with PZ_DISABLE_LOCAL_AUTH=1 and no providers, got %d", code)
+	}
+}
+
+func TestServeTrustProxyAndDisableLocalAuthStartStop(t *testing.T) {
+	t.Setenv("HB_GOOGLE_CLIENT_ID", "gid")
+	t.Setenv("HB_GOOGLE_CLIENT_SECRET", "gsec")
+	t.Setenv("HB_TRUST_PROXY", "true")
+	t.Setenv("HB_DISABLE_LOCAL_AUTH", "true")
+
+	dataDir := filepath.Join(t.TempDir(), "data")
+	var out, errBuf bytes.Buffer
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan int, 1)
+	go func() {
+		done <- runServeContext(ctx, []string{
+			"-addr", "127.0.0.1:0",
+			"-data", dataDir,
+			"-admin-sock", "none",
+			"-disable-remote",
+		}, &out, &errBuf, func(string) {
+			cancel()
+		})
+	}()
+	code := <-done
+	if code != 0 {
+		t.Fatalf("runServeContext exit=%d stderr=%s stdout=%s", code, errBuf.String(), out.String())
+	}
+	logs := out.String()
+	for _, want := range []string{"trust_proxy=true", "disable_local_auth=true"} {
+		if !strings.Contains(logs, want) {
+			t.Errorf("expected startup log to contain %q, got:\n%s", want, logs)
+		}
+	}
+}
