@@ -105,15 +105,117 @@ func forEachTSVLine(path string, fn func(line []byte) error) (int64, error) {
 }
 
 // splitDumpTSV splits a standard 5-column OL dump row: type \t key \t rev \t lastmod \t json.
+// Scans the 4 tab delimiters directly on line with zero heap allocations.
 func splitDumpTSV(line []byte) (typ, key []byte, rev uint32, jsonPayload []byte, ok bool) {
-	parts := bytes.SplitN(line, []byte{'\t'}, 5)
-	if len(parts) != 5 {
+	i1 := bytes.IndexByte(line, '\t')
+	if i1 < 0 {
 		return nil, nil, 0, nil, false
 	}
-	if r, err := strconv.ParseUint(string(parts[2]), 10, 32); err == nil {
-		rev = uint32(r)
+	rest := line[i1+1:]
+	i2 := bytes.IndexByte(rest, '\t')
+	if i2 < 0 {
+		return nil, nil, 0, nil, false
 	}
-	return parts[0], parts[1], rev, parts[4], true
+	key = rest[:i2]
+	rest = rest[i2+1:]
+	i3 := bytes.IndexByte(rest, '\t')
+	if i3 < 0 {
+		return nil, nil, 0, nil, false
+	}
+	revBytes := rest[:i3]
+	rest = rest[i3+1:]
+	i4 := bytes.IndexByte(rest, '\t')
+	if i4 < 0 {
+		return nil, nil, 0, nil, false
+	}
+	rev = parseUint32Bytes(revBytes)
+	return line[:i1], key, rev, rest[i4+1:], true
+}
+
+func parseUint32Bytes(b []byte) uint32 {
+	if len(b) == 0 {
+		return 0
+	}
+	var v uint64
+	for _, c := range b {
+		if c < '0' || c > '9' {
+			return 0
+		}
+		v = v*10 + uint64(c-'0')
+		if v > math.MaxUint32 {
+			return 0
+		}
+	}
+	return uint32(v)
+}
+
+func parseOLKeyNumBytes(key []byte, prefix string, suffix byte) (uint32, bool) {
+	start := 0
+	end := len(key)
+	for start < end && key[start] <= ' ' {
+		start++
+	}
+	for end > start && key[end-1] <= ' ' {
+		end--
+	}
+	s := key[start:end]
+	if len(s) >= len(prefix) && asciiEqualFoldPrefix(s, prefix) {
+		s = s[len(prefix):]
+	}
+	if len(s) < 4 {
+		return 0, false
+	}
+	if (s[0] != 'O' && s[0] != 'o') || (s[1] != 'L' && s[1] != 'l') {
+		return 0, false
+	}
+	last := s[len(s)-1]
+	if last != suffix && last != suffix+('a'-'A') {
+		return 0, false
+	}
+	var v uint64
+	for i := 2; i < len(s)-1; i++ {
+		c := s[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		v = v*10 + uint64(c-'0')
+		if v > math.MaxUint32 {
+			return 0, false
+		}
+	}
+	if v == 0 {
+		return 0, false
+	}
+	return uint32(v), true
+}
+
+func asciiEqualFoldPrefix(b []byte, prefix string) bool {
+	for i := 0; i < len(prefix); i++ {
+		c := b[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		p := prefix[i]
+		if p >= 'A' && p <= 'Z' {
+			p += 'a' - 'A'
+		}
+		if c != p {
+			return false
+		}
+	}
+	return true
+}
+
+func parseOLWorkNumBytes(key []byte) (uint32, bool) {
+	return parseOLKeyNumBytes(key, "/works/", 'W')
+}
+
+func parseOLEditionNumBytes(key []byte) (uint32, bool) {
+	return parseOLKeyNumBytes(key, "/books/", 'M')
+}
+
+func parseOLAuthorNumBytes(key []byte) (uint32, bool) {
+	return parseOLKeyNumBytes(key, "/authors/", 'A')
 }
 
 func parseOLAuthorNum(key string) (uint32, bool) {
@@ -149,6 +251,93 @@ func parseOLAuthorNum(key string) (uint32, bool) {
 	return uint32(v), true
 }
 
+// normalizeWhitespace matches model.NormalizeWhitespace but returns s directly
+// with zero allocations when it is already normalized (single ASCII spaces, no
+// leading/trailing/non-space whitespace).
+func normalizeWhitespace(s string) string {
+	n := len(s)
+	if n == 0 {
+		return ""
+	}
+	prevSpace := true // rejects leading space
+	for i := 0; i < n; i++ {
+		c := s[i]
+		if c == ' ' {
+			if prevSpace {
+				return model.NormalizeWhitespace(s)
+			}
+			prevSpace = true
+			continue
+		}
+		if c < ' ' || c >= 0x80 {
+			// Control whitespace (\t,\n,\r,\v,\f) or possible Unicode space.
+			if c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f' || c >= 0x80 {
+				return model.NormalizeWhitespace(s)
+			}
+		}
+		prevSpace = false
+	}
+	if prevSpace {
+		// Trailing space.
+		return model.NormalizeWhitespace(s)
+	}
+	return s
+}
+
+func equalLower(a, b string) bool {
+	if len(a) == len(b) {
+		nonASCII := false
+		for i := 0; i < len(a); i++ {
+			ca, cb := a[i], b[i]
+			if ca >= 0x80 || cb >= 0x80 {
+				nonASCII = true
+				break
+			}
+			if ca >= 'A' && ca <= 'Z' {
+				ca += 'a' - 'A'
+			}
+			if cb >= 'A' && cb <= 'Z' {
+				cb += 'a' - 'A'
+			}
+			if ca != cb {
+				return false
+			}
+		}
+		if !nonASCII {
+			return true
+		}
+	}
+	return strings.EqualFold(a, b)
+}
+
+func containsFoldASCII(s, substrLower string) bool {
+	m := len(substrLower)
+	if m == 0 {
+		return true
+	}
+	if len(s) < m {
+		return false
+	}
+	limit := len(s) - m
+	for i := 0; i <= limit; i++ {
+		matched := true
+		for j := 0; j < m; j++ {
+			c := s[i+j]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			if c != substrLower[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
+}
+
 func truncateUTF8(s string, maxBytes int) string {
 	if len(s) <= maxBytes {
 		return s
@@ -160,40 +349,78 @@ func truncateUTF8(s string, maxBytes int) string {
 	return strings.TrimSpace(s[:n])
 }
 
-func parseDescription(raw json.RawMessage) string {
-	if len(raw) == 0 {
-		return ""
+func skipJSONSpace(data []byte) int {
+	i := 0
+	for i < len(data) {
+		switch data[i] {
+		case ' ', '\t', '\r', '\n':
+			i++
+		default:
+			return i
+		}
 	}
-	var s string
-	if err := json.Unmarshal(raw, &s); err == nil {
-		return truncateUTF8(strings.TrimSpace(s), maxDescriptionBytes)
-	}
-	var obj struct {
-		Value string `json:"value"`
-	}
-	if err := json.Unmarshal(raw, &obj); err == nil {
-		return truncateUTF8(strings.TrimSpace(obj.Value), maxDescriptionBytes)
-	}
-	return ""
+	return i
 }
 
-func parseSeries(raw json.RawMessage) string {
-	if len(raw) == 0 {
-		return ""
+// olDescription decodes Open Library's polymorphic description field
+// (either a JSON string or {"type": ..., "value": "..."}) in a single pass.
+type olDescription struct {
+	Value string
+}
+
+func (d *olDescription) UnmarshalJSON(data []byte) error {
+	d.Value = ""
+	i := skipJSONSpace(data)
+	if i >= len(data) {
+		return nil
 	}
-	var s string
-	if err := json.Unmarshal(raw, &s); err == nil {
-		return truncateUTF8(model.NormalizeWhitespace(s), maxPublisherBytes)
+	switch data[i] {
+	case '"':
+		var s string
+		if err := json.Unmarshal(data[i:], &s); err == nil {
+			d.Value = truncateUTF8(strings.TrimSpace(s), maxDescriptionBytes)
+		}
+	case '{':
+		var obj struct {
+			Value string `json:"value"`
+		}
+		if err := json.Unmarshal(data[i:], &obj); err == nil {
+			d.Value = truncateUTF8(strings.TrimSpace(obj.Value), maxDescriptionBytes)
+		}
 	}
-	var list []string
-	if err := json.Unmarshal(raw, &list); err == nil {
-		for _, item := range list {
-			if norm := model.NormalizeWhitespace(item); norm != "" {
-				return truncateUTF8(norm, maxPublisherBytes)
+	return nil
+}
+
+// olSeries decodes Open Library's polymorphic series field
+// (either a JSON string or []string) in a single pass.
+type olSeries struct {
+	Value string
+}
+
+func (s *olSeries) UnmarshalJSON(data []byte) error {
+	s.Value = ""
+	i := skipJSONSpace(data)
+	if i >= len(data) {
+		return nil
+	}
+	switch data[i] {
+	case '"':
+		var str string
+		if err := json.Unmarshal(data[i:], &str); err == nil {
+			s.Value = truncateUTF8(normalizeWhitespace(str), maxPublisherBytes)
+		}
+	case '[':
+		var list []string
+		if err := json.Unmarshal(data[i:], &list); err == nil {
+			for _, item := range list {
+				if norm := normalizeWhitespace(item); norm != "" {
+					s.Value = truncateUTF8(norm, maxPublisherBytes)
+					break
+				}
 			}
 		}
 	}
-	return ""
+	return nil
 }
 
 var (
@@ -205,18 +432,53 @@ var (
 	audioMinsRe  = regexp.MustCompile(`(?i)\b([0-9]+)\s*m(?:in(?:ute)?s?)?\b`)
 )
 
+func isWordByte(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
+}
+
 // parseYear extracts a signed publication year (handling BCE/negative dates) into int16.
 func parseYear(s string) int16 {
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return 0
 	}
-	if m := bcePattern.FindStringSubmatch(s); m != nil {
-		if y, err := strconv.Atoi(m[1]); err == nil && y > 0 && y <= -minPlausibleYear {
-			return int16(-y)
+	// Fast path for exact 3-4 digit positive years (e.g. "1965").
+	if len(s) <= 4 && len(s) >= 1 {
+		val := 0
+		allDigits := true
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			if c < '0' || c > '9' {
+				allDigits = false
+				break
+			}
+			val = val*10 + int(c-'0')
+		}
+		if allDigits {
+			if val >= minPlausibleYear && val <= maxPlausibleYear && val != 0 {
+				return int16(val)
+			}
+			return 0
 		}
 	}
-	if negYearRe.MatchString(s) {
+	hasMinus := false
+	hasB := false
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '-':
+			hasMinus = true
+		case 'b', 'B':
+			hasB = true
+		}
+	}
+	if hasB {
+		if m := bcePattern.FindStringSubmatch(s); m != nil {
+			if y, err := strconv.Atoi(m[1]); err == nil && y > 0 && y <= -minPlausibleYear {
+				return int16(-y)
+			}
+		}
+	}
+	if hasMinus && negYearRe.MatchString(s) {
 		fields := strings.Fields(s)
 		if y, err := strconv.Atoi(strings.Trim(fields[0], ",.;:()[]")); err == nil && y >= minPlausibleYear && y < 0 {
 			return int16(y)
@@ -228,9 +490,39 @@ func parseYear(s string) int16 {
 		}
 		return 0
 	}
-	if m := yearPattern.FindStringSubmatch(s); m != nil {
-		if y, err := strconv.Atoi(m[1]); err == nil && y > 0 && y <= maxPlausibleYear {
-			return int16(y)
+	// Zero-alloc scan matching \b([0-9]{3,4})\b for common dates like "August 1965".
+	for i := 0; i < len(s); {
+		if s[i] < '0' || s[i] > '9' {
+			i++
+			continue
+		}
+		start := i
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+		end := i
+		n := end - start
+		if (n == 3 || n == 4) &&
+			(start == 0 || !isWordByte(s[start-1])) &&
+			(end == len(s) || !isWordByte(s[end])) {
+			val := 0
+			for j := start; j < end; j++ {
+				val = val*10 + int(s[j]-'0')
+			}
+			if val > 0 && val <= maxPlausibleYear {
+				return int16(val)
+			}
+			return 0
+		}
+		// If a digit run is followed by non-word or was longer than 4, continue
+		// scanning only if non-ASCII might affect \b semantics.
+		if n > 4 {
+			if m := yearPattern.FindStringSubmatch(s); m != nil {
+				if y, err := strconv.Atoi(m[1]); err == nil && y > 0 && y <= maxPlausibleYear {
+					return int16(y)
+				}
+			}
+			return 0
 		}
 	}
 	return 0
@@ -245,63 +537,85 @@ func firstPositiveCover(covers []int64) uint32 {
 	return 0
 }
 
-func cleanSubjects(raw []string) []string {
+func cleanSubjectsInto(raw []string, dst []string) []string {
+	dst = dst[:0]
 	if len(raw) == 0 {
-		return nil
+		return dst
 	}
-	var out []string
-	seen := make(map[string]struct{}, min(len(raw), maxSubjectsPerWork))
 	for _, s := range raw {
-		norm := truncateUTF8(model.NormalizeWhitespace(s), maxSubjectBytes)
+		norm := truncateUTF8(normalizeWhitespace(s), maxSubjectBytes)
 		if norm == "" {
 			continue
 		}
-		key := strings.ToLower(norm)
-		if _, dup := seen[key]; dup {
+		dup := false
+		for _, prev := range dst {
+			if equalLower(prev, norm) {
+				dup = true
+				break
+			}
+		}
+		if dup {
 			continue
 		}
-		seen[key] = struct{}{}
-		out = append(out, norm)
-		if len(out) >= maxSubjectsPerWork {
+		dst = append(dst, norm)
+		if len(dst) >= maxSubjectsPerWork {
 			break
 		}
 	}
-	return out
+	return dst
+}
+
+func classifyFormat(s string) uint8 {
+	if s == "" {
+		return olarchive.FormatUnknown
+	}
+	norm := normalizeWhitespace(s)
+	switch {
+	case containsFoldASCII(norm, "audio"),
+		containsFoldASCII(norm, "audible"),
+		containsFoldASCII(norm, "sound recording"),
+		equalLower(norm, "mp3 cd"),
+		containsFoldASCII(norm, "cassette"),
+		containsFoldASCII(norm, "compact disc"):
+		return olarchive.FormatAudiobook
+	case containsFoldASCII(norm, "ebook"),
+		containsFoldASCII(norm, "e-book"),
+		containsFoldASCII(norm, "kindle"),
+		containsFoldASCII(norm, "electronic resource"),
+		equalLower(norm, "digital"),
+		containsFoldASCII(norm, "epub"),
+		containsFoldASCII(norm, "pdf"):
+		return olarchive.FormatEbook
+	case containsFoldASCII(norm, "paperback"),
+		containsFoldASCII(norm, "softcover"),
+		containsFoldASCII(norm, "hardcover"),
+		containsFoldASCII(norm, "hardback"),
+		containsFoldASCII(norm, "hardbound"),
+		containsFoldASCII(norm, "mass market"),
+		containsFoldASCII(norm, "board book"),
+		containsFoldASCII(norm, "library binding"),
+		equalLower(norm, "print"),
+		equalLower(norm, "physical"):
+		return olarchive.FormatPrint
+	default:
+		return olarchive.FormatUnknown
+	}
 }
 
 func mapOLFormat(physicalFormat, title, pagination string) uint8 {
-	classify := func(s string) uint8 {
-		s = strings.ToLower(model.NormalizeWhitespace(s))
-		switch {
-		case strings.Contains(s, "audio"), strings.Contains(s, "audible"),
-			strings.Contains(s, "sound recording"), s == "mp3 cd",
-			strings.Contains(s, "cassette"), strings.Contains(s, "compact disc"):
-			return olarchive.FormatAudiobook
-		case strings.Contains(s, "ebook"), strings.Contains(s, "e-book"),
-			strings.Contains(s, "kindle"), strings.Contains(s, "electronic resource"),
-			s == "digital", strings.Contains(s, "epub"), strings.Contains(s, "pdf"):
-			return olarchive.FormatEbook
-		case strings.Contains(s, "paperback"), strings.Contains(s, "softcover"),
-			strings.Contains(s, "hardcover"), strings.Contains(s, "hardback"),
-			strings.Contains(s, "hardbound"), strings.Contains(s, "mass market"),
-			strings.Contains(s, "board book"), strings.Contains(s, "library binding"),
-			s == "print", s == "physical":
-			return olarchive.FormatPrint
-		default:
-			return olarchive.FormatUnknown
-		}
-	}
-	if f := classify(physicalFormat); f != olarchive.FormatUnknown {
+	if f := classifyFormat(physicalFormat); f != olarchive.FormatUnknown {
 		return f
 	}
-	if suf := formatSuffix.FindString(title); suf != "" {
-		if f := classify(suf); f != olarchive.FormatUnknown {
-			return f
+	if strings.ContainsRune(title, '[') {
+		if suf := formatSuffix.FindString(title); suf != "" {
+			if f := classifyFormat(suf); f != olarchive.FormatUnknown {
+				return f
+			}
 		}
 	}
 	if pagination != "" {
-		p := strings.ToLower(pagination)
-		if audioHoursRe.MatchString(p) || (audioMinsRe.MatchString(p) && strings.Contains(p, "audio")) {
+		if audioHoursRe.MatchString(pagination) ||
+			(audioMinsRe.MatchString(pagination) && containsFoldASCII(pagination, "audio")) {
 			return olarchive.FormatAudiobook
 		}
 	}
@@ -309,12 +623,11 @@ func mapOLFormat(physicalFormat, title, pagination string) uint8 {
 }
 
 func detectAbridged(physicalFormat, title string) bool {
-	for _, s := range []string{physicalFormat, title} {
+	for _, s := range [2]string{physicalFormat, title} {
 		if s == "" {
 			continue
 		}
-		lower := strings.ToLower(s)
-		if strings.Contains(lower, "abridged") && !strings.Contains(lower, "unabridged") {
+		if containsFoldASCII(s, "abridged") && !containsFoldASCII(s, "unabridged") {
 			return true
 		}
 	}
@@ -322,8 +635,8 @@ func detectAbridged(physicalFormat, title string) bool {
 }
 
 // parseOLAuthorJSON extracts numeric ID and normalized name from an author dump JSON blob.
-func parseOLAuthorJSON(key string, payload []byte) (uint32, string, bool) {
-	num, ok := parseOLAuthorNum(key)
+func parseOLAuthorJSON(key []byte, payload []byte) (uint32, string, bool) {
+	num, ok := parseOLAuthorNumBytes(key)
 	if !ok {
 		return 0, "", false
 	}
@@ -333,7 +646,7 @@ func parseOLAuthorJSON(key string, payload []byte) (uint32, string, bool) {
 	if err := json.Unmarshal(payload, &doc); err != nil {
 		return 0, "", false
 	}
-	name := model.NormalizeWhitespace(doc.Name)
+	name := normalizeWhitespace(doc.Name)
 	if name == "" {
 		return 0, "", false
 	}
@@ -356,9 +669,29 @@ type olWorkDoc struct {
 	Authors      []olWorkAuthorRef `json:"authors"`
 	FirstPublish string            `json:"first_publish_date"`
 	Covers       []int64           `json:"covers"`
-	Description  json.RawMessage   `json:"description"`
+	Description  olDescription     `json:"description"`
 	Subjects     []string          `json:"subjects"`
-	Series       json.RawMessage   `json:"series"`
+	Series       olSeries          `json:"series"`
+}
+
+func (d *olWorkDoc) reset() {
+	d.Title = ""
+	d.Subtitle = ""
+	clear(d.Authors[:cap(d.Authors)])
+	d.Authors = d.Authors[:0]
+	d.FirstPublish = ""
+	clear(d.Covers[:cap(d.Covers)])
+	d.Covers = d.Covers[:0]
+	d.Description.Value = ""
+	clear(d.Subjects[:cap(d.Subjects)])
+	d.Subjects = d.Subjects[:0]
+	d.Series.Value = ""
+}
+
+type workParseScratch struct {
+	doc      olWorkDoc
+	authors  []string
+	subjects []string
 }
 
 type tempWork struct {
@@ -366,39 +699,46 @@ type tempWork struct {
 	rec olarchive.WorkRecord
 }
 
-func parseOLWorkJSON(key string, rev uint32, payload []byte, authors *authorArena) (tempWork, bool) {
-	workNum, ok := olarchive.ParseOLWorkNum(key)
+func (s *workParseScratch) parseWorkLine(line []byte, authors *authorArena) (tempWork, bool) {
+	_, key, rev, payload, ok := splitDumpTSV(line)
 	if !ok {
 		return tempWork{}, false
 	}
-	var doc olWorkDoc
-	if err := json.Unmarshal(payload, &doc); err != nil {
+	workNum, ok := parseOLWorkNumBytes(key)
+	if !ok {
 		return tempWork{}, false
 	}
-	title := truncateUTF8(model.NormalizeWhitespace(doc.Title), maxTitleBytes)
+	return s.parseWorkPayload(workNum, rev, payload, authors)
+}
+
+func (s *workParseScratch) parseWorkPayload(workNum, rev uint32, payload []byte, authors *authorArena) (tempWork, bool) {
+	s.doc.reset()
+	if err := json.Unmarshal(payload, &s.doc); err != nil {
+		return tempWork{}, false
+	}
+	title := truncateUTF8(normalizeWhitespace(s.doc.Title), maxTitleBytes)
 	if title == "" {
 		return tempWork{}, false
 	}
 
-	var resolvedAuthors []string
-	seenAuth := make(map[string]struct{}, min(len(doc.Authors), maxAuthorsPerWork))
+	resolved := s.authors[:0]
 	addAuthor := func(name string) {
-		name = truncateUTF8(model.NormalizeWhitespace(name), maxAuthorNameBytes)
+		name = truncateUTF8(normalizeWhitespace(name), maxAuthorNameBytes)
 		if name == "" {
 			return
 		}
-		k := strings.ToLower(name)
-		if _, dup := seenAuth[k]; dup {
-			return
+		for _, prev := range resolved {
+			if equalLower(prev, name) {
+				return
+			}
 		}
-		seenAuth[k] = struct{}{}
-		resolvedAuthors = append(resolvedAuthors, name)
+		resolved = append(resolved, name)
 	}
-	for _, a := range doc.Authors {
-		if len(resolvedAuthors) >= maxAuthorsPerWork {
+	for _, a := range s.doc.Authors {
+		if len(resolved) >= maxAuthorsPerWork {
 			break
 		}
-		if inline := model.NormalizeWhitespace(a.Name); inline != "" {
+		if inline := normalizeWhitespace(a.Name); inline != "" {
 			addAuthor(inline)
 			continue
 		}
@@ -412,57 +752,108 @@ func parseOLWorkJSON(key string, rev uint32, payload []byte, authors *authorAren
 			}
 		}
 	}
+	s.authors = resolved
+	s.subjects = cleanSubjectsInto(s.doc.Subjects, s.subjects)
 
 	return tempWork{
 		rev: rev,
 		rec: olarchive.WorkRecord{
 			OLWorkNum:        workNum,
 			Title:            title,
-			Subtitle:         truncateUTF8(model.NormalizeWhitespace(doc.Subtitle), maxTitleBytes),
-			Authors:          resolvedAuthors,
-			FirstPublishYear: parseYear(doc.FirstPublish),
-			CoverID:          firstPositiveCover(doc.Covers),
-			SeriesName:       parseSeries(doc.Series),
-			Description:      parseDescription(doc.Description),
-			Subjects:         cleanSubjects(doc.Subjects),
+			Subtitle:         truncateUTF8(normalizeWhitespace(s.doc.Subtitle), maxTitleBytes),
+			Authors:          s.authors,
+			FirstPublishYear: parseYear(s.doc.FirstPublish),
+			CoverID:          firstPositiveCover(s.doc.Covers),
+			SeriesName:       s.doc.Series.Value,
+			Description:      s.doc.Description.Value,
+			Subjects:         s.subjects,
 		},
 	}, true
 }
 
-type olEditionDoc struct {
-	Title          string     `json:"title"`
-	Works          []olKeyRef `json:"works"`
-	ISBN13         []string   `json:"isbn_13"`
-	ISBN10         []string   `json:"isbn_10"`
-	PhysicalFormat string     `json:"physical_format"`
-	Pagination     string     `json:"pagination"`
-	Pages          int64      `json:"number_of_pages"`
-	PublishDate    string     `json:"publish_date"`
-	Publishers     []string   `json:"publishers"`
-	Languages      []olKeyRef `json:"languages"`
-	Covers         []int64    `json:"covers"`
-	Contributors   []struct {
-		Name string `json:"name"`
-		Role string `json:"role"`
-	} `json:"contributors"`
+type olContributorJSON struct {
+	Name string `json:"name"`
+	Role string `json:"role"`
 }
+
+type olEditionDoc struct {
+	Title          string              `json:"title"`
+	Works          []olKeyRef          `json:"works"`
+	ISBN13         []string            `json:"isbn_13"`
+	ISBN10         []string            `json:"isbn_10"`
+	PhysicalFormat string              `json:"physical_format"`
+	Pagination     string              `json:"pagination"`
+	Pages          int64               `json:"number_of_pages"`
+	PublishDate    string              `json:"publish_date"`
+	Publishers     []string            `json:"publishers"`
+	Languages      []olKeyRef          `json:"languages"`
+	Covers         []int64             `json:"covers"`
+	Contributors   []olContributorJSON `json:"contributors"`
+}
+
+func (d *olEditionDoc) reset() {
+	d.Title = ""
+	clear(d.Works[:cap(d.Works)])
+	d.Works = d.Works[:0]
+	clear(d.ISBN13[:cap(d.ISBN13)])
+	d.ISBN13 = d.ISBN13[:0]
+	clear(d.ISBN10[:cap(d.ISBN10)])
+	d.ISBN10 = d.ISBN10[:0]
+	d.PhysicalFormat = ""
+	d.Pagination = ""
+	d.Pages = 0
+	d.PublishDate = ""
+	clear(d.Publishers[:cap(d.Publishers)])
+	d.Publishers = d.Publishers[:0]
+	clear(d.Languages[:cap(d.Languages)])
+	d.Languages = d.Languages[:0]
+	clear(d.Covers[:cap(d.Covers)])
+	d.Covers = d.Covers[:0]
+	clear(d.Contributors[:cap(d.Contributors)])
+	d.Contributors = d.Contributors[:0]
+}
+
+type editionParseScratch struct {
+	doc      olEditionDoc
+	contribs []olarchive.Contributor
+}
+
+type editionParseOutcome uint8
+
+const (
+	editionParsed editionParseOutcome = iota
+	editionMalformed
+	editionUnlinked
+)
 
 type tempEdition struct {
 	olWorkNum uint32
 	rec       olarchive.EditionRecord
 }
 
-func parseOLEditionJSON(key string, payload []byte) (ed tempEdition, ok bool, invalidISBNs int) {
-	edNum, validEd := olarchive.ParseOLEditionNum(key)
-	if !validEd {
-		return tempEdition{}, false, 0
+func (s *editionParseScratch) parseEditionLine(line []byte) (ed tempEdition, outcome editionParseOutcome, invalidISBNs int) {
+	_, key, _, payload, splitOK := splitDumpTSV(line)
+	if !splitOK {
+		return tempEdition{}, editionMalformed, 0
 	}
-	var doc olEditionDoc
-	if err := json.Unmarshal(payload, &doc); err != nil {
+	edNum, validEd := parseOLEditionNumBytes(key)
+	if !validEd {
+		return tempEdition{}, editionUnlinked, 0
+	}
+	te, ok, bad := s.parseEditionPayload(edNum, payload)
+	if !ok {
+		return tempEdition{}, editionUnlinked, bad
+	}
+	return te, editionParsed, bad
+}
+
+func (s *editionParseScratch) parseEditionPayload(edNum uint32, payload []byte) (ed tempEdition, ok bool, invalidISBNs int) {
+	s.doc.reset()
+	if err := json.Unmarshal(payload, &s.doc); err != nil {
 		return tempEdition{}, false, 0
 	}
 	var parentWorkNum uint32
-	for _, w := range doc.Works {
+	for _, w := range s.doc.Works {
 		if wn, valid := olarchive.ParseOLWorkNum(w.Key); valid {
 			parentWorkNum = wn
 			break
@@ -474,7 +865,7 @@ func parseOLEditionJSON(key string, payload []byte) (ed tempEdition, ok bool, in
 
 	var isbn13 uint64
 	var isbn13Str string
-	for _, raw := range doc.ISBN13 {
+	for _, raw := range s.doc.ISBN13 {
 		if norm, valid := model.NormalizeISBN13(raw); valid {
 			if parsed, pOK := olarchive.ParseISBN13(norm); pOK {
 				isbn13 = parsed
@@ -487,10 +878,10 @@ func parseOLEditionJSON(key string, payload []byte) (ed tempEdition, ok bool, in
 		}
 	}
 	var isbn10 string
-	for _, raw := range doc.ISBN10 {
+	for _, raw := range s.doc.ISBN10 {
 		if norm, valid := model.NormalizeISBN10(raw); valid {
 			if isbn13 != 0 {
-				if derived, ok := model.ISBN10To13(norm); ok && derived == isbn13Str {
+				if derived, dOK := model.ISBN10To13(norm); dOK && derived == isbn13Str {
 					isbn10 = norm
 					break
 				}
@@ -508,38 +899,44 @@ func parseOLEditionJSON(key string, payload []byte) (ed tempEdition, ok bool, in
 		}
 	}
 
-	title := truncateUTF8(model.NormalizeWhitespace(formatSuffix.ReplaceAllString(doc.Title, "")), maxTitleBytes)
-	format := mapOLFormat(doc.PhysicalFormat, doc.Title, doc.Pagination)
+	rawTitle := s.doc.Title
+	cleanTitle := rawTitle
+	if strings.ContainsRune(rawTitle, '[') {
+		cleanTitle = formatSuffix.ReplaceAllString(rawTitle, "")
+	}
+	title := truncateUTF8(normalizeWhitespace(cleanTitle), maxTitleBytes)
+	format := mapOLFormat(s.doc.PhysicalFormat, rawTitle, s.doc.Pagination)
 	var pages uint32
-	if format != olarchive.FormatAudiobook && doc.Pages >= 1 && doc.Pages <= maxPlausiblePages {
-		pages = uint32(doc.Pages)
+	if format != olarchive.FormatAudiobook && s.doc.Pages >= 1 && s.doc.Pages <= maxPlausiblePages {
+		pages = uint32(s.doc.Pages)
 	}
 	var publisher string
-	for _, p := range doc.Publishers {
-		if norm := truncateUTF8(model.NormalizeWhitespace(p), maxPublisherBytes); norm != "" {
+	for _, p := range s.doc.Publishers {
+		if norm := truncateUTF8(normalizeWhitespace(p), maxPublisherBytes); norm != "" {
 			publisher = norm
 			break
 		}
 	}
 	var lang string
-	for _, l := range doc.Languages {
+	for _, l := range s.doc.Languages {
 		trimmed := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(l.Key, "/languages/")))
 		if trimmed != "" {
 			lang = truncateUTF8(trimmed, 32)
 			break
 		}
 	}
-	var contribs []olarchive.Contributor
-	for _, c := range doc.Contributors {
+	contribs := s.contribs[:0]
+	for _, c := range s.doc.Contributors {
 		if len(contribs) >= maxContribsPerEd {
 			break
 		}
-		name := truncateUTF8(model.NormalizeWhitespace(c.Name), maxAuthorNameBytes)
-		role := truncateUTF8(model.NormalizeWhitespace(c.Role), 64)
+		name := truncateUTF8(normalizeWhitespace(c.Name), maxAuthorNameBytes)
+		role := truncateUTF8(normalizeWhitespace(c.Role), 64)
 		if name != "" && role != "" {
 			contribs = append(contribs, olarchive.Contributor{Name: name, Role: role})
 		}
 	}
+	s.contribs = contribs
 
 	return tempEdition{
 		olWorkNum: parentWorkNum,
@@ -550,14 +947,23 @@ func parseOLEditionJSON(key string, payload []byte) (ed tempEdition, ok bool, in
 			ISBN10:       isbn10,
 			Format:       format,
 			Pages:        pages,
-			PublishYear:  parseYear(doc.PublishDate),
+			PublishYear:  parseYear(s.doc.PublishDate),
 			Publisher:    publisher,
 			Language:     lang,
-			CoverID:      firstPositiveCover(doc.Covers),
-			Contributors: contribs,
-			Abridged:     detectAbridged(doc.PhysicalFormat, doc.Title),
+			CoverID:      firstPositiveCover(s.doc.Covers),
+			Contributors: s.contribs,
+			Abridged:     detectAbridged(s.doc.PhysicalFormat, rawTitle),
 		},
 	}, true, invalidISBNs
+}
+
+func parseOLEditionJSON(key string, payload []byte) (ed tempEdition, ok bool, invalidISBNs int) {
+	edNum, validEd := olarchive.ParseOLEditionNum(key)
+	if !validEd {
+		return tempEdition{}, false, 0
+	}
+	var scratch editionParseScratch
+	return scratch.parseEditionPayload(edNum, payload)
 }
 
 // computeSeedPopularity maps reading logs, ratings, edition count, and metadata

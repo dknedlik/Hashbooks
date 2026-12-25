@@ -5,6 +5,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -15,6 +16,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"hashbooks/internal/catalog"
@@ -22,6 +25,178 @@ import (
 	"hashbooks/internal/olarchive"
 	"hashbooks/internal/store"
 )
+
+const (
+	lineBatchMaxLines      = 1024
+	lineBatchMaxBytes      = 1 * 1024 * 1024
+	maxPooledBatchCap      = 16 * 1024 * 1024
+	workerBucketFlushBytes = 64 * 1024
+)
+
+type lineBatch struct {
+	data  []byte
+	lines []lineSpan
+}
+
+func (b *lineBatch) reset() {
+	b.data = b.data[:0]
+	b.lines = b.lines[:0]
+}
+
+var lineBatchPool = sync.Pool{
+	New: func() any {
+		return &lineBatch{
+			data:  make([]byte, 0, lineBatchMaxBytes),
+			lines: make([]lineSpan, 0, lineBatchMaxLines),
+		}
+	},
+}
+
+func acquireLineBatch() *lineBatch {
+	b := lineBatchPool.Get().(*lineBatch)
+	b.reset()
+	return b
+}
+
+func releaseLineBatch(b *lineBatch) {
+	if b == nil {
+		return
+	}
+	if cap(b.data) > maxPooledBatchCap || cap(b.lines) > lineBatchMaxLines*4 {
+		return
+	}
+	b.reset()
+	lineBatchPool.Put(b)
+}
+
+type partitionStats struct {
+	read         uint64
+	accepted     uint64
+	skipped      uint64
+	unlinked     uint64
+	invalidISBNs uint64
+}
+
+// runParallelPartition streams lines from path on 1 reader goroutine into pooled
+// lineBatch buffers and processes them across workers goroutines in parallel.
+// Errors cancel ctx promptly with zero goroutine leaks.
+func runParallelPartition(
+	path string,
+	stage string,
+	workers int,
+	progress int,
+	fn func(workerID int, batch *lineBatch, stats *partitionStats) error,
+) (int64, partitionStats, error) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var (
+		errOnce  sync.Once
+		firstErr error
+	)
+	setErr := func(err error) {
+		if err == nil {
+			return
+		}
+		errOnce.Do(func() {
+			firstErr = err
+			cancel()
+		})
+	}
+
+	batchCh := make(chan *lineBatch, workers*2)
+	var processed atomic.Uint64
+	var wg sync.WaitGroup
+	perWorker := make([]partitionStats, workers)
+
+	for w := range workers {
+		wg.Add(1)
+		go func(workerID int) {
+			defer wg.Done()
+			var local partitionStats
+			defer func() { perWorker[workerID] = local }()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case batch, ok := <-batchCh:
+					if !ok {
+						return
+					}
+					prevRead := local.read
+					err := fn(workerID, batch, &local)
+					delta := local.read - prevRead
+					releaseLineBatch(batch)
+					if err != nil {
+						setErr(err)
+						return
+					}
+					if progress > 0 && delta > 0 {
+						next := processed.Add(delta)
+						prev := next - delta
+						step := uint64(progress)
+						if prev/step < next/step {
+							log.Printf("hb-seed: %s processed %d records", stage, (next/step)*step)
+						}
+					}
+				}
+			}
+		}(w)
+	}
+
+	var cur *lineBatch
+	sendBatch := func(b *lineBatch) bool {
+		select {
+		case batchCh <- b:
+			return true
+		case <-ctx.Done():
+			releaseLineBatch(b)
+			return false
+		}
+	}
+
+	fileSize, readErr := forEachTSVLine(path, func(line []byte) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if cur == nil {
+			cur = acquireLineBatch()
+		}
+		off := len(cur.data)
+		cur.data = append(cur.data, line...)
+		cur.lines = append(cur.lines, lineSpan{off: uint32(off), len: uint32(len(line))})
+		if len(cur.lines) >= lineBatchMaxLines || len(cur.data) >= lineBatchMaxBytes {
+			toSend := cur
+			cur = nil
+			if !sendBatch(toSend) {
+				return ctx.Err()
+			}
+		}
+		return nil
+	})
+	if cur != nil {
+		if readErr == nil && ctx.Err() == nil {
+			_ = sendBatch(cur)
+		} else {
+			releaseLineBatch(cur)
+		}
+	}
+	if readErr != nil && !errors.Is(readErr, context.Canceled) {
+		setErr(readErr)
+	}
+	close(batchCh)
+	wg.Wait()
+
+	var total partitionStats
+	for i := range perWorker {
+		total.read += perWorker[i].read
+		total.accepted += perWorker[i].accepted
+		total.skipped += perWorker[i].skipped
+		total.unlinked += perWorker[i].unlinked
+		total.invalidISBNs += perWorker[i].invalidISBNs
+	}
+	return fileSize, total, firstErr
+}
 
 // Config configures an hb-seed build run.
 type Config struct {
@@ -35,6 +210,7 @@ type Config struct {
 	L1MaxWorks     int
 	TempDir        string
 	Buckets        int
+	Workers        int
 	NoColdIndex    bool
 	Progress       int
 
@@ -118,6 +294,7 @@ type Manifest struct {
 	Inputs         map[string]InputFileInfo `json:"inputs"`
 	Config         struct {
 		Buckets    int  `json:"buckets"`
+		Workers    int  `json:"workers"`
 		L1MaxWorks int  `json:"l1_max_works"`
 		ColdIndex  bool `json:"cold_index"`
 	} `json:"config"`
@@ -138,6 +315,7 @@ func main() {
 	flag.IntVar(&cfg.L1MaxWorks, "l1-max-works", 1_000_000, "maximum works to include in L1 RAM seed")
 	flag.StringVar(&cfg.TempDir, "temp-dir", "", "temporary directory for bucketed join and external sort")
 	flag.IntVar(&cfg.Buckets, "buckets", 64, "number of OLWorkNum range buckets for bounded-RAM join")
+	flag.IntVar(&cfg.Workers, "workers", max(runtime.NumCPU(), 1), "number of parallel parse/partition workers (minimum 1)")
 	flag.BoolVar(&cfg.NoColdIndex, "no-cold-index", false, "omit cold inverted index from ol-archive.bin")
 	flag.IntVar(&cfg.Progress, "progress", 1_000_000, "log progress every N records (0 disables)")
 	flag.Parse()
@@ -159,6 +337,9 @@ func validateConfig(cfg *Config) error {
 	}
 	if cfg.Buckets < 1 {
 		return fmt.Errorf("-buckets must be >= 1, got %d", cfg.Buckets)
+	}
+	if cfg.Workers < 1 {
+		cfg.Workers = max(runtime.NumCPU(), 1)
 	}
 	if cfg.L1MaxWorks < 0 {
 		return fmt.Errorf("-l1-max-works must be >= 0, got %d", cfg.L1MaxWorks)
@@ -252,6 +433,7 @@ func run(cfg Config) (Manifest, error) {
 	m.BuildTimestamp = start.Format(time.RFC3339)
 	m.Inputs = make(map[string]InputFileInfo)
 	m.Config.Buckets = cfg.Buckets
+	m.Config.Workers = cfg.Workers
 	m.Config.L1MaxWorks = cfg.L1MaxWorks
 	m.Config.ColdIndex = !cfg.NoColdIndex
 
@@ -268,7 +450,7 @@ func run(cfg Config) (Manifest, error) {
 			m.ParseStats.RatingsRead++
 			logProg("ratings", m.ParseStats.RatingsRead)
 			col, _, _ := bytes.Cut(line, []byte{'\t'})
-			if wn, ok := olarchive.ParseOLWorkNum(string(col)); ok {
+			if wn, ok := parseOLWorkNumBytes(col); ok {
 				dc := demand[wn]
 				satInc(&dc.ratings)
 				demand[wn] = dc
@@ -287,7 +469,7 @@ func run(cfg Config) (Manifest, error) {
 			m.ParseStats.ReadingLogRead++
 			logProg("reading-log", m.ParseStats.ReadingLogRead)
 			col, _, _ := bytes.Cut(line, []byte{'\t'})
-			if wn, ok := olarchive.ParseOLWorkNum(string(col)); ok {
+			if wn, ok := parseOLWorkNumBytes(col); ok {
 				dc := demand[wn]
 				satInc(&dc.readingLogs)
 				demand[wn] = dc
@@ -313,7 +495,7 @@ func run(cfg Config) (Manifest, error) {
 			if !ok {
 				return nil
 			}
-			id, name, valid := parseOLAuthorJSON(string(key), payload)
+			id, name, valid := parseOLAuthorJSON(key, payload)
 			if !valid {
 				return nil
 			}
@@ -331,33 +513,58 @@ func run(cfg Config) (Manifest, error) {
 			m.ParseStats.AuthorsAccepted, m.ParseStats.AuthorsRead, float64(authors.bytes())/(1024*1024))
 	}
 
-	// Pass 3A: Partition works into ascending OLWorkNum range buckets.
+	// Pass 3A: Partition works into ascending OLWorkNum range buckets in parallel.
 	workWriters, err := openBucketWriters(workBucketDir, "work", cfg.Buckets)
 	if err != nil {
 		return Manifest{}, fmt.Errorf("pass 3 (open work buckets): %w", err)
 	}
-	var encBuf []byte
-	worksSize, err := forEachTSVLine(cfg.WorksPath, func(line []byte) error {
-		m.ParseStats.WorksRead++
-		logProg("works", m.ParseStats.WorksRead)
-		_, key, rev, payload, ok := splitDumpTSV(line)
-		if !ok {
-			m.ParseStats.WorksSkipped++
+	workScratches := make([]workParseScratch, cfg.Workers)
+	workStageBufs := make([][][]byte, cfg.Workers)
+	for w := range cfg.Workers {
+		workStageBufs[w] = make([][]byte, cfg.Buckets)
+	}
+	worksSize, workStats, err := runParallelPartition(cfg.WorksPath, "works", cfg.Workers, cfg.Progress,
+		func(workerID int, batch *lineBatch, st *partitionStats) error {
+			scratch := &workScratches[workerID]
+			stage := workStageBufs[workerID]
+			for _, sp := range batch.lines {
+				st.read++
+				line := batch.data[sp.off : sp.off+sp.len]
+				tw, valid := scratch.parseWorkLine(line, authors)
+				if !valid {
+					st.skipped++
+					continue
+				}
+				b := bucketForWork(tw.rec.OLWorkNum, cfg.Buckets, cfg.bucketWorkSpan)
+				stage[b] = appendFramedTempWork(stage[b], tw)
+				if len(stage[b]) >= workerBucketFlushBytes {
+					if err := workWriters.writeRaw(b, stage[b]); err != nil {
+						return err
+					}
+					stage[b] = stage[b][:0]
+				}
+				st.accepted++
+			}
 			return nil
+		})
+	if err == nil {
+		for w := range cfg.Workers {
+			for b := range cfg.Buckets {
+				if len(workStageBufs[w][b]) > 0 {
+					if ferr := workWriters.writeRaw(b, workStageBufs[w][b]); ferr != nil {
+						err = ferr
+						break
+					}
+					workStageBufs[w][b] = nil
+				}
+			}
+			if err != nil {
+				break
+			}
 		}
-		tw, valid := parseOLWorkJSON(string(key), rev, payload, authors)
-		if !valid {
-			m.ParseStats.WorksSkipped++
-			return nil
-		}
-		b := bucketForWork(tw.rec.OLWorkNum, cfg.Buckets, cfg.bucketWorkSpan)
-		encBuf = encodeTempWork(encBuf, tw)
-		if err := workWriters.writeFramed(b, encBuf); err != nil {
-			return err
-		}
-		m.ParseStats.WorksAccepted++
-		return nil
-	})
+	}
+	workScratches = nil
+	workStageBufs = nil
 	closeWorkErr := workWriters.close()
 	if err != nil {
 		return Manifest{}, fmt.Errorf("pass 3 (works): %w", err)
@@ -365,42 +572,75 @@ func run(cfg Config) (Manifest, error) {
 	if closeWorkErr != nil {
 		return Manifest{}, fmt.Errorf("pass 3 (flush work buckets): %w", closeWorkErr)
 	}
+	m.ParseStats.WorksRead = workStats.read
+	m.ParseStats.WorksAccepted = workStats.accepted
+	m.ParseStats.WorksSkipped = workStats.skipped
 	m.Inputs["works"] = InputFileInfo{Path: cfg.WorksPath, Bytes: worksSize}
-	log.Printf("hb-seed: pass 3A works done (%d/%d accepted, %d skipped)",
-		m.ParseStats.WorksAccepted, m.ParseStats.WorksRead, m.ParseStats.WorksSkipped)
+	log.Printf("hb-seed: pass 3A works done (%d/%d accepted, %d skipped, %d workers)",
+		m.ParseStats.WorksAccepted, m.ParseStats.WorksRead, m.ParseStats.WorksSkipped, cfg.Workers)
 
 	// Release the author arena now that work authors have been resolved.
 	authors = nil
 	runtime.GC()
 
-	// Pass 3B: Partition editions into the exact same OLWorkNum range buckets.
+	// Pass 3B: Partition editions into the exact same OLWorkNum range buckets in parallel.
 	edWriters, err := openBucketWriters(workBucketDir, "ed", cfg.Buckets)
 	if err != nil {
 		return Manifest{}, fmt.Errorf("pass 3 (open edition buckets): %w", err)
 	}
-	editionsSize, err := forEachTSVLine(cfg.EditionsPath, func(line []byte) error {
-		m.ParseStats.EditionsRead++
-		logProg("editions", m.ParseStats.EditionsRead)
-		_, key, _, payload, ok := splitDumpTSV(line)
-		if !ok {
-			m.ParseStats.EditionsSkipped++
+	edScratches := make([]editionParseScratch, cfg.Workers)
+	edStageBufs := make([][][]byte, cfg.Workers)
+	for w := range cfg.Workers {
+		edStageBufs[w] = make([][]byte, cfg.Buckets)
+	}
+	editionsSize, edStats, err := runParallelPartition(cfg.EditionsPath, "editions", cfg.Workers, cfg.Progress,
+		func(workerID int, batch *lineBatch, st *partitionStats) error {
+			scratch := &edScratches[workerID]
+			stage := edStageBufs[workerID]
+			for _, sp := range batch.lines {
+				st.read++
+				line := batch.data[sp.off : sp.off+sp.len]
+				te, outcome, badISBNs := scratch.parseEditionLine(line)
+				st.invalidISBNs += uint64(badISBNs)
+				switch outcome {
+				case editionMalformed:
+					st.skipped++
+					continue
+				case editionUnlinked:
+					st.unlinked++
+					st.skipped++
+					continue
+				}
+				b := bucketForWork(te.olWorkNum, cfg.Buckets, cfg.bucketWorkSpan)
+				stage[b] = appendFramedTempEdition(stage[b], te)
+				if len(stage[b]) >= workerBucketFlushBytes {
+					if err := edWriters.writeRaw(b, stage[b]); err != nil {
+						return err
+					}
+					stage[b] = stage[b][:0]
+				}
+				st.accepted++
+			}
 			return nil
+		})
+	if err == nil {
+		for w := range cfg.Workers {
+			for b := range cfg.Buckets {
+				if len(edStageBufs[w][b]) > 0 {
+					if ferr := edWriters.writeRaw(b, edStageBufs[w][b]); ferr != nil {
+						err = ferr
+						break
+					}
+					edStageBufs[w][b] = nil
+				}
+			}
+			if err != nil {
+				break
+			}
 		}
-		te, valid, badISBNs := parseOLEditionJSON(string(key), payload)
-		m.ParseStats.InvalidISBNs += uint64(badISBNs)
-		if !valid {
-			m.ParseStats.UnlinkedEditions++
-			m.ParseStats.EditionsSkipped++
-			return nil
-		}
-		b := bucketForWork(te.olWorkNum, cfg.Buckets, cfg.bucketWorkSpan)
-		encBuf = encodeTempEdition(encBuf, te)
-		if err := edWriters.writeFramed(b, encBuf); err != nil {
-			return err
-		}
-		m.ParseStats.EditionsAccepted++
-		return nil
-	})
+	}
+	edScratches = nil
+	edStageBufs = nil
 	closeEdErr := edWriters.close()
 	if err != nil {
 		return Manifest{}, fmt.Errorf("pass 3 (editions): %w", err)
@@ -408,11 +648,17 @@ func run(cfg Config) (Manifest, error) {
 	if closeEdErr != nil {
 		return Manifest{}, fmt.Errorf("pass 3 (flush edition buckets): %w", closeEdErr)
 	}
+	m.ParseStats.EditionsRead = edStats.read
+	m.ParseStats.EditionsAccepted = edStats.accepted
+	m.ParseStats.EditionsSkipped = edStats.skipped
+	m.ParseStats.UnlinkedEditions = edStats.unlinked
+	m.ParseStats.InvalidISBNs = edStats.invalidISBNs
 	m.Inputs["editions"] = InputFileInfo{Path: cfg.EditionsPath, Bytes: editionsSize}
-	log.Printf("hb-seed: pass 3B editions done (%d/%d accepted, %d unlinked, %d invalid ISBNs)",
-		m.ParseStats.EditionsAccepted, m.ParseStats.EditionsRead, m.ParseStats.UnlinkedEditions, m.ParseStats.InvalidISBNs)
+	log.Printf("hb-seed: pass 3B editions done (%d/%d accepted, %d unlinked, %d invalid ISBNs, %d workers)",
+		m.ParseStats.EditionsAccepted, m.ParseStats.EditionsRead, m.ParseStats.UnlinkedEditions, m.ParseStats.InvalidISBNs, cfg.Workers)
 
-	// Pass 4: Per-bucket join -> olarchive.Writer + bounded top-K L1 min-heap.
+	// Pass 4: Pipelined per-bucket join (1-bucket double-buffered prefetch) ->
+	// olarchive.Writer + bounded top-K L1 min-heap.
 	aw, err := olarchive.NewWriter(stageArchivePath, olarchive.WriterOptions{
 		DisableColdIndex: cfg.NoColdIndex,
 		TempDir:          runTempDir,
@@ -423,67 +669,44 @@ func run(cfg Config) (Manifest, error) {
 	}
 
 	topK := &l1MinHeap{limit: cfg.L1MaxWorks}
+	currArena := newBucketArena()
+	nextArena := newBucketArena()
+
+	var prefetchDone chan struct{}
+	startPrefetch := func(b int, arena *bucketArena) {
+		ch := make(chan struct{})
+		prefetchDone = ch
+		go func() {
+			defer close(ch)
+			prepareBucket(b, workWriters.paths[b], edWriters.paths[b], arena)
+		}()
+	}
+	waitPrefetch := func() {
+		if prefetchDone != nil {
+			<-prefetchDone
+			prefetchDone = nil
+		}
+	}
+
+	if cfg.Buckets > 0 {
+		startPrefetch(0, currArena)
+	}
 	for b := range cfg.Buckets {
-		workPath := workWriters.paths[b]
-		edPath := edWriters.paths[b]
-
-		var works []tempWork
-		if err := readBucketFrames(workPath, func(payload []byte) error {
-			tw, err := decodeTempWork(payload)
-			if err != nil {
-				return err
-			}
-			works = append(works, tw)
-			return nil
-		}); err != nil {
+		waitPrefetch()
+		if currArena.err != nil {
 			_ = aw.Abort()
-			return Manifest{}, fmt.Errorf("pass 4 (read work bucket %d): %w", b, err)
+			return Manifest{}, currArena.err
 		}
-		_ = os.Remove(workPath)
-
-		var dups int
-		works, dups = sortAndDedupeWorks(works)
-		m.ParseStats.DuplicateWorks += uint64(dups)
-		if len(works) == 0 {
-			_ = os.Remove(edPath)
-			continue
+		if b+1 < cfg.Buckets {
+			startPrefetch(b+1, nextArena)
 		}
 
-		// Build lookup map of work index in this bucket so we only retain editions
-		// belonging to works that exist in this bucket.
-		workIdx := make(map[uint32]int, len(works))
-		for i := range works {
-			workIdx[works[i].rec.OLWorkNum] = i
-		}
-		seenEd := make(map[uint32]struct{})
-		if err := readBucketFrames(edPath, func(payload []byte) error {
-			te, err := decodeTempEdition(payload)
-			if err != nil {
-				return err
-			}
-			wi, ok := workIdx[te.olWorkNum]
-			if !ok {
-				return nil
-			}
-			if _, dup := seenEd[te.rec.OLEditionNum]; dup {
-				m.ParseStats.DuplicateEditions++
-				return nil
-			}
-			if len(works[wi].rec.Editions) >= maxEditionsPerWork {
-				m.ParseStats.CappedEditions++
-				return nil
-			}
-			seenEd[te.rec.OLEditionNum] = struct{}{}
-			works[wi].rec.Editions = append(works[wi].rec.Editions, te.rec)
-			return nil
-		}); err != nil {
-			_ = aw.Abort()
-			return Manifest{}, fmt.Errorf("pass 4 (read edition bucket %d): %w", b, err)
-		}
-		_ = os.Remove(edPath)
+		m.ParseStats.DuplicateWorks += currArena.dupWorks
+		m.ParseStats.DuplicateEditions += currArena.dupEditions
+		m.ParseStats.CappedEditions += currArena.cappedEditions
 
-		for i := range works {
-			rec := &works[i].rec
+		for i := range currArena.works {
+			rec := &currArena.works[i].rec
 			dc := demand[rec.OLWorkNum]
 			delete(demand, rec.OLWorkNum)
 
@@ -510,6 +733,7 @@ func run(cfg Config) (Manifest, error) {
 				len(rec.Authors) > 0,
 			)
 			if err := aw.AddWork(*rec); err != nil {
+				waitPrefetch()
 				_ = aw.Abort()
 				return Manifest{}, fmt.Errorf("pass 4 (archive AddWork OL%dW): %w", rec.OLWorkNum, err)
 			}
@@ -518,7 +742,12 @@ func run(cfg Config) (Manifest, error) {
 				topK.offer(l1Candidate{olWorkNum: rec.OLWorkNum, seedPop: rec.SeedPopularity})
 			}
 		}
+
+		currArena, nextArena = nextArena, currArena
 	}
+	waitPrefetch()
+	*currArena = bucketArena{}
+	*nextArena = bucketArena{}
 	// Release remaining demand map entries (works not present in the works dump).
 	demand = nil
 
