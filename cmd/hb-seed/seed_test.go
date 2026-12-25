@@ -917,6 +917,279 @@ func TestMalformedEditionTSVNotCountedAsUnlinked(t *testing.T) {
 	}
 }
 
+func TestPathologicalDumpTorture(t *testing.T) {
+	dir := t.TempDir()
+	authorsPath := filepath.Join(dir, "authors.txt.gz")
+	worksPath := filepath.Join(dir, "works.txt.gz")
+	editionsPath := filepath.Join(dir, "editions.txt.gz")
+	ratingsPath := filepath.Join(dir, "ratings.txt.gz")
+	logsPath := filepath.Join(dir, "reading-log.txt.gz")
+
+	// Authors with valid, malformed, null, and invalid UTF-8 entries.
+	authorLines := make([]string, 0, 220)
+	for i := 1; i <= 200; i++ {
+		authorLines = append(authorLines, fmt.Sprintf(`/type/author	/authors/OL%dA	1	2024-01-01	{"name":"Author %d"}`, i, i))
+	}
+	authorLines = append(authorLines,
+		"/type/author\t/authors/OL999A\t1\t2024-01-01\t{\"name\":\"Bad\xff\xfeName\"}",
+		"/type/author\t/authors/BAD\t1\t2024-01-01\t{\"name\":\"Ignored\"}",
+		"/type/author\t/authors/OL998A\t1\t2024-01-01\t{truncated",
+		"not a tsv line at all",
+		"/type/author\t/authors/OL997A\t1\t2024-01-01\t{\"name\":null}",
+	)
+	writeGzipLines(t, authorsPath, authorLines)
+
+	weirdDates := []string{"c1845", "430 B.C.", "199?", "May 12, 2024", "-500", "0000", "c. 750 BCE", "99999999", ""}
+	hugeDesc := strings.Repeat("Long description paragraph with unicode café 日本語. ", 5200) // ~260 KiB > 256 KiB
+
+	var workLines []string
+	// Hot work OL10W with out-of-order duplicate revisions; rev 5 must win.
+	workLines = append(workLines,
+		`/type/work	/works/OL10W	2	2024-01-01	{"title":"Hot Work Rev 2","authors":[{"key":"/authors/OL1A"}]}`,
+		`/type/work	/works/OL10W	5	2024-05-01	{"title":"Hot Work Winner","authors":[null,{"key":"/authors/OL1A"},{"author":{"key":"/authors/OL2A"}}],"first_publish_date":"c1845","covers":[null,-1,10010],"description":{"type":"/type/text","value":"`+hugeDesc+`"},"subjects":[null,"Fiction","Classics",""],"series":[null,"Torture Series"]}`,
+		`/type/work	/works/OL10W	3	2024-03-01	{"title":"Hot Work Rev 3","authors":[{"key":"/authors/OL1A"}]}`,
+		`/type/work	/works/OL10W	1	2024-01-01	{"title":"Hot Work Rev 1","authors":[{"key":"/authors/OL1A"}]}`,
+	)
+
+	// 1,200 diverse works mixing edge cases, nulls, weird dates, bad UTF-8, huge descriptions, duplicates.
+	for i := 11; i <= 1210; i++ {
+		date := weirdDates[i%len(weirdDates)]
+		authID := (i % 200) + 1
+		switch i % 10 {
+		case 0:
+			// Truncated JSON.
+			workLines = append(workLines, fmt.Sprintf("/type/work\t/works/OL%dW\t1\t2024-01-01\t{\"title\":\"Trunc %d", i, i))
+		case 1:
+			// Malformed TSV (missing tabs).
+			workLines = append(workLines, fmt.Sprintf("/type/work\t/works/OL%dW\tmissing-tabs", i))
+		case 2:
+			// Invalid UTF-8 bytes in title, description, subjects.
+			workLines = append(workLines, fmt.Sprintf("/type/work\t/works/OL%dW\t1\t2024-01-01\t{\"title\":\"UTF8\xff\xfe %d\",\"authors\":[null,{\"key\":\"/authors/OL%dA\"}],\"first_publish_date\":%q,\"description\":\"bad\x80\xc0\xaf\",\"subjects\":[null,\"subj\xff\"]}", i, i, authID, date))
+		case 3:
+			// Out-of-order duplicate revision pair.
+			workLines = append(workLines,
+				fmt.Sprintf(`/type/work	/works/OL%dW	4	2024-04-01	{"title":"DupWin %d","authors":[{"key":"/authors/OL%dA"}],"first_publish_date":%q,"covers":[%d],"description":"Winner"}`, i, i, authID, date, i*10),
+				fmt.Sprintf(`/type/work	/works/OL%dW	2	2024-02-01	{"title":"DupLose %d","authors":[{"key":"/authors/OL%dA"}],"description":"Loser"}`, i, i, authID),
+			)
+		case 4:
+			// 256 KiB plain string description.
+			if i%50 == 4 {
+				workLines = append(workLines, fmt.Sprintf(`/type/work	/works/OL%dW	1	2024-01-01	{"title":"HugeDesc %d","authors":[{"key":"/authors/OL%dA"}],"first_publish_date":%q,"description":"%s","subjects":[null,"Big"]}`, i, i, authID, date, hugeDesc))
+			} else {
+				workLines = append(workLines, fmt.Sprintf(`/type/work	/works/OL%dW	1	2024-01-01	{"title":"Norm %d","authors":[null,{"key":"/authors/OL%dA"}],"first_publish_date":%q,"description":{"value":"Obj desc %d"},"subjects":[null,"Sci-Fi",null]}`, i, i, authID, date, i))
+			}
+		case 5:
+			// Nulls inside every array field + empty strings.
+			workLines = append(workLines, fmt.Sprintf(`/type/work	/works/OL%dW	1	2024-01-01	{"title":"NullArrays %d","authors":[null,{"key":"/authors/OL%dA"},null],"covers":[null,-10,0,%d],"subjects":[null,"","History",null],"series":[null,"","Ser %d"]}`, i, i, authID, i*3, i))
+		default:
+			workLines = append(workLines, fmt.Sprintf(`/type/work	/works/OL%dW	1	2024-01-01	{"title":"Work %d","authors":[{"key":"/authors/OL%dA"}],"first_publish_date":%q,"covers":[%d],"description":"Desc %d","subjects":["Tag %d"]}`, i, i, authID, date, i*5, i, i%15))
+		}
+	}
+	writeGzipLines(t, worksPath, workLines)
+
+	// Build 50-ISBN spam JSON fragments (49 junk + 1 valid on even rows).
+	spamISBNs := make([]string, 0, 50)
+	for j := range 49 {
+		spamISBNs = append(spamISBNs, fmt.Sprintf(`"978000000%04d"`, j))
+	}
+	spamISBNs = append(spamISBNs, `"9780441172719"`)
+	spamISBN13JSON := "[" + strings.Join(spamISBNs, ",") + "]"
+	spamISBN10JSON := "[" + strings.Repeat(`"000000000X",`, 49) + `"0441172717"]`
+
+	var edLines []string
+	// Hot work OL10W: 2,500 distinct editions (must deterministically cap at 2,000!).
+	for e := 1; e <= 2500; e++ {
+		pages := (e % 600) + 1
+		cover := e * 100
+		switch e % 5 {
+		case 0:
+			pages = -10
+		case 1:
+			pages = 0
+		case 2:
+			pages = 999999999
+		}
+		date := weirdDates[e%len(weirdDates)]
+		edLines = append(edLines, fmt.Sprintf(`/type/edition	/books/OL%dM	1	2024-01-01	{"title":"Hot Ed %d","works":[null,{"key":"/works/OL10W"}],"physical_format":"Paperback","number_of_pages":%d,"publish_date":%q,"covers":[null,%d],"languages":[null,{"key":"/languages/eng"}],"publishers":[null,"Pub %d"],"contributors":[null,{"name":"Contrib %d","role":"editor"}]}`, e, e, pages, date, cover, e%10, e%5))
+	}
+	// Duplicate edition OL1M with richer metadata (valid ISBN-13 + cover) to exercise deterministic dedup.
+	edLines = append(edLines,
+		`/type/edition	/books/OL1M	2	2024-02-01	{"title":"Hot Ed 1 Rich","works":[{"key":"/works/OL10W"}],"isbn_13":["9780306406157"],"physical_format":"Hardcover","number_of_pages":320,"covers":[999999],"languages":[{"key":"/languages/eng"}]}`,
+		// 50-ISBN spam edition.
+		fmt.Sprintf(`/type/edition	/books/OL90001M	1	2024-01-01	{"title":"Spam ISBNs","works":[{"key":"/works/OL14W"}],"isbn_13":%s,"isbn_10":%s,"number_of_pages":200,"covers":[111]}`, spamISBN13JSON, spamISBN10JSON),
+		// Unlinked editions.
+		`/type/edition	/books/OL90002M	1	2024-01-01	{"title":"Unlinked 1","isbn_13":["9780140268867"]}`,
+		`/type/edition	/books/OL90003M	1	2024-01-01	{"title":"Unlinked 2","works":[null,{"key":"bad-key"}]}`,
+		// Malformed TSV & truncated JSON & bad UTF-8.
+		"broken edition line without tabs",
+		"/type/edition\t/books/OL90004M\t1\t2024-01-01\t{\"title\":\"Truncated",
+		"/type/edition\t/books/OL90005M\t1\t2024-01-01\t{\"title\":\"Bad\xffUTF8\",\"works\":[{\"key\":\"/works/OL15W\"}],\"number_of_pages\":-10,\"publish_date\":\"430 B.C.\",\"covers\":[null,-5,222]}",
+		// Edition with mismatched ISBN-10/13.
+		`/type/edition	/books/OL90006M	1	2024-01-01	{"title":"Mismatch ISBN","works":[{"key":"/works/OL16W"}],"isbn_13":["9780140268867"],"isbn_10":["054792822X"],"number_of_pages":250,"covers":[333]}`,
+	)
+	// Attach editions to works across buckets.
+	for i := 17; i <= 1210; i++ {
+		if i%10 == 0 || i%10 == 1 {
+			continue
+		}
+		pages := []int{-10, 0, 999999999, 250, 412}[i%5]
+		edLines = append(edLines, fmt.Sprintf(`/type/edition	/books/OL%dM	1	2024-01-01	{"title":"Ed %d","works":[{"key":"/works/OL%dW"}],"physical_format":"Paperback","number_of_pages":%d,"publish_date":%q,"covers":[%d],"languages":[{"key":"/languages/eng"}]}`, 10000+i, i, i, pages, weirdDates[i%len(weirdDates)], i*7))
+	}
+	writeGzipLines(t, editionsPath, edLines)
+
+	writeGzipLines(t, ratingsPath, []string{
+		"/works/OL10W\t/books/OL1M\t5\t2024-01-01",
+		"/works/OL10W\t/books/OL2M\t4\t2024-01-01",
+		"/works/OL14W\t/books/OL90001M\t5\t2024-01-01",
+		"bad rating line",
+	})
+	writeGzipLines(t, logsPath, []string{
+		"/works/OL10W\t/books/OL1M\tAlready Read\t2024-01-01",
+		"/works/OL10W\t/books/OL2M\tWant to Read\t2024-01-01",
+		"/works/OL15W\t/books/OL90005M\tCurrently Reading\t2024-01-01",
+		"bad log line",
+	})
+
+	runWithWorkers := func(workers int) (Manifest, string, string) {
+		outDir := filepath.Join(dir, fmt.Sprintf("out-w%d", workers))
+		archPath := filepath.Join(outDir, "ol-archive.bin")
+		l1Dir := filepath.Join(outDir, "l1")
+		m, err := run(Config{
+			AuthorsPath:    authorsPath,
+			WorksPath:      worksPath,
+			EditionsPath:   editionsPath,
+			RatingsPath:    ratingsPath,
+			ReadingLogPath: logsPath,
+			OutArchive:     archPath,
+			OutL1Dir:       l1Dir,
+			L1MaxWorks:     500,
+			Buckets:        8,
+			Workers:        workers,
+			Progress:       0,
+			bucketWorkSpan: 1500,
+		})
+		if err != nil {
+			t.Fatalf("run(workers=%d): %v", workers, err)
+		}
+		if _, err := olarchive.Verify(archPath); err != nil {
+			t.Fatalf("olarchive.Verify(workers=%d): %v", workers, err)
+		}
+		if _, err := store.VerifyBackup(l1Dir); err != nil {
+			t.Fatalf("store.VerifyBackup(workers=%d): %v", workers, err)
+		}
+		return m, archPath, l1Dir
+	}
+
+	m1, arch1, l1Dir1 := runWithWorkers(1)
+	m4, arch4, l1Dir4 := runWithWorkers(4)
+
+	if m1.ParseStats != m4.ParseStats {
+		t.Fatalf("ParseStats mismatch between workers=1 and workers=4:\n  w1=%+v\n  w4=%+v", m1.ParseStats, m4.ParseStats)
+	}
+	if m1.ParseStats.CappedEditions != 500 {
+		t.Fatalf("expected exactly 500 capped editions (2500 - 2000), got %d", m1.ParseStats.CappedEditions)
+	}
+	if m1.ParseStats.DuplicateEditions < 1 {
+		t.Fatalf("expected duplicate edition OL1M to be deduplicated, got %d", m1.ParseStats.DuplicateEditions)
+	}
+	if m1.ParseStats.UnlinkedEditions < 2 {
+		t.Fatalf("expected unlinked editions to be counted, got %d", m1.ParseStats.UnlinkedEditions)
+	}
+	if m1.ParseStats.InvalidISBNs < 49 {
+		t.Fatalf("expected invalid ISBNs from 50-ISBN spam & mismatch, got %d", m1.ParseStats.InvalidISBNs)
+	}
+
+	// Verify deterministic identical L2 stats and every work record across workers=1 vs workers=4
+	// (BuildUnix in the archive header reflects wall-clock start second).
+	st1, err := olarchive.Verify(arch1)
+	if err != nil {
+		t.Fatalf("Verify(w1): %v", err)
+	}
+	st4, err := olarchive.Verify(arch4)
+	if err != nil {
+		t.Fatalf("Verify(w4): %v", err)
+	}
+	normStats := func(s olarchive.Stats) olarchive.Stats {
+		s.BuildUnix = 0
+		s.HeaderCRC32 = 0
+		return s
+	}
+	if normStats(st1) != normStats(st4) {
+		t.Fatalf("olarchive.Stats mismatch between workers=1 and workers=4:\n  w1=%+v\n  w4=%+v", st1, st4)
+	}
+
+	snapBytes1, err := os.ReadFile(filepath.Join(l1Dir1, "snapshot.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapBytes4, err := os.ReadFile(filepath.Join(l1Dir4, "snapshot.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(snapBytes1, snapBytes4) {
+		t.Fatalf("L1 snapshot.bin differs between workers=1 (%d bytes) and workers=4 (%d bytes)", len(snapBytes1), len(snapBytes4))
+	}
+
+	// Verify every work (and its embedded editions) matches identically across L2 archives.
+	reader, err := olarchive.Open(arch1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reader.Close() }()
+	reader4, err := olarchive.Open(arch4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reader4.Close() }()
+
+	for wn := uint32(10); wn <= 1210; wn++ {
+		w1, ok1, err1 := reader.LookupWork(wn)
+		w4, ok4, err4 := reader4.LookupWork(wn)
+		if err1 != nil || err4 != nil || ok1 != ok4 || !reflect.DeepEqual(w1, w4) {
+			t.Fatalf("LookupWork(%d) mismatch between workers=1 and workers=4: ok=(%v,%v) err=(%v,%v)", wn, ok1, ok4, err1, err4)
+		}
+	}
+
+	// Spot-check the hot work in the verified L2 archive.
+	hot, found, err := reader.LookupWork(10)
+	if err != nil || !found {
+		t.Fatalf("LookupWork(10): found=%v err=%v", found, err)
+	}
+	if hot.Title != "Hot Work Winner" {
+		t.Fatalf("expected rev 5 winner for OL10W, got %q", hot.Title)
+	}
+	if len(hot.Editions) != maxEditionsPerWork {
+		t.Fatalf("expected OL10W capped at %d editions, got %d", maxEditionsPerWork, len(hot.Editions))
+	}
+	if len(hot.Description) > maxDescriptionBytes {
+		t.Fatalf("expected description truncated to <=%d bytes, got %d", maxDescriptionBytes, len(hot.Description))
+	}
+	if hot.FirstPublishYear != 0 {
+		t.Fatalf("expected FirstPublishYear=0 for 'c1845' (non-word-boundary prefix), got %d", hot.FirstPublishYear)
+	}
+	if y := parseYear("430 B.C."); y != -430 {
+		t.Fatalf("expected -430 for '430 B.C.', got %d", y)
+	}
+	if y := parseYear("-500"); y != -500 {
+		t.Fatalf("expected -500 for '-500', got %d", y)
+	}
+	if y := parseYear("0000"); y != 0 {
+		t.Fatalf("expected 0 for '0000', got %d", y)
+	}
+	if y := parseYear("May 12, 2024"); y != 2024 {
+		t.Fatalf("expected 2024 for 'May 12, 2024', got %d", y)
+	}
+	if y := parseYear("199?"); y != 0 {
+		t.Fatalf("expected 0 for '199?', got %d", y)
+	}
+	if y := parseYear("1995?"); y != 0 {
+		t.Fatalf("expected 0 for '1995?', got %d", y)
+	}
+	if hot.Editions[0].OLEditionNum != 1 || hot.Editions[0].Title != "Hot Ed 1 Rich" {
+		t.Fatalf("expected richer duplicate OL1M to win deterministically, got OL%dM %q", hot.Editions[0].OLEditionNum, hot.Editions[0].Title)
+	}
+}
+
 func BenchmarkParseWorkLine(b *testing.B) {
 	authors := newAuthorArena()
 	authors.add(10, "Frank Herbert")

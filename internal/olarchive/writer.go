@@ -106,6 +106,7 @@ type Writer struct {
 	// Current uncompressed work block buffer.
 	blockSpans  []recSpan
 	blockBuf    []byte
+	recScratch  []byte
 	blockTarget int
 	blockBytes  int
 	edScratch   []byte
@@ -135,6 +136,9 @@ type Writer struct {
 // and atomically renamed on Close.
 func NewWriter(path string, opts WriterOptions) (*Writer, error) {
 	opts.applyDefaults(path)
+	if opts.BlockTargetBytes > maxWorkBlockUncompressedBytes {
+		return nil, fmt.Errorf("%w: BlockTargetBytes %d exceeds limit %d", ErrInvalidRecord, opts.BlockTargetBytes, maxWorkBlockUncompressedBytes)
+	}
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
@@ -334,11 +338,26 @@ func (w *Writer) AddWork(rec WorkRecord) error {
 		rec.Editions = eds
 	}
 
-	// Encode work record into a reusable block buffer slice.
-	start := len(w.blockBuf)
+	// Encode work record into scratch first so oversized records fail without mutating state.
 	var edBuf []byte
-	w.blockBuf, edBuf = appendWorkTLV(w.blockBuf, rec, w.edScratch)
+	w.recScratch, edBuf = appendWorkTLV(w.recScratch[:0], rec, w.edScratch)
 	w.edScratch = edBuf
+	recLen := len(w.recScratch)
+
+	// Single record must fit within the shared block uncompressed size limit including directory overhead.
+	if uint64(4+2*4)+uint64(recLen) > maxWorkBlockUncompressedBytes {
+		return fmt.Errorf("%w: work record %d encoded size %d exceeds max block size %d", ErrInvalidRecord, rec.OLWorkNum, recLen, maxWorkBlockUncompressedBytes)
+	}
+
+	// If adding this record would push the pending block past the limit, flush the current block first.
+	if len(w.blockSpans) > 0 && uint64(4+(len(w.blockSpans)+2)*4)+uint64(w.blockBytes+recLen) > maxWorkBlockUncompressedBytes {
+		if err := w.flushWorkBlock(); err != nil {
+			return err
+		}
+	}
+
+	start := len(w.blockBuf)
+	w.blockBuf = append(w.blockBuf, w.recScratch...)
 	end := len(w.blockBuf)
 	w.blockSpans = append(w.blockSpans, recSpan{start: start, end: end})
 	w.blockBytes += end - start
@@ -431,15 +450,18 @@ func (w *Writer) flushWorkBlock() error {
 	}
 
 	// Build raw block: recordCount(4) + offsets[(n+1)*4] + concatenated TLV payloads.
-	offsetsBytes := 4 + (n+1)*4
-	totalUncomp := offsetsBytes + w.blockBytes
-	if cap(w.rawBlock) < totalUncomp {
-		w.rawBlock = make([]byte, totalUncomp)
+	offsetsBytes := uint64(4) + uint64(n+1)*4
+	totalUncomp := offsetsBytes + uint64(w.blockBytes)
+	if totalUncomp > maxWorkBlockUncompressedBytes {
+		return fmt.Errorf("%w: work block uncompressed size %d exceeds limit %d", ErrInvalidRecord, totalUncomp, maxWorkBlockUncompressedBytes)
+	}
+	if uint64(cap(w.rawBlock)) < totalUncomp {
+		w.rawBlock = make([]byte, int(totalUncomp))
 	} else {
-		w.rawBlock = w.rawBlock[:totalUncomp]
+		w.rawBlock = w.rawBlock[:int(totalUncomp)]
 	}
 	binary.LittleEndian.PutUint32(w.rawBlock[0:4], uint32(n))
-	off := offsetsBytes
+	off := int(offsetsBytes)
 	for i, sp := range w.blockSpans {
 		rb := w.blockBuf[sp.start:sp.end]
 		binary.LittleEndian.PutUint32(w.rawBlock[4+i*4:8+i*4], uint32(off))

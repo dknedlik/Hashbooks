@@ -5,7 +5,9 @@ import (
 	"hash/crc32"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
+	"time"
 
 	"hashbooks/internal/model"
 )
@@ -508,4 +510,80 @@ func TestOpenCleansStaleSearchSidecarTemps(t *testing.T) {
 	if _, err := os.Stat(stale); !os.IsNotExist(err) {
 		t.Fatalf("expected stale temp file %q to be removed on Open, err=%v", stale, err)
 	}
+}
+
+func TestSearchSidecarScaleAndGCProof(t *testing.T) {
+	const numWorks = 25_000
+	dir := t.TempDir()
+	opts := Options{DisableSync: true}
+
+	sb, err := NewSeedBuilder(dir)
+	if err != nil {
+		t.Fatalf("NewSeedBuilder: %v", err)
+	}
+	for i := 1; i <= numWorks; i++ {
+		w := scaleWork(i)
+		w.Key = fmt.Sprintf("w:%d", i)
+		w.SeedPopularity = uint16((i * 17) % 65000)
+		if _, err := sb.AddWork(w); err != nil {
+			t.Fatalf("AddWork(%d): %v", i, err)
+		}
+	}
+	if _, err := sb.Close(); err != nil {
+		t.Fatalf("SeedBuilder.Close: %v", err)
+	}
+
+	idxPath := filepath.Join(dir, searchIdxFile)
+	_ = os.Remove(idxPath)
+
+	// Cold open WITHOUT search.idx (also generates search.idx for the next comparison).
+	runtime.GC()
+	var mBeforeNoIdx, mAfterNoIdx runtime.MemStats
+	runtime.ReadMemStats(&mBeforeNoIdx)
+	t0 := time.Now()
+	sNoIdx, err := Open(dir, opts)
+	openNoIdx := time.Since(t0)
+	runtime.ReadMemStats(&mAfterNoIdx)
+	if err != nil {
+		t.Fatalf("Open without sidecar: %v", err)
+	}
+
+	queries := []string{"the", "novel", "volume", "author", "chronicle", "garden", "12345", "nonexistentxyz"}
+	want := make(map[string][]uint32, len(queries))
+	for _, q := range queries {
+		want[q] = searchIDs(sNoIdx, q, 25)
+	}
+	check(t, sNoIdx.Close())
+
+	info, err := os.Stat(idxPath)
+	if err != nil {
+		t.Fatalf("expected search.idx to exist after cold open: %v", err)
+	}
+
+	// Cold open WITH search.idx.
+	runtime.GC()
+	var mBeforeIdx, mAfterIdx runtime.MemStats
+	runtime.ReadMemStats(&mBeforeIdx)
+	t1 := time.Now()
+	sWithIdx, err := Open(dir, opts)
+	openWithIdx := time.Since(t1)
+	runtime.ReadMemStats(&mAfterIdx)
+	if err != nil {
+		t.Fatalf("Open with sidecar: %v", err)
+	}
+	infoAfter, err := os.Stat(idxPath)
+	if err != nil || !os.SameFile(info, infoAfter) {
+		t.Fatalf("expected Open to reuse existing search.idx without rewriting it (err=%v)", err)
+	}
+
+	for _, q := range queries {
+		equal(t, searchIDs(sWithIdx, q, 25), want[q])
+	}
+	check(t, sWithIdx.Close())
+
+	t.Logf("25,000-work search.idx size: %d bytes (%.2f MiB)", info.Size(), float64(info.Size())/(1024*1024))
+	t.Logf("WITHOUT search.idx: openTime=%v TotalAlloc=%d bytes HeapObjects=%d NumGC=%d",
+		openNoIdx, mAfterNoIdx.TotalAlloc-mBeforeNoIdx.TotalAlloc, mAfterNoIdx.HeapObjects, mAfterNoIdx.NumGC-mBeforeNoIdx.NumGC)
+	t.Logf("WITH    search.idx: openTime=%v TotalAlloc=%d bytes HeapObjects=%d NumGC=%d",
+		openWithIdx, mAfterIdx.TotalAlloc-mBeforeIdx.TotalAlloc, mAfterIdx.HeapObjects, mAfterIdx.NumGC-mBeforeIdx.NumGC)
 }

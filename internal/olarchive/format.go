@@ -60,6 +60,11 @@ const (
 	blockFlagRaw      = uint32(0)
 	blockFlagFlate    = uint32(1)
 
+	maxPooledScratchBytes         = 256 << 10                                 // 256 KiB cap prevents oversized blocks pinning memory in sync.Pool
+	maxWorkBlockUncompressedBytes = 64 << 20                                  // 64 MiB hard cap shared by writer, reader, and Verify
+	maxWorkBlockCompressedBytes   = maxWorkBlockUncompressedBytes + (1 << 20) // headroom for raw/slightly expanded payloads
+	maxWorkBlockFrameBytes        = blockHeaderBytes + maxWorkBlockCompressedBytes + blockTrailerBytes
+
 	pageHeaderBytes  = 4
 	pageTrailerBytes = 4
 

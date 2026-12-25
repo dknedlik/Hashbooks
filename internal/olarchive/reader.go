@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/flate"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
@@ -60,6 +61,10 @@ type Reader struct {
 // Open opens an archive read-only, validates the header, and scans only the first key
 // of each 4 KiB index page to populate sparse in-RAM fence pointers.
 func Open(path string) (*Reader, error) {
+	return openInternal(path, false)
+}
+
+func openInternal(path string, disableMmap bool) (*Reader, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY, 0)
 	if err != nil {
 		return nil, err
@@ -106,8 +111,10 @@ func Open(path string) (*Reader, error) {
 		},
 	}
 
-	if mapped, merr := mmapFileReadOnly(f, fi.Size()); merr == nil && mapped != nil {
-		r.mmap = mapped
+	if !disableMmap {
+		if mapped, merr := mmapFileReadOnly(f, fi.Size()); merr == nil && mapped != nil {
+			r.mmap = mapped
+		}
 	}
 	defer func() {
 		if !ok && r.mmap != nil {
@@ -188,6 +195,9 @@ func validateSectionBounds(h Header) error {
 	for _, sc := range sections {
 		if sc.s.Offset%PageBytes != 0 {
 			return fmt.Errorf("%w: section %s offset %d not 4K-aligned", ErrCorrupt, sc.name, sc.s.Offset)
+		}
+		if sc.s.Length > 0 && sc.s.Offset < PageBytes {
+			return fmt.Errorf("%w: section %s overlaps header page", ErrCorrupt, sc.name)
 		}
 		if sc.s.Offset > h.FileSize || sc.s.Length > h.FileSize-sc.s.Offset {
 			return fmt.Errorf("%w: section %s out of bounds", ErrCorrupt, sc.name)
@@ -420,7 +430,8 @@ func verifyPageCRC(page *[PageBytes]byte) error {
 	return verifyPageCRCBytes(page[:])
 }
 
-const maxPooledScratchBytes = 256 << 10 // 256 KiB cap prevents oversized blocks pinning memory in sync.Pool
+// maxPooledScratchBytes, maxWorkBlockUncompressedBytes, maxWorkBlockCompressedBytes,
+// and maxWorkBlockFrameBytes are defined in format.go and shared with Writer.
 
 // LookupWork fetches a work and all of its editions by numeric Open Library work ID.
 // Holds a single closeMu.RLock across both the index page and block lookup.
@@ -531,6 +542,9 @@ func (r *Reader) readWorkFromBlockLocked(blockOffset uint64, blockLen uint32, in
 	if blockLen < blockHeaderBytes+blockTrailerBytes {
 		return WorkRecord{}, fmt.Errorf("%w: work block too short (%d bytes)", ErrCorrupt, blockLen)
 	}
+	if uint64(blockLen) > maxWorkBlockFrameBytes {
+		return WorkRecord{}, fmt.Errorf("%w: work block frame size %d exceeds limit", ErrCorrupt, blockLen)
+	}
 	ws := r.header.WorksData
 	if blockOffset < ws.Offset || blockOffset > ws.Offset+ws.Length || uint64(blockLen) > ws.Offset+ws.Length-blockOffset {
 		return WorkRecord{}, fmt.Errorf("%w: work block offset %d len %d out of bounds", ErrCorrupt, blockOffset, blockLen)
@@ -570,57 +584,169 @@ func (r *Reader) readWorkFromBlockLocked(blockOffset uint64, blockLen uint32, in
 	if uint32(len(payload)) != compLen {
 		return WorkRecord{}, fmt.Errorf("%w: work block length mismatch", ErrCorrupt)
 	}
+	rec, raw, cacheable, cleanup, err := r.decodeWorkBlockPayload(uncompLen, compLen, flag, payload, inBlockIdx)
+	if cleanup != nil {
+		defer cleanup()
+	}
+	if err != nil {
+		return WorkRecord{}, err
+	}
+	if cacheable {
+		r.blockCache.put(blockOffset, raw)
+	}
+	return rec, nil
+}
+
+func (r *Reader) decodeWorkBlockPayload(uncompLen, compLen, flag uint32, payload []byte, inBlockIdx uint32) (WorkRecord, []byte, bool, func(), error) {
+	if compLen > maxWorkBlockCompressedBytes || uint32(len(payload)) != compLen {
+		return WorkRecord{}, nil, false, nil, fmt.Errorf("%w: work block compressed size %d invalid", ErrCorrupt, compLen)
+	}
+	if uncompLen > maxWorkBlockUncompressedBytes {
+		return WorkRecord{}, nil, false, nil, fmt.Errorf("%w: work block uncompressed size %d exceeds limit", ErrCorrupt, uncompLen)
+	}
 
 	var raw []byte
-	var rawSB *scratchBuf
+	var cleanup func()
 	switch flag {
 	case blockFlagRaw:
 		if uint32(len(payload)) != uncompLen {
-			return WorkRecord{}, fmt.Errorf("%w: raw work block size mismatch", ErrCorrupt)
+			return WorkRecord{}, nil, false, nil, fmt.Errorf("%w: raw work block size mismatch", ErrCorrupt)
 		}
 		raw = payload
 	case blockFlagFlate:
-		rawSB = r.getScratch(&r.rawScratchPool, int(uncompLen))
-		defer r.putScratch(&r.rawScratchPool, rawSB)
-		if err := r.inflateBlockInto(payload, rawSB.b); err != nil {
-			return WorkRecord{}, err
+		if uncompLen <= maxPooledScratchBytes {
+			rawSB := r.getScratch(&r.rawScratchPool, int(uncompLen))
+			cleanup = func() { r.putScratch(&r.rawScratchPool, rawSB) }
+			if err := r.inflateBlockInto(payload, rawSB.b); err != nil {
+				return WorkRecord{}, nil, false, cleanup, err
+			}
+			raw = rawSB.b
+		} else {
+			var err error
+			raw, err = r.inflateBlockBounded(payload, uncompLen)
+			if err != nil {
+				return WorkRecord{}, nil, false, nil, err
+			}
 		}
-		raw = rawSB.b
 	default:
-		return WorkRecord{}, fmt.Errorf("%w: unknown block compression flag %d", ErrCorrupt, flag)
+		return WorkRecord{}, nil, false, nil, fmt.Errorf("%w: unknown block compression flag %d", ErrCorrupt, flag)
 	}
 
 	recBytes, err := sliceBlockRecord(raw, inBlockIdx)
 	if err != nil {
-		return WorkRecord{}, err
+		return WorkRecord{}, nil, false, cleanup, err
 	}
 	rec, err := decodeWorkTLV(recBytes)
-	if err == nil {
-		r.blockCache.put(blockOffset, raw)
+	if err != nil {
+		return WorkRecord{}, nil, false, cleanup, err
 	}
-	return rec, err
+	return rec, raw, len(raw) <= cacheSlotBytes, cleanup, nil
+}
+
+func (r *Reader) acquireFlate(payload []byte) (*pooledFlate, error) {
+	if pooled := r.flatePool.Get(); pooled != nil {
+		pf := pooled.(*pooledFlate)
+		pf.br.Reset(payload)
+		if err := pf.fr.(flate.Resetter).Reset(&pf.br, nil); err != nil {
+			pf.br.Reset(nil)
+			_ = pf.fr.Close()
+			return nil, fmt.Errorf("%w: reset flate reader: %v", ErrCorrupt, err)
+		}
+		return pf, nil
+	}
+	pf := &pooledFlate{}
+	pf.br.Reset(payload)
+	pf.fr = flate.NewReader(&pf.br)
+	return pf, nil
+}
+
+func (r *Reader) releaseFlate(pf *pooledFlate) {
+	pf.br.Reset(nil)
+	r.flatePool.Put(pf)
 }
 
 func (r *Reader) inflateBlockInto(payload, dst []byte) error {
-	var pf *pooledFlate
-	if pooled := r.flatePool.Get(); pooled != nil {
-		pf = pooled.(*pooledFlate)
-		pf.br.Reset(payload)
-		if err := pf.fr.(flate.Resetter).Reset(&pf.br, nil); err != nil {
-			_ = pf.fr.Close()
-			return fmt.Errorf("%w: reset flate reader: %v", ErrCorrupt, err)
-		}
-	} else {
-		pf = &pooledFlate{}
-		pf.br.Reset(payload)
-		pf.fr = flate.NewReader(&pf.br)
+	pf, err := r.acquireFlate(payload)
+	if err != nil {
+		return err
 	}
-	defer r.flatePool.Put(pf)
+	defer r.releaseFlate(pf)
 
 	if _, err := io.ReadFull(pf.fr, dst); err != nil {
 		return fmt.Errorf("%w: inflate work block: %v", ErrCorrupt, err)
 	}
+	var extra [1]byte
+	n, err := pf.fr.Read(extra[:])
+	if n > 0 || (err != nil && !errors.Is(err, io.EOF)) {
+		return fmt.Errorf("%w: inflated work block has trailing data", ErrCorrupt)
+	}
+	if err := pf.fr.Close(); err != nil {
+		return fmt.Errorf("%w: close flate reader: %v", ErrCorrupt, err)
+	}
 	return nil
+}
+
+// inflateBlockBounded incrementally inflates oversized (>256 KiB) blocks without
+// trusting the header's uncompLen for upfront allocation.
+func (r *Reader) inflateBlockBounded(payload []byte, uncompLen uint32) ([]byte, error) {
+	pf, err := r.acquireFlate(payload)
+	if err != nil {
+		return nil, err
+	}
+	defer r.releaseFlate(pf)
+
+	return readBoundedFlate(pf.fr, uncompLen, len(payload))
+}
+
+func readBoundedFlate(fr io.Reader, uncompLen uint32, compLen int) ([]byte, error) {
+	if uncompLen > maxWorkBlockUncompressedBytes {
+		return nil, fmt.Errorf("%w: work block uncompressed size %d exceeds limit", ErrCorrupt, uncompLen)
+	}
+	target := int(uncompLen)
+	initCap := compLen * 2
+	if initCap < 4096 {
+		initCap = 4096
+	}
+	if initCap > 64<<10 {
+		initCap = 64 << 10
+	}
+	if initCap > target {
+		initCap = target
+	}
+	out := make([]byte, 0, initCap)
+	for len(out) < target {
+		if len(out) == cap(out) {
+			nextCap := cap(out) * 2
+			if nextCap <= cap(out) || nextCap > target {
+				nextCap = target
+			}
+			grown := make([]byte, len(out), nextCap)
+			copy(grown, out)
+			out = grown
+		}
+		n, err := fr.Read(out[len(out):cap(out)])
+		out = out[:len(out)+n]
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return nil, fmt.Errorf("%w: inflate work block: %v", ErrCorrupt, err)
+		}
+	}
+	if len(out) != target {
+		return nil, fmt.Errorf("%w: inflated work block size %d != header %d", ErrCorrupt, len(out), uncompLen)
+	}
+	var extra [1]byte
+	n, err := fr.Read(extra[:])
+	if n > 0 || (err != nil && !errors.Is(err, io.EOF)) {
+		return nil, fmt.Errorf("%w: inflated work block exceeds declared size %d", ErrCorrupt, uncompLen)
+	}
+	if closer, ok := fr.(io.Closer); ok {
+		if cerr := closer.Close(); cerr != nil {
+			return nil, fmt.Errorf("%w: close flate reader: %v", ErrCorrupt, cerr)
+		}
+	}
+	return out, nil
 }
 
 func sliceBlockRecord(raw []byte, idx uint32) ([]byte, error) {
@@ -856,7 +982,7 @@ func Verify(path string) (Stats, error) {
 	}
 
 	// Verify Section 1: WorksData blocks + section CRC32.
-	blockRecCounts := make(map[uint64]uint32)
+	blockMeta := make(map[uint64]verifiedBlockMeta)
 	var workBlocks uint64
 	if h.WorksData.Length > 0 {
 		h1 := crc32.NewIEEE()
@@ -875,8 +1001,14 @@ func Verify(path string) (Stats, error) {
 			uncompLen := binary.LittleEndian.Uint32(hdr[0:4])
 			compLen := binary.LittleEndian.Uint32(hdr[4:8])
 			flag := binary.LittleEndian.Uint32(hdr[8:12])
+			if compLen > maxWorkBlockCompressedBytes {
+				return Stats{}, fmt.Errorf("%w: work block compressed size %d exceeds limit at offset %d", ErrCorrupt, compLen, off)
+			}
+			if uncompLen > maxWorkBlockUncompressedBytes {
+				return Stats{}, fmt.Errorf("%w: work block uncompressed size %d exceeds limit at offset %d", ErrCorrupt, uncompLen, off)
+			}
 			blockLen := uint64(blockHeaderBytes) + uint64(compLen) + uint64(blockTrailerBytes)
-			if blockLen > end-off {
+			if blockLen > end-off || blockLen > math.MaxUint32 {
 				return Stats{}, fmt.Errorf("%w: work block extends past WorksData", ErrCorrupt)
 			}
 			payload := make([]byte, compLen)
@@ -901,11 +1033,11 @@ func Verify(path string) (Stats, error) {
 				raw = payload
 			case blockFlagFlate:
 				fr := flate.NewReader(bytes.NewReader(payload))
-				raw = make([]byte, uncompLen)
-				_, err := io.ReadFull(fr, raw)
-				_ = fr.Close()
-				if err != nil {
-					return Stats{}, fmt.Errorf("%w: inflate block at offset %d: %v", ErrCorrupt, off, err)
+				var rerr error
+				raw, rerr = readBoundedFlate(fr, uncompLen, len(payload))
+				if rerr != nil {
+					_ = fr.Close()
+					return Stats{}, fmt.Errorf("inflate block at offset %d: %w", off, rerr)
 				}
 			default:
 				return Stats{}, fmt.Errorf("%w: unknown block flag %d at offset %d", ErrCorrupt, flag, off)
@@ -914,7 +1046,20 @@ func Verify(path string) (Stats, error) {
 				return Stats{}, fmt.Errorf("%w: short uncompressed block at offset %d", ErrCorrupt, off)
 			}
 			rc := binary.LittleEndian.Uint32(raw[0:4])
-			blockRecCounts[off] = rc
+			dirEnd := uint64(4) + (uint64(rc)+1)*4
+			if dirEnd > uint64(len(raw)) {
+				return Stats{}, fmt.Errorf("%w: block directory out of bounds at offset %d", ErrCorrupt, off)
+			}
+			prevEnd := uint32(dirEnd)
+			for idx := range rc {
+				startOff := binary.LittleEndian.Uint32(raw[4+idx*4 : 8+idx*4])
+				endOff := binary.LittleEndian.Uint32(raw[8+idx*4 : 12+idx*4])
+				if startOff < prevEnd || endOff < startOff || uint64(endOff) > uint64(len(raw)) {
+					return Stats{}, fmt.Errorf("%w: invalid block record range [%d:%d] at offset %d", ErrCorrupt, startOff, endOff, off)
+				}
+				prevEnd = endOff
+			}
+			blockMeta[off] = verifiedBlockMeta{recCount: rc, blockLen: uint32(blockLen)}
 			countedWorks += uint64(rc)
 			workBlocks++
 
@@ -938,7 +1083,7 @@ func Verify(path string) (Stats, error) {
 	}
 
 	// Verify Section 2: WorksIndex.
-	if err := verifyWorksIndex(f, h, blockRecCounts); err != nil {
+	if err := verifyWorksIndex(f, h, blockMeta); err != nil {
 		return Stats{}, err
 	}
 	// Verify Section 3: ISBNIndex.
@@ -971,7 +1116,12 @@ func Verify(path string) (Stats, error) {
 	}, nil
 }
 
-func verifyWorksIndex(f *os.File, h Header, blockRecCounts map[uint64]uint32) error {
+type verifiedBlockMeta struct {
+	recCount uint32
+	blockLen uint32
+}
+
+func verifyWorksIndex(f *os.File, h Header, blockMeta map[uint64]verifiedBlockMeta) error {
 	sec := h.WorksIndex
 	if sec.Length == 0 {
 		if h.WorkCount != 0 {
@@ -1002,12 +1152,16 @@ func verifyWorksIndex(f *os.File, h Header, blockRecCounts map[uint64]uint32) er
 			wk := binary.LittleEndian.Uint32(page[eo : eo+4])
 			inIdx := binary.LittleEndian.Uint32(page[eo+4 : eo+8])
 			bOff := binary.LittleEndian.Uint64(page[eo+8 : eo+16])
+			bLen := binary.LittleEndian.Uint32(page[eo+16 : eo+20])
 			if total > 0 && wk <= prev {
 				return fmt.Errorf("%w: WorksIndex not strictly ascending (%d after %d)", ErrCorrupt, wk, prev)
 			}
-			rc, ok := blockRecCounts[bOff]
-			if !ok || inIdx >= rc {
+			bm, ok := blockMeta[bOff]
+			if !ok {
 				return fmt.Errorf("%w: WorksIndex entry %d points to invalid block (%d, %d)", ErrCorrupt, wk, bOff, inIdx)
+			}
+			if inIdx >= bm.recCount || bLen != bm.blockLen {
+				return fmt.Errorf("%w: WorksIndex entry %d block mismatch (%d, idx=%d, len=%d)", ErrCorrupt, wk, bOff, inIdx, bLen)
 			}
 			prev = wk
 			total++

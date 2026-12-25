@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"hash/crc32"
+	"math"
 	"os"
 	"slices"
 )
@@ -155,6 +156,12 @@ func decodePostingList(buf []byte) (postingList, error) {
 		return postingList{}, fmt.Errorf("%w: posting list length mismatch", ErrCorrupt)
 	}
 
+	// Each posting takes at least 2 bytes (delta uvarint + popularity uvarint).
+	// Reject forged docCount headers before allocating the slice.
+	if uint64(docCount) > uint64(len(raw))/2 {
+		return postingList{}, fmt.Errorf("%w: posting docCount %d exceeds payload bounds (%d bytes)", ErrCorrupt, docCount, len(raw))
+	}
+
 	items := make([]compactPosting, docCount)
 	var prev uint32
 	for i := range docCount {
@@ -170,6 +177,12 @@ func decodePostingList(buf []byte) (postingList, error) {
 		raw = raw[n:]
 		if i > 0 && delta == 0 {
 			return postingList{}, fmt.Errorf("%w: non-ascending posting work ID", ErrCorrupt)
+		}
+		if delta > uint64(math.MaxUint32-prev) {
+			return postingList{}, fmt.Errorf("%w: posting work ID overflow", ErrCorrupt)
+		}
+		if pop > math.MaxUint16 {
+			return postingList{}, fmt.Errorf("%w: posting popularity overflow", ErrCorrupt)
 		}
 		workNum := prev + uint32(delta)
 		prev = workNum

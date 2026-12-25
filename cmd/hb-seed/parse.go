@@ -505,6 +505,10 @@ func parseYear(s string) int16 {
 		if (n == 3 || n == 4) &&
 			(start == 0 || !isWordByte(s[start-1])) &&
 			(end == len(s) || !isWordByte(s[end])) {
+			if end < len(s) && s[end] == '?' {
+				// Skip uncertain year/decade tokens like "199?" or "1995?".
+				continue
+			}
 			val := 0
 			for j := start; j < end; j++ {
 				val = val*10 + int(s[j]-'0')
@@ -517,8 +521,11 @@ func parseYear(s string) int16 {
 		// If a digit run is followed by non-word or was longer than 4, continue
 		// scanning only if non-ASCII might affect \b semantics.
 		if n > 4 {
-			if m := yearPattern.FindStringSubmatch(s); m != nil {
-				if y, err := strconv.Atoi(m[1]); err == nil && y > 0 && y <= maxPlausibleYear {
+			if idx := yearPattern.FindStringSubmatchIndex(s); idx != nil {
+				if idx[3] < len(s) && s[idx[3]] == '?' {
+					return 0
+				}
+				if y, err := strconv.Atoi(s[idx[2]:idx[3]]); err == nil && y > 0 && y <= maxPlausibleYear {
 					return int16(y)
 				}
 			}
