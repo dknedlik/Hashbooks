@@ -69,7 +69,11 @@ Zero compiler warnings, formatting diffs, vet issues, or static-analysis finding
   - Even vendoring `htmx` (~14 KB gzipped, ~4,000 LOC third-party) pulls in features HashBooks does not need and breaks zero-third-party-code purity.
   - The 3 missing hypermedia primitives — **live keystroke search** (`data-live-search` via debounced `fetch` + `AbortController` + fragment swap + `history.replaceState`, strictly L1 RAM and never hitting Open Library on keystroke), **in-place form swaps** (`data-swap="#target"`), and **1-click copy** (`data-copy`) — take ~65 lines (`< 1 KB` gzipped) of dependency-free vanilla JS, effectively a tiny polyfill for HTML attributes browsers have not standardized yet.
   - **Modern HTML/CSS first everywhere else:** Native `popover="auto"` for dismissible menus/modals, `@view-transition { navigation: auto; }` for smooth navigations, and CSS `:has()` for hover/input states keep `app.js` well under 1 KB gzipped.
-- **Non-negotiable guardrail:** 100% zero-JS fallback parity remains mandatory and tested, `app.js` is hard-capped at `≤ 1,024 bytes` gzipped by an automated test, and an optional strict Zero-JS user setting (`CSP: script-src 'none'`, omitting the `<script>` tag) preserves the pure no-JS experience for anyone who wants it.
+- **Implementation guardrails:**
+  - **No duplicate partial templates for `data-swap`:** `data-swap="#target"` posts to the exact same PRG endpoint as Zero-JS, parses the returned HTML with `DOMParser`, and swaps `#target` (using a coarse container like `#book-main` or `#shelf-results` so coupled server-side effects such as 100% auto-finish stay in sync — zero template duplication and guaranteed 0-JS parity).
+  - **IME & focus safety on `data-live-search`:** Ignore `e.isComposing` events (so CJK/IME book titles do not fire mid-character fetches) and always swap a results container *outside* `<input>` so focus and cursor position never drop.
+  - **Cookie-backed strict Zero-JS toggle:** Persist the strict Zero-JS preference in a cookie (`hb_nojs` / `__Host-hb_nojs`, toggled from Settings) so `CSP: script-src 'none'` (with `<script>` omitted) works seamlessly on both authenticated and unauthenticated pages (`/`, `/login`, `/s/{token}`) with zero store schema changes.
+- **Non-negotiable guardrail:** 100% zero-JS fallback parity remains mandatory and tested, `app.js` is hard-capped at `≤ 1,024 bytes` gzipped by an automated test, and the strict Zero-JS setting preserves the pure no-JS experience for anyone who wants it.
 
 ---
 
