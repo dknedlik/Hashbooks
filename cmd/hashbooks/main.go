@@ -409,6 +409,7 @@ func runBackup(args []string, stdout, stderr io.Writer) int {
 	dataDir := fs.String("data", envString("HB_DATA", "PZ_DATA", "./data"), "Source store directory")
 	outDir := fs.String("out", "", "Destination backup directory")
 	adminSockFlag := fs.String("admin-sock", envString("HB_ADMIN_SOCK", "", ""), "Unix socket path of running server (default <data>/admin.sock, \"none\" for offline only)")
+	fullVerify := fs.Bool("full-verify", false, "Run full semantic store verification instead of O(1)-RAM structural verification")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -428,6 +429,11 @@ func runBackup(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
+	verifyFn := store.VerifyBackupStructural
+	if *fullVerify {
+		verifyFn = store.VerifyBackup
+	}
+
 	adminSock := resolveAdminSock(*dataDir, *adminSockFlag)
 	var liveResp adminBackupResponse
 	reached, err := tryAdminPost(adminSock, "/backup", adminBackupRequest{DataDir: absData, Out: absOut}, &liveResp)
@@ -436,7 +442,7 @@ func runBackup(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	if reached {
-		lsn, err := store.VerifyBackup(absOut)
+		lsn, err := verifyFn(absOut)
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "error verifying backup %q: %v\n", *outDir, err)
 			return 1
@@ -460,7 +466,7 @@ func runBackup(args []string, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintf(stderr, "error closing store: %v\n", closeErr)
 		return 1
 	}
-	lsn, err := store.VerifyBackup(absOut)
+	lsn, err := verifyFn(absOut)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "error verifying backup %q: %v\n", *outDir, err)
 		return 1
@@ -524,10 +530,15 @@ func runVerify(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	dataDir := fs.String("data", envString("HB_DATA", "PZ_DATA", "./data"), "Store directory to verify")
+	structural := fs.Bool("structural", false, "Run O(1)-RAM structural verification (framing, CRC32, LSN, totp.key) instead of full semantic verification")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	lsn, err := store.VerifyBackup(*dataDir)
+	verifyFn := store.VerifyBackup
+	if *structural {
+		verifyFn = store.VerifyBackupStructural
+	}
+	lsn, err := verifyFn(*dataDir)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "verification failed: %v\n", err)
 		return 1

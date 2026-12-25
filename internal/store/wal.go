@@ -127,7 +127,15 @@ func (s *Store) flushGroup(batch []*commitReq) int {
 			case opEdition:
 				arena = len(s.editionText)
 			}
-			if err == nil && n != 0 && (len(next) > maxGroupBytes || uint64(arena)+uint64(len(next)) > math.MaxUint32) {
+			searchLimit := s.searchArenaMax()
+			s.searchMu.RLock()
+			searchVocab := uint64(len(s.search.baseVocabBytes)) + s.search.deltaVocabBytes
+			searchPost := uint64(len(s.search.basePostings)) + s.search.deltaPostingEst
+			s.searchMu.RUnlock()
+			frameLen := uint64(len(next) - len(buf))
+			searchOverflow := (r.op == opWork || r.op == opEdition) &&
+				(searchVocab+2*uint64(len(buf))+2*frameLen > searchLimit || searchPost+5*uint64(len(buf))+5*frameLen > searchLimit)
+			if err == nil && n != 0 && (len(next) > maxGroupBytes || uint64(arena)+uint64(len(next)) > math.MaxUint32 || searchOverflow) {
 				if newID {
 					*id = 0
 				}
@@ -469,6 +477,10 @@ func (s *Store) replayWAL() error {
 
 // scanWAL reads a stable-length prefix. A nil Store checks frames without replay.
 func scanWAL(f walReader, base uint64, s *Store) (scan walScan, err error) {
+	return scanWALHook(f, base, s, nil)
+}
+
+func scanWALHook(f walReader, base uint64, s *Store, onRecord func(op byte, payload []byte) error) (scan walScan, err error) {
 	info, err := f.Stat()
 	if err != nil {
 		return scan, err
@@ -512,9 +524,15 @@ func scanWAL(f walReader, base uint64, s *Store) (scan walScan, err error) {
 			(lsn > base && lsn != max(base, scan.last)+1) {
 			return badFrame("invalid LSN", false)
 		}
+		payload := body[:len(body)-crcSize]
+		if onRecord != nil {
+			if err := onRecord(header[5], payload); err != nil {
+				return badFrame(fmt.Sprintf("LSN %d: %v", lsn, err), false)
+			}
+		}
 		if lsn > base {
 			if s != nil {
-				if err := s.applyPayload(header[5], body[:len(body)-crcSize], false, nil); err != nil {
+				if err := s.applyPayload(header[5], payload, false, nil); err != nil {
 					return badFrame(fmt.Sprintf("LSN %d: %v", lsn, err), false)
 				}
 				s.lsn.Store(lsn)

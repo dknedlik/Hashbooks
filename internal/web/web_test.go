@@ -1929,6 +1929,111 @@ func TestAppJSGzipBudgetAndSafety(t *testing.T) {
 	}
 }
 
+func TestPrecompressedStaticAssetsAndETag(t *testing.T) {
+	env := newTestEnv(t, Options{InsecureHTTP: true, DisableRateLimit: true})
+	for _, path := range []string{"/static/app.js", "/static/app.css", "/static/icon.svg", "/manifest.webmanifest"} {
+		t.Run(path, func(t *testing.T) {
+			fsName := strings.TrimPrefix(path, "/static/")
+			fsName = strings.TrimPrefix(fsName, "/")
+			raw, err := staticFS.ReadFile("static/" + fsName)
+			if err != nil {
+				t.Fatalf("read static/%s: %v", fsName, err)
+			}
+
+			// 1. Gzip request serves pre-compressed bytes (or raw if smaller) with gz ETag + Content-Length.
+			gzRec := env.do(http.MethodGet, path, nil, "", nil, map[string]string{"Accept-Encoding": "gzip"})
+			if gzRec.Code != http.StatusOK {
+				t.Fatalf("GET %s (gzip) = %d, want 200", path, gzRec.Code)
+			}
+			gzETag := gzRec.Header().Get("ETag")
+			if gzETag == "" {
+				t.Fatalf("GET %s missing ETag header", path)
+			}
+			if gotCL := gzRec.Header().Get("Content-Length"); gotCL != fmt.Sprintf("%d", gzRec.Body.Len()) {
+				t.Fatalf("GET %s Content-Length = %q, want %d", path, gotCL, gzRec.Body.Len())
+			}
+			isGzip := gzRec.Header().Get("Content-Encoding") == "gzip"
+			var decoded []byte
+			if isGzip {
+				if !strings.Contains(strings.ToLower(gzRec.Header().Get("Vary")), "accept-encoding") {
+					t.Fatalf("GET %s missing Vary: Accept-Encoding", path)
+				}
+				gr, err := gzip.NewReader(bytes.NewReader(gzRec.Body.Bytes()))
+				if err != nil {
+					t.Fatalf("gunzip %s: %v", path, err)
+				}
+				decoded, err = io.ReadAll(gr)
+				_ = gr.Close()
+				if err != nil {
+					t.Fatalf("read gunzipped %s: %v", path, err)
+				}
+			} else {
+				decoded = gzRec.Body.Bytes()
+			}
+			if !bytes.Equal(decoded, raw) {
+				t.Fatalf("GET %s (gzip) decoded bytes mismatch", path)
+			}
+			t.Logf("%s: %d B raw, %d B served (encoding=%q, etag=%s)", path, len(raw), gzRec.Body.Len(), gzRec.Header().Get("Content-Encoding"), gzETag)
+
+			// 2. If-None-Match matching gzETag returns 304 Not Modified (strong, weak, list, wildcard).
+			for _, inm := range []string{gzETag, "W/" + gzETag, `"other", ` + gzETag, "*"} {
+				notMod := env.do(http.MethodGet, path, nil, "", nil, map[string]string{
+					"Accept-Encoding": "gzip",
+					"If-None-Match":   inm,
+				})
+				if notMod.Code != http.StatusNotModified {
+					t.Fatalf("GET %s If-None-Match=%q = %d, want 304", path, inm, notMod.Code)
+				}
+				if notMod.Body.Len() != 0 {
+					t.Fatalf("GET %s 304 should have empty body, got %d bytes", path, notMod.Body.Len())
+				}
+			}
+
+			// 3. Non-gzip request falls back to raw uncompressed body with distinct strong rawETag.
+			rawRec := env.do(http.MethodGet, path, nil, "", nil, map[string]string{"Accept-Encoding": "identity"})
+			if rawRec.Code != http.StatusOK {
+				t.Fatalf("GET %s (identity) = %d, want 200", path, rawRec.Code)
+			}
+			if ce := rawRec.Header().Get("Content-Encoding"); ce != "" {
+				t.Fatalf("GET %s (identity) Content-Encoding = %q, want empty", path, ce)
+			}
+			if !bytes.Equal(rawRec.Body.Bytes(), raw) {
+				t.Fatalf("GET %s (identity) body mismatch", path)
+			}
+			rawETag := rawRec.Header().Get("ETag")
+			if isGzip {
+				if rawETag == gzETag {
+					t.Fatalf("GET %s expected distinct ETags for raw (%q) vs gzip (%q)", path, rawETag, gzETag)
+				}
+				// Sending raw ETag with Accept-Encoding: gzip must NOT return 304.
+				crossGzip := env.do(http.MethodGet, path, nil, "", nil, map[string]string{
+					"Accept-Encoding": "gzip",
+					"If-None-Match":   rawETag,
+				})
+				if crossGzip.Code != http.StatusOK {
+					t.Fatalf("GET %s (gzip with raw ETag) = %d, want 200", path, crossGzip.Code)
+				}
+				// Sending gz ETag with Accept-Encoding: identity must NOT return 304.
+				crossRaw := env.do(http.MethodGet, path, nil, "", nil, map[string]string{
+					"Accept-Encoding": "identity",
+					"If-None-Match":   gzETag,
+				})
+				if crossRaw.Code != http.StatusOK {
+					t.Fatalf("GET %s (identity with gz ETag) = %d, want 200", path, crossRaw.Code)
+				}
+			}
+			// Matching raw ETag with Accept-Encoding: identity returns 304.
+			rawNotMod := env.do(http.MethodGet, path, nil, "", nil, map[string]string{
+				"Accept-Encoding": "identity",
+				"If-None-Match":   rawETag,
+			})
+			if rawNotMod.Code != http.StatusNotModified {
+				t.Fatalf("GET %s (identity with raw ETag) = %d, want 304", path, rawNotMod.Code)
+			}
+		})
+	}
+}
+
 func TestLiveSearchAndStrictZeroJSMode(t *testing.T) {
 	var remoteSearchCalls atomic.Int32
 	var remoteOtherCalls atomic.Int32

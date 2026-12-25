@@ -85,6 +85,11 @@ func (s *Store) putEdition(op byte, e *model.Edition, m mutation) error {
 	if size > math.MaxUint32 {
 		return ErrInvalid
 	}
+	if m.mode != recovery && m.mode != publishing && changed[edTitle] {
+		if err := s.checkSearchAdmission(uint64(len(e.Title))); err != nil {
+			return err
+		}
+	}
 	if err := s.commit(op, e, m); err != nil || m.mode == staging {
 		return err
 	}
@@ -144,8 +149,13 @@ func (s *Store) putEdition(op byte, e *model.Edition, m mutation) error {
 		repack := s.updateSearch(e.WorkID, previous)
 		s.searchMu.Unlock()
 		if repack {
-			s.repackSearch()
+			if err := s.repackSearch(); err != nil {
+				s.failed = err
+				return err
+			}
 		}
+	} else if m.mode == recovery && changed[edTitle] {
+		s.markReplayDirty(e.WorkID)
 	}
 	return nil
 }

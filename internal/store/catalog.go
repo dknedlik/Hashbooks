@@ -197,6 +197,20 @@ func (s *Store) putWork(op byte, w *model.Work, m mutation) error {
 			}
 		}
 	}
+	if m.mode != recovery && m.mode != publishing && (titleChanged || authorsChanged) {
+		var extra uint64
+		if titleChanged {
+			extra += uint64(len(w.Title))
+		}
+		if authorsChanged {
+			for _, name := range w.Authors {
+				extra += uint64(len(name))
+			}
+		}
+		if err := s.checkSearchAdmission(extra); err != nil {
+			return err
+		}
+	}
 	if err := s.commit(op, w, m); err != nil || m.mode == staging {
 		return err
 	}
@@ -260,8 +274,13 @@ func (s *Store) putWork(op byte, w *model.Work, m mutation) error {
 		repack := s.updateSearch(w.ID, previous)
 		s.searchMu.Unlock()
 		if repack {
-			s.repackSearch()
+			if err := s.repackSearch(); err != nil {
+				s.failed = err
+				return err
+			}
 		}
+	} else if m.mode == recovery && (titleChanged || authorsChanged || popularityChanged) {
+		s.markReplayDirty(w.ID)
 	}
 	return nil
 }

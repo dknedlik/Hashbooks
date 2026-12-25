@@ -3,6 +3,7 @@ package store
 import (
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"os"
 	"path/filepath"
 	"testing"
@@ -271,4 +272,90 @@ func storeFiles(t *testing.T, dir string) map[string]string {
 		files[entry.Name()] = string(capture(os.ReadFile(filepath.Join(dir, entry.Name()))).must(t))
 	}
 	return files
+}
+
+func TestVerifyBackupStructural(t *testing.T) {
+	// Empty dir fails.
+	empty := t.TempDir()
+	expect(t, capture(VerifyBackupStructural(empty)).err, ErrCorrupt)
+
+	// Valid snapshot + WAL + TOTP key passes and returns highest LSN.
+	dir := t.TempDir()
+	s := capture(Open(dir, Options{DisableSync: true})).must(t)
+	capture(s.CreateUser(model.User{Key: "alice", Handle: "alice", TOTPSecretEnc: []byte{1, 2, 3}})).must(t)
+	capture(s.PutWork(model.Work{Key: "w:1", Title: "Snap Work"})).must(t)
+	check(t, s.Compact())
+	capture(s.PutWork(model.Work{Key: "w:2", Title: "WAL Work"})).must(t)
+	check(t, s.Close())
+
+	keyPath := filepath.Join(dir, "totp.key")
+	// Missing required totp.key fails.
+	expect(t, capture(VerifyBackupStructural(dir)).err, ErrCorrupt)
+	// Invalid totp.key length fails.
+	check(t, os.WriteFile(keyPath, make([]byte, 31), 0600))
+	expect(t, capture(VerifyBackupStructural(dir)).err, ErrCorrupt)
+	// Valid 32-byte totp.key passes.
+	check(t, os.WriteFile(keyPath, make([]byte, 32), 0600))
+	equal(t, capture(VerifyBackupStructural(dir)).must(t), uint64(3))
+
+	// Snapshot-only passes.
+	snapOnly := t.TempDir()
+	s2 := capture(Open(snapOnly, Options{DisableSync: true})).must(t)
+	capture(s2.PutWork(model.Work{Key: "w:1", Title: "Only Snap"})).must(t)
+	check(t, s2.Compact())
+	check(t, s2.Close())
+	check(t, os.Remove(filepath.Join(snapOnly, "wal.log")))
+	equal(t, capture(VerifyBackupStructural(snapOnly)).must(t), uint64(1))
+	// Unexpected corrupt totp.key even without TOTP user fails.
+	check(t, os.WriteFile(filepath.Join(snapOnly, "totp.key"), []byte("short"), 0600))
+	expect(t, capture(VerifyBackupStructural(snapOnly)).err, ErrCorrupt)
+	check(t, os.Remove(filepath.Join(snapOnly, "totp.key")))
+
+	// Missing snapshot.bin while snapshot.prev.bin exists fails.
+	prevOnly := t.TempDir()
+	check(t, os.WriteFile(filepath.Join(prevOnly, "snapshot.prev.bin"), []byte("x"), 0600))
+	expect(t, capture(VerifyBackupStructural(prevOnly)).err, ErrCorrupt)
+
+	// Corrupted snapshot CRC fails.
+	snapCorrupt := t.TempDir()
+	origSnap := capture(os.ReadFile(filepath.Join(dir, "snapshot.bin"))).must(t)
+	badSnap := append([]byte(nil), origSnap...)
+	badSnap[len(badSnap)-1] ^= 1
+	check(t, os.WriteFile(filepath.Join(snapCorrupt, "snapshot.bin"), badSnap, 0600))
+	expect(t, capture(VerifyBackupStructural(snapCorrupt)).err, ErrCorrupt)
+
+	// Corrupted WAL CRC fails.
+	walCorrupt := t.TempDir()
+	check(t, os.WriteFile(filepath.Join(walCorrupt, "snapshot.bin"), origSnap, 0600))
+	check(t, os.WriteFile(filepath.Join(walCorrupt, "totp.key"), make([]byte, 32), 0600))
+	origWAL := capture(os.ReadFile(filepath.Join(dir, "wal.log"))).must(t)
+	badWAL := append([]byte(nil), origWAL...)
+	badWAL[len(badWAL)-1] ^= 1
+	check(t, os.WriteFile(filepath.Join(walCorrupt, "wal.log"), badWAL, 0600))
+	expect(t, capture(VerifyBackupStructural(walCorrupt)).err, ErrCorrupt)
+
+	// Corrupted WAL LSN gap fails.
+	walGap := t.TempDir()
+	gapFrame := capture(encodeFrame(nil, opWork, &model.Work{ID: 9, Title: "Gap"}, 10)).must(t)
+	check(t, os.WriteFile(filepath.Join(walGap, "snapshot.bin"), origSnap, 0600))
+	check(t, os.WriteFile(filepath.Join(walGap, "totp.key"), make([]byte, 32), 0600))
+	check(t, os.WriteFile(filepath.Join(walGap, "wal.log"), gapFrame, 0600))
+	expect(t, capture(VerifyBackupStructural(walGap)).err, ErrCorrupt)
+
+	// Valid frame CRC with corrupt TLV framing inside payload fails.
+	walBadTLV := t.TempDir()
+	hdr := make([]byte, walHeader)
+	copy(hdr, walMagic)
+	hdr[4], hdr[5] = version, opWork
+	byteOrder.PutUint64(hdr[8:16], 1)
+	badPayload := []byte{0x00, 0xff} // invalid tag 0
+	byteOrder.PutUint32(hdr[16:20], uint32(len(badPayload)))
+	frame := append(hdr, badPayload...)
+	frame = byteOrder.AppendUint32(frame, crc32Checksum(frame))
+	check(t, os.WriteFile(filepath.Join(walBadTLV, "wal.log"), frame, 0600))
+	expect(t, capture(VerifyBackupStructural(walBadTLV)).err, ErrCorrupt)
+}
+
+func crc32Checksum(b []byte) uint32 {
+	return crc32.ChecksumIEEE(b)
 }

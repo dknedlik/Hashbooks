@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"html/template"
 	"io"
-	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
@@ -318,6 +317,51 @@ func parseRatingInput(s string) (model.Rating, error) {
 
 // ---------- Static & Covers ----------
 
+func etagMatches(ifNoneMatch, etag string) bool {
+	if ifNoneMatch == "" {
+		return false
+	}
+	for part := range strings.SplitSeq(ifNoneMatch, ",") {
+		cand := strings.TrimSpace(part)
+		if cand == "*" {
+			return true
+		}
+		cand = strings.TrimPrefix(cand, "W/")
+		if cand == etag {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) serveStaticAsset(w http.ResponseWriter, r *http.Request, asset *staticAsset) {
+	useGzip := len(asset.gzipped) > 0 && acceptsGzip(r)
+	etag := asset.rawETag
+	body := asset.raw
+	if useGzip {
+		etag = asset.gzETag
+		body = asset.gzipped
+	}
+	w.Header().Set("Content-Type", asset.contentType)
+	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	w.Header().Set("ETag", etag)
+	if len(asset.gzipped) > 0 {
+		addVaryAcceptEncoding(w.Header())
+	}
+	if etagMatches(r.Header.Get("If-None-Match"), etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	if useGzip {
+		w.Header().Set("Content-Encoding", "gzip")
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(body)
+	}
+}
+
 func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimPrefix(r.URL.Path, "/static/")
 	clean := path.Clean("/" + name)
@@ -326,42 +370,21 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 		s.renderError(w, r, http.StatusNotFound, "Asset not found.")
 		return
 	}
-	data, err := fs.ReadFile(s.staticSub, clean)
-	if err != nil {
+	asset, ok := s.staticAssets[clean]
+	if !ok {
 		s.renderError(w, r, http.StatusNotFound, "Asset not found.")
 		return
 	}
-	switch path.Ext(clean) {
-	case ".css":
-		w.Header().Set("Content-Type", "text/css; charset=utf-8")
-	case ".js":
-		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
-	case ".svg":
-		w.Header().Set("Content-Type", "image/svg+xml")
-	case ".webmanifest":
-		w.Header().Set("Content-Type", "application/manifest+json; charset=utf-8")
-	case ".png":
-		w.Header().Set("Content-Type", "image/png")
-	case ".jpg", ".jpeg":
-		w.Header().Set("Content-Type", "image/jpeg")
-	default:
-		w.Header().Set("Content-Type", "application/octet-stream")
-	}
-	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(data)
+	s.serveStaticAsset(w, r, asset)
 }
 
 func (s *Server) handleManifest(w http.ResponseWriter, r *http.Request) {
-	data, err := fs.ReadFile(s.staticSub, "manifest.webmanifest")
-	if err != nil {
+	asset, ok := s.staticAssets["manifest.webmanifest"]
+	if !ok {
 		s.renderError(w, r, http.StatusNotFound, "Manifest not found.")
 		return
 	}
-	w.Header().Set("Content-Type", "application/manifest+json; charset=utf-8")
-	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(data)
+	s.serveStaticAsset(w, r, asset)
 }
 
 func (s *Server) handleCoverFile(w http.ResponseWriter, r *http.Request) {

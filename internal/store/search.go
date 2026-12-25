@@ -65,6 +65,8 @@ type searchIndex struct {
 	deltaAdd        map[string][]uint32
 	deltaExactTitle map[uint64][]uint32
 	overridden      map[uint32]struct{}
+	deltaVocabBytes uint64
+	deltaPostingEst uint64
 	deltaDocs       int
 }
 
@@ -311,7 +313,7 @@ func (x *searchIndex) add(term string, id uint32) {
 	if len(term) > math.MaxUint16 {
 		return
 	}
-	ids := x.deltaAdd[term]
+	ids, existed := x.deltaAdd[term]
 	i := len(ids)
 	if i > 0 && ids[i-1] >= id {
 		var found bool
@@ -323,6 +325,10 @@ func (x *searchIndex) add(term string, id uint32) {
 	// Map assignment can replace the stored key, so clone on updates too.
 	// This keeps dictionary keys from retaining the full normalized text.
 	x.deltaAdd[strings.Clone(term)] = slices.Insert(ids, i, id)
+	if !existed {
+		x.deltaVocabBytes += uint64(len(term))
+	}
+	x.deltaPostingEst += 5
 }
 
 // Live updates hold walMu and searchMu.
@@ -349,8 +355,14 @@ func (s *Store) updateSearch(id uint32, old searchDoc) bool {
 	for _, term := range old.terms {
 		ids := x.deltaAdd[term]
 		if i, ok := slices.BinarySearch(ids, id); ok {
+			if x.deltaPostingEst >= 5 {
+				x.deltaPostingEst -= 5
+			}
 			if len(ids) == 1 {
 				delete(x.deltaAdd, term)
+				if x.deltaVocabBytes >= uint64(len(term)) {
+					x.deltaVocabBytes -= uint64(len(term))
+				}
 			} else {
 				x.deltaAdd[strings.Clone(term)] = slices.Delete(ids, i, i+1)
 			}
@@ -533,8 +545,45 @@ func (x *searchIndex) exactTitles(hash uint64) []uint32 {
 
 // Incremental repacks copy unchanged compressed lists. A full rebuild here
 // would repeatedly tokenize the entire catalog while importing new works.
-func (s *Store) repackSearch() {
-	x := &s.search
+func (s *Store) repackSearch() error {
+	next, err := s.buildRepackedSearch(&s.search)
+	if err != nil {
+		return err
+	}
+	s.searchMu.Lock()
+	s.search = next
+	s.searchMu.Unlock()
+	return nil
+}
+
+// maybeRepackSearchOutsideWAL repacks the search index without holding walMu.
+// It acquires searchMu.Lock -> catalogMu.RLock (matching canonical lock order)
+// so non-search writers (libraries, sessions, notes) never stall.
+func (s *Store) maybeRepackSearchOutsideWAL() error {
+	s.searchMu.Lock()
+	defer s.searchMu.Unlock()
+	if s.search.deltaDocs < searchDeltaLimit {
+		return nil
+	}
+	s.catalogMu.RLock()
+	next, err := s.buildRepackedSearchLocked(&s.search)
+	s.catalogMu.RUnlock()
+	if err != nil {
+		return err
+	}
+	s.search = next
+	return nil
+}
+
+func (s *Store) buildRepackedSearch(x *searchIndex) (searchIndex, error) {
+	next, err := s.buildRepackedSearchLocked(x)
+	if err != nil {
+		return searchIndex{}, err
+	}
+	return next, nil
+}
+
+func (s *Store) buildRepackedSearchLocked(x *searchIndex) (searchIndex, error) {
 	docs := uint32(len(s.works) - 1)
 	keys := make([]string, 0, len(x.deltaAdd))
 	size, terms, termBytes := len(x.basePostings), len(x.baseVocab), len(x.baseVocabBytes)
@@ -563,21 +612,32 @@ func (s *Store) repackSearch() {
 			delta, keys = x.deltaAdd[keys[0]], keys[1:]
 		}
 		if at >= 0 && len(delta) == 0 && len(x.overridden) == 0 {
-			next.copyPosting(x, at)
+			if err := next.copyPosting(x, at); err != nil {
+				return searchIndex{}, err
+			}
 			continue
 		}
 		off := len(next.basePostings)
 		var prev, count uint32
 		for p := x.livePosting(at, delta); p.id != 0; p.next(x.overridden) {
-			next.appendDelta(p.id, prev, count)
+			if err := next.appendDelta(p.id, prev, count); err != nil {
+				return searchIndex{}, err
+			}
 			prev = p.id
 			count++
 		}
 		if count > 0 {
-			next.addVocab(term, off, count)
+			if err := next.addVocab(term, off, count); err != nil {
+				return searchIndex{}, err
+			}
 		}
 	}
-	s.publishSearch(next, x)
+	next.buildVocabRouting()
+	if err := s.buildHighDF(&next, x); err != nil {
+		return searchIndex{}, err
+	}
+	next.indexTitleHashes()
+	return next, nil
 }
 
 func newSearchIndex(docs uint32, terms, termBytes, postings int) searchIndex {
@@ -588,45 +648,56 @@ func newSearchIndex(docs uint32, terms, termBytes, postings int) searchIndex {
 	}
 }
 
-func (x *searchIndex) addVocab(term []byte, off int, count uint32) {
+func (x *searchIndex) addVocab(term []byte, off int, count uint32) error {
 	termOff := len(x.baseVocabBytes)
 	if uint64(termOff)+uint64(len(term)) > math.MaxUint32 || uint64(len(x.basePostings)) > math.MaxUint32 {
-		panic("search index exceeds uint32 arena capacity")
+		return errSearchArenaFull
 	}
 	x.baseVocabBytes = append(x.baseVocabBytes, term...)
 	x.baseVocab = append(x.baseVocab, vocabEntry{
 		termOff: uint32(termOff), termLen: uint16(len(term)), postOff: uint32(off), docCount: count,
 	})
+	return nil
 }
 
-func (x *searchIndex) appendDelta(id, prev, count uint32) {
+func (x *searchIndex) appendDelta(id, prev, count uint32) error {
 	if count != 0 && count%postingSkipStride == 0 {
 		if uint64(len(x.basePostings)) > math.MaxUint32 {
-			panic("search postings exceed uint32 arena capacity")
+			return errSearchArenaFull
 		}
 		x.baseSkips = append(x.baseSkips, postSkip{uint32(len(x.basePostings)), prev})
 	}
 	x.basePostings = binary.AppendUvarint(x.basePostings, uint64(id-prev))
+	return nil
 }
 
-func (x *searchIndex) copyPosting(src *searchIndex, at int) {
+func (x *searchIndex) copyPosting(src *searchIndex, at int) error {
 	off := len(x.basePostings)
 	raw := src.posting(at)
 	entry := src.baseVocab[at]
+	if uint64(off)+uint64(len(raw)) > math.MaxUint32 {
+		return errSearchArenaFull
+	}
 	x.basePostings = append(x.basePostings, raw...)
-	x.addVocab(src.term(entry), off, entry.docCount)
+	if err := x.addVocab(src.term(entry), off, entry.docCount); err != nil {
+		return err
+	}
 	for _, skip := range src.postingSkips(at, len(raw)) {
 		x.baseSkips = append(x.baseSkips, postSkip{uint32(off) + (skip.off - entry.postOff), skip.id})
 	}
+	return nil
 }
 
-func (s *Store) publishSearch(next searchIndex, prev *searchIndex) {
+func (s *Store) publishSearch(next searchIndex, prev *searchIndex) error {
 	next.buildVocabRouting()
-	s.buildHighDF(&next, prev)
+	if err := s.buildHighDF(&next, prev); err != nil {
+		return err
+	}
 	next.indexTitleHashes()
 	s.searchMu.Lock()
 	s.search = next
 	s.searchMu.Unlock()
+	return nil
 }
 
 func (x *searchIndex) findVocab(term string) (int, bool) {
@@ -819,6 +890,32 @@ func (set *candidateSet) collect(limit int, removed map[uint32]struct{}) []uint3
 	return ids
 }
 
+func (x *searchIndex) isHighDF(term string, at int, found bool) bool {
+	delta := x.deltaAdd[term]
+	if !found {
+		return len(delta) > highDFThreshold
+	}
+	base := uint64(x.baseVocab[at].docCount)
+	if len(x.overridden) == 0 {
+		return base+uint64(len(delta)) > highDFThreshold
+	}
+	if base+uint64(len(delta)) <= highDFThreshold {
+		return false
+	}
+	if base > uint64(len(x.overridden))+highDFThreshold {
+		return true
+	}
+	// Exact count only in the rare boundary band with overridden base docs.
+	count := 0
+	for p := x.livePosting(at, delta); p.id != 0; p.next(x.overridden) {
+		count++
+		if count > highDFThreshold {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Store) searchCandidates(terms []queryTerm, phrase []byte, limit int) (ids, exact []uint32) {
 	x := &s.search
 	capacity := math.MaxInt
@@ -830,8 +927,8 @@ func (s *Store) searchCandidates(terms []queryTerm, phrase []byte, limit int) (i
 		term := terms[0].term
 		at, found := x.findVocab(term)
 		prefixLimit := searchPrefixLimit
-		if found && x.baseVocab[at].docCount > highDFThreshold {
-			if limit > 0 && limit <= highDFTopK {
+		if x.isHighDF(term, at, found) {
+			if found && x.baseVocab[at].docCount > highDFThreshold && limit > 0 && limit <= highDFTopK {
 				if ids := x.cachedCandidates(x.highDFPosting(at), term, limit); ids != nil {
 					return ids, exact
 				}

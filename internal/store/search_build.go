@@ -2,11 +2,36 @@ package store
 
 import (
 	"bytes"
+	"fmt"
 	"math"
 	"runtime"
 	"slices"
 	"sync"
 )
+
+var errSearchArenaFull = fmt.Errorf("%w: search index exceeds uint32 arena capacity", ErrInvalid)
+
+func (s *Store) searchArenaMax() uint64 {
+	if s.searchArenaLimit != 0 {
+		return s.searchArenaLimit
+	}
+	return math.MaxUint32
+}
+
+// checkSearchAdmission conservatively verifies that adding extraBytes of
+// search-indexed text will not push the base+delta search arenas past uint32
+// capacity. Callers hold walMu and must invoke this before WAL append.
+func (s *Store) checkSearchAdmission(extraBytes uint64) error {
+	limit := s.searchArenaMax()
+	s.searchMu.RLock()
+	vocab := uint64(len(s.search.baseVocabBytes)) + s.search.deltaVocabBytes
+	postings := uint64(len(s.search.basePostings)) + s.search.deltaPostingEst
+	s.searchMu.RUnlock()
+	if extraBytes > limit/5 || vocab+2*extraBytes > limit || postings+5*extraBytes > limit {
+		return errSearchArenaFull
+	}
+	return nil
+}
 
 type termOccurrence struct {
 	off, id uint32
@@ -18,18 +43,19 @@ type termBuffer struct {
 	rows []termOccurrence
 }
 
-func (b *termBuffer) add(term []byte, id uint32) {
+func (b *termBuffer) add(term []byte, id uint32) error {
 	off := len(b.text)
 	if uint64(off)+uint64(len(term)) > math.MaxUint32 {
-		panic("search token buffer exceeds uint32 arena capacity")
+		return errSearchArenaFull
 	}
 	b.text = append(b.text, term...)
 	b.rows = append(b.rows, termOccurrence{uint32(off), id, uint16(len(term))})
+	return nil
 }
 
 // walMu freezes catalog writes during a rebuild. Open has exclusive access
 // before publication. Workers write disjoint buffers in each phase.
-func (s *Store) rebuildSearch() {
+func (s *Store) rebuildSearch() error {
 	docs := len(s.works) - 1
 	workers := 1
 	if docs >= searchDeltaLimit {
@@ -37,43 +63,69 @@ func (s *Store) rebuildSearch() {
 	}
 	buffers := make([]termBuffer, workers*workers)
 	workerTitles := make([][]titleHashEntry, workers)
+	workerErrs := make([]error, workers)
 	runSearchWorkers(workers, func(w int) {
 		start := int(int64(w) * int64(docs) / int64(workers))
 		end := int(int64(w+1) * int64(docs) / int64(workers))
 		local := buffers[w*workers : (w+1)*workers]
 		titles := make([]titleHashEntry, 0, end-start)
 		var title, author [256]byte
-		for i := start; i < end; i++ {
+		var firstErr error
+		for i := start; i < end && firstErr == nil; i++ {
 			id := uint32(i + 1)
 			emit := func(term []byte) {
-				if len(term) <= math.MaxUint16 {
-					p := fnv64a(term) % uint64(workers)
-					local[p].add(term, id)
+				if firstErr != nil || len(term) > math.MaxUint16 {
+					return
+				}
+				p := fnv64a(term) % uint64(workers)
+				if err := local[p].add(term, id); err != nil {
+					firstErr = err
 				}
 			}
 			s.eachWorkTitle(id, func(raw []byte) {
+				if firstErr != nil {
+					return
+				}
 				name := normalize(title[:], raw)
 				titles = append(titles, titleHashEntry{titleHash(name), id})
 				eachToken(name, emit)
 			})
 			for _, auth := range s.authorIDs(s.works[id]) {
+				if firstErr != nil {
+					break
+				}
 				eachToken(normalize(author[:], s.workAuthorBytes(auth)), emit)
 			}
 		}
+		workerErrs[w] = firstErr
 		workerTitles[w] = titles
 	})
+	for _, err := range workerErrs {
+		if err != nil {
+			return err
+		}
+	}
 
 	shards := make([]searchIndex, workers)
 	runSearchWorkers(workers, func(p int) {
-		shards[p] = packSearchShard(buffers, p, workers)
+		shards[p], workerErrs[p] = packSearchShard(buffers, p, workers)
 	})
+	for _, err := range workerErrs {
+		if err != nil {
+			return err
+		}
+	}
 
 	var next searchIndex
 	if workers == 1 {
 		next = shards[0]
 		next.baseDocs = uint32(docs)
 	} else {
-		next = mergeSearchShards(shards, uint32(docs))
+		var err error
+		next, err = mergeSearchShards(shards, uint32(docs))
+		if err != nil {
+			return err
+		}
 	}
 	titles := workerTitles[0]
 	if workers > 1 {
@@ -81,7 +133,10 @@ func (s *Store) rebuildSearch() {
 	}
 	slices.SortFunc(titles, compareTitleHashes)
 	next.baseExactTitle = slices.Compact(titles)
-	s.publishSearch(next, nil)
+	if err := s.publishSearch(next, nil); err != nil {
+		return err
+	}
+	return nil
 }
 
 func (x *searchIndex) buildVocabRouting() {
@@ -103,10 +158,13 @@ func (x *searchIndex) buildVocabRouting() {
 	fill(1)
 }
 
-func (s *Store) buildHighDF(x, prev *searchIndex) {
+func (s *Store) buildHighDF(x, prev *searchIndex) error {
 	for i, e := range x.baseVocab {
 		if e.docCount > highDFThreshold {
-			off := len(x.baseHighDFIdx) * highDFTopK
+			off := uint64(len(x.baseHighDFIdx)) * highDFTopK
+			if uint64(i) > math.MaxUint32 || off+highDFTopK > math.MaxUint32 {
+				return errSearchArenaFull
+			}
 			x.baseHighDFIdx = append(x.baseHighDFIdx, highDFEntry{vocabIdx: uint32(i), off: uint32(off), n: highDFTopK})
 		}
 	}
@@ -154,6 +212,7 @@ func (s *Store) buildHighDF(x, prev *searchIndex) {
 			}
 		}
 	})
+	return nil
 }
 
 func runSearchWorkers(n int, run func(int)) {
@@ -173,7 +232,7 @@ type rebuildTerm struct {
 	next, last, count, start uint32
 }
 
-func packSearchShard(buffers []termBuffer, shard, stride int) searchIndex {
+func packSearchShard(buffers []termBuffer, shard, stride int) (searchIndex, error) {
 	var text []byte
 	terms := make([]rebuildTerm, 1)
 	heads := make(map[uint64]uint32)
@@ -191,7 +250,7 @@ func packSearchShard(buffers []termBuffer, shard, stride int) searchIndex {
 			}
 			if id == 0 {
 				if uint64(len(text))+uint64(len(word)) > math.MaxUint32 {
-					panic("search vocabulary exceeds uint32 arena capacity")
+					return searchIndex{}, errSearchArenaFull
 				}
 				id = uint32(len(terms))
 				terms = append(terms, rebuildTerm{textSpan: textSpan{uint32(len(text)), uint32(len(word))}, next: head})
@@ -213,7 +272,7 @@ func packSearchShard(buffers []termBuffer, shard, stride int) searchIndex {
 	// Worker ranges and each worker's stream are ordered by work ID, so
 	// aggregating in worker order gives sorted postings with adjacent duplicates.
 	if total > math.MaxUint32 || total > uint64(math.MaxInt) {
-		panic("search postings exceed arena capacity")
+		return searchIndex{}, errSearchArenaFull
 	}
 	var offset uint32
 	for i := 1; i < len(terms); i++ {
@@ -238,12 +297,16 @@ func packSearchShard(buffers []termBuffer, shard, stride int) searchIndex {
 		off := len(next.basePostings)
 		var prev uint32
 		for i, id := range ids[term.start-term.count : term.start] {
-			next.appendDelta(id, prev, uint32(i))
+			if err := next.appendDelta(id, prev, uint32(i)); err != nil {
+				return searchIndex{}, err
+			}
 			prev = id
 		}
-		next.addVocab(term.bytes(text), off, term.count)
+		if err := next.addVocab(term.bytes(text), off, term.count); err != nil {
+			return searchIndex{}, err
+		}
 	}
-	return next
+	return next, nil
 }
 
 type vocabCursor struct {
@@ -264,7 +327,7 @@ func siftVocab(queue []vocabCursor, i int) {
 	}
 }
 
-func mergeSearchShards(shards []searchIndex, docs uint32) searchIndex {
+func mergeSearchShards(shards []searchIndex, docs uint32) (searchIndex, error) {
 	var terms, text, postings int
 	queue := make([]vocabCursor, 0, len(shards))
 	for i := range shards {
@@ -277,7 +340,7 @@ func mergeSearchShards(shards []searchIndex, docs uint32) searchIndex {
 		}
 	}
 	if uint64(text) > math.MaxUint32 || uint64(postings) > math.MaxUint32 {
-		panic("search index exceeds uint32 arena capacity")
+		return searchIndex{}, errSearchArenaFull
 	}
 	next := newSearchIndex(docs, terms, text, postings)
 	for i := len(queue)/2 - 1; i >= 0; i-- {
@@ -286,7 +349,9 @@ func mergeSearchShards(shards []searchIndex, docs uint32) searchIndex {
 	for len(queue) > 0 {
 		cur := &queue[0]
 		x := &shards[cur.shard]
-		next.copyPosting(x, cur.idx)
+		if err := next.copyPosting(x, cur.idx); err != nil {
+			return searchIndex{}, err
+		}
 		cur.idx++
 		if cur.idx == len(x.baseVocab) {
 			queue[0] = queue[len(queue)-1]
@@ -296,5 +361,5 @@ func mergeSearchShards(shards []searchIndex, docs uint32) searchIndex {
 		}
 		siftVocab(queue, 0)
 	}
-	return next
+	return next, nil
 }

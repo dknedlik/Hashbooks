@@ -249,6 +249,33 @@ func lengthValue(src []byte) (value, rest []byte, ok bool) {
 	return src[n:end], src[end:], true
 }
 
+func validateTLVFraming(src []byte) bool {
+	for len(src) != 0 {
+		tag := int(src[0])
+		_, rest, ok := lengthValue(src[1:])
+		if !ok || tag == 0 {
+			return false
+		}
+		src = rest
+	}
+	return true
+}
+
+func hasNonEmptyTag(src []byte, wantTag byte) (found, ok bool) {
+	for len(src) != 0 {
+		tag := src[0]
+		value, rest, valid := lengthValue(src[1:])
+		if !valid || tag == 0 {
+			return false, false
+		}
+		if tag == wantTag && len(value) > 0 {
+			found = true
+		}
+		src = rest
+	}
+	return found, true
+}
+
 func (c *codec) tag(tag byte, size int) {
 	c.dst = binary.AppendUvarint(append(c.dst, tag), uint64(size))
 }

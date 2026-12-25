@@ -741,8 +741,18 @@ func TestOracleInvariantCorruption(t *testing.T) {
 		{"orphan import row", func(s *Store) {
 			s.libs[1].rows = map[uint32]map[uint32]model.ImportRow{1: {0: {JobID: 1, UserID: 1}}}
 		}},
-		{"search posting offset", func(s *Store) { s.search.baseVocab[0].postOff = ^uint32(0) }},
-		{"search vocabulary routing", func(s *Store) { s.search.baseEytz[1].baseIdx = ^uint32(0) }},
+		{"search posting offset", func(s *Store) {
+			if err := s.rebuildSearch(); err != nil {
+				panic(err)
+			}
+			s.search.baseVocab[0].postOff = ^uint32(0)
+		}},
+		{"search vocabulary routing", func(s *Store) {
+			if err := s.rebuildSearch(); err != nil {
+				panic(err)
+			}
+			s.search.baseEytz[1].baseIdx = ^uint32(0)
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := capture(Open(t.TempDir(), Options{DisableSync: true})).must(t)

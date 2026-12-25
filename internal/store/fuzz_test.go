@@ -153,7 +153,7 @@ func FuzzSearchTokenizer(f *testing.F) {
 		capture(s.PutEdition(model.Edition{WorkID: w.ID, Title: string(rawEdition)})).must(t)
 		for _, rebuild := range []bool{false, true} {
 			if rebuild {
-				s.rebuildSearch()
+				check(t, s.rebuildSearch())
 			}
 			s.SearchWorks(string(rawTitle), 10)
 			s.SearchWorks(string(rawEdition), 10)

@@ -119,6 +119,7 @@ func TestSearchRankingAndPrefix(t *testing.T) {
 	equal(t, searchIDs(s, "arrows", 0), []uint32{11, 12, 8})
 	equal(t, len(searchIDs(s, "silv arrow", 0)), 10)
 	check(t, s.Compact())
+	check(t, s.rebuildSearch())
 	equal(t, searchIDs(s, "silver arrow", 20), want)
 	at, _ := s.search.findVocab("arrows")
 	equal(t, s.search.posting(at), []byte{11, 1})
@@ -202,6 +203,7 @@ func TestHighDFExactEquivalence(t *testing.T) {
 	late := put(model.Work{Title: "The X", Authors: []string{"The Writer"}})
 	exact := put(model.Work{Title: "The"})
 	check(t, s.Compact())
+	check(t, s.rebuildSearch())
 	at, found := s.search.findVocab("the")
 	equal(t, found, true)
 	top := slices.Clone(s.search.highDFPosting(at))
@@ -264,10 +266,10 @@ func TestHighDFExactEquivalence(t *testing.T) {
 	all := verify(0)
 	equal(t, slices.Index(all, prefix) > slices.Index(all, authorOnly), true)
 
-	s.repackSearch()
+	check(t, s.repackSearch())
 	verify(20)
 	newTop := put(model.Work{Title: "The"})
-	s.repackSearch()
+	check(t, s.repackSearch())
 	equal(t, verify(20)[0], newTop)
 }
 
@@ -278,7 +280,7 @@ func TestEytzingerVocabLookup(t *testing.T) {
 			terms := make([]string, n)
 			for i := range terms {
 				terms[i] = fmt.Sprintf("term%04d界", 2*i)
-				x.addVocab([]byte(terms[i]), 0, 0)
+				check(t, x.addVocab([]byte(terms[i]), 0, 0))
 			}
 			x.buildVocabRouting()
 			verify := func(q string) {
@@ -404,13 +406,14 @@ func TestSearchRebuildDeterministic(t *testing.T) {
 	capture(s.PutEdition(model.Edition{WorkID: 1, Title: "Alternate search title"})).must(t)
 	capture(s.PutEdition(model.Edition{WorkID: 1, Title: "Alternate Search Title"})).must(t)
 	check(t, s.Compact())
+	check(t, s.rebuildSearch())
 	want := s.search
 
 	procs := runtime.GOMAXPROCS(1)
 	defer runtime.GOMAXPROCS(procs)
 	for _, workers := range []int{1, 3, 16} {
 		runtime.GOMAXPROCS(workers)
-		s.rebuildSearch()
+		check(t, s.rebuildSearch())
 		equal(t, s.search.baseVocab, want.baseVocab)
 		equal(t, s.search.baseVocabBytes, want.baseVocabBytes)
 		equal(t, s.search.baseEytz, want.baseEytz)
@@ -539,7 +542,7 @@ func TestSeedPopularityRankingAndHighDFEquivalence(t *testing.T) {
 	promoted := model.Work{ID: 10, Title: "The Book 0004", Authors: []string{"Ada Writer"}, SeedPopularity: 65535}
 	capture(s.PutWork(promoted)).must(t)
 	equal(t, verify(20)[2], promoted.ID)
-	s.repackSearch()
+	check(t, s.repackSearch())
 	equal(t, verify(20)[2], promoted.ID)
 	check(t, s.Compact())
 	check(t, s.Close())

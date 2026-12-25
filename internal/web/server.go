@@ -4,8 +4,10 @@ package web
 
 import (
 	"bytes"
+	"compress/gzip"
 	"container/list"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"embed"
 	"errors"
@@ -16,6 +18,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"path"
 	"strings"
 	"sync"
 	"time"
@@ -84,7 +87,7 @@ type Server struct {
 	mux    *http.ServeMux
 
 	pages         map[string]*template.Template
-	staticSub     fs.FS
+	staticAssets  map[string]*staticAsset
 	htmlCSP       string
 	strictHTMLCSP string
 
@@ -107,6 +110,78 @@ type Server struct {
 
 	genLimit  *ipLimiter
 	authLimit *ipLimiter
+}
+
+type staticAsset struct {
+	contentType string
+	rawETag     string
+	gzETag      string
+	raw         []byte
+	gzipped     []byte
+}
+
+func staticContentType(name string) string {
+	switch strings.ToLower(path.Ext(name)) {
+	case ".css":
+		return "text/css; charset=utf-8"
+	case ".js":
+		return "text/javascript; charset=utf-8"
+	case ".svg":
+		return "image/svg+xml"
+	case ".webmanifest":
+		return "application/manifest+json; charset=utf-8"
+	case ".png":
+		return "image/png"
+	case ".jpg", ".jpeg":
+		return "image/jpeg"
+	default:
+		return "application/octet-stream"
+	}
+}
+
+func preloadStaticAssets(sub fs.FS) (map[string]*staticAsset, error) {
+	entries, err := fs.ReadDir(sub, ".")
+	if err != nil {
+		return nil, err
+	}
+	assets := make(map[string]*staticAsset, len(entries))
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		raw, err := fs.ReadFile(sub, name)
+		if err != nil {
+			return nil, fmt.Errorf("read static asset %s: %w", name, err)
+		}
+		sum := sha256.Sum256(raw)
+		hexSum := fmt.Sprintf("%x", sum[:16])
+		asset := &staticAsset{
+			contentType: staticContentType(name),
+			rawETag:     `"` + hexSum + `"`,
+			raw:         raw,
+		}
+		ext := strings.ToLower(path.Ext(name))
+		if ext != ".png" && ext != ".jpg" && ext != ".jpeg" {
+			var buf bytes.Buffer
+			gw, err := gzip.NewWriterLevel(&buf, gzip.BestCompression)
+			if err != nil {
+				return nil, fmt.Errorf("gzip writer for %s: %w", name, err)
+			}
+			if _, err := gw.Write(raw); err != nil {
+				return nil, fmt.Errorf("gzip write %s: %w", name, err)
+			}
+			if err := gw.Close(); err != nil {
+				return nil, fmt.Errorf("gzip close %s: %w", name, err)
+			}
+			if buf.Len() < len(raw) {
+				asset.gzipped = buf.Bytes()
+				asset.gzETag = `"` + hexSum + `-gz"`
+			}
+		}
+		assets[name] = asset
+	}
+	return assets, nil
 }
 
 type pendingOAuth2FA struct {
@@ -252,6 +327,10 @@ func New(st *store.Store, svc *service.Service, cat *catalog.Catalog, mcpSrv *mc
 	if err != nil {
 		return nil, err
 	}
+	assets, err := preloadStaticAssets(sub)
+	if err != nil {
+		return nil, err
+	}
 	var oauthKey [32]byte
 	if _, err := rand.Read(oauthKey[:]); err != nil {
 		return nil, err
@@ -264,7 +343,7 @@ func New(st *store.Store, svc *service.Service, cat *catalog.Catalog, mcpSrv *mc
 		opts:            opts,
 		mux:             http.NewServeMux(),
 		pages:           make(map[string]*template.Template),
-		staticSub:       sub,
+		staticAssets:    assets,
 		htmlCSP:         buildCSP(opts),
 		strictHTMLCSP:   buildCSPWithPrefix(strictZeroJSCSPPrefix, opts),
 		oauthKey:        oauthKey,
@@ -522,6 +601,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		r.Body = http.MaxBytesReader(w, r.Body, limit)
 	}
 
+	if strings.HasPrefix(r.URL.Path, "/static/") || r.URL.Path == "/manifest.webmanifest" {
+		s.mux.ServeHTTP(w, r)
+		return
+	}
 	withGzip(w, r, s.mux.ServeHTTP)
 }
 

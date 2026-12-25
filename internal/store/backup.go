@@ -43,7 +43,9 @@ func VerifyBackup(dir string) (uint64, error) {
 	if _, err := readDirectoryWAL(dir, s.LSN(), s); err != nil {
 		return 0, err
 	}
-	s.rebuildSearch()
+	if err := s.rebuildSearch(); err != nil {
+		return 0, err
+	}
 	if err := s.VerifyInvariants(); err != nil {
 		return 0, err
 	}
@@ -64,6 +66,74 @@ func VerifyBackup(dir string) (uint64, error) {
 		break
 	}
 	return s.LSN(), nil
+}
+
+// VerifyBackupStructural checks snapshot.bin (header, TLV framing, record counts,
+// CRC32), wal.log (frame headers, monotonic LSNs, TLV framing, CRC32), and
+// totp.key in O(1) RAM without loading records or rebuilding search indexes.
+func VerifyBackupStructural(dir string) (uint64, error) {
+	if err := checkDirectory(dir); err != nil {
+		return 0, err
+	}
+	var needsTOTP bool
+	snapLSN, err := readSnapshotCore(filepath.Join(dir, "snapshot.bin"), nil, true, &needsTOTP)
+	snapMissing := errors.Is(err, os.ErrNotExist)
+	if snapMissing {
+		_, prevErr := os.Lstat(filepath.Join(dir, "snapshot.prev.bin"))
+		if prevErr == nil {
+			return 0, fmt.Errorf("%w: snapshot.bin is missing while snapshot.prev.bin exists", ErrCorrupt)
+		}
+		if !errors.Is(prevErr, os.ErrNotExist) {
+			return 0, prevErr
+		}
+	} else if err != nil {
+		return 0, err
+	}
+
+	walPath := filepath.Join(dir, "wal.log")
+	var walLSN uint64
+	wf, err := os.Open(walPath)
+	if errors.Is(err, os.ErrNotExist) {
+		if snapMissing {
+			return 0, fmt.Errorf("%w: snapshot.bin and wal.log are missing", ErrCorrupt)
+		}
+	} else if err != nil {
+		return 0, err
+	} else {
+		defer func() { _ = wf.Close() }()
+		scan, err := scanWALHook(wf, snapLSN, nil, func(op byte, payload []byte) error {
+			if op == opUser || op == opUpdateUser {
+				hasTOTP, ok := hasNonEmptyTag(payload, 8)
+				if !ok {
+					return fmt.Errorf("record type %d TLV framing", op)
+				}
+				if hasTOTP {
+					needsTOTP = true
+				}
+				return nil
+			}
+			if !validateTLVFraming(payload) {
+				return fmt.Errorf("record type %d TLV framing", op)
+			}
+			return nil
+		})
+		if err != nil {
+			return 0, err
+		}
+		walLSN = scan.last
+	}
+
+	keyInfo, err := os.Stat(filepath.Join(dir, "totp.key"))
+	if errors.Is(err, os.ErrNotExist) {
+		if needsTOTP {
+			return 0, fmt.Errorf("%w: totp.key is missing", ErrCorrupt)
+		}
+	} else if err != nil {
+		return 0, err
+	} else if !keyInfo.Mode().IsRegular() || keyInfo.Size() != 32 {
+		return 0, fmt.Errorf("%w: totp.key must be a 32-byte file", ErrCorrupt)
+	}
+	return max(snapLSN, walLSN), nil
 }
 
 type DirReport struct {
@@ -167,7 +237,9 @@ func SalvageDir(srcDir, destDir string) (SalvageReport, error) {
 	} else if err != nil {
 		return report, err
 	}
-	s.rebuildSearch()
+	if err := s.rebuildSearch(); err != nil {
+		return report, err
+	}
 	if err := s.VerifyInvariants(); err != nil {
 		return report, err
 	}

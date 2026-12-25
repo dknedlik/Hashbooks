@@ -51,8 +51,13 @@ type Store struct {
 	editionCovers      map[uint32][32]byte
 	editionContribs    map[uint32][]model.Contributor
 
-	searchMu sync.RWMutex
-	search   searchIndex
+	searchMu         sync.RWMutex
+	search           searchIndex
+	searchIdxMu      sync.Mutex
+	sidecarWG        sync.WaitGroup
+	replayDirty      map[uint32]struct{}
+	replayOverflow   bool
+	searchArenaLimit uint64 // Test override; 0 means math.MaxUint32.
 
 	totpMu           sync.Mutex
 	totpKeySynced    bool
@@ -132,10 +137,25 @@ func Open(dir string, opts Options) (*Store, error) {
 			return nil, err
 		}
 	}
+	if err := cleanupSearchSidecarTemps(dir); err != nil {
+		return nil, err
+	}
 	s := newStore(dir)
 	s.opts, s.lock = opts, lock
-	if err := s.readCurrentSnapshot(); err != nil && !errors.Is(err, os.ErrNotExist) {
+	snapshotSize, snapshotCRC, err := s.readCurrentSnapshotInfo()
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
+	}
+	snapshotLSN := s.lsn.Load()
+	snapshotWorks := uint32(len(s.works) - 1)
+	snapshotEditions := uint32(len(s.editions) - 1)
+	loadedSidecar := false
+	if snapshotLSN > 0 && snapshotSize > 0 {
+		if idx, ok := loadSearchSidecar(dir, snapshotLSN, snapshotSize, snapshotCRC, snapshotWorks, snapshotEditions); ok {
+			s.search = idx
+			s.replayDirty = make(map[uint32]struct{})
+			loadedSidecar = true
+		}
 	}
 	f, err := openWAL(dir, !opts.DisableSync)
 	if err != nil {
@@ -143,13 +163,33 @@ func Open(dir string, opts Options) (*Store, error) {
 	}
 	s.wal = f
 	if err := s.replayWAL(); err != nil {
+		s.replayDirty = nil
+		s.replayOverflow = false
 		_ = f.Close()
 		return nil, err
 	}
 	if s.deadWorkText != 0 || s.deadWorkAuthors != 0 {
 		s.repackWorkArenas()
 	}
-	s.rebuildSearch()
+	if loadedSidecar {
+		if s.replayOverflow || len(s.replayDirty) >= searchDeltaLimit {
+			s.replayDirty = nil
+			s.replayOverflow = false
+			s.search = searchIndex{}
+			loadedSidecar = false
+		} else {
+			s.applyReplaySearchDirty()
+		}
+	}
+	if !loadedSidecar {
+		if err := s.rebuildSearch(); err != nil {
+			_ = f.Close()
+			return nil, err
+		}
+		if snapshotLSN > 0 && snapshotSize > 0 && s.lsn.Load() == snapshotLSN && s.search.deltaDocs == 0 && s.search.baseDocs == snapshotWorks {
+			_ = s.saveSearchSidecar(snapshotLSN, snapshotSize, snapshotCRC, snapshotWorks, snapshotEditions, s.search)
+		}
+	}
 	opened = true
 	return s, nil
 }
@@ -171,18 +211,25 @@ func newStore(dir string) *Store {
 
 func (s *Store) Close() error {
 	s.walMu.Lock()
-	defer s.walMu.Unlock()
 	if s.wal == nil {
+		s.walMu.Unlock()
+		s.sidecarWG.Wait()
 		return nil
 	}
 	var err error
 	if s.failed == nil {
 		err = s.wal.Sync()
 	}
-	// Closing the lock descriptor releases the directory lock.
-	err = errors.Join(err, s.wal.Close(), s.lock.Close())
+	wal := s.wal
+	lock := s.lock
+	// Clearing s.wal under walMu prevents new Compact() calls from registering sidecarWG.Add(1).
 	s.wal = nil
-	return err
+	s.lock = nil
+	s.walMu.Unlock()
+
+	// Wait for any in-flight sidecar write before releasing the exclusive directory lock.
+	s.sidecarWG.Wait()
+	return errors.Join(err, wal.Close(), lock.Close())
 }
 
 // LSN reports the last applied commit.

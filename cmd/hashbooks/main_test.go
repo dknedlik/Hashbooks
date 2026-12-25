@@ -94,7 +94,7 @@ func TestCLIBackupVerifyInspectSalvage(t *testing.T) {
 		t.Errorf("unexpected backup output:\n%s", out.String())
 	}
 
-	// verify
+	// verify (full semantic default)
 	out.Reset()
 	errBuf.Reset()
 	if code := run([]string{"verify", "-data", backupDir}, &out, &errBuf); code != 0 {
@@ -102,6 +102,27 @@ func TestCLIBackupVerifyInspectSalvage(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "Verified OK") {
 		t.Errorf("unexpected verify output:\n%s", out.String())
+	}
+
+	// verify -structural (O(1)-RAM structural mode)
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"verify", "-structural", "-data", backupDir}, &out, &errBuf); code != 0 {
+		t.Fatalf("verify -structural exit=%d stderr=%s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "Verified OK") {
+		t.Errorf("unexpected verify -structural output:\n%s", out.String())
+	}
+
+	// backup -full-verify
+	fullBackupDir := filepath.Join(base, "backup-full")
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"backup", "-full-verify", "-data", dataDir, "-out", fullBackupDir}, &out, &errBuf); code != 0 {
+		t.Fatalf("backup -full-verify exit=%d stderr=%s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "Backup complete and verified") {
+		t.Errorf("unexpected backup -full-verify output:\n%s", out.String())
 	}
 
 	// Append garbage trailing bytes to WAL in backupDir, then salvage into salvageDir.
