@@ -20,11 +20,16 @@ func TestHotBackup(t *testing.T) {
 	key := capture(s.TOTPKey()).must(t)
 	before := storeFiles(t, src)
 	walEnd := s.walEnd
+	equal(t, s.WALBytes(), walEnd)
+	if walEnd <= 0 {
+		t.Fatalf("expected non-zero WALBytes after write, got %d", walEnd)
+	}
 
 	dest := filepath.Join(t.TempDir(), "nested", "backup")
 	check(t, s.Backup(dest))
 	equal(t, storeFiles(t, src), before)
 	equal(t, s.walEnd, walEnd)
+	equal(t, s.WALBytes(), walEnd)
 	equal(t, capture(VerifyBackup(dest)).must(t), uint64(2))
 	equal(t, capture(os.ReadFile(filepath.Join(dest, "totp.key"))).must(t), key[:])
 	info := capture(os.Stat(filepath.Join(dest, "totp.key"))).must(t)
@@ -36,6 +41,7 @@ func TestHotBackup(t *testing.T) {
 	expect(t, s.Backup(alias), ErrConflict)
 
 	restored := capture(Open(dest, Options{})).must(t)
+	equal(t, restored.WALBytes(), int64(0))
 	equal(t, restored.SearchWorks("", 0), s.SearchWorks("", 0))
 	check(t, restored.Close())
 

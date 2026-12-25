@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -41,6 +42,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runServe(rest, stdout, stderr)
 	case "backup":
 		return runBackup(rest, stdout, stderr)
+	case "compact":
+		return runCompact(rest, stdout, stderr)
 	case "verify":
 		return runVerify(rest, stdout, stderr)
 	case "inspect":
@@ -62,7 +65,8 @@ func printUsage(w io.Writer) {
 
 Commands:
   serve    Start the HTTP server (default when omitted)
-  backup   Create and verify a point-in-time store backup
+  backup   Create and verify a point-in-time store backup (live or offline)
+  compact  Compact snapshot and truncate WAL (live or offline)
   verify   Verify snapshot, WAL, invariants, and TOTP key in a store directory
   inspect  Print a diagnostic report for a store directory
   salvage  Recover a snapshot and valid WAL prefix into a clean directory`)
@@ -141,6 +145,12 @@ func parseMemLimit(raw string) (int64, error) {
 }
 
 func runServe(args []string, stdout, stderr io.Writer) int {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return runServeContext(ctx, args, stdout, stderr, nil)
+}
+
+func runServeContext(ctx context.Context, args []string, stdout, stderr io.Writer, onListen func(addr string)) int {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
@@ -151,6 +161,9 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	insecureHTTP := fs.Bool("insecure-http", envBool("HB_INSECURE_HTTP", "PZ_INSECURE_HTTP"), "Allow plain HTTP cookies (local development only)")
 	disableRemote := fs.Bool("disable-remote", envBool("HB_DISABLE_REMOTE", "PZ_DISABLE_REMOTE"), "Disable remote Open Library lookups and cover fetches")
 	memLimitStr := fs.String("mem-limit", envString("HB_MEM_LIMIT", "PZ_MEM_LIMIT", ""), "Go runtime memory limit (e.g. 3200MiB, 4GiB)")
+	adminSockFlag := fs.String("admin-sock", envString("HB_ADMIN_SOCK", "", ""), "Unix socket path for live backup/compact (default <data>/admin.sock, \"none\" to disable)")
+	compactIntervalStr := fs.String("compact-interval", envString("HB_COMPACT_INTERVAL", "", defaultCompactInterval.String()), "Maximum interval between WAL compactions when non-empty (0 disables)")
+	compactWALStr := fs.String("compact-wal-bytes", envString("HB_COMPACT_WAL_BYTES", "", defaultCompactWALSize), "Compact WAL once it reaches this size (0 disables)")
 
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -167,6 +180,17 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 		}
 		memLimitBytes = n
 		debug.SetMemoryLimit(memLimitBytes)
+	}
+
+	compactInterval, err := parseDurationOrZero(*compactIntervalStr)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "error parsing -compact-interval: %v\n", err)
+		return 2
+	}
+	compactWALBytes, err := parseByteSizeOrZero(*compactWALStr)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "error parsing -compact-wal-bytes: %v\n", err)
+		return 2
 	}
 
 	resolvedCovers := strings.TrimSpace(*coversDir)
@@ -247,10 +271,40 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 		IdleTimeout:       60 * time.Second,
 	}
 
+	httpLn, err := net.Listen("tcp", *addr)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "server listen error: %v\n", err)
+		return 1
+	}
+
+	adminSock := resolveAdminSock(*dataDir, *adminSockFlag)
+	adminSrv, err := startAdminServer(adminSock, st, logger)
+	if err != nil {
+		_ = httpLn.Close()
+		_, _ = fmt.Fprintf(stderr, "error starting admin socket: %v\n", err)
+		return 1
+	}
+
+	compactCtx, cancelCompact := context.WithCancel(context.Background())
+	waitCompact := startCompactionLoop(compactCtx, st, logger, compactInterval, defaultCompactPoll, compactWALBytes)
+
+	cleanupBg := func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := adminSrv.Close(shutdownCtx); err != nil {
+			logger.Error("admin socket shutdown failed", "err", err)
+		}
+		cancelCompact()
+		waitCompact()
+	}
+
 	logger.Info("hashbooks starting",
-		"addr", *addr,
+		"addr", httpLn.Addr().String(),
 		"data", *dataDir,
 		"covers", resolvedCovers,
+		"admin_sock", adminSock,
+		"compact_interval", compactInterval.String(),
+		"compact_wal_bytes", compactWALBytes,
 		"lsn", st.LSN(),
 		"oauth_providers", strings.Join(providers, ","),
 		"mem_limit_bytes", memLimitBytes,
@@ -258,12 +312,13 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 		"disable_remote", *disableRemote,
 	)
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+	if onListen != nil {
+		onListen(httpLn.Addr().String())
+	}
 
 	errCh := make(chan error, 1)
 	go func() {
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := srv.Serve(httpLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
 		close(errCh)
@@ -271,6 +326,7 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 
 	select {
 	case err := <-errCh:
+		cleanupBg()
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "server error: %v\n", err)
 			return 1
@@ -280,8 +336,10 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 		logger.Info("shutdown signal received")
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		if err := srv.Shutdown(shutdownCtx); err != nil {
-			logger.Error("graceful shutdown failed", "err", err)
+		httpErr := srv.Shutdown(shutdownCtx)
+		cleanupBg()
+		if httpErr != nil {
+			logger.Error("graceful shutdown failed", "err", httpErr)
 			return 1
 		}
 		logger.Info("hashbooks stopped cleanly", "lsn", st.LSN())
@@ -294,6 +352,7 @@ func runBackup(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	dataDir := fs.String("data", envString("HB_DATA", "PZ_DATA", "./data"), "Source store directory")
 	outDir := fs.String("out", "", "Destination backup directory")
+	adminSockFlag := fs.String("admin-sock", envString("HB_ADMIN_SOCK", "", ""), "Unix socket path of running server (default <data>/admin.sock, \"none\" for offline only)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -301,12 +360,30 @@ func runBackup(args []string, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintln(stderr, "error: -out is required")
 		return 2
 	}
+	absOut, err := filepath.Abs(strings.TrimSpace(*outDir))
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "error resolving -out %q: %v\n", *outDir, err)
+		return 1
+	}
+
+	adminSock := resolveAdminSock(*dataDir, *adminSockFlag)
+	var liveResp adminBackupResponse
+	reached, err := tryAdminPost(adminSock, "/backup", adminBackupRequest{Out: absOut}, &liveResp)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "error creating online backup: %v\n", err)
+		return 1
+	}
+	if reached {
+		_, _ = fmt.Fprintf(stdout, "Backup complete and verified (online): %s (LSN %d)\n", *outDir, liveResp.LSN)
+		return 0
+	}
+
 	st, err := store.Open(*dataDir, store.Options{})
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "error opening store %q: %v\n", *dataDir, err)
 		return 1
 	}
-	backupErr := st.Backup(*outDir)
+	backupErr := st.Backup(absOut)
 	closeErr := st.Close()
 	if backupErr != nil {
 		_, _ = fmt.Fprintf(stderr, "error creating backup: %v\n", backupErr)
@@ -316,12 +393,57 @@ func runBackup(args []string, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintf(stderr, "error closing store: %v\n", closeErr)
 		return 1
 	}
-	lsn, err := store.VerifyBackup(*outDir)
+	lsn, err := store.VerifyBackup(absOut)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "error verifying backup %q: %v\n", *outDir, err)
 		return 1
 	}
 	_, _ = fmt.Fprintf(stdout, "Backup complete and verified: %s (LSN %d)\n", *outDir, lsn)
+	return 0
+}
+
+func runCompact(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("compact", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	dataDir := fs.String("data", envString("HB_DATA", "PZ_DATA", "./data"), "Store directory to compact")
+	adminSockFlag := fs.String("admin-sock", envString("HB_ADMIN_SOCK", "", ""), "Unix socket path of running server (default <data>/admin.sock, \"none\" for offline only)")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	adminSock := resolveAdminSock(*dataDir, *adminSockFlag)
+	var liveResp adminCompactResponse
+	reached, err := tryAdminPost(adminSock, "/compact", nil, &liveResp)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "error running online compaction: %v\n", err)
+		return 1
+	}
+	if reached {
+		_, _ = fmt.Fprintf(stdout, "Compaction complete (online): %s (LSN %d, WAL %d -> %d bytes)\n",
+			*dataDir, liveResp.LSN, liveResp.WALBytesBefore, liveResp.WALBytesAfter)
+		return 0
+	}
+
+	st, err := store.Open(*dataDir, store.Options{})
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "error opening store %q: %v\n", *dataDir, err)
+		return 1
+	}
+	walBefore := st.WALBytes()
+	compactErr := st.Compact()
+	lsn := st.LSN()
+	walAfter := st.WALBytes()
+	closeErr := st.Close()
+	if compactErr != nil {
+		_, _ = fmt.Fprintf(stderr, "error compacting store: %v\n", compactErr)
+		return 1
+	}
+	if closeErr != nil {
+		_, _ = fmt.Fprintf(stderr, "error closing store: %v\n", closeErr)
+		return 1
+	}
+	_, _ = fmt.Fprintf(stdout, "Compaction complete: %s (LSN %d, WAL %d -> %d bytes)\n",
+		*dataDir, lsn, walBefore, walAfter)
 	return 0
 }
 

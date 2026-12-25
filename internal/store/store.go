@@ -71,16 +71,17 @@ type Store struct {
 	libsMu sync.RWMutex
 	libs   []*userLibrary
 
-	walMu   sync.Mutex
-	dir     string
-	wal     walFile
-	lock    *os.File
-	opts    Options
-	walEnd  int64
-	lsn     atomic.Uint64
-	failed  error
-	fault   func(point string) error // Test hook, configured under walMu.
-	scratch []byte
+	walMu    sync.Mutex
+	dir      string
+	wal      walFile
+	lock     *os.File
+	opts     Options
+	walEnd   int64
+	walBytes atomic.Int64
+	lsn      atomic.Uint64
+	failed   error
+	fault    func(point string) error // Test hook, configured under walMu.
+	scratch  []byte
 
 	groupMu     sync.Mutex
 	groupActive bool
@@ -178,6 +179,16 @@ func (s *Store) Close() error {
 // LSN reports the last applied commit.
 func (s *Store) LSN() uint64 {
 	return s.lsn.Load()
+}
+
+// WALBytes reports the committed byte length of the active WAL.
+func (s *Store) WALBytes() int64 {
+	return s.walBytes.Load()
+}
+
+func (s *Store) setWALEnd(n int64) {
+	s.walEnd = n
+	s.walBytes.Store(n)
 }
 
 func (s *Store) writable() error {

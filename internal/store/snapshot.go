@@ -100,7 +100,7 @@ func (s *Store) Compact() error {
 		}
 	}
 	s.accountsMu.Unlock()
-	s.walEnd = 0
+	s.setWALEnd(0)
 	if s.deadWorkText > len(s.workText)/4 || s.deadWorkAuthors > len(s.workAuthors)/4 {
 		s.repackWorkArenas()
 	}

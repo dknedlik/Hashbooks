@@ -414,7 +414,7 @@ func (s *Store) flushWAL(frame []byte) error {
 		s.failed = err
 		return err
 	}
-	s.walEnd += int64(len(frame))
+	s.setWALEnd(s.walEnd + int64(len(frame)))
 	return nil
 }
 
@@ -453,7 +453,7 @@ type walScan struct {
 
 func (s *Store) replayWAL() error {
 	scan, err := scanWAL(s.wal, s.lsn.Load(), s)
-	s.walEnd = scan.offset
+	s.setWALEnd(scan.offset)
 	if !scan.possibleTornTail {
 		return err
 	}
