@@ -115,6 +115,10 @@ Keep Tier 1 (pointer-free in-RAM structures + group-commit TLV WAL + atomic snap
 
 ## 8. Upcoming Engineering & Launch Milestones
 
+- **Live Online Backups & Periodic Compaction (Pre-Launch Requirement):**
+  - *Current gap:* `hashbooks backup` calls `store.Open`, which takes an exclusive `LOCK` (`flock`) and cannot run while `hashbooks serve` is live; `serve` also needs periodic `Compact()` so `wal.log` stays bounded.
+  - *Online trigger:* Expose a local-only Unix domain socket (or in-process schedule via `-backup-dir` / `-backup-interval`) so `hashbooks backup` triggers `Store.Backup` inside the running process with zero downtime, followed automatically by `VerifyBackup`.
+  - *Off-site encrypted retention & drills:* Push client-side encrypted backups (e.g., `restic` → Cloudflare R2 / Backblaze B2) with hourly/daily/weekly retention (protecting `totp.key` alongside `snapshot.bin` and `wal.log`), exclude the rebuildable `covers/` cache (or sync it separately at lower frequency), and verify periodic automated restores onto a fresh directory. Evolves cleanly into Section 7's hot-hardlink incremental & single-user backups at scale.
 - **Mobile-First Visual UI Pass:** Mobile-first base styles with `min-width` breakpoints, thumb-friendly mobile navigation, `≥ 44 px` touch targets, cover-centric + compact shelf view toggle, and optional `<datalist>` search autocomplete.
 - **\$5 VPS Concurrency Load Test:** Benchmark sustained multi-user RPS, p50/p95/p99 latency, GC pauses, and peak RSS under `GOMAXPROCS=1` / `GOMEMLIMIT=512MiB` with 90/10 read/write mix through the group-commit WAL.
 - **Production Auth Flag:** `-disable-local-auth` (`HB_DISABLE_LOCAL_AUTH`) for OAuth-only public deployments.
