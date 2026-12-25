@@ -43,7 +43,7 @@ type RemoteEdition struct {
 func (c *Catalog) SearchCombined(ctx context.Context, userID uint32, query string, opts SearchOptions) (SearchResults, error) {
 	limit := searchLimit(opts.Limit, 20)
 	query = model.NormalizeWhitespace(query)
-	isbn := validISBN(query)
+	isbn := model.ValidISBN(query)
 	if isbn != "" {
 		if ed, ok := c.localISBN(isbn); ok {
 			work, _ := c.st.GetWork(ed.WorkID)
@@ -269,77 +269,8 @@ func authorsMatch(a, b []string) bool {
 	return false
 }
 
-func isbn13To10(isbn13 string) (string, bool) {
-	isbn13 = model.CleanISBN(isbn13)
-	if len(isbn13) != 13 || !strings.HasPrefix(isbn13, "978") {
-		return "", false
-	}
-	for i := range len(isbn13) {
-		if isbn13[i] < '0' || isbn13[i] > '9' {
-			return "", false
-		}
-	}
-	stem := isbn13[3:12]
-	sum := 0
-	for i := range 9 {
-		sum += (10 - i) * int(stem[i]-'0')
-	}
-	rem := (11 - sum%11) % 11
-	check := byte('0' + rem)
-	if rem == 10 {
-		check = 'X'
-	}
-	return stem + string(check), true
-}
-
-func alternateISBN(isbn string) string {
-	switch len(isbn) {
-	case 13:
-		alt, _ := isbn13To10(isbn)
-		return alt
-	case 10:
-		alt, _ := model.ISBN10To13(isbn)
-		return alt
-	default:
-		return ""
-	}
-}
-
-func validISBN(s string) string {
-	s = model.CleanISBN(s)
-	if _, ok := model.ISBN10To13(s); ok {
-		return s
-	}
-	if len(s) == 13 && (strings.HasPrefix(s, "978") || strings.HasPrefix(s, "979")) {
-		sum := 0
-		for i := range len(s) {
-			if s[i] < '0' || s[i] > '9' {
-				return ""
-			}
-			sum += int(s[i]-'0') * (1 + 2*(i%2))
-		}
-		if sum%10 == 0 {
-			return s
-		}
-	}
-	return ""
-}
-
 func (c *Catalog) localISBN(isbn string) (model.Edition, bool) {
-	if ed, ok := c.st.FindEditionByISBN(isbn); ok {
-		return ed, true
-	}
-	// A legacy edition can carry only the ISBN-10 for a 978 ISBN.
-	if len(isbn) == 13 && strings.HasPrefix(isbn, "978") {
-		stem := isbn[3:12]
-		for _, digit := range "0123456789X" {
-			isbn10 := stem + string(digit)
-			if converted, ok := model.ISBN10To13(isbn10); ok && converted == isbn {
-				return c.st.FindEditionByISBN(isbn10)
-			}
-		}
-	}
-	return model.Edition{}, false
+	return c.st.FindEditionByISBN(isbn)
 }
 
 func (c *Catalog) remoteSearch(ctx context.Context, query, isbn string, limit int) ([]SearchHit, error) {
@@ -424,7 +355,7 @@ func (c *Catalog) FindRemoteCandidates(ctx context.Context, query, author, isbn 
 	if idx := strings.IndexByte(author, ','); idx > 0 {
 		author = model.NormalizeWhitespace(author[:idx])
 	}
-	isbn = validISBN(isbn)
+	isbn = model.ValidISBN(isbn)
 
 	var candidates []SearchHit
 	var firstErr error
@@ -571,16 +502,16 @@ func (c *Catalog) searchOL(ctx context.Context, q url.Values, limit int) ([]Sear
 	}
 	var hits []SearchHit
 	for _, doc := range result.Docs[:min(len(result.Docs), limit)] {
-		key := olID(doc.Key, "works", 'W')
+		key := model.NormalizeOLWorkKey(doc.Key)
 		if key == "" || normalized(doc.Title) == "" {
 			continue
 		}
-		editionKey := olID(doc.CoverEdition, "books", 'M')
+		editionKey := model.NormalizeOLEditionKey(doc.CoverEdition)
 		for _, raw := range doc.EditionKeys {
 			if editionKey != "" {
 				break
 			}
-			editionKey = olID(raw, "books", 'M')
+			editionKey = model.NormalizeOLEditionKey(raw)
 		}
 		hits = append(hits, SearchHit{
 			Work: model.Work{Key: key, Title: model.NormalizeWhitespace(doc.Title), Authors: cleanStrings(doc.Authors),
@@ -590,20 +521,6 @@ func (c *Catalog) searchOL(ctx context.Context, q url.Values, limit int) ([]Sear
 		})
 	}
 	return hits, nil
-}
-
-func olID(key, kind string, suffix byte) string {
-	prefix := "/" + kind + "/"
-	id := strings.TrimPrefix(key, prefix)
-	if len(id) < 4 || !strings.HasPrefix(id, "OL") || id[len(id)-1] != suffix {
-		return ""
-	}
-	for i := 2; i < len(id)-1; i++ {
-		if id[i] < '0' || id[i] > '9' {
-			return ""
-		}
-	}
-	return prefix + id
 }
 
 const (
@@ -642,12 +559,12 @@ func (c *Catalog) batchFetchISBNs(ctx context.Context, primaryISBNs []string) (m
 				return false
 			}
 			for k, entry := range resp {
-				if olID(entry.Details.Key, "books", 'M') == "" {
+				if model.NormalizeOLEditionKey(entry.Details.Key) == "" {
 					continue
 				}
-				id := validISBN(strings.TrimPrefix(k, "ISBN:"))
+				id := model.ValidISBN(strings.TrimPrefix(k, "ISBN:"))
 				if id == "" {
-					id = validISBN(strings.TrimPrefix(entry.BibKey, "ISBN:"))
+					id = model.ValidISBN(strings.TrimPrefix(entry.BibKey, "ISBN:"))
 				}
 				if id != "" {
 					prefetched[id] = entry.Details
@@ -659,7 +576,7 @@ func (c *Catalog) batchFetchISBNs(ctx context.Context, primaryISBNs []string) (m
 			if ctx.Err() != nil {
 				return false
 			}
-			id := validISBN(raw)
+			id := model.ValidISBN(raw)
 			if id == "" || seen[id] {
 				continue
 			}
@@ -687,7 +604,7 @@ func (c *Catalog) batchFetchISBNs(ctx context.Context, primaryISBNs []string) (m
 		if _, ok := prefetched[id]; ok {
 			continue
 		}
-		if alt := alternateISBN(id); alt != "" {
+		if alt := model.AlternateISBN(id); alt != "" {
 			if _, ok := prefetched[alt]; !ok {
 				missingAlts = append(missingAlts, alt)
 			}
@@ -738,7 +655,7 @@ func (c *Catalog) remoteBookWith(ctx context.Context, workKey, editionKey, isbn 
 		}
 		err := c.getJSON(ctx, path+".json", &ed)
 		if err == remoteStatus(http.StatusNotFound) && editionKey == "" && isbn != "" {
-			if alt := alternateISBN(isbn); alt != "" {
+			if alt := model.AlternateISBN(isbn); alt != "" {
 				altErr := c.getJSON(ctx, "/isbn/"+alt+".json", &ed)
 				if altErr == nil {
 					isbn = alt
@@ -752,7 +669,7 @@ func (c *Catalog) remoteBookWith(ctx context.Context, workKey, editionKey, isbn 
 			return SearchHit{}, model.WorkMeta{}, err
 		}
 	}
-	if key := olID(ed.Key, "books", 'M'); key != "" {
+	if key := model.NormalizeOLEditionKey(ed.Key); key != "" {
 		if editionKey != "" && editionKey != key {
 			return SearchHit{}, model.WorkMeta{}, store.ErrConflict
 		}
@@ -763,7 +680,7 @@ func (c *Catalog) remoteBookWith(ctx context.Context, workKey, editionKey, isbn 
 	}
 	var parent string
 	for _, link := range ed.Works {
-		key := olID(link.Key, "works", 'W')
+		key := model.NormalizeOLWorkKey(link.Key)
 		if parent == "" {
 			parent = key
 		}
@@ -903,7 +820,7 @@ func (c *Catalog) fetchAuthorName(ctx context.Context, key string) (string, erro
 func (c *Catalog) fetchAuthorNames(ctx context.Context, authors []olAuthor) ([]string, error) {
 	var names []string
 	for _, a := range authors[:min(len(authors), 16)] {
-		key := olID(first(a.Author.Key, a.Key), "authors", 'A')
+		key := model.NormalizeOLAuthorKey(first(a.Author.Key, a.Key))
 		if inline := model.NormalizeWhitespace(a.Name); inline != "" {
 			if key != "" {
 				c.rememberAuthor(key, inline)
@@ -938,18 +855,18 @@ func (c *Catalog) materialize(ctx context.Context, workKey, editionKey, isbn str
 
 func (c *Catalog) materializeWith(ctx context.Context, workKey, editionKey, isbn string, preview SearchHit, prefetched *olBook) (model.Work, model.Edition, error) {
 	if workKey != "" {
-		workKey = olID(workKey, "works", 'W')
+		workKey = model.NormalizeOLWorkKey(workKey)
 		if workKey == "" {
 			return model.Work{}, model.Edition{}, store.ErrInvalid
 		}
 	}
 	if editionKey != "" {
-		editionKey = olID(editionKey, "books", 'M')
+		editionKey = model.NormalizeOLEditionKey(editionKey)
 		if editionKey == "" {
 			return model.Work{}, model.Edition{}, store.ErrInvalid
 		}
 	}
-	isbn = validISBN(isbn)
+	isbn = model.ValidISBN(isbn)
 	if w, ed, ok, err := c.localRemoteBook(workKey, editionKey, isbn); ok || err != nil {
 		return w, ed, err
 	}
@@ -1027,7 +944,7 @@ func (c *Catalog) localRemoteBook(workKey, editionKey, isbn string) (model.Work,
 }
 
 func (c *Catalog) ListRemoteEditions(ctx context.Context, workKey string, limit int) ([]RemoteEdition, error) {
-	workKey = olID(workKey, "works", 'W')
+	workKey = model.NormalizeOLWorkKey(workKey)
 	if workKey == "" {
 		return nil, store.ErrInvalid
 	}
@@ -1060,7 +977,7 @@ func (raw olBook) edition(isbn string) model.Edition {
 	}
 	ed := model.Edition{
 		Title: model.NormalizeWhitespace(formatSuffix.ReplaceAllString(raw.Title, "")), Format: format,
-		OpenLibraryKey: olID(raw.Key, "books", 'M'), OpenLibraryCoverID: firstCover(raw.Covers),
+		OpenLibraryKey: model.NormalizeOLEditionKey(raw.Key), OpenLibraryCoverID: firstCover(raw.Covers),
 		PublishYear: year(raw.PublishDate), PageCount: raw.Pages, AudioSeconds: audioDuration(raw.Pagination),
 	}
 	if ed.AudioSeconds != 0 {
@@ -1070,13 +987,13 @@ func (raw olBook) edition(isbn string) model.Edition {
 		ed.PageCount = 0
 	}
 	for _, s := range append([]string{isbn}, raw.ISBN13...) {
-		if s := validISBN(s); len(s) == 13 {
+		if s := model.ValidISBN(s); len(s) == 13 {
 			ed.ISBN13 = s
 			break
 		}
 	}
 	for _, s := range append([]string{isbn}, raw.ISBN10...) {
-		if s := validISBN(s); len(s) == 10 {
+		if s := model.ValidISBN(s); len(s) == 10 {
 			ed.ISBN10 = s
 			break
 		}

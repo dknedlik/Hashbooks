@@ -95,7 +95,7 @@ func (s *Store) verifyCatalog() error {
 				return invariant("work %d extended author count %d", i+1, n)
 			}
 		}
-		if !inSpan(off, n, len(s.workAuthors)) || (!w.hasAuthors && n != 0) {
+		if !inSpan(off, n, len(s.workAuthors)) || (!w.hasAuthors() && n != 0) {
 			return invariant("work %d author span", i+1)
 		}
 		for _, id := range s.workAuthors[off : off+n] {

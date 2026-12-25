@@ -125,7 +125,7 @@ func (c *codec) record(record any) {
 // The argument position is the persisted tag (starting at 1). Append new
 // fields at the end and reserve removed positions with nil.
 func (c *codec) work(v *model.Work) {
-	c.fields(&v.ID, &v.Key, &v.Title, &v.Authors, &v.Year, (*uint64)(&v.Moods), (*uint8)(&v.Pace), (*uint64)(&v.GenreThemes), (*uint8)(&v.Focus), &v.MedianPages)
+	c.fields(&v.ID, &v.Key, &v.Title, &v.Authors, &v.Year, (*uint64)(&v.Moods), (*uint8)(&v.Pace), (*uint64)(&v.GenreThemes), (*uint8)(&v.Focus), &v.MedianPages, &v.SeedPopularity)
 }
 
 func (c *codec) edition(v *model.Edition) {
@@ -457,7 +457,7 @@ func (s *Store) applyPayload(op byte, payload []byte, snapshot bool, sparseLast 
 				return ErrCorrupt
 			}
 			w, class := s.works[v.WorkID], v.Classification
-			if w.moods != class.Moods || w.genreThemes != class.GenreThemes || w.pace != class.Pace || w.focus != class.Focus {
+			if w.moods != class.Moods || w.genreThemes != class.GenreThemes || w.pace() != class.Pace || w.focus() != class.Focus {
 				return ErrCorrupt
 			}
 		}

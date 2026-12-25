@@ -936,3 +936,58 @@ func TestMergeAndProgressEdgeCases(t *testing.T) {
 		t.Fatalf("backdated auto-finish mismatch: status=%v reads=%+v", dBack.UserBook.Status, dBack.ReadThroughs)
 	}
 }
+
+func TestSimilarWorksIgnoresUnknownFacets(t *testing.T) {
+	f := newFixture(t)
+	uid := f.alice.ID
+	a := check(f.st.PutWork(model.Work{Key: "sim-a", Title: "Unknown Facets One", Authors: []string{"Shared Name"}, Pace: model.PaceUnknown, Focus: model.FocusUnknown}))(t)
+	b := check(f.st.PutWork(model.Work{Key: "sim-b", Title: "Unknown Facets Two", Authors: []string{"Shared Name"}, Pace: model.PaceUnknown, Focus: model.FocusUnknown}))(t)
+	c := check(f.st.PutWork(model.Work{Key: "sim-c", Title: "Known Facets Three", Authors: []string{"Shared Name"}, Pace: model.PaceSlow, Focus: model.FocusPlot}))(t)
+	d := check(f.st.PutWork(model.Work{Key: "sim-d", Title: "Known Facets Four", Authors: []string{"Shared Name"}, Pace: model.PaceSlow, Focus: model.FocusPlot}))(t)
+	_ = uid
+
+	simUnknown := f.s.SimilarWorks(a.ID, 10)
+	for _, sw := range simUnknown {
+		if sw.Work.ID == b.ID && sw.Score != 2 {
+			t.Fatalf("PaceUnknown/FocusUnknown awarded points: score = %d, want 2 (author only)", sw.Score)
+		}
+	}
+	simKnown := f.s.SimilarWorks(c.ID, 10)
+	for _, sw := range simKnown {
+		if sw.Work.ID == d.ID && sw.Score != 6 {
+			t.Fatalf("matching known facets score = %d, want 6 (2 pace + 2 focus + 2 author)", sw.Score)
+		}
+	}
+}
+
+func TestExportJSONOmitsSeedPopularity(t *testing.T) {
+	f := newFixture(t)
+	w := check(f.st.PutWork(model.Work{Key: "pop-work", Title: "Popular Book", Authors: []string{"Famous Author"}, SeedPopularity: 42000}))(t)
+	_ = check(f.s.AddBook(f.alice.ID, service.AddBookInput{WorkID: w.ID, Status: model.StatusTBR}))(t)
+	var out bytes.Buffer
+	wantErr(t, f.s.ExportJSON(f.alice.ID, &out), nil)
+	if strings.Contains(out.String(), "SeedPopularity") || strings.Contains(out.String(), "seed_popularity") || strings.Contains(out.String(), "42000") {
+		t.Fatalf("ExportJSON leaked internal SeedPopularity: %s", out.String())
+	}
+}
+
+func TestMergeImportedBookKeepUnresolvedEdition(t *testing.T) {
+	f := newFixture(t)
+	uid, wid := f.alice.ID, f.work.ID
+	_ = check(f.s.AddBook(uid, service.AddBookInput{WorkID: wid, EditionID: f.print.ID, Status: model.StatusTBR}))(t)
+
+	err := f.s.MergeImportedBook(t.Context(), uid, service.ImportedBook{
+		Book:                  model.UserBook{WorkID: wid, EditionID: 0, Status: model.StatusFinished},
+		Reads:                 []model.ReadThrough{{Outcome: model.OutcomeFinished, StartedDate: 20250101, EndedDate: 20250110}},
+		KeepUnresolvedEdition: true,
+	})
+	wantErr(t, err, nil)
+
+	detail := check(f.s.GetBookDetail(uid, wid))(t)
+	if detail.UserBook.EditionID != f.print.ID {
+		t.Fatalf("UserBook.EditionID changed = %d, want %d", detail.UserBook.EditionID, f.print.ID)
+	}
+	if len(detail.ReadThroughs) != 1 || detail.ReadThroughs[0].EditionID != 0 {
+		t.Fatalf("unresolved read should keep EditionID=0, got %+v", detail.ReadThroughs)
+	}
+}

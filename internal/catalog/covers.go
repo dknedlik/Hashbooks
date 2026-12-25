@@ -216,7 +216,7 @@ func (c *Catalog) ResolveCover(ctx context.Context, editionID uint32) (CoverResu
 				return result, err
 			}
 		}
-		if olID(work.Key, "works", 'W') != "" && ed.OpenLibraryCoverID == 0 {
+		if model.NormalizeOLWorkKey(work.Key) != "" && ed.OpenLibraryCoverID == 0 {
 			coverID, err := c.lazyWorkCoverID(ctx, work)
 			if err != nil {
 				return CoverResult{}, err
@@ -245,17 +245,17 @@ func coverPaths(ed model.Edition) []string {
 	if ed.OpenLibraryCoverID > 0 {
 		add(fmt.Sprintf("/b/id/%d-M.jpg?default=false", ed.OpenLibraryCoverID))
 	}
-	if isbn := validISBN(ed.ISBN13); isbn != "" {
+	if isbn := model.ValidISBN(ed.ISBN13); isbn != "" {
 		add("/b/isbn/" + isbn + "-M.jpg?default=false")
 	}
-	if isbn := validISBN(ed.ISBN10); isbn != "" {
+	if isbn := model.ValidISBN(ed.ISBN10); isbn != "" {
 		add("/b/isbn/" + isbn + "-M.jpg?default=false")
 	}
 	return paths
 }
 
 func (c *Catalog) lazyWorkCoverID(ctx context.Context, work model.Work) (uint32, error) {
-	workKey := olID(work.Key, "works", 'W')
+	workKey := model.NormalizeOLWorkKey(work.Key)
 	if workKey == "" {
 		return 0, nil
 	}

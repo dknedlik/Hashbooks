@@ -89,7 +89,13 @@
                   <input type="hidden" name="csrf" value="{{index $.CSRF "add"}}">
                   {{if .Work.ID}}
                     <input type="hidden" name="work_id" value="{{.Work.ID}}">
-                    {{if .Edition.ID}}<input type="hidden" name="edition_id" value="{{.Edition.ID}}">{{end}}
+                    {{if .Edition.ID}}
+                      <input type="hidden" name="edition_id" value="{{.Edition.ID}}">
+                    {{else if or .Edition.OpenLibraryKey .Edition.ISBN13 .Edition.ISBN10}}
+                      <input type="hidden" name="work_key" value="{{.Work.Key}}">
+                      <input type="hidden" name="edition_key" value="{{.Edition.OpenLibraryKey}}">
+                      <input type="hidden" name="isbn" value="{{if .Edition.ISBN13}}{{.Edition.ISBN13}}{{else}}{{.Edition.ISBN10}}{{end}}">
+                    {{end}}
                   {{else}}
                     <input type="hidden" name="work_key" value="{{.Work.Key}}">
                     <input type="hidden" name="edition_key" value="{{.Edition.OpenLibraryKey}}">

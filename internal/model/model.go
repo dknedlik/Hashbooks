@@ -282,16 +282,17 @@ func (d Date) String() string {
 }
 
 type Work struct {
-	ID          uint32
-	Key         string
-	Title       string
-	Authors     []string
-	Year        int16
-	Moods       MoodMask
-	GenreThemes GenreThemeMask
-	Pace        Pace
-	Focus       Focus
-	MedianPages uint32
+	ID             uint32
+	Key            string
+	Title          string
+	Authors        []string
+	Year           int16
+	Moods          MoodMask
+	GenreThemes    GenreThemeMask
+	Pace           Pace
+	Focus          Focus
+	MedianPages    uint32
+	SeedPopularity uint16 `json:"-"`
 }
 
 type Classification struct {
@@ -424,25 +425,110 @@ func CleanISBN(s string) string {
 	}, s)
 }
 
-func ISBN10To13(isbn10 string) (string, bool) {
-	isbn10 = CleanISBN(isbn10)
-	if !isbnDigits(isbn10, 10) {
+func NormalizeOLWorkKey(key string) string    { return normalizeOLKey(key, "works", 'W') }
+func NormalizeOLEditionKey(key string) string { return normalizeOLKey(key, "books", 'M') }
+func NormalizeOLAuthorKey(key string) string  { return normalizeOLKey(key, "authors", 'A') }
+
+func normalizeOLKey(key, kind string, suffix byte) string {
+	prefix := "/" + kind + "/"
+	id := strings.TrimPrefix(strings.TrimSpace(key), prefix)
+	if len(id) < 4 || !strings.HasPrefix(id, "OL") || id[len(id)-1] != suffix {
+		return ""
+	}
+	for i := 2; i < len(id)-1; i++ {
+		if id[i] < '0' || id[i] > '9' {
+			return ""
+		}
+	}
+	return prefix + id
+}
+
+func NormalizeISBN10(s string) (string, bool) {
+	s = CleanISBN(s)
+	if !isbnDigits(s, 10) {
 		return "", false
 	}
-	sum, check := 0, 38 // ISBN-13 weighted sum of the prefix 978.
+	sum := 0
 	for i := range 9 {
-		digit := int(isbn10[i] - '0')
-		sum += (10 - i) * digit
-		check += (3 - 2*(i%2)) * digit
+		sum += (10 - i) * int(s[i]-'0')
 	}
 	last := 10
-	if isbn10[9] != 'X' {
-		last = int(isbn10[9] - '0')
+	if s[9] != 'X' {
+		last = int(s[9] - '0')
 	}
 	if (sum+last)%11 != 0 {
 		return "", false
 	}
+	return s, true
+}
+
+func NormalizeISBN13(s string) (string, bool) {
+	s = CleanISBN(s)
+	if !isbnDigits(s, 13) || (!strings.HasPrefix(s, "978") && !strings.HasPrefix(s, "979")) {
+		return "", false
+	}
+	sum := 0
+	for i := range 13 {
+		sum += int(s[i]-'0') * (1 + 2*(i%2))
+	}
+	if sum%10 != 0 {
+		return "", false
+	}
+	return s, true
+}
+
+func ISBN10To13(isbn10 string) (string, bool) {
+	isbn10, ok := NormalizeISBN10(isbn10)
+	if !ok {
+		return "", false
+	}
+	check := 38 // ISBN-13 weighted sum of the prefix 978.
+	for i := range 9 {
+		digit := int(isbn10[i] - '0')
+		check += (3 - 2*(i%2)) * digit
+	}
 	return "978" + isbn10[:9] + string(byte('0'+(10-check%10)%10)), true
+}
+
+func ISBN13To10(isbn13 string) (string, bool) {
+	isbn13, ok := NormalizeISBN13(isbn13)
+	if !ok || !strings.HasPrefix(isbn13, "978") {
+		return "", false
+	}
+	stem := isbn13[3:12]
+	sum := 0
+	for i := range 9 {
+		sum += (10 - i) * int(stem[i]-'0')
+	}
+	rem := (11 - sum%11) % 11
+	check := byte('0' + rem)
+	if rem == 10 {
+		check = 'X'
+	}
+	return stem + string(check), true
+}
+
+func ValidISBN(s string) string {
+	if isbn10, ok := NormalizeISBN10(s); ok {
+		return isbn10
+	}
+	if isbn13, ok := NormalizeISBN13(s); ok {
+		return isbn13
+	}
+	return ""
+}
+
+func AlternateISBN(isbn string) string {
+	switch valid := ValidISBN(isbn); len(valid) {
+	case 13:
+		alt, _ := ISBN13To10(valid)
+		return alt
+	case 10:
+		alt, _ := ISBN10To13(valid)
+		return alt
+	default:
+		return ""
+	}
 }
 
 func isbnDigits(s string, n int) bool {

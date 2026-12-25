@@ -3,21 +3,62 @@ package store
 import (
 	"math"
 	"slices"
+	"unsafe"
 
 	"hashbooks/internal/model"
 )
 
+const (
+	workFlagPaceMask   uint8 = 0b0000_0011
+	workFlagFocusShift       = 2
+	workFlagFocusMask  uint8 = 0b0000_1100
+	workFlagHasAuthors uint8 = 1 << 4
+	workFlagClassified uint8 = 1 << 5
+)
+
 type workSlot struct {
-	moods                  model.MoodMask
-	genreThemes            model.GenreThemeMask
-	keyOff, keyLen         uint32
-	titleOff, titleLen     uint32
-	authOff, medianPages   uint32
-	authLen                uint16
-	year                   int16
-	pace                   model.Pace
-	focus                  model.Focus
-	hasAuthors, classified bool
+	moods                model.MoodMask
+	genreThemes          model.GenreThemeMask
+	keyOff, keyLen       uint32
+	titleOff, titleLen   uint32
+	authOff, medianPages uint32
+	authLen              uint16
+	popularity           uint16
+	year                 int16
+	flags                uint8
+}
+
+var _ [48]byte = [unsafe.Sizeof(workSlot{})]byte{}
+
+func (w workSlot) pace() model.Pace { return model.Pace(w.flags & workFlagPaceMask) }
+func (w workSlot) focus() model.Focus {
+	return model.Focus((w.flags & workFlagFocusMask) >> workFlagFocusShift)
+}
+func (w workSlot) hasAuthors() bool { return w.flags&workFlagHasAuthors != 0 }
+func (w workSlot) classified() bool { return w.flags&workFlagClassified != 0 }
+
+func (w *workSlot) setPace(p model.Pace) {
+	w.flags = w.flags&^workFlagPaceMask | uint8(p)&workFlagPaceMask
+}
+
+func (w *workSlot) setFocus(f model.Focus) {
+	w.flags = w.flags&^workFlagFocusMask | (uint8(f)<<workFlagFocusShift)&workFlagFocusMask
+}
+
+func (w *workSlot) setHasAuthors(v bool) {
+	if v {
+		w.flags |= workFlagHasAuthors
+	} else {
+		w.flags &^= workFlagHasAuthors
+	}
+}
+
+func (w *workSlot) setClassified(v bool) {
+	if v {
+		w.flags |= workFlagClassified
+	} else {
+		w.flags &^= workFlagClassified
+	}
 }
 
 type textSpan struct{ off, len uint32 }
@@ -100,8 +141,8 @@ func (s *Store) putWork(op byte, w *model.Work, m mutation) error {
 	var old workSlot
 	if exists(w.ID, len(s.works)) {
 		old = s.works[w.ID]
-		if old.classified {
-			w.Moods, w.GenreThemes, w.Pace, w.Focus = old.moods, old.genreThemes, old.pace, old.focus
+		if old.classified() {
+			w.Moods, w.GenreThemes, w.Pace, w.Focus = old.moods, old.genreThemes, old.pace(), old.focus()
 		}
 	}
 	if err := w.Validate(); err != nil {
@@ -161,16 +202,19 @@ func (s *Store) putWork(op byte, w *model.Work, m mutation) error {
 	}
 
 	var previous searchDoc
-	searchChanged := m.mode != recovery && (titleChanged || authorsChanged)
+	popularityChanged := w.SeedPopularity != old.popularity
+	searchChanged := m.mode != recovery && (titleChanged || authorsChanged || popularityChanged)
 	if searchChanged {
 		s.searchMu.Lock()
 		previous = s.previousSearchDoc(w.ID)
 	}
 	s.catalogMu.Lock()
 	slot := old
-	slot.year, slot.medianPages = w.Year, w.MedianPages
-	slot.moods, slot.genreThemes, slot.pace, slot.focus = w.Moods, w.GenreThemes, w.Pace, w.Focus
-	slot.hasAuthors = w.Authors != nil
+	slot.year, slot.medianPages, slot.popularity = w.Year, w.MedianPages, w.SeedPopularity
+	slot.moods, slot.genreThemes = w.Moods, w.GenreThemes
+	slot.setPace(w.Pace)
+	slot.setFocus(w.Focus)
+	slot.setHasAuthors(w.Authors != nil)
 	if keyChanged {
 		if old.keyLen != 0 {
 			s.workKeyHash.remove(string(s.workKeyBytes(w.ID)), s.workKeyBytes)
@@ -269,8 +313,9 @@ func (s *Store) getWork(id uint32) (model.Work, bool) {
 	}
 	slot := s.works[id]
 	w := model.Work{ID: id, Key: string(s.workKeyBytes(id)), Title: string(s.workTitleBytes(id)),
-		Year: slot.year, Moods: slot.moods, GenreThemes: slot.genreThemes, Pace: slot.pace, Focus: slot.focus, MedianPages: slot.medianPages}
-	if slot.hasAuthors {
+		Year: slot.year, Moods: slot.moods, GenreThemes: slot.genreThemes, Pace: slot.pace(), Focus: slot.focus(),
+		MedianPages: slot.medianPages, SeedPopularity: slot.popularity}
+	if slot.hasAuthors() {
 		ids := s.authorIDs(slot)
 		w.Authors = make([]string, len(ids))
 		for i, id := range ids {

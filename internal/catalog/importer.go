@@ -369,7 +369,7 @@ func (c *Catalog) processImportItems(ctx context.Context, job *model.ImportJob, 
 		row := item.row
 		prevStatus := row.Status
 		row.Status, row.ResolvedWorkID, row.ResolvedEditionID = res.status, res.work.ID, res.ed.ID
-		if res.status == model.ImportRowMatched {
+		if res.status == model.ImportRowMatched && (res.ed.ID != 0 || !hasEditionIdentifier(item.data.Edition)) {
 			row.RawJSON = ""
 		}
 		if err := c.st.PutImportRow(job.UserID, row); err != nil {
@@ -724,39 +724,82 @@ func pickCanonicalHit(hits []SearchHit, targetTitle string, targetAuthors []stri
 	return SearchHit{}, false
 }
 
+func hasEditionIdentifier(ed model.Edition) bool {
+	return ed.ISBN13 != "" || ed.ISBN10 != "" || ed.ASIN != ""
+}
+
+func (c *Catalog) matchLocalTitleAuthor(data importData) (model.Work, model.ImportRowStatus, bool) {
+	foldedFull := foldMatch(data.Work.Title)
+	foldedMain := foldMatch(mainTitle(data.Work.Title))
+	if foldedFull == "" {
+		return model.Work{}, 0, false
+	}
+	matchTitle := func(t string) (exact, main bool) {
+		wf := foldMatch(t)
+		wm := foldMatch(mainTitle(t))
+		if wf == foldedFull {
+			return true, false
+		}
+		if foldedMain != "" && (wm == foldedMain || wf == foldedMain || wm == foldedFull) {
+			return false, true
+		}
+		return false, false
+	}
+	var exactLocal, mainLocal []model.Work
+	for _, w := range c.st.FindWorksByIdentity(data.Work.Title, data.Work.Authors, 0) {
+		if len(data.Work.Authors) > 0 && !authorsMatch(w.Authors, data.Work.Authors) {
+			continue
+		}
+		isExact, isMain := matchTitle(w.Title)
+		if !isExact {
+			for _, ed := range c.st.ListEditions(w.ID) {
+				if ed.Title == "" {
+					continue
+				}
+				edExact, edMain := matchTitle(ed.Title)
+				if edExact {
+					isExact = true
+					break
+				}
+				if edMain {
+					isMain = true
+				}
+			}
+		}
+		if isExact {
+			exactLocal = append(exactLocal, w)
+		} else if isMain {
+			mainLocal = append(mainLocal, w)
+		}
+	}
+	matched := exactLocal
+	if len(matched) == 0 {
+		matched = mainLocal
+	}
+	if len(matched) > 1 {
+		return model.Work{}, model.ImportRowAmbiguous, true
+	}
+	if len(matched) == 1 {
+		return matched[0], model.ImportRowMatched, true
+	}
+	return model.Work{}, 0, false
+}
+
 func (c *Catalog) matchLocalImport(data importData) (model.Work, model.Edition, model.ImportRowStatus, bool) {
 	if ed, ok := c.importIdentifier(data.Edition); ok {
 		w, _ := c.st.GetWork(ed.WorkID)
 		return w, ed, model.ImportRowMatched, true
 	}
-	foldedFull := foldMatch(data.Work.Title)
-	foldedMain := foldMatch(mainTitle(data.Work.Title))
-	if foldedFull != "" {
-		searchTitle := mainTitle(data.Work.Title)
-		var exactLocal, mainLocal []model.Work
-		for _, w := range c.st.SearchWorks(searchTitle, 100) {
-			if len(data.Work.Authors) > 0 && !authorsMatch(w.Authors, data.Work.Authors) {
-				continue
-			}
-			wf := foldMatch(w.Title)
-			wm := foldMatch(mainTitle(w.Title))
-			if wf == foldedFull {
-				exactLocal = append(exactLocal, w)
-			} else if foldedMain != "" && (wm == foldedMain || wf == foldedMain || wm == foldedFull) {
-				mainLocal = append(mainLocal, w)
-			}
+	// Never silently fall through to a title/author match when a row carries
+	// a valid ISBN or ASIN that did not match any local edition.
+	if hasEditionIdentifier(data.Edition) {
+		return model.Work{}, model.Edition{}, 0, false
+	}
+	if local, status, ok := c.matchLocalTitleAuthor(data); ok {
+		if status != model.ImportRowMatched {
+			return model.Work{}, model.Edition{}, status, true
 		}
-		matched := exactLocal
-		if len(matched) == 0 {
-			matched = mainLocal
-		}
-		if len(matched) > 1 {
-			return model.Work{}, model.Edition{}, model.ImportRowAmbiguous, true
-		}
-		if len(matched) == 1 {
-			local := matched[0]
-			return local, c.pickEdition(local.ID, data.Edition.Format), model.ImportRowMatched, true
-		}
+		return local, c.pickMatchingFormatEdition(local.ID, data.Edition.Format), model.ImportRowMatched, true
 	}
 	return model.Work{}, model.Edition{}, 0, false
 }
@@ -776,7 +819,7 @@ func (c *Catalog) matchRemoteImport(ctx context.Context, data importData, prefet
 		if prefetched != nil {
 			if book, ok := prefetched[isbn]; ok {
 				pre = &book
-			} else if alt := alternateISBN(isbn); alt != "" {
+			} else if alt := model.AlternateISBN(isbn); alt != "" {
 				if book, ok := prefetched[alt]; ok {
 					pre = &book
 					preISBN = alt
@@ -814,6 +857,14 @@ func (c *Catalog) matchRemoteImport(ctx context.Context, data importData, prefet
 			}
 		}
 	}
+	// When an unknown ISBN/ASIN could not be resolved directly (e.g. OL 404 or
+	// ASIN-only audiobook), match an existing local work with EditionID=0 so we
+	// never attach a conflicting seeded edition. RawJSON stays preserved.
+	if hasEditionIdentifier(data.Edition) {
+		if local, status, ok := c.matchLocalTitleAuthor(data); ok {
+			return local, model.Edition{}, status, nil
+		}
+	}
 	foldedFull := foldMatch(data.Work.Title)
 	if foldedFull == "" || len(data.Work.Authors) == 0 {
 		return model.Work{}, model.Edition{}, model.ImportRowUnmatched, nil
@@ -832,6 +883,22 @@ func (c *Catalog) matchRemoteImport(ctx context.Context, data importData, prefet
 		return model.Work{}, model.Edition{}, model.ImportRowAmbiguous, nil
 	}
 	if hit.Work.Key != "" || hit.Edition.OpenLibraryKey != "" {
+		if hasEditionIdentifier(data.Edition) {
+			w, _, err := c.materialize(ctx, hit.Work.Key, "", "", hit)
+			var unavailable remoteBookError
+			switch {
+			case err == nil:
+				return w, model.Edition{}, model.ImportRowMatched, nil
+			case ctx.Err() != nil:
+				return model.Work{}, model.Edition{}, model.ImportRowPending, ctx.Err()
+			case errors.Is(err, store.ErrConflict):
+				return model.Work{}, model.Edition{}, model.ImportRowAmbiguous, nil
+			case errors.As(err, &unavailable):
+				return model.Work{}, model.Edition{}, model.ImportRowUnmatched, nil
+			default:
+				return model.Work{}, model.Edition{}, model.ImportRowPending, err
+			}
+		}
 		// Only forward a queried ISBN when the ISBN lookup actually found the edition.
 		w, ed, err := c.materialize(ctx, hit.Work.Key, hit.Edition.OpenLibraryKey,
 			first(hit.Edition.ISBN13, hit.Edition.ISBN10), hit)
@@ -852,6 +919,18 @@ func (c *Catalog) matchRemoteImport(ctx context.Context, data importData, prefet
 	return model.Work{}, model.Edition{}, model.ImportRowUnmatched, nil
 }
 
+func (c *Catalog) pickMatchingFormatEdition(workID uint32, format model.Format) model.Edition {
+	if format == model.FormatUnknown {
+		return model.Edition{}
+	}
+	for _, ed := range c.st.ListEditions(workID) {
+		if ed.Format == format {
+			return ed
+		}
+	}
+	return model.Edition{}
+}
+
 func (c *Catalog) pickEdition(workID uint32, format model.Format) model.Edition {
 	editions := c.st.ListEditions(workID)
 	for _, ed := range editions {
@@ -868,6 +947,7 @@ func (c *Catalog) pickEdition(workID uint32, format model.Format) model.Edition 
 func (c *Catalog) mergeImport(ctx context.Context, userID uint32, work model.Work, ed model.Edition, data importData) error {
 	in := data.Reading
 	in.Book.WorkID, in.Book.EditionID = work.ID, ed.ID
+	in.KeepUnresolvedEdition = ed.ID == 0 && hasEditionIdentifier(data.Edition)
 	if ed.Format != model.FormatUnknown && data.Edition.Format == model.FormatUnknown && in.Book.OwnedFormats != 0 {
 		in.Book.OwnedFormats = ownership(ed.Format)
 	}
@@ -1164,7 +1244,7 @@ func normalizeImport(source model.ImportSource, get func(string) string) importD
 }
 
 func setImportISBN(ed *model.Edition, s string) {
-	s = validISBN(s)
+	s = model.ValidISBN(s)
 	switch len(s) {
 	case 10:
 		ed.ISBN10 = s

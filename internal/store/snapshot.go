@@ -214,7 +214,7 @@ func (s *Store) writeSnapshot(f *os.File, now int64) error {
 			plain.Classification = model.Classification{}
 			w.record(opWorkMeta, &plain)
 		}
-		if s.works[i].classified {
+		if s.works[i].classified() {
 			w.record(opClassification, &classificationRecord{id, meta.Classification})
 		}
 	}

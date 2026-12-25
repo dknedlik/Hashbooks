@@ -1139,10 +1139,10 @@ func (s *Service) SimilarWorks(workID uint32, limit int) []SimilarWork {
 			seen[candidate.ID] = true
 			score := 4*bits.OnesCount64(uint64(work.Moods&candidate.Moods)) +
 				3*bits.OnesCount64(uint64(work.GenreThemes&candidate.GenreThemes))
-			if work.Pace == candidate.Pace {
+			if work.Pace != model.PaceUnknown && work.Pace == candidate.Pace {
 				score += 2
 			}
-			if work.Focus == candidate.Focus {
+			if work.Focus != model.FocusUnknown && work.Focus == candidate.Focus {
 				score += 2
 			}
 			if slices.ContainsFunc(candidate.Authors, func(author string) bool {
@@ -1166,11 +1166,12 @@ const maxImportedReads = 100
 
 // ImportedBook is the normalized personal data for one imported catalog match.
 type ImportedBook struct {
-	Book            model.UserBook
-	Text            model.UserBookText
-	Reads           []model.ReadThrough
-	Shelves         []string
-	UndatedFinishes uint32
+	Book                  model.UserBook
+	Text                  model.UserBookText
+	Reads                 []model.ReadThrough
+	Shelves               []string
+	UndatedFinishes       uint32
+	KeepUnresolvedEdition bool
 }
 
 func importStatusRank(s model.Status) int {
@@ -1372,10 +1373,10 @@ func (s *Service) MergeImportedBook(ctx context.Context, userID uint32, in Impor
 							break
 						}
 						ex.StartedDate = r.StartedDate
-						if ex.EditionID == 0 {
+						if ex.EditionID == 0 && !in.KeepUnresolvedEdition {
 							ex.EditionID = firstID(in.Book.EditionID, b.EditionID)
 						}
-						if err := s.saveImportedRead(ctx, b, ex.EditionID, ex); err != nil {
+						if err := s.saveImportedRead(ctx, b, ex.EditionID, in.KeepUnresolvedEdition, ex); err != nil {
 							return err
 						}
 						existingReads[i] = ex
@@ -1425,10 +1426,10 @@ func (s *Service) MergeImportedBook(ctx context.Context, userID uint32, in Impor
 				if !matched[i] && ex.Outcome == model.OutcomeFinished && ex.StartedDate == 0 && ex.EndedDate == 0 {
 					ex.StartedDate = r.StartedDate
 					ex.EndedDate = r.EndedDate
-					if ex.EditionID == 0 {
+					if ex.EditionID == 0 && !in.KeepUnresolvedEdition {
 						ex.EditionID = firstID(in.Book.EditionID, b.EditionID)
 					}
-					if err := s.saveImportedRead(ctx, b, ex.EditionID, ex); err != nil {
+					if err := s.saveImportedRead(ctx, b, ex.EditionID, in.KeepUnresolvedEdition, ex); err != nil {
 						return err
 					}
 					existingReads[i] = ex
@@ -1451,10 +1452,10 @@ func (s *Service) MergeImportedBook(ctx context.Context, userID uint32, in Impor
 			if r.EndedDate == 0 || ar.StartedDate == 0 || r.EndedDate >= ar.StartedDate {
 				ar.Outcome = closeOutcome
 				ar.EndedDate = r.EndedDate
-				if ar.EditionID == 0 {
+				if ar.EditionID == 0 && !in.KeepUnresolvedEdition {
 					ar.EditionID = firstID(in.Book.EditionID, b.EditionID)
 				}
-				if err := s.saveImportedRead(ctx, b, ar.EditionID, ar); err != nil {
+				if err := s.saveImportedRead(ctx, b, ar.EditionID, in.KeepUnresolvedEdition, ar); err != nil {
 					return err
 				}
 				existingReads[ai] = ar
@@ -1468,7 +1469,7 @@ func (s *Service) MergeImportedBook(ctx context.Context, userID uint32, in Impor
 				continue
 			}
 		}
-		if err := s.saveImportedRead(ctx, b, in.Book.EditionID, r); err != nil {
+		if err := s.saveImportedRead(ctx, b, in.Book.EditionID, in.KeepUnresolvedEdition, r); err != nil {
 			return err
 		}
 		if r.Outcome == model.OutcomeFinished {
@@ -1481,10 +1482,10 @@ func (s *Service) MergeImportedBook(ctx context.Context, userID uint32, in Impor
 		for _, ai := range activeIdx {
 			ar := existingReads[ai]
 			ar.Outcome = closeOutcome
-			if ar.EditionID == 0 {
+			if ar.EditionID == 0 && !in.KeepUnresolvedEdition {
 				ar.EditionID = firstID(in.Book.EditionID, b.EditionID)
 			}
-			if err := s.saveImportedRead(ctx, b, ar.EditionID, ar); err != nil {
+			if err := s.saveImportedRead(ctx, b, ar.EditionID, in.KeepUnresolvedEdition, ar); err != nil {
 				return err
 			}
 			existingReads[ai] = ar
@@ -1499,7 +1500,7 @@ func (s *Service) MergeImportedBook(ctx context.Context, userID uint32, in Impor
 	// Avoid double-counting when existing dated finishes already satisfy the desired total.
 	totalDesiredFinishes := min(totalIncomingFinishes, maxImportedReads)
 	for totalExistingFinished < totalDesiredFinishes && merged < maxImportedReads {
-		if err := s.saveImportedRead(ctx, b, in.Book.EditionID, model.ReadThrough{Outcome: model.OutcomeFinished}); err != nil {
+		if err := s.saveImportedRead(ctx, b, in.Book.EditionID, in.KeepUnresolvedEdition, model.ReadThrough{Outcome: model.OutcomeFinished}); err != nil {
 			return err
 		}
 		totalExistingFinished++
@@ -1508,11 +1509,11 @@ func (s *Service) MergeImportedBook(ctx context.Context, userID uint32, in Impor
 	return nil
 }
 
-func (s *Service) saveImportedRead(ctx context.Context, b model.UserBook, editionID uint32, r model.ReadThrough) error {
+func (s *Service) saveImportedRead(ctx context.Context, b model.UserBook, editionID uint32, keepUnresolved bool, r model.ReadThrough) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if editionID == 0 {
+	if editionID == 0 && !keepUnresolved {
 		editionID = b.EditionID
 	}
 	r.UserID, r.UserBookID, r.WorkID, r.EditionID = b.UserID, b.ID, b.WorkID, editionID

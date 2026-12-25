@@ -1943,24 +1943,41 @@ func (s *Server) handleAddGet(w http.ResponseWriter, r *http.Request) {
 			hits = s.toAddHitViews(res.Hits, isLive)
 		} else {
 			// L1-first local search (<10 µs, never touches network).
-			works := s.st.SearchWorks(query, 24)
-			raw := make([]catalog.SearchHit, 0, len(works))
-			_ = s.st.ViewLibrary(user.ID, func(v store.LibraryView) error {
-				for _, work := range works {
-					eds := s.st.ListEditions(work.ID)
-					var ed model.Edition
-					if len(eds) > 0 {
-						ed = eds[0]
+			var raw []catalog.SearchHit
+			if isbn := model.ValidISBN(query); isbn != "" {
+				if ed, found := s.st.FindEditionByISBN(isbn); found {
+					if work, ok := s.st.GetWork(ed.WorkID); ok {
+						hit := catalog.SearchHit{Work: work, Edition: ed}
+						_ = s.st.ViewLibrary(user.ID, func(v store.LibraryView) error {
+							if ub, inLib := v.GetBook(work.ID); inLib {
+								hit.InLibrary = true
+								hit.UserStatus = ub.Status
+							}
+							return nil
+						})
+						raw = append(raw, hit)
 					}
-					hit := catalog.SearchHit{Work: work, Edition: ed}
-					if ub, found := v.GetBook(work.ID); found {
-						hit.InLibrary = true
-						hit.UserStatus = ub.Status
-					}
-					raw = append(raw, hit)
 				}
-				return nil
-			})
+			} else {
+				works := s.st.SearchWorks(query, 24)
+				raw = make([]catalog.SearchHit, 0, len(works))
+				_ = s.st.ViewLibrary(user.ID, func(v store.LibraryView) error {
+					for _, work := range works {
+						eds := s.st.ListEditions(work.ID)
+						var ed model.Edition
+						if len(eds) > 0 {
+							ed = eds[0]
+						}
+						hit := catalog.SearchHit{Work: work, Edition: ed}
+						if ub, found := v.GetBook(work.ID); found {
+							hit.InLibrary = true
+							hit.UserStatus = ub.Status
+						}
+						raw = append(raw, hit)
+					}
+					return nil
+				})
+			}
 			hits = s.toAddHitViews(raw, isLive)
 		}
 	}
@@ -2011,12 +2028,14 @@ func (s *Server) handleAddGet(w http.ResponseWriter, r *http.Request) {
 func (s *Server) toAddHitViews(raw []catalog.SearchHit, localOnly bool) []addHitView {
 	out := make([]addHitView, 0, len(raw))
 	for _, h := range raw {
+		hasRemoteEd := h.Work.ID != 0 && h.Edition.ID == 0 &&
+			(h.Edition.OpenLibraryKey != "" || h.Edition.ISBN13 != "" || h.Edition.ISBN10 != "")
 		v := addHitView{
 			SearchHit:   h,
 			StatusLabel: statusLabel(h.UserStatus),
-			IsRemote:    h.Work.ID == 0,
+			IsRemote:    h.Work.ID == 0 || hasRemoteEd,
 		}
-		if h.Work.ID != 0 {
+		if h.Work.ID != 0 && !hasRemoteEd {
 			ed := h.Edition
 			if ed.ID == 0 {
 				if eds := s.st.ListEditions(h.Work.ID); len(eds) > 0 {
@@ -2067,7 +2086,20 @@ func (s *Server) handleAddPost(w http.ResponseWriter, r *http.Request) {
 	editionKey := strings.TrimSpace(r.FormValue("edition_key"))
 	isbn := strings.TrimSpace(r.FormValue("isbn"))
 
-	if workID == 0 && (workKey != "" || editionKey != "" || isbn != "") {
+	if workID != 0 && editionID == 0 && (editionKey != "" || isbn != "") {
+		work, ed, err := s.cat.MaterializeOpenLibrary(r.Context(), workKey, editionKey, isbn)
+		if err != nil {
+			s.setFlash(w, "err", "Could not fetch edition details from Open Library.")
+			http.Redirect(w, r, "/add", http.StatusSeeOther)
+			return
+		}
+		if work.ID != workID {
+			s.setFlash(w, "err", "Open Library edition belongs to a different work.")
+			http.Redirect(w, r, "/add", http.StatusSeeOther)
+			return
+		}
+		editionID = ed.ID
+	} else if workID == 0 && (workKey != "" || editionKey != "" || isbn != "") {
 		work, ed, err := s.cat.MaterializeOpenLibrary(r.Context(), workKey, editionKey, isbn)
 		if err != nil {
 			s.setFlash(w, "err", "Could not fetch book details from Open Library.")
@@ -2138,14 +2170,15 @@ func (s *Server) handleAddManual(w http.ResponseWriter, r *http.Request) {
 	if parsed, valid := parseStatus(r.FormValue("status")); valid {
 		status = parsed
 	}
-	isbn := model.CleanISBN(r.FormValue("isbn"))
 	var isbn13, isbn10 string
-	switch len(isbn) {
-	case 13:
-		isbn13 = isbn
-	case 10:
-		isbn10 = isbn
-		isbn13, _ = model.ISBN10To13(isbn)
+	if isbn := model.ValidISBN(r.FormValue("isbn")); isbn != "" {
+		switch len(isbn) {
+		case 13:
+			isbn13 = isbn
+		case 10:
+			isbn10 = isbn
+			isbn13, _ = model.ISBN10To13(isbn)
+		}
 	}
 
 	var rnd [8]byte

@@ -178,14 +178,71 @@ func TestLayer2Values(t *testing.T) {
 	if got := CleanISBN(` ="0-8044 2957-x" `); got != "080442957X" {
 		t.Errorf("CleanISBN = %q", got)
 	}
+	if got, ok := NormalizeISBN10("0-8044-2957-x"); !ok || got != "080442957X" {
+		t.Errorf("NormalizeISBN10 = %q, %t", got, ok)
+	}
+	if _, ok := NormalizeISBN10("0804429570"); ok {
+		t.Fatal("invalid ISBN-10 checksum accepted by NormalizeISBN10")
+	}
+	if got, ok := NormalizeISBN13("978-0-8044-2957-3"); !ok || got != "9780804429573" {
+		t.Errorf("NormalizeISBN13 = %q, %t", got, ok)
+	}
+	if _, ok := NormalizeISBN13("9780804429570"); ok {
+		t.Fatal("invalid ISBN-13 checksum accepted by NormalizeISBN13")
+	}
+	if _, ok := NormalizeISBN13("1230804429570"); ok {
+		t.Fatal("non-978/979 ISBN-13 accepted")
+	}
 	if got, ok := ISBN10To13("0-8044-2957-X"); !ok || got != "9780804429573" {
 		t.Errorf("ISBN10To13 = %q, %t", got, ok)
 	}
 	if got, ok := ISBN10To13("0306406152"); !ok || got != "9780306406157" {
 		t.Errorf("ISBN10To13 = %q, %t", got, ok)
 	}
+	if got, ok := ISBN13To10("978-0-8044-2957-3"); !ok || got != "080442957X" {
+		t.Errorf("ISBN13To10 = %q, %t", got, ok)
+	}
+	if got, ok := ISBN13To10("9780306406157"); !ok || got != "0306406152" {
+		t.Errorf("ISBN13To10 = %q, %t", got, ok)
+	}
+	if _, ok := ISBN13To10("9791234567896"); ok {
+		t.Fatal("979 ISBN-13 should not convert to ISBN-10")
+	}
 	if _, ok := ISBN10To13("0804429570"); ok {
 		t.Fatal("invalid ISBN-10 checksum accepted")
+	}
+	if got := ValidISBN("978-0-140-44926-6"); got != "9780140449266" {
+		t.Errorf("ValidISBN(13) = %q", got)
+	}
+	if got := ValidISBN("0140449264"); got != "0140449264" {
+		t.Errorf("ValidISBN(10) = %q", got)
+	}
+	if got := ValidISBN("9780140449260"); got != "" {
+		t.Errorf("ValidISBN(bad) = %q", got)
+	}
+	if got := AlternateISBN("9780140449266"); got != "0140449264" {
+		t.Errorf("AlternateISBN(13) = %q", got)
+	}
+	if got := AlternateISBN("0140449264"); got != "9780140449266" {
+		t.Errorf("AlternateISBN(10) = %q", got)
+	}
+	if got := NormalizeOLWorkKey("OL123W"); got != "/works/OL123W" {
+		t.Errorf("NormalizeOLWorkKey(bare) = %q", got)
+	}
+	if got := NormalizeOLWorkKey(" /works/OL123W "); got != "/works/OL123W" {
+		t.Errorf("NormalizeOLWorkKey(prefixed) = %q", got)
+	}
+	if got := NormalizeOLWorkKey("OL123M"); got != "" {
+		t.Errorf("NormalizeOLWorkKey(edition) = %q", got)
+	}
+	if got := NormalizeOLEditionKey("OL456M"); got != "/books/OL456M" {
+		t.Errorf("NormalizeOLEditionKey = %q", got)
+	}
+	if got := NormalizeOLAuthorKey("/authors/OL789A"); got != "/authors/OL789A" {
+		t.Errorf("NormalizeOLAuthorKey = %q", got)
+	}
+	if got := NormalizeOLAuthorKey("OL789W"); got != "" {
+		t.Errorf("NormalizeOLAuthorKey(work) = %q", got)
 	}
 	if got := NormalizeWhitespace("  one\n two\u00a0 three  "); got != "one two three" {
 		t.Errorf("NormalizeWhitespace = %q", got)

@@ -1935,3 +1935,118 @@ func TestGoodreadsNonExclusiveStatusShelves(t *testing.T) {
 		}
 	}
 }
+
+func TestUnknownIdentifierDoesNotAttachConflictingEdition(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("offline unknown valid ISBN and ASIN remain unmatched and preserve RawJSON", func(t *testing.T) {
+		c, st, _, alice, _ := setup(t, Options{DisableRemote: true})
+		w := checked(st.PutWork(model.Work{Key: "/works/OL1W", Title: "Dune", Authors: []string{"Frank Herbert"}}))(t)
+		_ = checked(st.PutEdition(model.Edition{WorkID: w.ID, Title: "Dune", ISBN13: "9780441172719", Format: model.FormatPaperback}))(t)
+
+		// Different valid ISBN (9780140449136) and audiobook ASIN (B08G9PRS1K).
+		sgCSV := csvFixture(t,
+			[]string{"Title", "Authors", "ISBN/UID", "Format", "Read Status", "Dates Read", "Review"},
+			[]string{"Dune", "Frank Herbert", "9780140449136", "hardcover", "read", "", "isbn note"},
+			[]string{"Dune", "Frank Herbert", "B08G9PRS1K", "audio", "read", "", "asin note"},
+		)
+		job := checked(c.RunImport(ctx, alice, model.ImportStoryGraphCSV, strings.NewReader(sgCSV), nil))(t)
+		if job.MatchedRows != 0 || job.NeedsReviewRows != 2 {
+			t.Fatalf("offline unknown IDs = %+v, want 0 matched / 2 needs review", job)
+		}
+		_, rows := jobRows(t, st, alice, job.ID)
+		for _, r := range rows {
+			if r.Status != model.ImportRowUnmatched || r.ResolvedEditionID != 0 || r.ResolvedWorkID != 0 || r.RawJSON == "" {
+				t.Fatalf("row silently matched or lost RawJSON: %+v", r)
+			}
+		}
+	})
+
+	t.Run("online unresolved ISBN and ASIN match work with EditionID 0 and preserve RawJSON", func(t *testing.T) {
+		var remoteCalls atomic.Int32
+		client := &http.Client{
+			Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
+				remoteCalls.Add(1)
+				return mockJSON(http.StatusNotFound, `{}`), nil
+			}),
+		}
+		c, st, _, alice, _ := setup(t, Options{HTTPClient: client, RemoteRatePerSec: 1000})
+		w := checked(st.PutWork(model.Work{Key: "/works/OL1W", Title: "Dune", Authors: []string{"Frank Herbert"}}))(t)
+		paper := checked(st.PutEdition(model.Edition{WorkID: w.ID, Title: "Dune", ISBN13: "9780441172719", Format: model.FormatPaperback}))(t)
+
+		sgCSV := csvFixture(t,
+			[]string{"Title", "Authors", "ISBN/UID", "Format", "Read Status", "Dates Read", "Review"},
+			[]string{"Dune", "Frank Herbert", "9780140449136", "hardcover", "read", "", "isbn note"},
+			[]string{"Dune", "Frank Herbert", "B08G9PRS1K", "audio", "read", "", "asin note"},
+		)
+		job := checked(c.RunImport(ctx, alice, model.ImportStoryGraphCSV, strings.NewReader(sgCSV), nil))(t)
+		if job.MatchedRows != 2 || remoteCalls.Load() == 0 {
+			t.Fatalf("online job = %+v remoteCalls=%d, want 2 matched and ISBN lookup attempted", job, remoteCalls.Load())
+		}
+		_, rows := jobRows(t, st, alice, job.ID)
+		for _, r := range rows {
+			if r.ResolvedWorkID != w.ID || r.ResolvedEditionID != 0 {
+				t.Fatalf("row attached conflicting edition %d (paper=%d): %+v", r.ResolvedEditionID, paper.ID, r)
+			}
+			if r.RawJSON == "" || !strings.Contains(r.RawJSON, r.RawISBN) {
+				t.Fatalf("unresolved identifier evidence discarded from RawJSON: %+v", r)
+			}
+		}
+	})
+
+	t.Run("shelved paperback plus unknown audiobook ASIN keeps ReadThrough.EditionID 0", func(t *testing.T) {
+		client := &http.Client{
+			Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
+				return mockJSON(http.StatusNotFound, `{}`), nil
+			}),
+		}
+		c, st, svc, alice, _ := setup(t, Options{HTTPClient: client, RemoteRatePerSec: 1000})
+		w := checked(st.PutWork(model.Work{Key: "/works/OL2W", Title: "Project Hail Mary", Authors: []string{"Andy Weir"}}))(t)
+		paper := checked(st.PutEdition(model.Edition{WorkID: w.ID, Title: "Project Hail Mary", ISBN13: "9780593135204", Format: model.FormatPaperback}))(t)
+		_ = checked(svc.AddBook(alice, service.AddBookInput{WorkID: w.ID, EditionID: paper.ID, Status: model.StatusTBR}))(t)
+
+		sgCSV := csvFixture(t,
+			[]string{"Title", "Authors", "ISBN/UID", "Format", "Read Status", "Dates Read", "Review"},
+			[]string{"Project Hail Mary", "Andy Weir", "B08G9PRS1K", "audio", "read", "2024/03/01-2024/03/12", "great audio"},
+		)
+		job := checked(c.RunImport(ctx, alice, model.ImportStoryGraphCSV, strings.NewReader(sgCSV), nil))(t)
+		_, rows := jobRows(t, st, alice, job.ID)
+		if rows[0].ResolvedWorkID != w.ID || rows[0].ResolvedEditionID != 0 {
+			t.Fatalf("row = %+v, want work %d and edition 0", rows[0], w.ID)
+		}
+		detail := checked(svc.GetBookDetail(alice, w.ID))(t)
+		if detail.UserBook.EditionID != paper.ID {
+			t.Fatalf("UserBook.EditionID = %d, want existing paperback %d", detail.UserBook.EditionID, paper.ID)
+		}
+		if len(detail.ReadThroughs) != 1 || detail.ReadThroughs[0].EditionID != 0 {
+			t.Fatalf("ReadThroughs = %+v, want single read with EditionID=0", detail.ReadThroughs)
+		}
+	})
+
+	t.Run("identity lookup resolves ambiguity, trailing surname, and edition titles offline", func(t *testing.T) {
+		c, st, _, alice, _ := setup(t, Options{DisableRemote: true})
+		_ = checked(st.PutWork(model.Work{Key: "/works/OL10W", Title: "Chronicle", Authors: []string{"Ada Author"}}))(t)
+		_ = checked(st.PutWork(model.Work{Key: "/works/OL11W", Title: "Chronicle: Part One", Authors: []string{"Ada Author"}}))(t)
+		dq := checked(st.PutWork(model.Work{Key: "/works/OL12W", Title: "Don Quixote", Authors: []string{"Miguel de Cervantes"}}))(t)
+		mc := checked(st.PutWork(model.Work{Key: "/works/OL13W", Title: "Le Comte de Monte-Cristo", Authors: []string{"Alexandre Dumas"}}))(t)
+		_ = checked(st.PutEdition(model.Edition{WorkID: mc.ID, Title: "The Count of Monte Cristo", Format: model.FormatPaperback}))(t)
+
+		sgCSV := csvFixture(t,
+			[]string{"Title", "Authors", "ISBN/UID", "Format", "Read Status", "Dates Read"},
+			[]string{"Chronicle: Part Two", "Ada Author", "", "ebook", "to-read", ""},
+			[]string{"Don Quixote", "Miguel de Cervantes Saavedra", "", "ebook", "to-read", ""},
+			[]string{"The Count of Monte Cristo", "Alexandre Dumas", "", "paperback", "to-read", ""},
+		)
+		job := checked(c.RunImport(ctx, alice, model.ImportStoryGraphCSV, strings.NewReader(sgCSV), nil))(t)
+		_, rows := jobRows(t, st, alice, job.ID)
+		if rows[0].Status != model.ImportRowAmbiguous {
+			t.Fatalf("Chronicle: Part Two = %+v, want ImportRowAmbiguous", rows[0])
+		}
+		if rows[1].Status != model.ImportRowMatched || rows[1].ResolvedWorkID != dq.ID {
+			t.Fatalf("Don Quixote = %+v, want matched to %d", rows[1], dq.ID)
+		}
+		if rows[2].Status != model.ImportRowMatched || rows[2].ResolvedWorkID != mc.ID {
+			t.Fatalf("The Count of Monte Cristo = %+v, want matched to %d", rows[2], mc.ID)
+		}
+	})
+}

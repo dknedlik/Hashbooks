@@ -169,6 +169,11 @@ func (s *Store) FindEditionByISBN(isbn string) (model.Edition, bool) {
 	if id == 0 {
 		id = s.editionIDs[edISBN10].find(isbn, s.editionKey(edISBN10))
 	}
+	if id == 0 {
+		if converted, ok := model.ISBN13To10(isbn); ok {
+			id = s.editionIDs[edISBN10].find(converted, s.editionKey(edISBN10))
+		}
+	}
 	return s.getEdition(id)
 }
 

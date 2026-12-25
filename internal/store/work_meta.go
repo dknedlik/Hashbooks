@@ -70,8 +70,10 @@ func (s *Store) putClassification(record *classificationRecord, m mutation) erro
 	meta.WorkID, meta.Classification = id, c
 	s.saveWorkMeta(meta)
 	slot := &s.works[id]
-	slot.moods, slot.genreThemes, slot.pace, slot.focus = c.Moods, c.GenreThemes, c.Pace, c.Focus
-	slot.classified = true
+	slot.moods, slot.genreThemes = c.Moods, c.GenreThemes
+	slot.setPace(c.Pace)
+	slot.setFocus(c.Focus)
+	slot.setClassified(true)
 	s.applied(m)
 	return nil
 }

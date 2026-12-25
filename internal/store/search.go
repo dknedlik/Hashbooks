@@ -880,7 +880,7 @@ nextID:
 
 type searchHit struct {
 	id   uint32
-	rank [5]int // phrase, exact tokens, cross-field, title coverage, negative title length
+	rank [6]int // phrase, exact tokens, cross-field, title coverage, seed popularity, negative title length
 }
 
 func compareHits(a, b searchHit) int {
@@ -965,7 +965,8 @@ func (s *Store) scoreTitle(id uint32, rawTitle, phrase []byte, terms []queryTerm
 	case bytes.Contains(name, phrase):
 		hit.rank[0] = 1
 	}
-	hit.rank[4] = -utf8.RuneCount(rawTitle)
+	hit.rank[4] = int(s.works[id].popularity)
+	hit.rank[5] = -utf8.RuneCount(rawTitle)
 	if singleWord {
 		inTitle := hasWord(name, phrase)
 		var inAuthor bool
@@ -1101,6 +1102,207 @@ func (s *Store) SearchWorks(query string, limit int) []model.Work {
 		for i, hit := range hits {
 			found[i], _ = s.getWork(hit.id)
 		}
+	}
+	return found
+}
+
+func identityMainTitle(s string) string {
+	s = model.NormalizeWhitespace(s)
+	lower := strings.ToLower(s)
+	cut := len(s)
+	for _, sep := range []string{":", ", or ", ", or,", "; or ", "; or,", " or,"} {
+		if idx := strings.Index(lower, sep); idx > 0 && idx < cut {
+			cut = idx
+		}
+	}
+	return strings.TrimSpace(s[:cut])
+}
+
+func (s *Store) authorMatchesHint(workID uint32, queryTokens map[string]struct{}) bool {
+	if len(queryTokens) == 0 {
+		return true
+	}
+	var buf [256]byte
+	for _, authID := range s.authorIDs(s.works[workID]) {
+		tokens := appendTokens(nil, string(normalize(buf[:], s.workAuthorBytes(authID))))
+		for _, tok := range tokens {
+			if _, ok := queryTokens[tok]; ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *Store) matchesIdentityTitle(workID uint32, normFull, normMain []byte) bool {
+	var buf [256]byte
+	matched := false
+	s.eachWorkTitle(workID, func(raw []byte) {
+		if matched {
+			return
+		}
+		full := normalize(buf[:], raw)
+		if bytes.Equal(full, normFull) || (len(normMain) > 0 && bytes.Equal(full, normMain)) {
+			matched = true
+			return
+		}
+		main := normalize(buf[:], identityMainTitle(string(raw)))
+		if len(main) > 0 && (bytes.Equal(main, normFull) || (len(normMain) > 0 && bytes.Equal(main, normMain))) {
+			matched = true
+		}
+	})
+	return matched
+}
+
+// FindWorksByIdentity resolves candidate works by normalized canonical or
+// edition title (exact or main title before subtitle separators) and optional
+// author hints. It always gathers candidates from both exact-title hashes and
+// main-title exact posting intersections (no prefix expansion, no high-DF
+// top-K truncation, no relevance ranking) so import deduplication sees all
+// exact and subtitled candidates before resolving ambiguity.
+func (s *Store) FindWorksByIdentity(title string, authors []string, limit int) []model.Work {
+	normFull := normalize(nil, title)
+	if len(normFull) == 0 {
+		return nil
+	}
+	mainStr := identityMainTitle(title)
+	normMain := normalize(nil, mainStr)
+
+	var buf [256]byte
+	var authorHint map[string]struct{}
+	var authorTokens []string
+	if len(authors) > 0 {
+		authorHint = make(map[string]struct{}, len(authors)*2)
+		for _, a := range authors {
+			for _, tok := range appendTokens(nil, string(normalize(buf[:], a))) {
+				if _, seen := authorHint[tok]; !seen {
+					authorHint[tok] = struct{}{}
+					authorTokens = append(authorTokens, tok)
+				}
+			}
+		}
+	}
+
+	s.searchMu.RLock()
+	defer s.searchMu.RUnlock()
+	s.catalogMu.RLock()
+	defer s.catalogMu.RUnlock()
+
+	x := &s.search
+	ids := x.exactTitles(titleHash(normFull))
+	if len(normMain) > 0 && !bytes.Equal(normMain, normFull) {
+		ids = append(ids, x.exactTitles(titleHash(normMain))...)
+		slices.Sort(ids)
+		ids = slices.Compact(ids)
+	}
+
+	var matched []uint32
+	var seen map[uint32]struct{}
+	addMatch := func(id uint32) {
+		if seen == nil {
+			seen = make(map[uint32]struct{}, len(ids)+4)
+		}
+		if _, dup := seen[id]; dup {
+			return
+		}
+		seen[id] = struct{}{}
+		matched = append(matched, id)
+	}
+	for _, id := range ids {
+		if exists(id, len(s.works)) && s.authorMatchesHint(id, authorHint) {
+			addMatch(id)
+		}
+	}
+
+	// Always include main-title candidates from exact posting intersections so
+	// subtitled works (e.g. "Chronicle: Part One" when importing "Chronicle:
+	// Part Two" alongside "Chronicle") are never suppressed by exact-title hits.
+	mainTokens := appendTokens(nil, string(normMain))
+	if len(mainTokens) > 0 {
+		valid := true
+		for _, t := range mainTokens {
+			if len(t) > math.MaxUint16 {
+				valid = false
+				break
+			}
+		}
+		if valid {
+			type exactPosting struct {
+				p     livePosts
+				count uint64
+			}
+			intersect := func(extraTok string) {
+				queryTokens := make([]string, 0, len(mainTokens)+1)
+				queryTokens = append(queryTokens, mainTokens...)
+				if extraTok != "" {
+					queryTokens = append(queryTokens, extraTok)
+				}
+				slices.Sort(queryTokens)
+				queryTokens = slices.Compact(queryTokens)
+
+				posts := make([]exactPosting, 0, len(queryTokens))
+				for _, t := range queryTokens {
+					at, found := x.findVocab(t)
+					delta := x.deltaAdd[t]
+					exactIdx := -1
+					count := uint64(len(delta))
+					if found {
+						exactIdx = at
+						count += uint64(x.baseVocab[at].docCount)
+					}
+					p := x.livePosting(exactIdx, delta)
+					if p.id == 0 {
+						return
+					}
+					posts = append(posts, exactPosting{p: p, count: count})
+				}
+				slices.SortFunc(posts, func(a, b exactPosting) int { return cmp.Compare(a.count, b.count) })
+			nextCand:
+				for target := uint32(1); target != 0; {
+					id := posts[0].p.advance(target, x.overridden)
+					if id == 0 {
+						break
+					}
+					for i := 1; i < len(posts); i++ {
+						next := posts[i].p.advance(id, x.overridden)
+						if next == 0 {
+							break nextCand
+						}
+						if next != id {
+							target = next
+							continue nextCand
+						}
+					}
+					if _, dup := seen[id]; !dup && exists(id, len(s.works)) &&
+						s.authorMatchesHint(id, authorHint) &&
+						s.matchesIdentityTitle(id, normFull, normMain) {
+						addMatch(id)
+					}
+					target = id + 1
+				}
+			}
+			if len(authorTokens) == 0 {
+				intersect("")
+			} else {
+				for _, authTok := range authorTokens {
+					if len(authTok) <= math.MaxUint16 {
+						intersect(authTok)
+					}
+				}
+			}
+		}
+	}
+
+	if len(matched) == 0 {
+		return nil
+	}
+	slices.Sort(matched)
+	if limit > 0 && len(matched) > limit {
+		matched = matched[:limit]
+	}
+	found := make([]model.Work, len(matched))
+	for i, id := range matched {
+		found[i], _ = s.getWork(id)
 	}
 	return found
 }

@@ -471,3 +471,121 @@ func TestSearchEditionTitles(t *testing.T) {
 	capture(s.PutEdition(english)).must(t)
 	equal(t, searchIDs(s, "count of monte cristo", 1), []uint32(nil))
 }
+
+func TestSeedPopularityRankingAndHighDFEquivalence(t *testing.T) {
+	dir := t.TempDir()
+	opts := Options{DisableSync: true}
+	s := capture(Open(dir, opts)).must(t)
+	t.Cleanup(func() { check(t, s.Close()) })
+	put := func(w model.Work) uint32 { return capture(s.PutWork(w)).must(t).ID }
+
+	// SeedPopularity breaks ties inside the same rank tier, never promoting
+	// a prefix-only match above an exact-token match.
+	prefixPop := put(model.Work{Title: "Dunesday", SeedPopularity: 65000})
+	exactLow := put(model.Work{Title: "Dune", SeedPopularity: 10})
+	exactHigh := put(model.Work{Title: "Dune", SeedPopularity: 500})
+	containsHigh := put(model.Work{Title: "About Dune", SeedPopularity: 60000})
+	containsLow := put(model.Work{Title: "On Dune", SeedPopularity: 5})
+	equal(t, searchIDs(s, "dune", 0), []uint32{exactHigh, exactLow, containsHigh, containsLow, prefixPop})
+
+	// High-DF equivalence with varying SeedPopularity values across thresholds,
+	// limits, in-place popularity updates, and repacks.
+	for i := range highDFThreshold + 400 {
+		put(model.Work{
+			Title:          fmt.Sprintf("The Book %04d", i),
+			Authors:        []string{"Ada Writer"},
+			SeedPopularity: uint16((i * 137) % 1000),
+		})
+	}
+	popExact := put(model.Work{Title: "The", SeedPopularity: 1200})
+	lowExact := put(model.Work{Title: "The", SeedPopularity: 10})
+	midPhrase := put(model.Work{Title: "The Long Story", SeedPopularity: 50000})
+	check(t, s.Compact())
+
+	verify := func(limit int) []uint32 {
+		t.Helper()
+		var hits []searchHit
+		var title, author [256]byte
+		var matched [1]byte
+		terms := []queryTerm{{term: "the"}}
+		for i := 1; i < len(s.works); i++ {
+			if hit, ok := s.scoreWork(uint32(i), []byte("the"), terms, true, title[:], author[:], matched[:]); ok {
+				hits = append(hits, hit)
+			}
+		}
+		slices.SortFunc(hits, func(a, b searchHit) int { return compareHits(b, a) })
+		if limit > 0 {
+			hits = hits[:min(len(hits), limit)]
+		}
+		want := make([]uint32, len(hits))
+		for i, hit := range hits {
+			want[i] = hit.id
+		}
+		got := searchIDs(s, "the", limit)
+		equal(t, got, want)
+		return want
+	}
+	for _, lim := range []int{1, 10, 32, highDFTopK, highDFTopK + 1, 0} {
+		got := verify(lim)
+		equal(t, got[0], popExact)
+		if lim != 1 {
+			equal(t, got[1], lowExact)
+			equal(t, got[2], midPhrase)
+		}
+	}
+
+	// Promote an omitted base work's SeedPopularity in place and verify exactness
+	// before repack, after repack, and after reopen (TLV tag 11 persistence).
+	promoted := model.Work{ID: 10, Title: "The Book 0004", Authors: []string{"Ada Writer"}, SeedPopularity: 65535}
+	capture(s.PutWork(promoted)).must(t)
+	equal(t, verify(20)[2], promoted.ID)
+	s.repackSearch()
+	equal(t, verify(20)[2], promoted.ID)
+	check(t, s.Compact())
+	check(t, s.Close())
+	s = capture(Open(dir, opts)).must(t)
+	t.Cleanup(func() { check(t, s.Close()) })
+	gotWork, ok := s.GetWork(promoted.ID)
+	equal(t, ok, true)
+	equal(t, gotWork.SeedPopularity, uint16(65535))
+	equal(t, verify(20)[2], promoted.ID)
+	equal(t, verify(highDFTopK)[0], popExact)
+	equal(t, verify(0)[2], promoted.ID)
+}
+
+func TestFindWorksByIdentity(t *testing.T) {
+	s := capture(Open(t.TempDir(), Options{DisableSync: true})).must(t)
+	t.Cleanup(func() { check(t, s.Close()) })
+	put := func(w model.Work) uint32 { return capture(s.PutWork(w)).must(t).ID }
+
+	w1 := put(model.Work{Title: "Dune", Authors: []string{"Frank Herbert"}, SeedPopularity: 10})
+	w2 := put(model.Work{Title: "Dune", Authors: []string{"Frank Herbert"}, SeedPopularity: 5000})
+	w3 := put(model.Work{Title: "The Orthodox Church: An Introduction", Authors: []string{"Timothy Ware"}})
+	w4 := put(model.Work{Title: "Le Comte de Monte-Cristo", Authors: []string{"Alexandre Dumas"}})
+	capture(s.PutEdition(model.Edition{WorkID: w4, Title: "The Count of Monte Cristo"})).must(t)
+	w5 := put(model.Work{Title: "The", Authors: []string{"Unique Author"}})
+
+	// Deterministic ID order independent of SeedPopularity.
+	ids := func(ws []model.Work) []uint32 {
+		out := make([]uint32, len(ws))
+		for i, w := range ws {
+			out[i] = w.ID
+		}
+		return out
+	}
+	equal(t, ids(s.FindWorksByIdentity("dune", []string{"Frank Herbert"}, 0)), []uint32{w1, w2})
+	equal(t, ids(s.FindWorksByIdentity("dune", []string{"Frank Herbert"}, 1)), []uint32{w1})
+	equal(t, ids(s.FindWorksByIdentity("The Orthodox Church", []string{"Timothy Ware"}, 0)), []uint32{w3})
+	equal(t, ids(s.FindWorksByIdentity("The Count of Monte Cristo", []string{"Alexandre Dumas"}, 0)), []uint32{w4})
+	equal(t, ids(s.FindWorksByIdentity("The", []string{"Unique Author"}, 0)), []uint32{w5})
+	equal(t, len(s.FindWorksByIdentity("Dune", []string{"Totally Different"}, 0)), 0)
+
+	// Main-title candidates must all be returned alongside exact-title hits.
+	c1 := put(model.Work{Title: "Chronicle", Authors: []string{"Ada Author"}})
+	c2 := put(model.Work{Title: "Chronicle: Part One", Authors: []string{"Ada Author"}})
+	equal(t, ids(s.FindWorksByIdentity("Chronicle: Part Two", []string{"Ada Author"}, 0)), []uint32{c1, c2})
+
+	// Extra trailing author surname must still match stored shorter author.
+	dq := put(model.Work{Title: "Don Quixote", Authors: []string{"Miguel de Cervantes"}})
+	equal(t, ids(s.FindWorksByIdentity("Don Quixote", []string{"Miguel de Cervantes Saavedra"}, 0)), []uint32{dq})
+}

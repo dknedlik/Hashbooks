@@ -2654,3 +2654,123 @@ func TestImportQueueLifecycleGuardsAndRecovery(t *testing.T) {
 	}
 	srv.imports.clearTask(task)
 }
+
+func TestAddLiveISBNAndRemoteEditionForLocalWork(t *testing.T) {
+	var remoteHits atomic.Int32
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "db"), store.Options{DisableSync: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	svc := service.New(st, service.Options{
+		Now:              func() time.Time { return now },
+		PBKDF2Iterations: 1000,
+	})
+	client := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			remoteHits.Add(1)
+			switch r.URL.Path {
+			case "/isbn/9780441172719.json", "/books/OL999M.json":
+				return jsonResponse(http.StatusOK, map[string]any{
+					"key":             "/books/OL999M",
+					"title":           "Dune (Deluxe)",
+					"works":           []map[string]any{{"key": "/works/OL1W"}},
+					"isbn_13":         []string{"9780441172719"},
+					"physical_format": "hardcover",
+					"number_of_pages": 688,
+				}), nil
+			case "/works/OL1W.json":
+				return jsonResponse(http.StatusOK, map[string]any{
+					"key":     "/works/OL1W",
+					"title":   "Dune",
+					"authors": []map[string]any{{"name": "Frank Herbert"}},
+				}), nil
+			default:
+				return jsonResponse(http.StatusNotFound, map[string]any{}), nil
+			}
+		}),
+	}
+	cat := catalog.New(st, svc, catalog.Options{
+		CoverDir:         filepath.Join(dir, "covers"),
+		HTTPClient:       client,
+		RemoteRatePerSec: 1000,
+		Now:              func() time.Time { return now },
+	})
+	srv, err := New(st, svc, cat, nil, Options{
+		InsecureHTTP:     true,
+		DisableRateLimit: true,
+		Now:              func() time.Time { return now },
+		ImportDir:        filepath.Join(dir, "imports"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(srv.Close)
+	env := &testEnv{t: t, dir: dir, now: now, st: st, svc: svc, cat: cat, srv: srv}
+
+	if _, err := svc.RegisterLocal(service.RegisterInput{Handle: "reader", Email: "reader@example.test", Password: "long password 123"}); err != nil {
+		t.Fatal(err)
+	}
+	sid := findCookie(env.postAnonForm(t, "/login", url.Values{"identifier": {"reader"}, "password": {"long password 123"}}), srv.sessionCookieName())
+
+	// Local work with an ISBN-10-only edition (0140449264 <-> 9780140449266).
+	localWork, err := st.PutWork(model.Work{Key: "/works/OL1W", Title: "Dune", Authors: []string{"Frank Herbert"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	localEd, err := st.PutEdition(model.Edition{WorkID: localWork.ID, Title: "Dune", ISBN10: "0140449264", Format: model.FormatPaperback})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Live /add search resolves ISBN-10 and equivalent ISBN-13 from L1 RAM with zero remote calls.
+	for _, q := range []string{"0140449264", "978-0-140-44926-6"} {
+		rec := env.do(http.MethodGet, "/add?q="+q+"&remote=1", nil, "", []*http.Cookie{sid}, map[string]string{"X-HB-Live": "1"})
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Dune") || remoteHits.Load() != 0 {
+			t.Fatalf("live ISBN search %q: code=%d remoteHits=%d body=%s", q, rec.Code, remoteHits.Load(), rec.Body.String())
+		}
+	}
+
+	// 2. Non-live /add?q=9780441172719&remote=1 finds a remote edition for existing localWork:
+	// the form preserves work_id, work_key, edition_key, and isbn (not localEd.ID!).
+	addPage := env.get("/add?q=9780441172719&remote=1", sid)
+	if addPage.Code != http.StatusOK {
+		t.Fatalf("GET /add remote ISBN = %d", addPage.Code)
+	}
+	body := addPage.Body.String()
+	if !strings.Contains(body, `name="edition_key" value="/books/OL999M"`) ||
+		strings.Contains(body, fmt.Sprintf(`name="edition_id" value="%d"`, localEd.ID)) {
+		t.Fatalf("remote edition form substituted local edition:\n%s", body)
+	}
+	csrf := extractCSRFForAction(t, body, "/add")
+
+	// 3. POST /add materializes the new remote edition instead of reusing localEd.
+	form := url.Values{
+		"csrf":        {csrf},
+		"work_id":     {fmt.Sprintf("%d", localWork.ID)},
+		"work_key":    {"/works/OL1W"},
+		"edition_key": {"/books/OL999M"},
+		"isbn":        {"9780441172719"},
+		"status":      {"tbr"},
+	}
+	post := env.postForm("/add", form, sid)
+	if post.Code != http.StatusSeeOther || post.Header().Get("Location") != fmt.Sprintf("/book/%d", localWork.ID) {
+		t.Fatalf("POST /add = %d (%q)", post.Code, post.Header().Get("Location"))
+	}
+	eds := st.ListEditions(localWork.ID)
+	if len(eds) != 2 {
+		t.Fatalf("expected 2 editions after materializing remote edition, got %d: %+v", len(eds), eds)
+	}
+	var materialized bool
+	for _, ed := range eds {
+		if ed.OpenLibraryKey == "/books/OL999M" && ed.ISBN13 == "9780441172719" {
+			materialized = true
+		}
+	}
+	if !materialized {
+		t.Fatalf("remote edition /books/OL999M was not materialized: %+v", eds)
+	}
+}
