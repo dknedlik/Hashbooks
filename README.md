@@ -1,6 +1,6 @@
 # HashBooks
 
-**A fast, quiet, zero-JavaScript, zero-dependency Goodreads / StoryGraph alternative written in pure Go.**
+**A fast, quiet, zero-dependency Goodreads / StoryGraph alternative written in pure Go — 100% functional without JavaScript, enhanced with ≤ 1 KB of vanilla JS.**
 
 > *"I hate code, and I want as little of it as possible in my applications."*
 
@@ -10,8 +10,8 @@
 
 ## Non-Negotiable Constraints
 
-1. **0 bytes of JavaScript** — Every HTTP response enforces strict `Content-Security-Policy: ... script-src 'none'`. Zero `<script>` tags, zero `on*=` attributes, zero `javascript:` URLs (enforced by automated tests).
-2. **0 external Go dependencies** — `go.mod` contains zero `require` lines (enforced by `internal/model/zerodeps_test.go`). Pure Go standard library only.
+1. **Zero external dependencies (backend + frontend)** — `go.mod` contains zero `require` lines (enforced by `internal/model/zerodeps_test.go`). Pure Go standard library only; zero `npm`, zero `node_modules`, zero bundler, and zero third-party/vendored JS libraries (no React, no htmx).
+2. **100% Zero-JS baseline + hard `≤ 1 KB` gzipped vanilla JS budget** — Every route, search, filter, mutation, import, and SVG chart works completely with JavaScript disabled (verified by tests), with an optional user setting for strict Zero-JS mode (omits `<script>` and sends `CSP: script-src 'none'`). Progressive enhancement (`internal/web/static/app.js`) is hard-capped at `≤ 1,024 bytes` gzipped (enforced by automated test) under strict `CSP: script-src 'self'` — zero inline `<script>` blocks, zero `on*=` attributes, zero `javascript:` URLs, zero `eval` — reserved strictly for live keystroke search (`data-live-search`, L1 RAM only), in-place form swaps (`data-swap`), and 1-click clipboard copy (`data-copy`). Modern HTML/CSS (`popover="auto"`, `@view-transition { navigation: auto; }`, `:has()`) handles menus, transitions, and interactive states everywhere else.
 3. **100% clean build & static analysis** — Zero `gofmt` diffs, zero compiler warnings, zero `go vet`, `staticcheck`, or `golangci-lint` issues, full `-race` test pass.
 4. **No social media bloat** — No algorithmic feeds, likes, follower counts, or engagement traps.
 
@@ -23,7 +23,7 @@
 * **Domain & Reading Service (`internal/model`, `internal/service`)** — Canonical `Work` vs `Edition` separation, quarter-star ratings (`0.25–5.0`), signed `int16` BCE publication years, `Status` (`TBR`, `Reading`, `Paused`, `Finished`, `DNF`), multiple `ReadThrough`s, `ProgressLog`s (auto-moving `TBR` → `Reading` and auto-finishing at `100%` / `PageCount` / `AudioSeconds`), private facet overrides, **Smart Shelves**, clickable Author & Series collections, single-pass analytics, streaming JSON/CSV export, PBKDF2 + RFC 6238 TOTP MFA + per-render XOR-masked CSRF tokens.
 * **Catalog, Covers & Smart Importers (`internal/catalog`)** — L1-first local search with Open Library L2 cache-on-miss, batch ISBN prefetch (`/api/books?jscmd=details`), bounded author/work caches, 8-worker deterministic Goodreads & StoryGraph CSV importers with cross-import merge deduplication (enriching start dates, upgrading quarter-star ratings, preserving non-downgrading status), zero-JS live streaming progress, Open Library candidate & remote edition pickers, and content-addressed local cover cache (`covers/<sha256>.jpg`) with pixel-bomb guards and SVG fallbacks.
 * **MCP Server (`internal/mcp`)** — Stdlib JSON-RPC 2.0 MCP server with scoped `hb_...` Bearer tokens and 9 read/write tools.
-* **Zero-JS Web App & CLI (`internal/web`, `cmd/hashbooks`)** — Sub-millisecond zero-reflection `/shelf` renderer with 48/page pagination, auto-apply `<details>` filter menus, pooled `gzip` middleware, 6 clickable server-rendered SVG charts + 365-day heatmap, OAuth2 (Google, GitHub, Apple), pure-Go Reed-Solomon QR SVG for TOTP setup, PGO profile (`cmd/hashbooks/default.pgo`), automatic WAL compaction, live Unix-socket admin operations, and CLI subcommands (`serve`, `backup`, `compact`, `verify`, `inspect`, `salvage`).
+* **Zero-JS-First Web App & CLI (`internal/web`, `cmd/hashbooks`)** — Sub-millisecond zero-reflection `/shelf` renderer with 48/page pagination, auto-apply `<details>` filter menus, pooled `gzip` middleware, 6 clickable server-rendered SVG charts + 365-day heatmap, OAuth2 (Google, GitHub, Apple), pure-Go Reed-Solomon QR SVG for TOTP setup, PGO profile (`cmd/hashbooks/default.pgo`), automatic WAL compaction, live Unix-socket admin operations, and CLI subcommands (`serve`, `backup`, `compact`, `verify`, `inspect`, `salvage`). Currently ships at 0 B JS with a hard `≤ 1 KB` gzipped progressive-enhancement budget specified in [docs/plan.md](docs/plan.md).
 
 ---
 

@@ -1,6 +1,6 @@
 # HashBooks — Product Direction & Post-MVP Roadmap
 
-> **Positioning:** Personal data ownership, literary depth, a permanent visual reading journal, and sub-millisecond zero-JS performance — without social-network bloat.
+> **Positioning:** Personal data ownership, literary depth, a permanent visual reading journal, and sub-millisecond SSR performance (100% Zero-JS baseline, ≤ 1 KB progressive vanilla JS) — without social-network bloat.
 
 | Platform | Primary Appeal |
 |---|---|
@@ -10,7 +10,7 @@
 | Hardcover | Modern cataloging & discovery |
 | **HashBooks** | **Personal ownership, literary depth, beautiful reading journal & analytics, extraordinary speed** |
 
-All features below preserve the non-negotiable constraints in [plan.md](plan.md): **0 external Go dependencies**, **0 bytes of client JS** (`CSP: script-src 'none'`), **100% clean build/lint gate**, and **\$5 VPS efficiency**.
+All features below preserve the non-negotiable constraints in [plan.md](plan.md): **0 external dependencies (backend + frontend)**, **100% Zero-JS functional baseline + hard `≤ 1 KB` gzipped vanilla JS budget** (strict `CSP: script-src 'self'`, plus optional strict Zero-JS mode with `script-src 'none'`), **100% clean build/lint gate**, and **\$5 VPS efficiency**.
 
 ---
 
@@ -118,7 +118,13 @@ Keep Tier 1 (pointer-free in-RAM structures + group-commit TLV WAL + atomic snap
 - **Off-Site Encrypted Backup Ops & Restore Drills:**
   - *Built in binary:* `hashbooks serve` runs periodic WAL compaction (`-compact-interval=6h`, `-compact-wal-bytes=64MiB`, idle no-op) and exposes a `0600` Unix domain socket (`<data>/admin.sock`, overridable with `-admin-sock`) so `hashbooks backup` and `hashbooks compact` execute online with zero downtime (and fall back to offline mode when stopped).
   - *Deployment ops:* Pair `hashbooks backup` with a cron/systemd timer + `restic` to push client-side encrypted backups to Cloudflare R2 / Backblaze B2 with hourly/daily/weekly retention (protecting `totp.key` alongside `snapshot.bin` and `wal.log`), exclude the rebuildable `covers/` cache (or sync it separately at lower frequency), and run periodic automated restore drills onto a fresh directory. Evolves cleanly into Section 7's hot-hardlink incremental & single-user backups at scale.
-- **Mobile-First Visual UI Pass:** Mobile-first base styles with `min-width` breakpoints, thumb-friendly mobile navigation, `≥ 44 px` touch targets, cover-centric + compact shelf view toggle, and optional `<datalist>` search autocomplete.
+- **Mobile-First Visual UI Pass & `≤ 1 KB` Progressive Enhancement (`internal/web/static/app.js`):**
+  - *Modern HTML/CSS first:* Mobile-first base styles with `min-width` breakpoints, thumb-friendly mobile navigation, `≥ 44 px` touch targets, cover-centric + compact shelf view toggle, native `popover="auto"` for dismissible menus/modals, `@view-transition { navigation: auto; }` for smooth navigations, and CSS `:has()` for hover/input states.
+  - *Hard `≤ 1 KB` gzipped vanilla JS budget (zero npm/bundler/libraries, enforced by Go unit test `len(gzip(app.js)) <= 1024`):*
+    1. **Live keystroke search (`data-live-search`)** on `/add` (2M-book catalog) and `/shelf` via debounced `fetch` + `AbortController` + fragment swap + `history.replaceState` — strictly L1 RAM, never hitting Open Library on keystroke.
+    2. **In-place form swaps (`data-swap="#target"`)** on quick mutations (ratings, progress, shelves, edition switches) to eliminate full-page flash and scroll jump.
+    3. **1-click Copy (`data-copy`)** for Share Card URLs and MCP tokens.
+  - *100% Zero-JS fallback & strict mode:* Every route, search, filter, mutation, import, and SVG chart must stay 100% functional without JS; add an optional user setting for strict Zero-JS mode (omits `<script>` and sends `CSP: script-src 'none'`); update web CSP/JS guard tests alongside `app.js` (`script-src 'self'` default / `script-src 'none'` strict mode, zero inline `<script>`, zero `on*=`, zero `javascript:`, zero `eval`, and `len(gzip(app.js)) <= 1024`).
 - **\$5 VPS Concurrency Load Test:** Benchmark sustained multi-user RPS, p50/p95/p99 latency, GC pauses, and peak RSS under `GOMAXPROCS=1` / `GOMEMLIMIT=512MiB` with 90/10 read/write mix through the group-commit WAL.
 - **Production Auth Flag:** `-disable-local-auth` (`HB_DISABLE_LOCAL_AUTH`) for OAuth-only public deployments.
 - **Seed Tooling:** Build `cmd/hb-seed` offline Open Library bulk dump seeder (top 500k–1M works into a pre-warmed `snapshot.bin`), and optionally add secondary L2 metadata fallback adapters (Google Books / Audnexus) behind explicit config.

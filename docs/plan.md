@@ -1,6 +1,6 @@
 # HashBooks — Implementation Plan
 
-Pure Go stdlib, zero external dependencies (`go.mod` has zero `require` lines), zero bytes of client JS (`CSP: script-src 'none'`, zero `<script>` tags). **Storage-first, bottom-up complete modules:** prove the storage engine's integrity, recovery, latency, and memory footprint on a minimal core schema first, then layer full domain entities, business logic, catalog/importers, MCP, and Zero-JS UI on top.
+Pure Go stdlib, zero external dependencies (backend + frontend: `go.mod` has zero `require` lines; zero `npm`, `node_modules`, bundler, or third-party JS libraries), and a **100% Zero-JS functional baseline** with a hard **`≤ 1 KB` gzipped vanilla JS progressive-enhancement budget** (plus an optional strict Zero-JS user setting sending `CSP: script-src 'none'`). **Storage-first, bottom-up complete modules:** prove the storage engine's integrity, recovery, latency, and memory footprint on a minimal core schema first, then layer full domain entities, business logic, catalog/importers, MCP, and Zero-JS-first UI on top.
 
 ---
 
@@ -12,7 +12,7 @@ internal/store/      # 1. Tier 1 engine: Catalog/Accounts/UserLibraries, TLV+CRC
 internal/service/    # 2. Shared reading/account/analytics/export ops + ownership checks
 internal/catalog/    # 3. Open Library client, cover thumbnailer, CSV importers, classifier
 internal/mcp/        # 4. Stdlib JSON-RPC 2.0 MCP server + scoped Bearer token auth
-internal/web/        # 5. Zero-JS SSR UI, CSP/CSRF/auth middleware, SVG analytics charts
+internal/web/        # 5. Zero-JS-first SSR UI (+ ≤ 1 KB progressive app.js), CSP/CSRF/auth middleware, SVG charts
 cmd/hashbooks/       # 5. Binary entrypoint: config, store open, HTTP server, graceful shutdown
 ```
 
@@ -49,11 +49,30 @@ Zero compiler warnings, formatting diffs, vet issues, or static-analysis finding
 1. `gofmt -l .` produces zero output.
 2. `go build ./...`, `go vet ./...`, `staticcheck ./...`, and `golangci-lint run ./...` pass with **0 warnings and 0 errors**.
 3. `go test -race ./...` passes cleanly.
-4. Zero external deps: `go.mod` contains zero `require` directives (enforced by test).
-5. Zero client JS (Module 6): every HTTP response enforces `Content-Security-Policy: ... script-src 'none'` and zero `<script` tags.
+4. Zero external deps (backend + frontend): `go.mod` contains zero `require` directives (enforced by test); zero `npm`, `node_modules`, bundler, or third-party/vendored JS libraries.
+5. Frontend JS & CSP guardrails (Module 6+):
+   - Every route, search, filter, mutation, import, and SVG chart must pass automated tests with JavaScript completely disabled (100% Zero-JS fallback baseline).
+   - `internal/web/static/app.js` is hard-capped at `len(gzip(app.js)) <= 1024` bytes (enforced by an automated Go unit test once implemented).
+   - Strict CSP: `script-src 'self'` in standard progressive mode, and `script-src 'none'` (with `<script>` omitted) when strict Zero-JS mode is enabled; zero inline `<script>` blocks, zero `on*=` attributes, zero `javascript:` URLs, zero `eval` across all responses.
 
 ---
 
-## 5. Post-MVP Product Roadmap
+## 5. Architecture Decision: Why ≤ 1 KB Progressive JS Instead of Strict 0 B
+
+- **What we proved first:** We built and dogfooded the entire application — 15 µs search over 2M works, sub-millisecond SSR, clickable SVG analytics, OAuth2, Smart Shelves, and live streaming CSV imports — with 0 Go dependencies and 0 bytes of JavaScript.
+- **Where strict 0-byte JS hit real browser/HTML limits:** Dogfooding on real libraries exposed three concrete gaps where 1997 HTML form semantics genuinely hurt everyday usability:
+  1. **Pressing Enter to search:** The 7 µs in-RAM search engine is built to make searching a multi-million-book catalog (`/add`) feel instantaneous on every keystroke; `<datalist>` is a non-starter (it bloats every page with 20–200 KB of `<option>` markup and cannot represent 2M works).
+  2. **Full-page flash / scroll jump on tiny mutations:** HTML `<form>` cannot target an element on the current page, so quick actions like tapping a quarter-star rating or bumping progress trigger a full document reload.
+  3. **Clipboard copy:** HTML provides no native one-click copy for Share Card URLs or MCP Bearer tokens.
+- **Why ≤ 1 KB vanilla JS instead of htmx or a framework:**
+  - Adopting a SPA framework or bundler violates the core minimal-code / zero-dependency ethos.
+  - Even vendoring `htmx` (~14 KB gzipped, ~4,000 LOC third-party) pulls in features HashBooks does not need and breaks zero-third-party-code purity.
+  - The 3 missing hypermedia primitives — **live keystroke search** (`data-live-search` via debounced `fetch` + `AbortController` + fragment swap + `history.replaceState`, strictly L1 RAM and never hitting Open Library on keystroke), **in-place form swaps** (`data-swap="#target"`), and **1-click copy** (`data-copy`) — take ~65 lines (`< 1 KB` gzipped) of dependency-free vanilla JS, effectively a tiny polyfill for HTML attributes browsers have not standardized yet.
+  - **Modern HTML/CSS first everywhere else:** Native `popover="auto"` for dismissible menus/modals, `@view-transition { navigation: auto; }` for smooth navigations, and CSS `:has()` for hover/input states keep `app.js` well under 1 KB gzipped.
+- **Non-negotiable guardrail:** 100% zero-JS fallback parity remains mandatory and tested, `app.js` is hard-capped at `≤ 1,024 bytes` gzipped by an automated test, and an optional strict Zero-JS user setting (`CSP: script-src 'none'`, omitting the `<script>` tag) preserves the pure no-JS experience for anyone who wants it.
+
+---
+
+## 6. Post-MVP Product Roadmap
 
 See [product-roadmap.md](product-roadmap.md) for the HashBooks positioning and post-MVP roadmap covering the **Reading Journal & Monthly/Annual Wraps**, **Opt-In Public Share Cards (`og:image` 1200×630 JPEG)**, **Longitudinal Book Records**, **Reading Goals**, and launch milestones.
