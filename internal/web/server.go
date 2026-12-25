@@ -33,8 +33,9 @@ var templateFS embed.FS
 var staticFS embed.FS
 
 const (
-	baseCSPPrefix = "default-src 'self'; script-src 'none'; style-src 'self'; img-src 'self'; form-action "
-	baseCSPSuffix = "; frame-ancestors 'none'; base-uri 'none'"
+	baseCSPPrefix         = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; form-action "
+	strictZeroJSCSPPrefix = "default-src 'self'; script-src 'none'; style-src 'self'; img-src 'self'; form-action "
+	baseCSPSuffix         = "; frame-ancestors 'none'; base-uri 'none'"
 
 	defaultMaxBody = 1 << 20  // 1 MiB
 	maxImportBody  = 26 << 20 // 26 MiB (25 MiB CSV + multipart overhead)
@@ -79,6 +80,7 @@ type Server struct {
 	importFootTmpl *template.Template
 	staticSub      fs.FS
 	htmlCSP        string
+	strictHTMLCSP  string
 
 	oauthKey  [32]byte
 	appleJWKS appleJWKSCache
@@ -203,6 +205,10 @@ func cspOrigin(rawURL string) string {
 }
 
 func buildCSP(opts Options) string {
+	return buildCSPWithPrefix(baseCSPPrefix, opts)
+}
+
+func buildCSPWithPrefix(prefix string, opts Options) string {
 	origins := []string{"'self'"}
 	seen := map[string]bool{"'self'": true}
 	addOrigin := func(raw string) {
@@ -220,7 +226,7 @@ func buildCSP(opts Options) string {
 	if opts.Apple.enabled() {
 		addOrigin(firstNonEmpty(opts.Apple.AuthURL, "https://appleid.apple.com/auth/authorize"))
 	}
-	return baseCSPPrefix + strings.Join(origins, " ") + baseCSPSuffix
+	return prefix + strings.Join(origins, " ") + baseCSPSuffix
 }
 
 // New constructs a Server ready to handle HTTP requests via ServeHTTP.
@@ -252,6 +258,7 @@ func New(st *store.Store, svc *service.Service, cat *catalog.Catalog, mcpSrv *mc
 		pages:           make(map[string]*template.Template),
 		staticSub:       sub,
 		htmlCSP:         buildCSP(opts),
+		strictHTMLCSP:   buildCSPWithPrefix(strictZeroJSCSPPrefix, opts),
 		oauthKey:        oauthKey,
 		oauth2FAPending: make(map[string]pendingOAuth2FA),
 		stagedLinks:     make(map[string]stagedOAuthLink),
@@ -436,6 +443,7 @@ func (s *Server) registerRoutes() {
 	// Settings & Export
 	s.mux.HandleFunc("GET /settings", s.handleSettingsGet)
 	s.mux.HandleFunc("POST /settings/profile", s.handleSettingsProfile)
+	s.mux.HandleFunc("POST /settings/preferences", s.handleSettingsPreferences)
 	s.mux.HandleFunc("POST /settings/password", s.handleSettingsPassword)
 	s.mux.HandleFunc("POST /settings/totp/setup", s.handleTOTPSetup)
 	s.mux.HandleFunc("POST /settings/totp/enable", s.handleTOTPEnable)
@@ -454,10 +462,15 @@ func (s *Server) registerRoutes() {
 
 // ServeHTTP applies global security headers, body limits, and rate limiting before routing.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	csp := s.htmlCSP
+	if s.isStrictZeroJS(r) {
+		csp = s.strictHTMLCSP
+	}
+
 	// MCP sets its own strict API CSP and Bearer auth.
 	if r.URL.Path == "/mcp" {
 		if s.mcpSrv == nil {
-			w.Header().Set("Content-Security-Policy", s.htmlCSP)
+			w.Header().Set("Content-Security-Policy", csp)
 			w.Header().Set("X-Content-Type-Options", "nosniff")
 			w.Header().Set("Referrer-Policy", "same-origin")
 			w.Header().Set("Cache-Control", "no-store")
@@ -470,7 +483,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Content-Security-Policy", s.htmlCSP)
+	w.Header().Set("Content-Security-Policy", csp)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", "same-origin")
 	w.Header().Set("Cache-Control", "no-store")
@@ -795,14 +808,27 @@ func (s *Server) popOneTimeToken(w http.ResponseWriter, r *http.Request, userID 
 	return tok.label, tok.raw
 }
 
+func (s *Server) noJSCookieName() string {
+	if s.opts.InsecureHTTP {
+		return "hb_nojs"
+	}
+	return "__Host-hb_nojs"
+}
+
+func (s *Server) isStrictZeroJS(r *http.Request) bool {
+	c, err := r.Cookie(s.noJSCookieName())
+	return err == nil && c.Value == "1"
+}
+
 type pageBase struct {
-	Title     string
-	Nav       string
-	User      *model.User
-	CSRF      map[string]string
-	FlashMsg  string
-	FlashErr  string
-	BodyClass string
+	Title        string
+	Nav          string
+	User         *model.User
+	CSRF         map[string]string
+	FlashMsg     string
+	FlashErr     string
+	BodyClass    string
+	StrictZeroJS bool
 }
 
 func (s *Server) baseData(w http.ResponseWriter, r *http.Request, title, nav string, user *model.User, sess *model.Session, actions ...string) pageBase {
@@ -815,12 +841,13 @@ func (s *Server) baseData(w http.ResponseWriter, r *http.Request, title, nav str
 		}
 	}
 	return pageBase{
-		Title:    title,
-		Nav:      nav,
-		User:     user,
-		CSRF:     csrf,
-		FlashMsg: msg,
-		FlashErr: errMsg,
+		Title:        title,
+		Nav:          nav,
+		User:         user,
+		CSRF:         csrf,
+		FlashMsg:     msg,
+		FlashErr:     errMsg,
+		StrictZeroJS: s.isStrictZeroJS(r),
 	}
 }
 

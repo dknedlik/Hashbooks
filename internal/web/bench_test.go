@@ -280,3 +280,41 @@ func BenchmarkSSRStatsSVG(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkLiveSearchShelf(b *testing.B) {
+	srv, cookie, _ := seedBench500(b)
+	var outBytes int
+	b.ResetTimer()
+	for b.Loop() {
+		req := httptest.NewRequest(http.MethodGet, "/shelf?q=Volume+1", nil)
+		req.Host = "hashbooks.test"
+		req.Header.Set("X-HB-Live", "1")
+		req.AddCookie(cookie)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			b.Fatalf("expected 200, got %d", rec.Code)
+		}
+		outBytes = rec.Body.Len()
+	}
+	b.ReportMetric(float64(outBytes), "frag_B/op")
+}
+
+func BenchmarkLiveSearchAdd(b *testing.B) {
+	srv, cookie, _ := seedBench500(b)
+	var outBytes int
+	b.ResetTimer()
+	for b.Loop() {
+		req := httptest.NewRequest(http.MethodGet, "/add?q=Volume+1&remote=1", nil)
+		req.Host = "hashbooks.test"
+		req.Header.Set("X-HB-Live", "1")
+		req.AddCookie(cookie)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			b.Fatalf("expected 200, got %d", rec.Code)
+		}
+		outBytes = rec.Body.Len()
+	}
+	b.ReportMetric(float64(outBytes), "frag_B/op")
+}

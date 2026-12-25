@@ -152,7 +152,38 @@ func (e *testEnv) postAnonForm(t *testing.T, target string, vals url.Values) *ht
 	return e.postForm(target, vals, c)
 }
 
+const allowedAppScriptTag = `<script src="/static/app.js" defer></script>`
+
 func assertZeroJSAndCSP(t *testing.T, route string, rec *httptest.ResponseRecorder, isHTML bool) {
+	t.Helper()
+	csp := rec.Header().Get("Content-Security-Policy")
+	if !strings.Contains(csp, "script-src 'self'") {
+		t.Errorf("%s: missing script-src 'self' in CSP: %q", route, csp)
+	}
+	if strings.Contains(csp, "unsafe-inline") || strings.Contains(csp, "unsafe-eval") {
+		t.Errorf("%s: forbidden unsafe directive in CSP: %q", route, csp)
+	}
+	if isHTML && !strings.Contains(csp, "img-src 'self'") {
+		t.Errorf("%s: missing img-src 'self' in CSP: %q", route, csp)
+	}
+	if rec.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Errorf("%s: missing X-Content-Type-Options: nosniff", route)
+	}
+	body := rec.Body.String()
+	sanitized := strings.ReplaceAll(body, allowedAppScriptTag, "")
+	if reScriptTag.MatchString(sanitized) {
+		t.Errorf("%s: response contains forbidden <script tag (only %s allowed)", route, allowedAppScriptTag)
+	}
+	if reInlineEvt.MatchString(body) {
+		m := reInlineEvt.FindString(body)
+		t.Errorf("%s: response contains forbidden inline event handler %q", route, m)
+	}
+	if reJSProtocol.MatchString(body) {
+		t.Errorf("%s: response contains forbidden javascript: URL", route)
+	}
+}
+
+func assertStrictZeroJSAndCSP(t *testing.T, route string, rec *httptest.ResponseRecorder, isHTML bool) {
 	t.Helper()
 	csp := rec.Header().Get("Content-Security-Policy")
 	if !strings.Contains(csp, "script-src 'none'") {
@@ -245,12 +276,15 @@ func TestZeroJSAndStrictCSPAllRoutes(t *testing.T) {
 		assertZeroJSAndCSP(t, path, rec, true)
 	}
 	// Static & manifest.
-	for _, path := range []string{"/static/app.css", "/static/icon.svg", "/manifest.webmanifest"} {
+	for _, path := range []string{"/static/app.css", "/static/app.js", "/static/icon.svg", "/manifest.webmanifest"} {
 		rec := env.get(path)
 		if rec.Code != http.StatusOK {
 			t.Errorf("%s: expected 200, got %d", path, rec.Code)
 		}
 		assertZeroJSAndCSP(t, path, rec, false)
+		if path == "/static/app.js" && !strings.Contains(rec.Header().Get("Content-Type"), "javascript") {
+			t.Errorf("%s: expected javascript Content-Type, got %q", path, rec.Header().Get("Content-Type"))
+		}
 		if cc := rec.Header().Get("Cache-Control"); !strings.Contains(cc, "immutable") {
 			t.Errorf("%s: expected immutable cache-control, got %q", path, cc)
 		}
@@ -322,12 +356,12 @@ func TestZeroJSAndStrictCSPAllRoutes(t *testing.T) {
 		t.Errorf("logged-in /: expected 303 -> /shelf, got %d -> %q", rootRec.Code, rootRec.Header().Get("Location"))
 	}
 
-	// MCP route preserves Bearer auth & CSP.
+	// MCP route preserves Bearer auth & strict script-src 'none' CSP.
 	mcpRec := env.do(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`), "application/json", nil, nil)
 	if mcpRec.Code != http.StatusUnauthorized {
 		t.Errorf("unauth /mcp: expected 401, got %d", mcpRec.Code)
 	}
-	assertZeroJSAndCSP(t, "/mcp", mcpRec, false)
+	assertStrictZeroJSAndCSP(t, "/mcp", mcpRec, false)
 }
 
 func TestCSRFAandDevCookieSecurity(t *testing.T) {
@@ -778,7 +812,7 @@ func TestOAuthGoogleGitHubAppleAndAccountLinking(t *testing.T) {
 
 	// Verify CSP form-action includes ONLY configured OAuth authorization origins.
 	landingCSP := env.get("/").Header().Get("Content-Security-Policy")
-	for _, want := range []string{"script-src 'none'", "img-src 'self'", "form-action 'self' https://mock.google https://mock.github https://mock.apple"} {
+	for _, want := range []string{"script-src 'self'", "img-src 'self'", "form-action 'self' https://mock.google https://mock.github https://mock.apple"} {
 		if !strings.Contains(landingCSP, want) {
 			t.Errorf("CSP missing %q: %s", want, landingCSP)
 		}
@@ -1761,5 +1795,213 @@ func TestSmartShelvesCollectionsAndAutoFinishWeb(t *testing.T) {
 	}
 	if remaining, _ := env.svc.ListSmartShelves(alice.ID); len(remaining) != 0 {
 		t.Fatalf("expected smart shelf deleted, got %+v", remaining)
+	}
+}
+
+func TestAppJSGzipBudgetAndSafety(t *testing.T) {
+	raw, err := staticFS.ReadFile("static/app.js")
+	if err != nil {
+		t.Fatalf("read static/app.js: %v", err)
+	}
+	var gzBuf bytes.Buffer
+	gw, err := gzip.NewWriterLevel(&gzBuf, gzip.DefaultCompression)
+	if err != nil {
+		t.Fatalf("gzip writer: %v", err)
+	}
+	if _, err := gw.Write(raw); err != nil {
+		t.Fatalf("gzip write: %v", err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatalf("gzip close: %v", err)
+	}
+	t.Logf("app.js size: %d bytes raw, %d bytes gzipped (budget: 1024)", len(raw), gzBuf.Len())
+	if gzBuf.Len() > 1024 {
+		t.Fatalf("app.js exceeds 1,024 byte gzipped budget: %d bytes", gzBuf.Len())
+	}
+	src := string(raw)
+	for _, forbidden := range []string{"eval(", "new Function", "javascript:", "document.write"} {
+		if strings.Contains(src, forbidden) {
+			t.Errorf("app.js contains forbidden pattern %q", forbidden)
+		}
+	}
+}
+
+func TestLiveSearchAndStrictZeroJSMode(t *testing.T) {
+	var remoteSearchCalls atomic.Int32
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "db"), store.Options{})
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	svc := service.New(st, service.Options{
+		Now:              func() time.Time { return now },
+		PBKDF2Iterations: 1000,
+	})
+	client := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/search.json" {
+				remoteSearchCalls.Add(1)
+				return jsonResponse(http.StatusOK, map[string]any{
+					"docs": []map[string]any{
+						{"key": "OL100W", "title": "Remote Left Hand", "author_name": []string{"Remote Author"}, "edition_key": []string{"OL100M"}},
+					},
+				}), nil
+			}
+			return jsonResponse(http.StatusNotFound, map[string]any{}), nil
+		}),
+	}
+	cat := catalog.New(st, svc, catalog.Options{
+		CoverDir:         filepath.Join(dir, "covers"),
+		HTTPClient:       client,
+		RemoteRatePerSec: 1000,
+		Now:              func() time.Time { return now },
+	})
+	srv, err := New(st, svc, cat, nil, Options{
+		InsecureHTTP:     true,
+		DisableRateLimit: true,
+		Now:              func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("new server: %v", err)
+	}
+	env := &testEnv{t: t, dir: dir, now: now, st: st, svc: svc, cat: cat, srv: srv}
+
+	alice, err := svc.RegisterLocal(service.RegisterInput{Handle: "alice", Email: "alice@example.test", Password: "password123"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sid := findCookie(env.postAnonForm(t, "/login", url.Values{"identifier": {"alice"}, "password": {"password123"}}), srv.sessionCookieName())
+
+	work, err := st.PutWork(model.Work{Key: "work:lhod", Title: "The Left Hand of Darkness", Authors: []string{"Ursula K. Le Guin"}, Year: 1969, MedianPages: 304})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ed, err := st.PutEdition(model.Edition{WorkID: work.ID, Title: work.Title, Format: model.FormatPaperback, PageCount: 304})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.AddBook(alice.ID, service.AddBookInput{WorkID: work.ID, EditionID: ed.ID, Status: model.StatusReading}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Live /shelf search returns fragment without full chrome and does NOT consume flash cookie.
+	flashCookie := &http.Cookie{Name: srv.flashCookieName("msg"), Value: url.QueryEscape("Keep this flash"), Path: "/"}
+	liveShelf := env.do(http.MethodGet, "/shelf?q=left", nil, "", []*http.Cookie{sid, flashCookie}, map[string]string{"X-HB-Live": "1"})
+	if liveShelf.Code != http.StatusOK {
+		t.Fatalf("live shelf = %d, want 200", liveShelf.Code)
+	}
+	assertZeroJSAndCSP(t, "live-shelf", liveShelf, true)
+	lsBody := liveShelf.Body.String()
+	for _, want := range []string{`id="shelf-results"`, `id="shelf-count"`, "The Left Hand of Darkness"} {
+		if !strings.Contains(lsBody, want) {
+			t.Errorf("live shelf fragment missing %q", want)
+		}
+	}
+	for _, unwanted := range []string{"<!DOCTYPE html>", "<main>", "site-header"} {
+		if strings.Contains(lsBody, unwanted) {
+			t.Errorf("live shelf fragment must not include %q", unwanted)
+		}
+	}
+	if cleared := findCookie(liveShelf, srv.flashCookieName("msg")); cleared != nil {
+		t.Errorf("live shelf must not consume flash cookie, got Set-Cookie: %+v", cleared)
+	}
+	// Normal /shelf still receives and displays the flash.
+	fullShelf := env.get("/shelf", sid, flashCookie)
+	assertZeroJSAndCSP(t, "/shelf", fullShelf, true)
+	if !strings.Contains(fullShelf.Body.String(), "Keep this flash") {
+		t.Errorf("expected pending flash to survive live search")
+	}
+
+	// 2. Live /add search with remote=1 strictly uses L1 RAM (0 OL calls).
+	liveAdd := env.do(http.MethodGet, "/add?q=left&remote=1", nil, "", []*http.Cookie{sid}, map[string]string{"X-HB-Live": "1"})
+	if liveAdd.Code != http.StatusOK {
+		t.Fatalf("live add = %d, want 200", liveAdd.Code)
+	}
+	laBody := liveAdd.Body.String()
+	if !strings.Contains(laBody, `id="add-results"`) || !strings.Contains(laBody, "The Left Hand of Darkness") {
+		t.Errorf("live add fragment missing expected match: %s", laBody)
+	}
+	if strings.Contains(laBody, "<!DOCTYPE html>") || strings.Contains(laBody, "site-header") {
+		t.Errorf("live add fragment must not contain full page chrome")
+	}
+	if got := remoteSearchCalls.Load(); got != 0 {
+		t.Fatalf("live /add?remote=1 made %d Open Library calls, want 0", got)
+	}
+
+	// Normal /add?q=left&remote=1 (without X-HB-Live) DOES call Open Library.
+	fullAdd := env.get("/add?q=left&remote=1", sid)
+	if fullAdd.Code != http.StatusOK {
+		t.Fatalf("full add remote = %d, want 200", fullAdd.Code)
+	}
+	if got := remoteSearchCalls.Load(); got < 1 {
+		t.Fatalf("expected normal /add?remote=1 to call Open Library, got %d calls", got)
+	}
+
+	// 3. Token reveal shows Copy button in Progressive mode.
+	settingsBody := env.get("/settings", sid).Body.String()
+	tokCSRF := extractCSRFForAction(t, settingsBody, "/settings/tokens/create")
+	tokRec := env.postForm("/settings/tokens/create", url.Values{"csrf": {tokCSRF}, "label": {"prog-tok"}, "scopes": {"read"}}, sid)
+	if tokRec.Code != http.StatusSeeOther {
+		t.Fatalf("create token (prog) = %d", tokRec.Code)
+	}
+	progSettings := env.get("/settings", append([]*http.Cookie{sid}, tokRec.Result().Cookies()...)...)
+	assertZeroJSAndCSP(t, "/settings (prog token)", progSettings, true)
+	if !strings.Contains(progSettings.Body.String(), `data-copy="`) {
+		t.Errorf("expected data-copy button in Progressive mode")
+	}
+
+	// 4. Toggle Strict Zero-JS mode ON -> all routes emit script-src 'none', zero <script>, no Copy button.
+	prefCSRF := extractCSRFForAction(t, settingsBody, "/settings/preferences")
+	prefOn := env.postForm("/settings/preferences", url.Values{"csrf": {prefCSRF}, "strict_nojs": {"1"}}, sid)
+	if prefOn.Code != http.StatusSeeOther {
+		t.Fatalf("enable strict nojs = %d", prefOn.Code)
+	}
+	nojsCookie := findCookie(prefOn, srv.noJSCookieName())
+	if nojsCookie == nil || nojsCookie.Value != "1" || nojsCookie.MaxAge <= 0 {
+		t.Fatalf("unexpected hb_nojs cookie when enabled: %+v", nojsCookie)
+	}
+
+	assertStrictZeroJSAndCSP(t, "/ (strict)", env.get("/", nojsCookie), true)
+	for _, route := range []string{"/shelf", "/add", "/settings"} {
+		rec := env.get(route, sid, nojsCookie)
+		if rec.Code != http.StatusOK {
+			t.Errorf("%s (strict): expected 200, got %d", route, rec.Code)
+		}
+		assertStrictZeroJSAndCSP(t, route+" (strict)", rec, true)
+	}
+
+	strictSettingsBody := env.get("/settings", sid, nojsCookie).Body.String()
+	tokCSRF2 := extractCSRFForAction(t, strictSettingsBody, "/settings/tokens/create")
+	tokRec2 := env.postForm("/settings/tokens/create", url.Values{"csrf": {tokCSRF2}, "label": {"strict-tok"}, "scopes": {"read"}}, sid, nojsCookie)
+	strictReveal := env.get("/settings", append([]*http.Cookie{sid, nojsCookie}, tokRec2.Result().Cookies()...)...)
+	assertStrictZeroJSAndCSP(t, "/settings (strict token)", strictReveal, true)
+	if strings.Contains(strictReveal.Body.String(), "data-copy=") {
+		t.Errorf("data-copy button must be omitted in Strict Zero-JS mode")
+	}
+
+	// 5. Toggle Strict Zero-JS mode OFF -> cookie cleared, progressive CSP + script tag restored.
+	prefCSRF2 := extractCSRFForAction(t, strictSettingsBody, "/settings/preferences")
+	prefOff := env.postForm("/settings/preferences", url.Values{"csrf": {prefCSRF2}, "strict_nojs": {"0"}}, sid, nojsCookie)
+	if prefOff.Code != http.StatusSeeOther {
+		t.Fatalf("disable strict nojs = %d", prefOff.Code)
+	}
+	clearedNojs := findCookie(prefOff, srv.noJSCookieName())
+	if clearedNojs == nil || clearedNojs.MaxAge >= 0 {
+		t.Fatalf("expected hb_nojs cookie cleared, got %+v", clearedNojs)
+	}
+	for _, route := range []string{"/shelf", "/add", "/settings"} {
+		rec := env.get(route, sid)
+		assertZeroJSAndCSP(t, route+" (restored)", rec, true)
+		if !strings.Contains(rec.Body.String(), allowedAppScriptTag) {
+			t.Errorf("%s (restored): missing %s", route, allowedAppScriptTag)
+		}
+	}
+	landingRestored := env.get("/")
+	assertZeroJSAndCSP(t, "/ (restored)", landingRestored, true)
+	if !strings.Contains(landingRestored.Body.String(), allowedAppScriptTag) {
+		t.Errorf("/ (restored): missing %s", allowedAppScriptTag)
 	}
 }

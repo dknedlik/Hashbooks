@@ -1,6 +1,7 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/base32"
@@ -332,6 +333,8 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 	switch path.Ext(clean) {
 	case ".css":
 		w.Header().Set("Content-Type", "text/css; charset=utf-8")
+	case ".js":
+		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 	case ".svg":
 		w.Header().Set("Content-Type", "image/svg+xml")
 	case ".webmanifest":
@@ -1038,7 +1041,11 @@ func (s *Server) handleShelf(w http.ResponseWriter, r *http.Request) {
 		cards = append(cards, card)
 	}
 
-	msg, errMsg := s.popFlash(w, r)
+	isLive := r.Header.Get("X-HB-Live") == "1"
+	var msg, errMsg string
+	if !isLive {
+		msg, errMsg = s.popFlash(w, r)
+	}
 	hasFilters := filter.Query != "" || filter.ShelfSlot != -1 || filter.Format != 0 || filter.YearFinished != 0 ||
 		filter.Mood != 0 || filter.Pace != 0 || filter.Focus != 0 || filter.GenreTheme != 0 ||
 		filter.MinRating != 0 || filter.MaxRating != 0 || filter.OwnedOnly ||
@@ -1099,6 +1106,11 @@ func (s *Server) handleShelf(w http.ResponseWriter, r *http.Request) {
 			Show:       showParam,
 		},
 		HasAnyFilters: hasFilters,
+		StrictZeroJS:  s.isStrictZeroJS(r),
+	}
+	if isLive {
+		renderShelfLiveFast(w, &data)
+		return
 	}
 	renderShelfFast(w, &data)
 }
@@ -1855,8 +1867,10 @@ func (s *Server) handleAddGet(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	isLive := r.Header.Get("X-HB-Live") == "1"
 	query := strings.TrimSpace(r.URL.Query().Get("q"))
-	includeRemote := r.URL.Query().Get("remote") == "1"
+	// Enforce L1 RAM only on live type-ahead keystrokes.
+	includeRemote := r.URL.Query().Get("remote") == "1" && !isLive
 
 	var hits []addHitView
 	var searchErr string
@@ -1892,6 +1906,29 @@ func (s *Server) handleAddGet(w http.ResponseWriter, r *http.Request) {
 			})
 			hits = s.toAddHitViews(raw)
 		}
+	}
+
+	if isLive {
+		liveData := struct {
+			CSRF      map[string]string
+			Query     string
+			Hits      []addHitView
+			SearchErr string
+		}{
+			CSRF:      map[string]string{"add": service.SignCSRF(sess.CSRFSecret, "add")},
+			Query:     query,
+			Hits:      hits,
+			SearchErr: searchErr,
+		}
+		var buf bytes.Buffer
+		if err := s.pages["add.html"].ExecuteTemplate(&buf, "add_results", liveData); err != nil {
+			http.Error(w, "template render error", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(buf.Bytes())
+		return
 	}
 
 	data := struct {
@@ -2824,6 +2861,7 @@ func (s *Server) handleSettingsGet(w http.ResponseWriter, r *http.Request) {
 	actions := []string{
 		"logout",
 		"settings:profile",
+		"settings:preferences",
 		"settings:password",
 		"settings:totp:setup",
 		"settings:totp:enable",
@@ -2916,6 +2954,36 @@ func (s *Server) handleSettingsProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.setFlash(w, "msg", "Profile updated.")
+	http.Redirect(w, r, "/settings", http.StatusSeeOther)
+}
+
+func (s *Server) handleSettingsPreferences(w http.ResponseWriter, r *http.Request) {
+	sess, _, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	if !s.requireCSRF(w, r, sess, "settings:preferences") {
+		return
+	}
+	strict := r.FormValue("strict_nojs") == "1"
+	val := ""
+	maxAge := -1
+	msg := "Switched to Progressive mode (≤ 1 KB vanilla JS)."
+	if strict {
+		val = "1"
+		maxAge = 365 * 86400
+		msg = "Switched to Strict Zero-JS mode (script-src 'none')."
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     s.noJSCookieName(),
+		Value:    val,
+		Path:     "/",
+		MaxAge:   maxAge,
+		HttpOnly: true,
+		Secure:   !s.opts.InsecureHTTP,
+		SameSite: http.SameSiteLaxMode,
+	})
+	s.setFlash(w, "msg", msg)
 	http.Redirect(w, r, "/settings", http.StatusSeeOther)
 }
 

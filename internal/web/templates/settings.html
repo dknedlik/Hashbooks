@@ -132,12 +132,38 @@
   </section>
 
   <section class="card stack">
+    <h2>Interface Mode</h2>
+    <div class="row-between">
+      <p class="small muted">
+        {{if .StrictZeroJS}}
+          Current mode: <strong>Strict Zero-JS</strong> (<code>script-src 'none'</code>). Every action works with pure HTML and CSS.
+        {{else}}
+          Current mode: <strong>Progressive</strong> (&le; 1 KB vanilla JS for live type-ahead search and 1-click copy).
+        {{end}}
+      </p>
+      <form method="post" action="/settings/preferences">
+        <input type="hidden" name="csrf" value="{{index .CSRF "settings:preferences"}}">
+        {{if .StrictZeroJS}}
+          <input type="hidden" name="strict_nojs" value="0">
+          <button class="btn btn-sm" type="submit">Enable Progressive JS</button>
+        {{else}}
+          <input type="hidden" name="strict_nojs" value="1">
+          <button class="btn btn-sm" type="submit">Enable Strict Zero-JS</button>
+        {{end}}
+      </form>
+    </div>
+  </section>
+
+  <section class="card stack">
     <h2>Agent / MCP Access Tokens</h2>
     <p class="small muted">Create scoped Personal Access Tokens (<code>Bearer hb_...</code>) for connecting MCP agents to your reading library.</p>
     {{if .NewTokenRaw}}
       <div class="token-reveal" role="alert">
         <strong>Copy your new token now ({{.NewTokenLabel}}) — it will not be shown again:</strong>
-        <code>{{.NewTokenRaw}}</code>
+        <div class="row">
+          <code>{{.NewTokenRaw}}</code>
+          {{if not .StrictZeroJS}}<button type="button" class="btn btn-sm" data-copy="{{.NewTokenRaw}}">Copy</button>{{end}}
+        </div>
       </div>
     {{end}}
     <form method="post" action="/settings/tokens/create" class="row">

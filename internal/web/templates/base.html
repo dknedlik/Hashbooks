@@ -10,7 +10,8 @@
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" type="image/svg+xml" href="/static/icon.svg">
   <link rel="apple-touch-icon" href="/static/icon.svg">
-  <link rel="stylesheet" href="/static/app.css">
+  <link rel="stylesheet" href="/static/app.css">{{if not .StrictZeroJS}}
+  <script src="/static/app.js" defer></script>{{end}}
 </head>
 <body{{if .BodyClass}} class="{{.BodyClass}}"{{end}}>
   <header class="site-header">

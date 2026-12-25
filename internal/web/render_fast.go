@@ -76,6 +76,7 @@ type shelfPageData struct {
 	Sorts           []optionItem
 	Params          shelfQueryParams
 	HasAnyFilters   bool
+	StrictZeroJS    bool
 }
 
 var (
@@ -341,7 +342,11 @@ func renderShelfFast(w http.ResponseWriter, data *shelfPageData) {
   <link rel="icon" type="image/svg+xml" href="/static/icon.svg">
   <link rel="apple-touch-icon" href="/static/icon.svg">
   <link rel="stylesheet" href="/static/app.css">
-</head>
+`)
+	if !data.StrictZeroJS {
+		buf.WriteString("  <script src=\"/static/app.js\" defer></script>\n")
+	}
+	buf.WriteString(`</head>
 <body>
   <header class="site-header">
     <div class="container nav-bar">
@@ -457,7 +462,7 @@ func renderShelfFast(w http.ResponseWriter, data *shelfPageData) {
 
 	buf.WriteString(`
 <section class="shelf-toolbar" aria-label="Search and filters">
-  <form method="get" action="/shelf" class="shelf-search-form">`)
+  <form method="get" action="/shelf" class="shelf-search-form" data-live-search="#shelf-results,#shelf-count">`)
 	writeHiddenInput(buf, "status", p.Status)
 	writeHiddenInput(buf, "shelf", p.Shelf)
 	writeHiddenInput(buf, "format", p.Format)
@@ -478,7 +483,7 @@ func renderShelfFast(w http.ResponseWriter, data *shelfPageData) {
 	writeHiddenInput(buf, "sort", p.Sort)
 	writeHiddenInput(buf, "show", p.Show)
 	buf.WriteString(`    <label class="sr-only" for="f-q">Search shelf</label>
-    <input id="f-q" name="q" type="search" value="`)
+    <input id="f-q" name="q" type="search" autocomplete="off" value="`)
 	buf.WriteString(html.EscapeString(p.Q))
 	buf.WriteString(`" placeholder="Search title or author…">
     <button class="btn btn-sm" type="submit">Search</button>
@@ -547,13 +552,8 @@ func renderShelfFast(w http.ResponseWriter, data *shelfPageData) {
 		buf.WriteString(`<a class="btn btn-sm" href="/shelf">Clear</a>`)
 	}
 
-	buf.WriteString(`<span class="small muted filter-count">`)
-	writeInt(buf, data.ShownCount)
-	if data.ShownCount != data.Total {
-		buf.WriteString(` of `)
-		writeInt(buf, data.Total)
-	}
-	buf.WriteString(` books</span>
+	writeShelfCount(buf, data)
+	buf.WriteString(`
   </div>`)
 
 	if p.Author != "" || p.Series != "" || p.MinPubYear != "" || p.MaxPubYear != "" {
@@ -583,6 +583,58 @@ func renderShelfFast(w http.ResponseWriter, data *shelfPageData) {
 </section>
 `)
 
+	writeShelfResults(buf, data)
+
+	buf.WriteString(`
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <span>HashBooks — quiet, private, zero-JS reading log.</span>
+      <span>Your library, exportable anytime.</span>
+    </div>
+  </footer>
+</body>
+</html>
+`)
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(buf.Bytes())
+}
+
+func renderShelfLiveFast(w http.ResponseWriter, data *shelfPageData) {
+	buf := shelfBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	defer func() {
+		if buf.Cap() <= maxPooledShelfBuf {
+			buf.Reset()
+			shelfBufPool.Put(buf)
+		}
+	}()
+
+	writeShelfCount(buf, data)
+	writeShelfResults(buf, data)
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(buf.Bytes())
+}
+
+func writeShelfCount(buf *bytes.Buffer, data *shelfPageData) {
+	buf.WriteString(`<span id="shelf-count" class="small muted filter-count">`)
+	writeInt(buf, data.ShownCount)
+	if data.ShownCount != data.Total {
+		buf.WriteString(` of `)
+		writeInt(buf, data.Total)
+	}
+	buf.WriteString(` books</span>`)
+}
+
+func writeShelfResults(buf *bytes.Buffer, data *shelfPageData) {
+	p := data.Params
+	buf.WriteString(`<div id="shelf-results" aria-live="polite">`)
 	if len(data.Cards) > 0 {
 		buf.WriteString(`<div class="book-grid">`)
 		for i := range data.Cards {
@@ -689,22 +741,5 @@ func renderShelfFast(w http.ResponseWriter, data *shelfPageData) {
   </div>
 </div>`)
 	}
-
-	buf.WriteString(`
-    </div>
-  </main>
-
-  <footer class="site-footer">
-    <div class="container footer-inner">
-      <span>HashBooks — quiet, private, zero-JS reading log.</span>
-      <span>Your library, exportable anytime.</span>
-    </div>
-  </footer>
-</body>
-</html>
-`)
-
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(buf.Bytes())
+	buf.WriteString(`</div>`)
 }
