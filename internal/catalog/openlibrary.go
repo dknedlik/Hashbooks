@@ -494,6 +494,7 @@ type olKey struct {
 type olAuthor struct {
 	olKey
 	Author olKey
+	Name   string
 }
 
 type olBook struct {
@@ -605,33 +606,151 @@ func olID(key, kind string, suffix byte) string {
 	return prefix + id
 }
 
-func (c *Catalog) remoteBook(ctx context.Context, workKey, editionKey, isbn string) (SearchHit, model.WorkMeta, error) {
-	if editionKey == "" && isbn == "" && workKey != "" {
-		return c.remoteWorkOnly(ctx, workKey)
+const (
+	isbnBatchSize   = 25
+	maxBibkeyURLLen = 1500
+)
+
+type olBooksBatchEntry struct {
+	BibKey  string `json:"bib_key"`
+	Details olBook `json:"details"`
+}
+
+// batchFetchISBNs prefetches edition details for multiple ISBNs via Open Library's
+// /api/books?bibkeys=...&format=json&jscmd=details endpoint in batches of 25.
+// On non-200 (e.g. 404) or decode errors, it stops gracefully and returns any
+// entries already fetched so callers seamlessly fall back to /isbn/<isbn>.json.
+func (c *Catalog) batchFetchISBNs(ctx context.Context, primaryISBNs []string) (map[string]olBook, error) {
+	prefetched := make(map[string]olBook, len(primaryISBNs))
+	fetchPass := func(isbns []string) bool {
+		seen := make(map[string]bool, len(isbns))
+		batch := make([]string, 0, isbnBatchSize)
+		batchLen := 0
+		flush := func() bool {
+			if len(batch) == 0 {
+				return true
+			}
+			bibkeys := make([]string, len(batch))
+			for i, id := range batch {
+				bibkeys[i] = "ISBN:" + id
+			}
+			path := "/api/books?bibkeys=" + strings.Join(bibkeys, ",") + "&format=json&jscmd=details"
+			batch = batch[:0]
+			batchLen = 0
+			var resp map[string]olBooksBatchEntry
+			if err := c.getJSON(ctx, path, &resp); err != nil {
+				return false
+			}
+			for k, entry := range resp {
+				if olID(entry.Details.Key, "books", 'M') == "" {
+					continue
+				}
+				id := validISBN(strings.TrimPrefix(k, "ISBN:"))
+				if id == "" {
+					id = validISBN(strings.TrimPrefix(entry.BibKey, "ISBN:"))
+				}
+				if id != "" {
+					prefetched[id] = entry.Details
+				}
+			}
+			return true
+		}
+		for _, raw := range isbns {
+			if ctx.Err() != nil {
+				return false
+			}
+			id := validISBN(raw)
+			if id == "" || seen[id] {
+				continue
+			}
+			if _, ok := prefetched[id]; ok {
+				continue
+			}
+			seen[id] = true
+			addLen := len("ISBN:") + len(id) + 1
+			if len(batch) >= isbnBatchSize || (len(batch) > 0 && batchLen+addLen > maxBibkeyURLLen) {
+				if !flush() {
+					return false
+				}
+			}
+			batch = append(batch, id)
+			batchLen += addLen
+		}
+		return flush()
 	}
-	fetchedByISBN := editionKey == "" && isbn != ""
-	var ed, work olBook
-	path := editionKey
-	if path == "" && isbn != "" {
-		path = "/isbn/" + isbn
+
+	if !fetchPass(primaryISBNs) {
+		return prefetched, ctx.Err()
 	}
-	if path == "" {
-		return SearchHit{}, model.WorkMeta{}, store.ErrInvalid
-	}
-	err := c.getJSON(ctx, path+".json", &ed)
-	if err == remoteStatus(http.StatusNotFound) && editionKey == "" && isbn != "" {
-		if alt := alternateISBN(isbn); alt != "" {
-			altErr := c.getJSON(ctx, "/isbn/"+alt+".json", &ed)
-			if altErr == nil {
-				isbn = alt
-				err = nil
-			} else if altErr != remoteStatus(http.StatusNotFound) {
-				err = altErr
+	var missingAlts []string
+	for _, id := range primaryISBNs {
+		if _, ok := prefetched[id]; ok {
+			continue
+		}
+		if alt := alternateISBN(id); alt != "" {
+			if _, ok := prefetched[alt]; !ok {
+				missingAlts = append(missingAlts, alt)
 			}
 		}
 	}
-	if err != nil {
-		return SearchHit{}, model.WorkMeta{}, err
+	if len(missingAlts) > 0 {
+		fetchPass(missingAlts)
+	}
+	return prefetched, ctx.Err()
+}
+
+func (c *Catalog) getWorkJSON(ctx context.Context, workKey string) (olBook, error) {
+	if cached, ok := c.cachedWork(workKey); ok {
+		return cached, nil
+	}
+	return c.workFlight.do(ctx, workKey, func(flightCtx context.Context) (olBook, error) {
+		if cached, ok := c.cachedWork(workKey); ok {
+			return cached, nil
+		}
+		var work olBook
+		if err := c.getJSON(flightCtx, workKey+".json", &work); err != nil {
+			return olBook{}, err
+		}
+		c.rememberWork(workKey, work)
+		return work, nil
+	})
+}
+
+func (c *Catalog) remoteBook(ctx context.Context, workKey, editionKey, isbn string) (SearchHit, model.WorkMeta, error) {
+	return c.remoteBookWith(ctx, workKey, editionKey, isbn, nil, nil)
+}
+
+func (c *Catalog) remoteBookWith(ctx context.Context, workKey, editionKey, isbn string, previewAuthors []string, prefetched *olBook) (SearchHit, model.WorkMeta, error) {
+	if editionKey == "" && isbn == "" && workKey != "" {
+		return c.remoteWorkOnly(ctx, workKey, previewAuthors)
+	}
+	fetchedByISBN := editionKey == "" && isbn != ""
+	var ed, work olBook
+	if prefetched != nil && editionKey == "" {
+		ed = *prefetched
+	} else {
+		path := editionKey
+		if path == "" && isbn != "" {
+			path = "/isbn/" + isbn
+		}
+		if path == "" {
+			return SearchHit{}, model.WorkMeta{}, store.ErrInvalid
+		}
+		err := c.getJSON(ctx, path+".json", &ed)
+		if err == remoteStatus(http.StatusNotFound) && editionKey == "" && isbn != "" {
+			if alt := alternateISBN(isbn); alt != "" {
+				altErr := c.getJSON(ctx, "/isbn/"+alt+".json", &ed)
+				if altErr == nil {
+					isbn = alt
+					err = nil
+				} else if altErr != remoteStatus(http.StatusNotFound) {
+					err = altErr
+				}
+			}
+		}
+		if err != nil {
+			return SearchHit{}, model.WorkMeta{}, err
+		}
 	}
 	if key := olID(ed.Key, "books", 'M'); key != "" {
 		if editionKey != "" && editionKey != key {
@@ -665,7 +784,9 @@ func (c *Catalog) remoteBook(ctx context.Context, workKey, editionKey, isbn stri
 	}
 	_, haveMeta := c.st.GetWorkMeta(w.ID)
 	if workKey != "" && !haveMeta {
-		if err := c.getJSON(ctx, workKey+".json", &work); err != nil && err != remoteStatus(http.StatusNotFound) {
+		var err error
+		work, err = c.getWorkJSON(ctx, workKey)
+		if err != nil && err != remoteStatus(http.StatusNotFound) {
 			return SearchHit{}, model.WorkMeta{}, err
 		}
 	}
@@ -678,24 +799,28 @@ func (c *Catalog) remoteBook(ctx context.Context, workKey, editionKey, isbn stri
 	if edition.OpenLibraryCoverID == 0 {
 		edition.OpenLibraryCoverID = firstCover(work.Covers)
 	}
-	subjects := cleanStrings(append(work.Subjects, ed.Subjects...))
+	subjects := cleanStrings(slices.Concat(work.Subjects, ed.Subjects))
 	meta := model.WorkMeta{Subtitle: first(work.Subtitle, ed.Subtitle),
 		Description: first(description(work.Description), description(ed.Description)), Subjects: subjects}
 	if w.ID != 0 {
 		return SearchHit{Work: w, Edition: edition}, meta, nil
 	}
-	authors := work.Authors
-	if len(authors) == 0 {
-		authors = ed.Authors
-	}
 	var names []string
-	for _, a := range authors[:min(len(authors), 16)] {
-		if key := olID(first(a.Author.Key, a.Key), "authors", 'A'); key != "" {
-			var author struct{ Name string }
-			if err := c.getJSON(ctx, key+".json", &author); err != nil && err != remoteStatus(http.StatusNotFound) {
-				return SearchHit{}, model.WorkMeta{}, err
-			}
-			names = append(names, author.Name)
+	if len(previewAuthors) > 0 {
+		names = previewAuthors
+	} else {
+		// Prefer inline author names (e.g. from /api/books?jscmd=details) to avoid /authors/*.json calls.
+		authors := work.Authors
+		edHasInline := slices.ContainsFunc(ed.Authors, func(a olAuthor) bool {
+			return model.NormalizeWhitespace(a.Name) != ""
+		})
+		if edHasInline || len(authors) == 0 {
+			authors = ed.Authors
+		}
+		var err error
+		names, err = c.fetchAuthorNames(ctx, authors)
+		if err != nil {
+			return SearchHit{}, model.WorkMeta{}, err
 		}
 	}
 	if len(cleanStrings(names)) == 0 {
@@ -716,9 +841,9 @@ func (c *Catalog) remoteBook(ctx context.Context, workKey, editionKey, isbn stri
 	return SearchHit{Work: w, Edition: edition}, meta, w.Validate()
 }
 
-func (c *Catalog) remoteWorkOnly(ctx context.Context, workKey string) (SearchHit, model.WorkMeta, error) {
-	var work olBook
-	if err := c.getJSON(ctx, workKey+".json", &work); err != nil {
+func (c *Catalog) remoteWorkOnly(ctx context.Context, workKey string, previewAuthors []string) (SearchHit, model.WorkMeta, error) {
+	work, err := c.getWorkJSON(ctx, workKey)
+	if err != nil {
 		return SearchHit{}, model.WorkMeta{}, err
 	}
 	subjects := cleanStrings(work.Subjects)
@@ -735,9 +860,12 @@ func (c *Catalog) remoteWorkOnly(ctx context.Context, workKey string) (SearchHit
 	if local, ok := c.st.FindWorkByKey(workKey); ok {
 		return SearchHit{Work: local, Edition: edition}, meta, nil
 	}
-	names, err := c.fetchAuthorNames(ctx, work.Authors)
-	if err != nil {
-		return SearchHit{}, model.WorkMeta{}, err
+	names := previewAuthors
+	if len(names) == 0 {
+		names, err = c.fetchAuthorNames(ctx, work.Authors)
+		if err != nil {
+			return SearchHit{}, model.WorkMeta{}, err
+		}
 	}
 	w := model.Work{
 		Key:         workKey,
@@ -750,15 +878,47 @@ func (c *Catalog) remoteWorkOnly(ctx context.Context, workKey string) (SearchHit
 	return SearchHit{Work: w, Edition: edition}, meta, w.Validate()
 }
 
+func (c *Catalog) fetchAuthorName(ctx context.Context, key string) (string, error) {
+	if name, ok := c.cachedAuthor(key); ok {
+		return name, nil
+	}
+	return c.authorFlight.do(ctx, key, func(flightCtx context.Context) (string, error) {
+		if name, ok := c.cachedAuthor(key); ok {
+			return name, nil
+		}
+		var author struct{ Name string }
+		if err := c.getJSON(flightCtx, key+".json", &author); err != nil {
+			if err == remoteStatus(http.StatusNotFound) {
+				c.rememberAuthor(key, "")
+				return "", nil
+			}
+			return "", err
+		}
+		name := model.NormalizeWhitespace(author.Name)
+		c.rememberAuthor(key, name)
+		return name, nil
+	})
+}
+
 func (c *Catalog) fetchAuthorNames(ctx context.Context, authors []olAuthor) ([]string, error) {
 	var names []string
 	for _, a := range authors[:min(len(authors), 16)] {
-		if key := olID(first(a.Author.Key, a.Key), "authors", 'A'); key != "" {
-			var author struct{ Name string }
-			if err := c.getJSON(ctx, key+".json", &author); err != nil && err != remoteStatus(http.StatusNotFound) {
+		key := olID(first(a.Author.Key, a.Key), "authors", 'A')
+		if inline := model.NormalizeWhitespace(a.Name); inline != "" {
+			if key != "" {
+				c.rememberAuthor(key, inline)
+			}
+			names = append(names, inline)
+			continue
+		}
+		if key != "" {
+			name, err := c.fetchAuthorName(ctx, key)
+			if err != nil {
 				return nil, err
 			}
-			names = append(names, author.Name)
+			if name != "" {
+				names = append(names, name)
+			}
 		}
 	}
 	return names, nil
@@ -773,6 +933,10 @@ func (c *Catalog) MaterializeOpenLibrary(ctx context.Context, workKey, editionKe
 }
 
 func (c *Catalog) materialize(ctx context.Context, workKey, editionKey, isbn string, preview SearchHit) (model.Work, model.Edition, error) {
+	return c.materializeWith(ctx, workKey, editionKey, isbn, preview, nil)
+}
+
+func (c *Catalog) materializeWith(ctx context.Context, workKey, editionKey, isbn string, preview SearchHit, prefetched *olBook) (model.Work, model.Edition, error) {
 	if workKey != "" {
 		workKey = olID(workKey, "works", 'W')
 		if workKey == "" {
@@ -789,7 +953,7 @@ func (c *Catalog) materialize(ctx context.Context, workKey, editionKey, isbn str
 	if w, ed, ok, err := c.localRemoteBook(workKey, editionKey, isbn); ok || err != nil {
 		return w, ed, err
 	}
-	hit, meta, err := c.remoteBook(ctx, workKey, editionKey, isbn)
+	hit, meta, err := c.remoteBookWith(ctx, workKey, editionKey, isbn, preview.Work.Authors, prefetched)
 	if err != nil {
 		return model.Work{}, model.Edition{}, remoteBookError{err}
 	}

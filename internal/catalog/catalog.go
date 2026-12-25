@@ -39,16 +39,26 @@ type Catalog struct {
 	opts Options
 	http http.Client
 
-	searches   flight[[]SearchHit]
-	covers     flight[[32]byte]
-	previews   flight[[]byte]
-	workCovers flight[uint32]
-	classes    flight[model.Classification]
-	coverSlots chan struct{}
+	searches     flight[[]SearchHit]
+	covers       flight[[32]byte]
+	previews     flight[[]byte]
+	workCovers   flight[uint32]
+	classes      flight[model.Classification]
+	authorFlight flight[string]
+	workFlight   flight[olBook]
+	coverSlots   chan struct{}
 
 	cacheMu sync.Mutex
 	cache   map[string]*list.Element
 	lru     list.List
+
+	authorMu    sync.Mutex
+	authorNames map[string]*list.Element
+	authorLRU   list.List
+
+	workMu    sync.Mutex
+	workCache map[string]*list.Element
+	workLRU   list.List
 
 	previewMu    sync.Mutex
 	previewCache map[uint32]*list.Element
@@ -73,6 +83,9 @@ const (
 	cacheSize          = 2000
 	cacheTTL           = 15 * time.Minute
 	previewCacheSize   = 256
+	authorCacheSize    = 4096
+	workCacheSize      = 512
+	workCacheTTL       = 15 * time.Minute
 )
 
 func New(st *store.Store, svc *service.Service, opts Options) *Catalog {
@@ -104,7 +117,7 @@ func New(st *store.Store, svc *service.Service, opts Options) *Catalog {
 		opts.CoverTimeout = 5 * time.Second
 	}
 	if !(opts.RemoteRatePerSec > 0) || math.IsInf(opts.RemoteRatePerSec, 0) {
-		opts.RemoteRatePerSec = 4
+		opts.RemoteRatePerSec = 8
 	}
 	if opts.Now == nil {
 		opts.Now = time.Now
@@ -141,6 +154,8 @@ func New(st *store.Store, svc *service.Service, opts Options) *Catalog {
 	return &Catalog{st: st, svc: svc, opts: opts, http: client,
 		coverSlots:   make(chan struct{}, 12),
 		cache:        make(map[string]*list.Element),
+		authorNames:  make(map[string]*list.Element),
+		workCache:    make(map[string]*list.Element),
 		previewCache: make(map[uint32]*list.Element)}
 }
 
@@ -324,4 +339,72 @@ func (c *Catalog) remember(key string, hits []SearchHit) {
 		c.lru.Remove(last)
 	}
 	c.cache[key] = c.lru.PushFront(cacheEntry{key, hits, c.opts.Now().Add(cacheTTL)})
+}
+
+type authorCacheEntry struct {
+	key  string
+	name string
+}
+
+func (c *Catalog) cachedAuthor(key string) (string, bool) {
+	c.authorMu.Lock()
+	defer c.authorMu.Unlock()
+	if el := c.authorNames[key]; el != nil {
+		c.authorLRU.MoveToFront(el)
+		return el.Value.(authorCacheEntry).name, true
+	}
+	return "", false
+}
+
+func (c *Catalog) rememberAuthor(key, name string) {
+	c.authorMu.Lock()
+	defer c.authorMu.Unlock()
+	if el := c.authorNames[key]; el != nil {
+		el.Value = authorCacheEntry{key, name}
+		c.authorLRU.MoveToFront(el)
+		return
+	}
+	if c.authorLRU.Len() >= authorCacheSize {
+		last := c.authorLRU.Back()
+		delete(c.authorNames, last.Value.(authorCacheEntry).key)
+		c.authorLRU.Remove(last)
+	}
+	c.authorNames[key] = c.authorLRU.PushFront(authorCacheEntry{key, name})
+}
+
+type workCacheEntry struct {
+	key     string
+	work    olBook
+	expires time.Time
+}
+
+func (c *Catalog) cachedWork(key string) (olBook, bool) {
+	c.workMu.Lock()
+	defer c.workMu.Unlock()
+	if el := c.workCache[key]; el != nil {
+		e := el.Value.(workCacheEntry)
+		if c.opts.Now().Before(e.expires) {
+			c.workLRU.MoveToFront(el)
+			return e.work, true
+		}
+		c.workLRU.Remove(el)
+		delete(c.workCache, key)
+	}
+	return olBook{}, false
+}
+
+func (c *Catalog) rememberWork(key string, work olBook) {
+	c.workMu.Lock()
+	defer c.workMu.Unlock()
+	if el := c.workCache[key]; el != nil {
+		el.Value = workCacheEntry{key, work, c.opts.Now().Add(workCacheTTL)}
+		c.workLRU.MoveToFront(el)
+		return
+	}
+	if c.workLRU.Len() >= workCacheSize {
+		last := c.workLRU.Back()
+		delete(c.workCache, last.Value.(workCacheEntry).key)
+		c.workLRU.Remove(last)
+	}
+	c.workCache[key] = c.workLRU.PushFront(workCacheEntry{key, work, c.opts.Now().Add(workCacheTTL)})
 }

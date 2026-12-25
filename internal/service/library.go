@@ -973,6 +973,23 @@ type ImportedBook struct {
 	UndatedFinishes uint32
 }
 
+func importStatusRank(s model.Status) int {
+	switch s {
+	case model.StatusTBR:
+		return 0
+	case model.StatusReading:
+		return 1
+	case model.StatusPaused:
+		return 2
+	case model.StatusDNF:
+		return 3
+	case model.StatusFinished:
+		return 4
+	default:
+		return -1
+	}
+}
+
 // MergeImportedBook serializes the merge with ordinary reading and shelf edits.
 // Every write can be replayed if a later write fails.
 func (s *Service) MergeImportedBook(ctx context.Context, userID uint32, in ImportedBook) error {
@@ -988,17 +1005,18 @@ func (s *Service) MergeImportedBook(ctx context.Context, userID uint32, in Impor
 		start, end model.Date
 	}
 	key := func(r model.ReadThrough) readKey { return readKey{r.Outcome, r.StartedDate, r.EndedDate} }
-	existing := make(map[readKey]int)
-	var activeReads []model.ReadThrough
+	var existingReads []model.ReadThrough
+	var activeIdx []int
 	var totalExistingFinished uint32
 	err := s.st.ViewLibrary(userID, func(v store.LibraryView) error {
 		old, _ = v.GetBook(in.Book.WorkID)
 		text, _ = v.BookText(old.ID)
 		shelves = v.Shelves()
 		v.ReadThroughs(old.ID, func(r model.ReadThrough) bool {
-			existing[key(r)]++
+			idx := len(existingReads)
+			existingReads = append(existingReads, r)
 			if r.Outcome == model.OutcomeInProgress {
-				activeReads = append(activeReads, r)
+				activeIdx = append(activeIdx, idx)
 			}
 			if r.Outcome == model.OutcomeFinished {
 				totalExistingFinished++
@@ -1019,7 +1037,7 @@ func (s *Service) MergeImportedBook(ctx context.Context, userID uint32, in Impor
 	if b.EditionID == 0 {
 		b.EditionID = in.Book.EditionID
 	}
-	if b.ID == 0 || in.Book.Status != model.StatusTBR {
+	if b.ID == 0 || importStatusRank(in.Book.Status) > importStatusRank(b.Status) {
 		b.Status = in.Book.Status
 	}
 	if b.ID == 0 {
@@ -1027,9 +1045,20 @@ func (s *Service) MergeImportedBook(ctx context.Context, userID uint32, in Impor
 		if b.AddedAt == 0 {
 			b.AddedAt = s.now().Unix()
 		}
+	} else if in.Book.AddedAt > 0 && (b.AddedAt == 0 || in.Book.AddedAt < b.AddedAt) {
+		b.AddedAt = in.Book.AddedAt
 	}
 	if b.Rating == 0 {
 		b.Rating = in.Book.Rating
+	} else if in.Book.Rating != 0 && in.Book.Rating.Valid() {
+		finerPrecision := (b.Rating%4 == 0 && in.Book.Rating%4 != 0) || (b.Rating%2 == 0 && in.Book.Rating%2 != 0)
+		diff := int(in.Book.Rating) - int(b.Rating)
+		if diff < 0 {
+			diff = -diff
+		}
+		if finerPrecision && diff <= 3 {
+			b.Rating = in.Book.Rating
+		}
 	}
 	b.OwnedFormats |= in.Book.OwnedFormats
 	if !b.MoodsOverridden && in.Book.MoodsOverridden {
@@ -1092,19 +1121,9 @@ func (s *Service) MergeImportedBook(ctx context.Context, userID uint32, in Impor
 	}
 
 	undatedFinishes := min(in.UndatedFinishes, maxImportedReads)
-	active := len(activeReads) > 0
-	seen := make(map[readKey]int)
-	var datedFinishedIn uint32
-	merged := 0
-
-	// If the import sets Finished or DNF, close any open in-progress read so
-	// subsequent StartReRead calls are not permanently blocked.
-	closing := in.Book.Status == model.StatusFinished || in.Book.Status == model.StatusDNF
-	closeOutcome := model.OutcomeFinished
-	if in.Book.Status == model.StatusDNF {
-		closeOutcome = model.OutcomeDNF
-	}
-
+	seen := make(map[readKey]bool, len(in.Reads))
+	filtered := make([]model.ReadThrough, 0, len(in.Reads))
+	var datedFinishedInTotal uint32
 	for _, r := range in.Reads {
 		k := key(r)
 		if k == (readKey{outcome: model.OutcomeFinished}) {
@@ -1113,21 +1132,119 @@ func (s *Service) MergeImportedBook(ctx context.Context, userID uint32, in Impor
 			}
 			continue
 		}
-		if seen[k] != 0 {
+		if seen[k] {
 			continue
 		}
-		seen[k]++
+		seen[k] = true
 		if r.Outcome == model.OutcomeFinished {
-			datedFinishedIn++
+			datedFinishedInTotal++
 		}
-		if existing[k] != 0 || (r.Outcome == model.OutcomeInProgress && (active || closing)) {
+		filtered = append(filtered, r)
+	}
+
+	matched := make([]bool, len(existingReads))
+	handled := make([]bool, len(filtered))
+	merged := 0
+
+	// Pass 1: exact matches, Case A (enrich Goodreads finish/DNF with StoryGraph start date),
+	// and Case B (Goodreads re-imported over StoryGraph).
+	for ri, r := range filtered {
+		rk := key(r)
+		exactIdx := -1
+		for i, ex := range existingReads {
+			if !matched[i] && key(ex) == rk {
+				exactIdx = i
+				break
+			}
+		}
+		if exactIdx >= 0 {
+			matched[exactIdx] = true
+			handled[ri] = true
+			continue
+		}
+		if (r.Outcome == model.OutcomeFinished || r.Outcome == model.OutcomeDNF) && r.EndedDate != 0 {
+			if r.StartedDate != 0 {
+				// Case A: enrich existing undated-start read-through in place.
+				for i, ex := range existingReads {
+					if !matched[i] && ex.Outcome == r.Outcome && ex.EndedDate == r.EndedDate && ex.StartedDate == 0 &&
+						r.StartedDate <= ex.EndedDate {
+						if merged >= maxImportedReads {
+							break
+						}
+						ex.StartedDate = r.StartedDate
+						if ex.EditionID == 0 {
+							ex.EditionID = firstID(in.Book.EditionID, b.EditionID)
+						}
+						if err := s.saveImportedRead(ctx, b, ex.EditionID, ex); err != nil {
+							return err
+						}
+						existingReads[i] = ex
+						matched[i] = true
+						handled[ri] = true
+						merged++
+						break
+					}
+				}
+			} else {
+				// Case B: incoming read without start date is already covered by existing read with same outcome and end date.
+				for i, ex := range existingReads {
+					if !matched[i] && ex.Outcome == r.Outcome && ex.EndedDate == r.EndedDate {
+						matched[i] = true
+						handled[ri] = true
+						break
+					}
+				}
+			}
+		}
+	}
+
+	// If the import sets Finished or DNF, close any open in-progress read so
+	// subsequent StartReRead calls are not permanently blocked.
+	closing := in.Book.Status == model.StatusFinished || in.Book.Status == model.StatusDNF
+	closeOutcome := model.OutcomeFinished
+	if in.Book.Status == model.StatusDNF {
+		closeOutcome = model.OutcomeDNF
+	}
+	active := len(activeIdx) > 0
+	totalIncomingFinishes := datedFinishedInTotal + undatedFinishes
+
+	// Pass 2: Case C (upgrade undated Goodreads finish in place), close active reads, or insert new reads.
+	for ri, r := range filtered {
+		if handled[ri] || (r.Outcome == model.OutcomeInProgress && (active || closing)) {
 			continue
 		}
 		if merged >= maxImportedReads {
 			continue
 		}
-		if closing && len(activeReads) > 0 && r.Outcome == closeOutcome {
-			ar := activeReads[0]
+		// Case C: upgrade an existing undated finish in place when total incoming finishes do not exceed existing finishes.
+		if r.Outcome == model.OutcomeFinished && r.EndedDate != 0 &&
+			(r.StartedDate == 0 || r.StartedDate <= r.EndedDate) &&
+			totalIncomingFinishes <= totalExistingFinished {
+			upgraded := false
+			for i, ex := range existingReads {
+				if !matched[i] && ex.Outcome == model.OutcomeFinished && ex.StartedDate == 0 && ex.EndedDate == 0 {
+					ex.StartedDate = r.StartedDate
+					ex.EndedDate = r.EndedDate
+					if ex.EditionID == 0 {
+						ex.EditionID = firstID(in.Book.EditionID, b.EditionID)
+					}
+					if err := s.saveImportedRead(ctx, b, ex.EditionID, ex); err != nil {
+						return err
+					}
+					existingReads[i] = ex
+					matched[i] = true
+					merged++
+					upgraded = true
+					break
+				}
+			}
+			if upgraded {
+				continue
+			}
+		}
+		if closing && len(activeIdx) > 0 && r.Outcome == closeOutcome {
+			ai := activeIdx[0]
+			ar := existingReads[ai]
 			if r.StartedDate != 0 {
 				ar.StartedDate = r.StartedDate
 			}
@@ -1140,9 +1257,10 @@ func (s *Service) MergeImportedBook(ctx context.Context, userID uint32, in Impor
 				if err := s.saveImportedRead(ctx, b, ar.EditionID, ar); err != nil {
 					return err
 				}
-				activeReads = activeReads[1:]
-				active = len(activeReads) > 0
-				existing[key(ar)]++
+				existingReads[ai] = ar
+				matched[ai] = true
+				activeIdx = activeIdx[1:]
+				active = len(activeIdx) > 0
 				if closeOutcome == model.OutcomeFinished {
 					totalExistingFinished++
 				}
@@ -1153,7 +1271,6 @@ func (s *Service) MergeImportedBook(ctx context.Context, userID uint32, in Impor
 		if err := s.saveImportedRead(ctx, b, in.Book.EditionID, r); err != nil {
 			return err
 		}
-		existing[k]++
 		if r.Outcome == model.OutcomeFinished {
 			totalExistingFinished++
 		}
@@ -1161,7 +1278,8 @@ func (s *Service) MergeImportedBook(ctx context.Context, userID uint32, in Impor
 		merged++
 	}
 	if closing {
-		for _, ar := range activeReads {
+		for _, ai := range activeIdx {
+			ar := existingReads[ai]
 			ar.Outcome = closeOutcome
 			if ar.EditionID == 0 {
 				ar.EditionID = firstID(in.Book.EditionID, b.EditionID)
@@ -1169,16 +1287,17 @@ func (s *Service) MergeImportedBook(ctx context.Context, userID uint32, in Impor
 			if err := s.saveImportedRead(ctx, b, ar.EditionID, ar); err != nil {
 				return err
 			}
-			existing[key(ar)]++
+			existingReads[ai] = ar
+			matched[ai] = true
 			if closeOutcome == model.OutcomeFinished {
 				totalExistingFinished++
 			}
 			merged++
 		}
 	}
-	// Distinct undated finishes can only be represented by their count.
+	// Case D: distinct undated finishes can only be represented by their count.
 	// Avoid double-counting when existing dated finishes already satisfy the desired total.
-	totalDesiredFinishes := min(datedFinishedIn+undatedFinishes, maxImportedReads)
+	totalDesiredFinishes := min(totalIncomingFinishes, maxImportedReads)
 	for totalExistingFinished < totalDesiredFinishes && merged < maxImportedReads {
 		if err := s.saveImportedRead(ctx, b, in.Book.EditionID, model.ReadThrough{Outcome: model.OutcomeFinished}); err != nil {
 			return err

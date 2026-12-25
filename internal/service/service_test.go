@@ -628,3 +628,125 @@ func TestMergeImportedBookReconcileActiveAndUndatedReads(t *testing.T) {
 		t.Fatalf("capped reads = %d, want 100", len(detail3.ReadThroughs))
 	}
 }
+
+func TestMergeImportedBookCrossImportHardening(t *testing.T) {
+	f := newFixture(t)
+	uid := f.alice.ID
+	ctx := t.Context()
+
+	// Case A: Goodreads finish (no start date) enriched in place by StoryGraph (with start date).
+	wA := check(f.st.PutWork(model.Work{Key: "case-a", Title: "Case A", Authors: []string{"Author"}}))(t)
+	edA := check(f.st.PutEdition(model.Edition{WorkID: wA.ID, Format: model.FormatPaperback}))(t)
+	wantErr(t, f.s.MergeImportedBook(ctx, uid, service.ImportedBook{
+		Book:    model.UserBook{WorkID: wA.ID, EditionID: edA.ID, Status: model.StatusFinished, Rating: 16, AddedAt: 1700000000, OwnedFormats: model.OwnPaperback},
+		Text:    model.UserBookText{PrivateNotes: "GR private note"},
+		Reads:   []model.ReadThrough{{Outcome: model.OutcomeFinished, EndedDate: 20240510}},
+		Shelves: []string{"favorites"},
+	}), nil)
+	wantErr(t, f.s.MergeImportedBook(ctx, uid, service.ImportedBook{
+		Book: model.UserBook{
+			WorkID: wA.ID, EditionID: edA.ID, Status: model.StatusTBR, Rating: 17, AddedAt: 1600000000,
+			OwnedFormats: model.OwnEbook, MoodsOverridden: true, MoodOverrides: model.MoodDark,
+			PaceOverridden: true, PaceOverride: model.PaceFast, FocusOverridden: true, FocusOverride: model.FocusCharacter,
+			CharTraits: model.CharTraits(0).Set(model.TraitStrongDev, model.TriYes),
+		},
+		Text:    model.UserBookText{ReviewText: "SG review", ContentWarningNote: "spoilers"},
+		Reads:   []model.ReadThrough{{Outcome: model.OutcomeFinished, StartedDate: 20240501, EndedDate: 20240510}},
+		Shelves: []string{"audio-picks"},
+	}), nil)
+	dA := check(f.s.GetBookDetail(uid, wA.ID))(t)
+	if len(dA.ReadThroughs) != 1 || dA.ReadThroughs[0].StartedDate != 20240501 || dA.ReadThroughs[0].EndedDate != 20240510 {
+		t.Fatalf("Case A reads = %+v", dA.ReadThroughs)
+	}
+	if dA.UserBook.Status != model.StatusFinished || dA.UserBook.Rating != 17 || dA.UserBook.AddedAt != 1600000000 ||
+		dA.UserBook.OwnedFormats != model.OwnPaperback|model.OwnEbook ||
+		!dA.UserBook.MoodsOverridden || dA.UserBook.MoodOverrides != model.MoodDark ||
+		!dA.UserBook.PaceOverridden || dA.UserBook.PaceOverride != model.PaceFast ||
+		!dA.UserBook.FocusOverridden || dA.UserBook.FocusOverride != model.FocusCharacter ||
+		dA.UserBook.CharTraits.Get(model.TraitStrongDev) != model.TriYes ||
+		dA.UserBookText.PrivateNotes != "GR private note" || dA.UserBookText.ReviewText != "SG review" ||
+		dA.UserBookText.ContentWarningNote != "spoilers" || len(dA.Shelves) != 2 {
+		t.Fatalf("Case A merge = %+v, text = %+v, shelves = %+v", dA.UserBook, dA.UserBookText, dA.Shelves)
+	}
+
+	// Case B: Goodreads re-imported over StoryGraph does not duplicate or strip StartedDate.
+	wantErr(t, f.s.MergeImportedBook(ctx, uid, service.ImportedBook{
+		Book:  model.UserBook{WorkID: wA.ID, EditionID: edA.ID, Status: model.StatusReading, Rating: 16, AddedAt: 1800000000},
+		Reads: []model.ReadThrough{{Outcome: model.OutcomeFinished, EndedDate: 20240510}},
+	}), nil)
+	dA = check(f.s.GetBookDetail(uid, wA.ID))(t)
+	if len(dA.ReadThroughs) != 1 || dA.ReadThroughs[0].StartedDate != 20240501 ||
+		dA.UserBook.Status != model.StatusFinished || dA.UserBook.Rating != 17 || dA.UserBook.AddedAt != 1600000000 {
+		t.Fatalf("Case B replay = %+v, reads = %+v", dA.UserBook, dA.ReadThroughs)
+	}
+
+	// Genuine re-read on a different end date creates a 2nd read-through.
+	wantErr(t, f.s.MergeImportedBook(ctx, uid, service.ImportedBook{
+		Book:  model.UserBook{WorkID: wA.ID, EditionID: edA.ID, Status: model.StatusFinished},
+		Reads: []model.ReadThrough{{Outcome: model.OutcomeFinished, StartedDate: 20250101, EndedDate: 20250110}},
+	}), nil)
+	dA = check(f.s.GetBookDetail(uid, wA.ID))(t)
+	if len(dA.ReadThroughs) != 2 {
+		t.Fatalf("genuine re-read count = %d, want 2: %+v", len(dA.ReadThroughs), dA.ReadThroughs)
+	}
+
+	// Case C: Undated Goodreads finish upgraded in place by dated StoryGraph finish (count stays 1).
+	wC := check(f.st.PutWork(model.Work{Key: "case-c", Title: "Case C", Authors: []string{"Author"}}))(t)
+	wantErr(t, f.s.MergeImportedBook(ctx, uid, service.ImportedBook{
+		Book:            model.UserBook{WorkID: wC.ID, Status: model.StatusFinished, Rating: 14}, // 3.5 stars
+		UndatedFinishes: 1,
+	}), nil)
+	wantErr(t, f.s.MergeImportedBook(ctx, uid, service.ImportedBook{
+		Book:  model.UserBook{WorkID: wC.ID, Status: model.StatusFinished, Rating: 15}, // 3.75 stars
+		Reads: []model.ReadThrough{{Outcome: model.OutcomeFinished, StartedDate: 20240601, EndedDate: 20240610}},
+	}), nil)
+	dC := check(f.s.GetBookDetail(uid, wC.ID))(t)
+	if len(dC.ReadThroughs) != 1 || dC.ReadThroughs[0].StartedDate != 20240601 || dC.ReadThroughs[0].EndedDate != 20240610 ||
+		dC.UserBook.Rating != 15 {
+		t.Fatalf("Case C = %+v, reads = %+v", dC.UserBook, dC.ReadThroughs)
+	}
+
+	// Wildly different quarter-star rating must NOT clobber 5.0 (20).
+	wR := check(f.st.PutWork(model.Work{Key: "rating", Title: "Rating Guard", Authors: []string{"Author"}}))(t)
+	wantErr(t, f.s.MergeImportedBook(ctx, uid, service.ImportedBook{
+		Book: model.UserBook{WorkID: wR.ID, Status: model.StatusPaused, Rating: 20},
+	}), nil)
+	wantErr(t, f.s.MergeImportedBook(ctx, uid, service.ImportedBook{
+		Book: model.UserBook{WorkID: wR.ID, Status: model.StatusReading, Rating: 13}, // 3.25 stars
+	}), nil)
+	dR := check(f.s.GetBookDetail(uid, wR.ID))(t)
+	if dR.UserBook.Rating != 20 || dR.UserBook.Status != model.StatusPaused {
+		t.Fatalf("rating/status guard failed: %+v", dR.UserBook)
+	}
+
+	// Case A when Goodreads had 1 dated finish (20240510) + 1 undated finish, and StoryGraph has 2 dated finishes.
+	wM := check(f.st.PutWork(model.Work{Key: "mixed", Title: "Mixed", Authors: []string{"Author"}}))(t)
+	wantErr(t, f.s.MergeImportedBook(ctx, uid, service.ImportedBook{
+		Book:            model.UserBook{WorkID: wM.ID, Status: model.StatusFinished},
+		Reads:           []model.ReadThrough{{Outcome: model.OutcomeFinished, EndedDate: 20240510}},
+		UndatedFinishes: 1,
+	}), nil)
+	wantErr(t, f.s.MergeImportedBook(ctx, uid, service.ImportedBook{
+		Book: model.UserBook{WorkID: wM.ID, Status: model.StatusFinished},
+		Reads: []model.ReadThrough{
+			{Outcome: model.OutcomeFinished, StartedDate: 20250201, EndedDate: 20250214},
+			{Outcome: model.OutcomeFinished, StartedDate: 20240501, EndedDate: 20240510},
+		},
+	}), nil)
+	dM := check(f.s.GetBookDetail(uid, wM.ID))(t)
+	if len(dM.ReadThroughs) != 2 {
+		t.Fatalf("mixed enrichment count = %d, want 2: %+v", len(dM.ReadThroughs), dM.ReadThroughs)
+	}
+	var gotFirst, gotSecond bool
+	for _, rt := range dM.ReadThroughs {
+		if rt.StartedDate == 20240501 && rt.EndedDate == 20240510 {
+			gotFirst = true
+		}
+		if rt.StartedDate == 20250201 && rt.EndedDate == 20250214 {
+			gotSecond = true
+		}
+	}
+	if !gotFirst || !gotSecond {
+		t.Fatalf("mixed enrichment did not preserve both enriched dates: %+v", dM.ReadThroughs)
+	}
+}

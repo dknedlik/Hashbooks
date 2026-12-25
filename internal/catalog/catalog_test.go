@@ -1542,3 +1542,269 @@ func TestImportMaxRowsLimit(t *testing.T) {
 		t.Fatalf("expected maxImportRows error, got %v", err)
 	}
 }
+
+func makeTestISBN13(n int) string {
+	body := fmt.Sprintf("978000000%03d", n)
+	sum := 0
+	for i := range 12 {
+		sum += int(body[i]-'0') * (1 + 2*(i%2))
+	}
+	check := (10 - sum%10) % 10
+	return body + strconv.Itoa(check)
+}
+
+func TestCrossImportGoodreadsAndStoryGraphRoundTrip(t *testing.T) {
+	var remoteCalls atomic.Int32
+	client := &http.Client{
+		Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
+			remoteCalls.Add(1)
+			return mockJSON(http.StatusNotFound, `{}`), nil
+		}),
+	}
+	c, st, svc, alice, _ := setup(t, Options{HTTPClient: client, RemoteRatePerSec: 1000})
+	ctx := t.Context()
+
+	isbn1 := makeTestISBN13(1)
+	isbn2 := makeTestISBN13(2)
+	isbn3 := makeTestISBN13(3)
+
+	// Seed 3 local works (simulating an already-matched Goodreads catalog).
+	w1 := checked(st.PutWork(model.Work{Key: "/works/OL1W", Title: "Dune", Authors: []string{"Frank Herbert"}}))(t)
+	_ = checked(st.PutEdition(model.Edition{WorkID: w1.ID, Title: "Dune", ISBN13: isbn1, Format: model.FormatPaperback}))(t)
+	w2 := checked(st.PutWork(model.Work{Key: "/works/OL2W", Title: "Project Hail Mary", Authors: []string{"Andy Weir"}}))(t)
+	_ = checked(st.PutEdition(model.Edition{WorkID: w2.ID, Title: "Project Hail Mary", ISBN13: isbn2, Format: model.FormatHardcover}))(t)
+	w3 := checked(st.PutWork(model.Work{Key: "/works/OL3W", Title: "The Hobbit", Authors: []string{"J. R. R. Tolkien"}}))(t)
+	_ = checked(st.PutEdition(model.Edition{WorkID: w3.ID, Title: "The Hobbit", ISBN13: isbn3, Format: model.FormatPaperback}))(t)
+
+	grCSV := csvFixture(t,
+		[]string{"Book Id", "Title", "Author", "ISBN13", "Binding", "My Rating", "Date Read", "Date Added", "Bookshelves", "Exclusive Shelf", "Private Notes", "Read Count", "Owned Copies"},
+		[]string{"1", "Dune", "Frank Herbert", isbn1, "Paperback", "4", "2024/05/10", "2024/01/15", "sci-fi-favs", "read", "GR note 1", "1", "1"},
+		[]string{"2", "Project Hail Mary", "Andy Weir", isbn2, "Hardcover", "5", "", "2023/11/01", "favorites", "read", "GR note 2", "1", "0"},
+		[]string{"3", "The Hobbit", "J. R. R. Tolkien", isbn3, "Paperback", "3", "", "2024/02/01", "", "currently-reading", "", "0", "0"},
+	)
+	sgCSV := csvFixture(t,
+		[]string{"Title", "Authors", "ISBN/UID", "Format", "Read Status", "Date Added", "Dates Read", "Star Rating", "Review", "Moods", "Pace", "Character- or Plot-Driven?", "Strong Character Development?", "Content Warning Description", "Tags", "Owned?"},
+		// Matches w1 by ISBN-13: enriches StartedDate, upgrades 4.0 -> 4.25, preserves Finished & earlier AddedAt, cleans HTML review.
+		[]string{"Dune", "Frank Herbert", isbn1, "paperback", "to-read", "2023/06/01", "2024/05/01-2024/05/10", "4.25", "<div>Read this book.&nbsp;<br><br>Line 2</div>", "adventurous, reflective", "medium", "A mix", "Yes", "desert heat", "classics", "Yes"},
+		// Matches w2 locally by title+author with an Audible ASIN (no ISBN): upgrades undated finish, preserves 5.0 vs 3.25!
+		[]string{"Project Hail Mary", "Andy Weir", "B08G9PRS1K", "audio", "read", "2025/01/01", "2024/03/01-2024/03/12", "3.25", "<p>Loved it</p>", "funny", "fast", "plot", "Yes", "", "audiobooks", "Yes"},
+		// Matches w3 locally with blank ISBN: upgrades Reading -> Paused!
+		[]string{"The Hobbit", "J. R. R. Tolkien", "", "ebook", "paused", "2024/02/01", "", "3.5", "", "", "", "", "", "", "re-read-later", "No"},
+	)
+
+	// Goodreads -> StoryGraph
+	j1 := checked(c.RunImport(ctx, alice, model.ImportGoodreadsCSV, strings.NewReader(grCSV), nil))(t)
+	j2 := checked(c.RunImport(ctx, alice, model.ImportStoryGraphCSV, strings.NewReader(sgCSV), nil))(t)
+	if j1.MatchedRows != 3 || j2.MatchedRows != 3 || remoteCalls.Load() != 0 {
+		t.Fatalf("GR->SG matched=%d/%d remoteCalls=%d (want 3/3 and 0)", j1.MatchedRows, j2.MatchedRows, remoteCalls.Load())
+	}
+	page := checked(svc.ListBooks(alice, service.BooksFilter{ShelfSlot: -1}))(t)
+	if page.Total != 3 {
+		t.Fatalf("total books = %d, want 3 (zero duplicates)", page.Total)
+	}
+	d1 := checked(svc.GetBookDetail(alice, w1.ID))(t)
+	if len(d1.ReadThroughs) != 1 || d1.ReadThroughs[0].StartedDate != 20240501 || d1.ReadThroughs[0].EndedDate != 20240510 ||
+		d1.UserBook.Rating != 17 || d1.UserBook.Status != model.StatusFinished ||
+		d1.UserBook.AddedAt != time.Date(2023, 6, 1, 0, 0, 0, 0, time.UTC).Unix() ||
+		d1.UserBookText.ReviewText != "Read this book.\n\nLine 2" ||
+		d1.UserBookText.PrivateNotes != "GR note 1" ||
+		d1.UserBookText.ContentWarningNote != "desert heat" ||
+		len(d1.Shelves) != 2 || !d1.UserBook.MoodsOverridden || d1.UserBook.PaceOverride != model.PaceMedium ||
+		d1.UserBook.FocusOverride != model.FocusBalanced || d1.UserBook.CharTraits.Get(model.TraitStrongDev) != model.TriYes {
+		t.Fatalf("GR->SG Dune = %+v, text=%+v, reads=%+v, shelves=%+v", d1.UserBook, d1.UserBookText, d1.ReadThroughs, d1.Shelves)
+	}
+	d2 := checked(svc.GetBookDetail(alice, w2.ID))(t)
+	if len(d2.ReadThroughs) != 1 || d2.ReadThroughs[0].StartedDate != 20240301 || d2.ReadThroughs[0].EndedDate != 20240312 ||
+		d2.UserBook.Rating != 20 || d2.UserBook.OwnedFormats != model.OwnAudiobook || d2.UserBookText.PrivateNotes != "GR note 2" {
+		t.Fatalf("GR->SG PHM = %+v, reads=%+v", d2.UserBook, d2.ReadThroughs)
+	}
+	d3 := checked(svc.GetBookDetail(alice, w3.ID))(t)
+	if d3.UserBook.Status != model.StatusPaused || d3.UserBook.Rating != 14 {
+		t.Fatalf("GR->SG Hobbit = %+v", d3.UserBook)
+	}
+
+	// StoryGraph -> Goodreads on a fresh user (bob)
+	_, _, _, _, bob := setup(t, Options{HTTPClient: client, RemoteRatePerSec: 1000})
+	// Use bob in the same store:
+	bobUser := checked(svc.RegisterLocal(service.RegisterInput{Handle: "carol", Email: "carol@example.test", Password: "long password"}))(t)
+	_ = bob
+	j3 := checked(c.RunImport(ctx, bobUser.ID, model.ImportStoryGraphCSV, strings.NewReader(sgCSV), nil))(t)
+	j4 := checked(c.RunImport(ctx, bobUser.ID, model.ImportGoodreadsCSV, strings.NewReader(grCSV), nil))(t)
+	if j3.MatchedRows != 3 || j4.MatchedRows != 3 || remoteCalls.Load() != 0 {
+		t.Fatalf("SG->GR matched=%d/%d remoteCalls=%d (want 3/3 and 0)", j3.MatchedRows, j4.MatchedRows, remoteCalls.Load())
+	}
+	dc1 := checked(svc.GetBookDetail(bobUser.ID, w1.ID))(t)
+	if len(dc1.ReadThroughs) != 1 || dc1.ReadThroughs[0].StartedDate != 20240501 || dc1.ReadThroughs[0].EndedDate != 20240510 ||
+		dc1.UserBook.Rating != 17 || dc1.UserBook.Status != model.StatusFinished ||
+		dc1.UserBookText.PrivateNotes != "GR note 1" || dc1.UserBookText.ReviewText != "Read this book.\n\nLine 2" {
+		t.Fatalf("SG->GR Dune = %+v, text=%+v, reads=%+v", dc1.UserBook, dc1.UserBookText, dc1.ReadThroughs)
+	}
+	dc3 := checked(svc.GetBookDetail(bobUser.ID, w3.ID))(t)
+	if dc3.UserBook.Status != model.StatusPaused || dc3.UserBook.Rating != 14 {
+		t.Fatalf("SG->GR Hobbit = %+v", dc3.UserBook)
+	}
+}
+
+func TestBatchISBNPrefetchCachesAndFallback(t *testing.T) {
+	t.Run("30 ISBNs use 2 batch requests and zero isbn/author calls", func(t *testing.T) {
+		var batchCalls, isbnCalls, authorCalls, workCalls atomic.Int32
+		client := &http.Client{
+			Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
+				switch {
+				case r.URL.Path == "/api/books":
+					batchCalls.Add(1)
+					bibs := strings.Split(r.URL.Query().Get("bibkeys"), ",")
+					out := make(map[string]map[string]any, len(bibs))
+					for _, bib := range bibs {
+						isbn := strings.TrimPrefix(bib, "ISBN:")
+						num := strings.TrimPrefix(isbn[:12], "978000000")
+						n, _ := strconv.Atoi(num)
+						out[bib] = map[string]any{
+							"bib_key": bib,
+							"details": map[string]any{
+								"key":     fmt.Sprintf("/books/OL%dM", 100+n),
+								"title":   fmt.Sprintf("Batch Book %d", n),
+								"works":   []map[string]string{{"key": fmt.Sprintf("/works/OL%dW", 100+n)}},
+								"authors": []map[string]string{{"key": fmt.Sprintf("/authors/OL%dA", 100+n), "name": fmt.Sprintf("Author %d", n)}},
+								"isbn_13": []string{isbn},
+							},
+						}
+					}
+					b, _ := json.Marshal(out)
+					return mockJSON(http.StatusOK, string(b)), nil
+				case strings.HasPrefix(r.URL.Path, "/isbn/"):
+					isbnCalls.Add(1)
+					return mockJSON(http.StatusNotFound, `{}`), nil
+				case strings.HasPrefix(r.URL.Path, "/authors/"):
+					authorCalls.Add(1)
+					return mockJSON(http.StatusNotFound, `{}`), nil
+				case strings.HasPrefix(r.URL.Path, "/works/"):
+					workCalls.Add(1)
+					return mockJSON(http.StatusOK, `{"title":"Work Title","description":"Blurb"}`), nil
+				default:
+					return mockJSON(http.StatusNotFound, `{}`), nil
+				}
+			}),
+		}
+		c, _, _, alice, _ := setup(t, Options{HTTPClient: client, RemoteRatePerSec: 1000})
+		rows := [][]string{{"Book Id", "Title", "Author", "ISBN13", "Exclusive Shelf"}}
+		for i := 1; i <= 30; i++ {
+			rows = append(rows, []string{strconv.Itoa(i), fmt.Sprintf("Batch Book %d", i), fmt.Sprintf("Author %d", i), makeTestISBN13(i), "read"})
+		}
+		job := checked(c.RunImport(t.Context(), alice, model.ImportGoodreadsCSV, strings.NewReader(csvFixture(t, rows...)), nil))(t)
+		if job.MatchedRows != 30 {
+			t.Fatalf("batch matched = %d, want 30", job.MatchedRows)
+		}
+		if batchCalls.Load() != 2 {
+			t.Fatalf("batchCalls = %d, want 2 (25 + 5)", batchCalls.Load())
+		}
+		if isbnCalls.Load() != 0 || authorCalls.Load() != 0 {
+			t.Fatalf("unexpected isbnCalls=%d authorCalls=%d (want 0, 0)", isbnCalls.Load(), authorCalls.Load())
+		}
+		if workCalls.Load() != 30 {
+			t.Fatalf("workCalls = %d, want 30", workCalls.Load())
+		}
+	})
+
+	t.Run("batch 404 falls back gracefully to /isbn/*.json and caches author", func(t *testing.T) {
+		var batchCalls, isbnCalls, authorCalls atomic.Int32
+		client := &http.Client{
+			Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
+				switch r.URL.Path {
+				case "/api/books":
+					batchCalls.Add(1)
+					return mockJSON(http.StatusNotFound, `{}`), nil
+				case "/isbn/" + makeTestISBN13(1) + ".json":
+					isbnCalls.Add(1)
+					return mockJSON(http.StatusOK, `{"key":"/books/OL201M","title":"One","works":[{"key":"/works/OL201W"}]}`), nil
+				case "/isbn/" + makeTestISBN13(2) + ".json":
+					isbnCalls.Add(1)
+					return mockJSON(http.StatusOK, `{"key":"/books/OL202M","title":"Two","works":[{"key":"/works/OL202W"}]}`), nil
+				case "/isbn/" + makeTestISBN13(3) + ".json":
+					isbnCalls.Add(1)
+					return mockJSON(http.StatusOK, `{"key":"/books/OL203M","title":"Three","works":[{"key":"/works/OL203W"}]}`), nil
+				case "/works/OL201W.json", "/works/OL202W.json", "/works/OL203W.json":
+					return mockJSON(http.StatusOK, `{"title":"Shared Author Work","authors":[{"author":{"key":"/authors/OL999A"}}]}`), nil
+				case "/authors/OL999A.json":
+					authorCalls.Add(1)
+					return mockJSON(http.StatusOK, `{"name":"Shared Author"}`), nil
+				default:
+					return mockJSON(http.StatusNotFound, `{}`), nil
+				}
+			}),
+		}
+		c, _, _, alice, _ := setup(t, Options{HTTPClient: client, RemoteRatePerSec: 1000})
+		csvData := csvFixture(t,
+			[]string{"Book Id", "Title", "Author", "ISBN13", "Exclusive Shelf"},
+			[]string{"1", "One", "Shared Author", makeTestISBN13(1), "read"},
+			[]string{"2", "Two", "Shared Author", makeTestISBN13(2), "read"},
+			[]string{"3", "Three", "Shared Author", makeTestISBN13(3), "read"},
+		)
+		job := checked(c.RunImport(t.Context(), alice, model.ImportGoodreadsCSV, strings.NewReader(csvData), nil))(t)
+		if job.MatchedRows != 3 {
+			t.Fatalf("fallback matched = %d, want 3", job.MatchedRows)
+		}
+		if batchCalls.Load() != 1 || isbnCalls.Load() != 3 || authorCalls.Load() != 1 {
+			t.Fatalf("batch=%d isbn=%d author=%d, want 1/3/1", batchCalls.Load(), isbnCalls.Load(), authorCalls.Load())
+		}
+	})
+
+	t.Run("single ISBN import fetches /isbn/*.json once not twice", func(t *testing.T) {
+		var batchCalls, isbnCalls atomic.Int32
+		isbn := makeTestISBN13(42)
+		client := &http.Client{
+			Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
+				switch r.URL.Path {
+				case "/api/books":
+					batchCalls.Add(1)
+					return mockJSON(http.StatusNotFound, `{}`), nil
+				case "/isbn/" + isbn + ".json":
+					isbnCalls.Add(1)
+					return mockJSON(http.StatusOK, `{"key":"/books/OL342M","title":"Solo Book","works":[{"key":"/works/OL342W"}]}`), nil
+				case "/works/OL342W.json":
+					return mockJSON(http.StatusOK, `{"title":"Solo Book","authors":[{"author":{"key":"/authors/OL342A"}}]}`), nil
+				case "/authors/OL342A.json":
+					return mockJSON(http.StatusOK, `{"name":"Solo Author"}`), nil
+				default:
+					return mockJSON(http.StatusNotFound, `{}`), nil
+				}
+			}),
+		}
+		c, _, _, alice, _ := setup(t, Options{HTTPClient: client, RemoteRatePerSec: 1000})
+		csvData := csvFixture(t,
+			[]string{"Book Id", "Title", "Author", "ISBN13", "Exclusive Shelf"},
+			[]string{"1", "Solo Book", "Solo Author", isbn, "read"},
+		)
+		job := checked(c.RunImport(t.Context(), alice, model.ImportGoodreadsCSV, strings.NewReader(csvData), nil))(t)
+		if job.MatchedRows != 1 || batchCalls.Load() != 0 || isbnCalls.Load() != 1 {
+			t.Fatalf("solo import: matched=%d batch=%d isbn=%d (want 1/0/1)", job.MatchedRows, batchCalls.Load(), isbnCalls.Load())
+		}
+	})
+
+	t.Run("work cache avoids refetching shared work across editions", func(t *testing.T) {
+		var workCalls atomic.Int32
+		client := &http.Client{
+			Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
+				switch r.URL.Path {
+				case "/works/OL555W.json":
+					workCalls.Add(1)
+					return mockJSON(http.StatusOK, `{"title":"Cached Work","authors":[{"author":{"key":"/authors/OL555A"}}]}`), nil
+				case "/authors/OL555A.json":
+					return mockJSON(http.StatusOK, `{"name":"Cache Author"}`), nil
+				default:
+					return mockJSON(http.StatusNotFound, `{}`), nil
+				}
+			}),
+		}
+		c, _, _, _, _ := setup(t, Options{HTTPClient: client, RemoteRatePerSec: 1000})
+		if _, err := c.getWorkJSON(t.Context(), "/works/OL555W"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.getWorkJSON(t.Context(), "/works/OL555W"); err != nil {
+			t.Fatal(err)
+		}
+		if workCalls.Load() != 1 {
+			t.Fatalf("workCalls = %d, want 1", workCalls.Load())
+		}
+	})
+}
