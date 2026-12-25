@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/url"
 	"slices"
 	"strings"
@@ -555,3 +556,75 @@ func TestExportWriterCanReenterLibrary(t *testing.T) {
 type writerFunc func([]byte) (int, error)
 
 func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+func TestMergeImportedBookReconcileActiveAndUndatedReads(t *testing.T) {
+	f := newFixture(t)
+	uid, wid := f.alice.ID, f.work.ID
+	ctx := t.Context()
+
+	// 1. Active in-progress read is closed when import sets StatusFinished, unblocking StartReRead.
+	_ = check(f.s.AddBook(uid, service.AddBookInput{
+		WorkID: wid, EditionID: f.print.ID, Status: model.StatusReading, StartedDate: 20260301,
+	}))(t)
+	wantErr(t, f.s.MergeImportedBook(ctx, uid, service.ImportedBook{
+		Book:  model.UserBook{WorkID: wid, EditionID: f.print.ID, Status: model.StatusFinished},
+		Reads: []model.ReadThrough{{Outcome: model.OutcomeFinished, EndedDate: 20260302}},
+	}), nil)
+	detail := check(f.s.GetBookDetail(uid, wid))(t)
+	if detail.UserBook.Status != model.StatusFinished || len(detail.ReadThroughs) != 1 ||
+		detail.ReadThroughs[0].Outcome != model.OutcomeFinished || detail.ReadThroughs[0].EndedDate != 20260302 {
+		t.Fatalf("reconciled finished = %+v", detail.ReadThroughs)
+	}
+	_ = check(f.s.StartReRead(uid, wid, f.audio.ID, 20260303))(t)
+
+	// 2. Active in-progress read is closed when import sets StatusDNF, unblocking StartReRead.
+	wantErr(t, f.s.MergeImportedBook(ctx, uid, service.ImportedBook{
+		Book:  model.UserBook{WorkID: wid, EditionID: f.audio.ID, Status: model.StatusDNF},
+		Reads: []model.ReadThrough{{Outcome: model.OutcomeDNF, EndedDate: 20260304}},
+	}), nil)
+	detail = check(f.s.GetBookDetail(uid, wid))(t)
+	if detail.UserBook.Status != model.StatusDNF || len(detail.ReadThroughs) != 2 ||
+		detail.ReadThroughs[1].Outcome != model.OutcomeDNF || detail.ReadThroughs[1].EndedDate != 20260304 {
+		t.Fatalf("reconciled DNF = %+v", detail.ReadThroughs)
+	}
+	_ = check(f.s.StartReRead(uid, wid, f.print.ID, 20260305))(t)
+
+	// 3. Avoid double-counting finishes when a later export adds dates or replays undated counts.
+	wid2 := f.sibling.ID
+	// Initial import: 1 undated finish.
+	wantErr(t, f.s.MergeImportedBook(ctx, uid, service.ImportedBook{
+		Book:            model.UserBook{WorkID: wid2, Status: model.StatusFinished},
+		UndatedFinishes: 1,
+	}), nil)
+	// Later export: 1 dated finish + 1 undated finish (totalDesiredFinishes = 2).
+	// Existing 1 undated + newly added 1 dated = 2 finishes; must NOT append another undated finish.
+	wantErr(t, f.s.MergeImportedBook(ctx, uid, service.ImportedBook{
+		Book:            model.UserBook{WorkID: wid2, Status: model.StatusFinished},
+		Reads:           []model.ReadThrough{{Outcome: model.OutcomeFinished, EndedDate: 20250501}},
+		UndatedFinishes: 1,
+	}), nil)
+	detail2 := check(f.s.GetBookDetail(uid, wid2))(t)
+	if len(detail2.ReadThroughs) != 2 {
+		t.Fatalf("after adding dated finish, reads = %d, want 2", len(detail2.ReadThroughs))
+	}
+	// Replay with 2 undated finishes when 2 finishes already exist: must NOT append more.
+	wantErr(t, f.s.MergeImportedBook(ctx, uid, service.ImportedBook{
+		Book:            model.UserBook{WorkID: wid2, Status: model.StatusFinished},
+		UndatedFinishes: 2,
+	}), nil)
+	detail2 = check(f.s.GetBookDetail(uid, wid2))(t)
+	if len(detail2.ReadThroughs) != 2 {
+		t.Fatalf("after undated replay, reads = %d, want 2", len(detail2.ReadThroughs))
+	}
+
+	// 4. Extreme UndatedFinishes in MergeImportedBook is safely capped at 100.
+	w3 := check(f.st.PutWork(model.Work{Key: "capped", Title: "Capped Book", Authors: []string{"Author"}}))(t)
+	wantErr(t, f.s.MergeImportedBook(ctx, uid, service.ImportedBook{
+		Book:            model.UserBook{WorkID: w3.ID, Status: model.StatusFinished},
+		UndatedFinishes: math.MaxUint32,
+	}), nil)
+	detail3 := check(f.s.GetBookDetail(uid, w3.ID))(t)
+	if len(detail3.ReadThroughs) != 100 {
+		t.Fatalf("capped reads = %d, want 100", len(detail3.ReadThroughs))
+	}
+}

@@ -2,6 +2,7 @@ package service
 
 import (
 	"cmp"
+	"context"
 	"math"
 	"math/bits"
 	"slices"
@@ -854,4 +855,243 @@ func (s *Service) SimilarWorks(workID uint32, limit int) []SimilarWork {
 		return cmp.Compare(a.Work.ID, b.Work.ID)
 	})
 	return found[:min(limit, len(found))]
+}
+
+const maxImportedReads = 100
+
+// ImportedBook is the normalized personal data for one imported catalog match.
+type ImportedBook struct {
+	Book            model.UserBook
+	Text            model.UserBookText
+	Reads           []model.ReadThrough
+	Shelves         []string
+	UndatedFinishes uint32
+}
+
+// MergeImportedBook serializes the merge with ordinary reading and shelf edits.
+// Every write can be replayed if a later write fails.
+func (s *Service) MergeImportedBook(ctx context.Context, userID uint32, in ImportedBook) error {
+	defer s.lockUser(userID)()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var old model.UserBook
+	var text model.UserBookText
+	var shelves []model.UserShelf
+	type readKey struct {
+		outcome    model.Outcome
+		start, end model.Date
+	}
+	key := func(r model.ReadThrough) readKey { return readKey{r.Outcome, r.StartedDate, r.EndedDate} }
+	existing := make(map[readKey]int)
+	var activeReads []model.ReadThrough
+	var totalExistingFinished uint32
+	err := s.st.ViewLibrary(userID, func(v store.LibraryView) error {
+		old, _ = v.GetBook(in.Book.WorkID)
+		text, _ = v.BookText(old.ID)
+		shelves = v.Shelves()
+		v.ReadThroughs(old.ID, func(r model.ReadThrough) bool {
+			existing[key(r)]++
+			if r.Outcome == model.OutcomeInProgress {
+				activeReads = append(activeReads, r)
+			}
+			if r.Outcome == model.OutcomeFinished {
+				totalExistingFinished++
+			}
+			return true
+		})
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if _, _, err := s.catalog(in.Book.WorkID, in.Book.EditionID); err != nil {
+		return err
+	}
+
+	b := old
+	b.UserID, b.WorkID = userID, in.Book.WorkID
+	if b.EditionID == 0 {
+		b.EditionID = in.Book.EditionID
+	}
+	if b.ID == 0 || in.Book.Status != model.StatusTBR {
+		b.Status = in.Book.Status
+	}
+	if b.ID == 0 {
+		b.AddedAt = in.Book.AddedAt
+		if b.AddedAt == 0 {
+			b.AddedAt = s.now().Unix()
+		}
+	}
+	if b.Rating == 0 {
+		b.Rating = in.Book.Rating
+	}
+	b.OwnedFormats |= in.Book.OwnedFormats
+	if !b.MoodsOverridden && in.Book.MoodsOverridden {
+		b.MoodsOverridden, b.MoodOverrides = true, in.Book.MoodOverrides
+	}
+	if !b.PaceOverridden && in.Book.PaceOverridden {
+		b.PaceOverridden, b.PaceOverride = true, in.Book.PaceOverride
+	}
+	if !b.FocusOverridden && in.Book.FocusOverridden {
+		b.FocusOverridden, b.FocusOverride = true, in.Book.FocusOverride
+	}
+	for _, shift := range []uint8{model.TraitStrongDev, model.TraitLoveable, model.TraitDiverse, model.TraitFlawed} {
+		if b.CharTraits.Get(shift) == model.TriUnset {
+			b.CharTraits = b.CharTraits.Set(shift, in.Book.CharTraits.Get(shift))
+		}
+	}
+
+	nextText := text
+	if text.ReviewText == "" {
+		nextText.ReviewText = in.Text.ReviewText
+		b.ReviewHasSpoilers = b.ReviewHasSpoilers || in.Book.ReviewHasSpoilers
+	}
+	if text.PrivateNotes == "" {
+		nextText.PrivateNotes = in.Text.PrivateNotes
+	}
+	if text.ContentWarningNote == "" {
+		nextText.ContentWarningNote = in.Text.ContentWarningNote
+	}
+	taken := shelfMask(shelves)
+	for _, name := range in.Shelves {
+		i := slices.IndexFunc(shelves, func(shelf model.UserShelf) bool { return strings.EqualFold(shelf.Name, name) })
+		if i >= 0 {
+			b.Shelves |= uint64(1) << shelves[i].Slot
+			continue
+		}
+		slot := bits.TrailingZeros64(^taken)
+		if slot == 64 {
+			continue
+		}
+		shelf, err := s.saveShelf(userID, uint8(slot), name)
+		if err != nil {
+			return err
+		}
+		shelves = append(shelves, shelf)
+		taken |= uint64(1) << slot
+		b.Shelves |= uint64(1) << slot
+	}
+	if b != old {
+		b.UpdatedAt = s.now().Unix()
+		b, err = s.st.PutUserBook(userID, b)
+		if err != nil {
+			return err
+		}
+	}
+	if nextText != text {
+		nextText.UserBookID = b.ID
+		if err := s.st.PutUserBookText(userID, nextText); err != nil {
+			return err
+		}
+	}
+
+	undatedFinishes := min(in.UndatedFinishes, maxImportedReads)
+	active := len(activeReads) > 0
+	seen := make(map[readKey]int)
+	var datedFinishedIn uint32
+	merged := 0
+
+	// If the import sets Finished or DNF, close any open in-progress read so
+	// subsequent StartReRead calls are not permanently blocked.
+	closing := in.Book.Status == model.StatusFinished || in.Book.Status == model.StatusDNF
+	closeOutcome := model.OutcomeFinished
+	if in.Book.Status == model.StatusDNF {
+		closeOutcome = model.OutcomeDNF
+	}
+
+	for _, r := range in.Reads {
+		k := key(r)
+		if k == (readKey{outcome: model.OutcomeFinished}) {
+			if undatedFinishes < maxImportedReads {
+				undatedFinishes++
+			}
+			continue
+		}
+		if seen[k] != 0 {
+			continue
+		}
+		seen[k]++
+		if r.Outcome == model.OutcomeFinished {
+			datedFinishedIn++
+		}
+		if existing[k] != 0 || (r.Outcome == model.OutcomeInProgress && (active || closing)) {
+			continue
+		}
+		if merged >= maxImportedReads {
+			continue
+		}
+		if closing && len(activeReads) > 0 && r.Outcome == closeOutcome {
+			ar := activeReads[0]
+			if r.StartedDate != 0 {
+				ar.StartedDate = r.StartedDate
+			}
+			if r.EndedDate == 0 || ar.StartedDate == 0 || r.EndedDate >= ar.StartedDate {
+				ar.Outcome = closeOutcome
+				ar.EndedDate = r.EndedDate
+				if ar.EditionID == 0 {
+					ar.EditionID = firstID(in.Book.EditionID, b.EditionID)
+				}
+				if err := s.saveImportedRead(ctx, b, ar.EditionID, ar); err != nil {
+					return err
+				}
+				activeReads = activeReads[1:]
+				active = len(activeReads) > 0
+				existing[key(ar)]++
+				if closeOutcome == model.OutcomeFinished {
+					totalExistingFinished++
+				}
+				merged++
+				continue
+			}
+		}
+		if err := s.saveImportedRead(ctx, b, in.Book.EditionID, r); err != nil {
+			return err
+		}
+		existing[k]++
+		if r.Outcome == model.OutcomeFinished {
+			totalExistingFinished++
+		}
+		active = active || r.Outcome == model.OutcomeInProgress
+		merged++
+	}
+	if closing {
+		for _, ar := range activeReads {
+			ar.Outcome = closeOutcome
+			if ar.EditionID == 0 {
+				ar.EditionID = firstID(in.Book.EditionID, b.EditionID)
+			}
+			if err := s.saveImportedRead(ctx, b, ar.EditionID, ar); err != nil {
+				return err
+			}
+			existing[key(ar)]++
+			if closeOutcome == model.OutcomeFinished {
+				totalExistingFinished++
+			}
+			merged++
+		}
+	}
+	// Distinct undated finishes can only be represented by their count.
+	// Avoid double-counting when existing dated finishes already satisfy the desired total.
+	totalDesiredFinishes := min(datedFinishedIn+undatedFinishes, maxImportedReads)
+	for totalExistingFinished < totalDesiredFinishes && merged < maxImportedReads {
+		if err := s.saveImportedRead(ctx, b, in.Book.EditionID, model.ReadThrough{Outcome: model.OutcomeFinished}); err != nil {
+			return err
+		}
+		totalExistingFinished++
+		merged++
+	}
+	return nil
+}
+
+func (s *Service) saveImportedRead(ctx context.Context, b model.UserBook, editionID uint32, r model.ReadThrough) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if editionID == 0 {
+		editionID = b.EditionID
+	}
+	r.UserID, r.UserBookID, r.WorkID, r.EditionID = b.UserID, b.ID, b.WorkID, editionID
+	_, err := s.st.PutReadThrough(b.UserID, r)
+	return err
 }
