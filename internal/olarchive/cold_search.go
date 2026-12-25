@@ -1,13 +1,13 @@
 package olarchive
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/binary"
 	"fmt"
 	"hash/crc32"
 	"os"
 	"slices"
-	"sort"
 )
 
 const maxQueryTokens = 16
@@ -19,6 +19,10 @@ type postingList struct {
 }
 
 func readVocabEntryAt(page *[PageBytes]byte, idx int) (term []byte, postOff uint64, postLen, docCount uint32, err error) {
+	return readVocabEntryAtBytes(page[:], idx)
+}
+
+func readVocabEntryAtBytes(page []byte, idx int) (term []byte, postOff uint64, postLen, docCount uint32, err error) {
 	cnt := int(binary.LittleEndian.Uint16(page[0:2]))
 	if idx < 0 || idx >= cnt {
 		return nil, 0, 0, 0, fmt.Errorf("%w: vocab index %d out of range %d", ErrCorrupt, idx, cnt)
@@ -42,52 +46,76 @@ func readVocabEntryAt(page *[PageBytes]byte, idx int) (term []byte, postOff uint
 	return term, postOff, postLen, docCount, nil
 }
 
-func (r *Reader) lookupTerm(term string) (postOff uint64, postLen, docCount uint32, ok bool, err error) {
-	if len(r.vocabFences) == 0 || term < r.vocabFences[0] {
+func (r *Reader) lookupTermLocked(term []byte) (postOff uint64, postLen, docCount uint32, ok bool, err error) {
+	numPages := len(r.vocabOff) - 1
+	if numPages <= 0 || bytes.Compare(r.vocabFence(0), term) > 0 {
 		return 0, 0, 0, false, nil
 	}
-	pageIdx := sort.Search(len(r.vocabFences), func(i int) bool {
-		return r.vocabFences[i] > term
-	}) - 1
+	lo, hi := 0, numPages
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if bytes.Compare(r.vocabFence(mid), term) <= 0 {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	pageIdx := lo - 1
 
-	var page [PageBytes]byte
-	if err := r.readVerifiedPage(r.header.ColdVocab.Offset, pageIdx, &page); err != nil {
+	page, pb, err := r.readPageAtLocked(r.header.ColdVocab.Offset, pageIdx)
+	if err != nil {
 		return 0, 0, 0, false, err
 	}
 	cnt := int(binary.LittleEndian.Uint16(page[0:2]))
 	if cnt <= 0 {
+		if pb != nil {
+			r.pagePool.Put(pb)
+		}
 		return 0, 0, 0, false, fmt.Errorf("%w: empty vocab page %d", ErrCorrupt, pageIdx)
 	}
 
-	var searchErr error
-	idx := sort.Search(cnt, func(i int) bool {
-		if searchErr != nil {
-			return false
-		}
-		t, _, _, _, e := readVocabEntryAt(&page, i)
+	lo, hi = 0, cnt
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		t, _, _, _, e := readVocabEntryAtBytes(page, mid)
 		if e != nil {
-			searchErr = e
-			return false
+			if pb != nil {
+				r.pagePool.Put(pb)
+			}
+			return 0, 0, 0, false, e
 		}
-		return string(t) >= term
-	})
-	if searchErr != nil {
-		return 0, 0, 0, false, searchErr
+		if bytes.Compare(t, term) < 0 {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
 	}
-	if idx >= cnt {
+	if lo >= cnt {
+		if pb != nil {
+			r.pagePool.Put(pb)
+		}
 		return 0, 0, 0, false, nil
 	}
-	t, pOff, pLen, dCnt, err := readVocabEntryAt(&page, idx)
+	t, pOff, pLen, dCnt, err := readVocabEntryAtBytes(page, lo)
 	if err != nil {
+		if pb != nil {
+			r.pagePool.Put(pb)
+		}
 		return 0, 0, 0, false, err
 	}
-	if string(t) != term {
+	if !bytes.Equal(t, term) {
+		if pb != nil {
+			r.pagePool.Put(pb)
+		}
 		return 0, 0, 0, false, nil
+	}
+	if pb != nil {
+		r.pagePool.Put(pb)
 	}
 	return pOff, pLen, dCnt, true, nil
 }
 
-func (r *Reader) readPostingList(postOff uint64, postLen uint32) (postingList, error) {
+func (r *Reader) readPostingListLocked(postOff uint64, postLen uint32) (postingList, error) {
 	ps := r.header.ColdPostings
 	if postLen < postingHeaderBytes+postingTrailerBytes {
 		return postingList{}, fmt.Errorf("%w: posting list too short (%d bytes)", ErrCorrupt, postLen)
@@ -95,9 +123,16 @@ func (r *Reader) readPostingList(postOff uint64, postLen uint32) (postingList, e
 	if postOff < ps.Offset || postOff > ps.Offset+ps.Length || uint64(postLen) > ps.Offset+ps.Length-postOff {
 		return postingList{}, fmt.Errorf("%w: posting list out of bounds", ErrCorrupt)
 	}
-	buf := make([]byte, postLen)
-	if _, err := r.f.ReadAt(buf, int64(postOff)); err != nil {
-		return postingList{}, fmt.Errorf("%w: read posting list: %v", ErrCorrupt, err)
+	var buf []byte
+	if r.mmap != nil {
+		buf = r.mmap[postOff : postOff+uint64(postLen)]
+	} else {
+		sb := r.getScratch(&r.blkScratchPool, int(postLen))
+		defer r.putScratch(&r.blkScratchPool, sb)
+		buf = sb.b
+		if _, err := r.f.ReadAt(buf, int64(postOff)); err != nil {
+			return postingList{}, fmt.Errorf("%w: read posting list: %v", ErrCorrupt, err)
+		}
 	}
 	return decodePostingList(buf)
 }
@@ -155,27 +190,46 @@ func decodePostingList(buf []byte) (postingList, error) {
 
 // SearchColdHits searches the optional cold inverted index and returns ranked work hits.
 // If the archive was built with DisableColdIndex, or if any query token is absent from
-// the vocabulary, it returns (nil, nil).
+// the vocabulary, it returns (nil, nil). Returns ErrClosed if the reader has been closed.
 func (r *Reader) SearchColdHits(query string, limit int) ([]ColdHit, error) {
-	if !r.header.HasColdIndex() || limit <= 0 || len(r.vocabFences) == 0 {
+	r.closeMu.RLock()
+	if r.closed {
+		r.closeMu.RUnlock()
+		return nil, ErrClosed
+	}
+	hits, err := r.searchColdHitsLocked(query, limit)
+	r.closeMu.RUnlock()
+	return hits, err
+}
+
+func (r *Reader) searchColdHitsLocked(query string, limit int) ([]ColdHit, error) {
+	if !r.header.HasColdIndex() || limit <= 0 || len(r.vocabOff) <= 1 {
 		return nil, nil
 	}
 
-	norm := normalizeText(nil, query)
-	var tokens []string
-	seen := make(map[string]struct{}, 8)
-	eachToken(norm, func(tok []byte) {
-		if len(tokens) >= maxQueryTokens {
+	var normStack [128]byte
+	var norm []byte
+	if len(query) <= len(normStack) {
+		norm = normalizeText(normStack[:0], query)
+	} else {
+		norm = normalizeText(nil, query)
+	}
+	var tokSpans [maxQueryTokens][2]int
+	tokCount := 0
+	eachTokenSpan(norm, func(start, end int) {
+		if tokCount >= maxQueryTokens {
 			return
 		}
-		s := string(tok)
-		if _, dup := seen[s]; dup {
-			return
+		tok := norm[start:end]
+		for i := range tokCount {
+			if bytes.Equal(tok, norm[tokSpans[i][0]:tokSpans[i][1]]) {
+				return
+			}
 		}
-		seen[s] = struct{}{}
-		tokens = append(tokens, s)
+		tokSpans[tokCount] = [2]int{start, end}
+		tokCount++
 	})
-	if len(tokens) == 0 {
+	if tokCount == 0 {
 		return nil, nil
 	}
 
@@ -184,9 +238,11 @@ func (r *Reader) SearchColdHits(query string, limit int) ([]ColdHit, error) {
 		postLen  uint32
 		docCount uint32
 	}
-	metas := make([]termMeta, 0, len(tokens))
-	for _, tok := range tokens {
-		pOff, pLen, dCnt, ok, err := r.lookupTerm(tok)
+	var metaBuf [maxQueryTokens]termMeta
+	metas := metaBuf[:0]
+	for i := range tokCount {
+		tok := norm[tokSpans[i][0]:tokSpans[i][1]]
+		pOff, pLen, dCnt, ok, err := r.lookupTermLocked(tok)
 		if err != nil {
 			return nil, err
 		}
@@ -203,7 +259,7 @@ func (r *Reader) SearchColdHits(query string, limit int) ([]ColdHit, error) {
 
 	lists := make([]postingList, len(metas))
 	for i, m := range metas {
-		pl, err := r.readPostingList(m.postOff, m.postLen)
+		pl, err := r.readPostingListLocked(m.postOff, m.postLen)
 		if err != nil {
 			return nil, err
 		}
@@ -290,21 +346,30 @@ func (r *Reader) SearchColdHits(query string, limit int) ([]ColdHit, error) {
 }
 
 // SearchCold searches the optional cold inverted index and materializes up to limit WorkRecords.
+// Holds a single closeMu.RLock across the cold index lookup and work fetches.
 func (r *Reader) SearchCold(query string, limit int) ([]WorkRecord, error) {
-	hits, err := r.SearchColdHits(query, limit)
+	r.closeMu.RLock()
+	if r.closed {
+		r.closeMu.RUnlock()
+		return nil, ErrClosed
+	}
+	hits, err := r.searchColdHitsLocked(query, limit)
 	if err != nil || len(hits) == 0 {
+		r.closeMu.RUnlock()
 		return nil, err
 	}
 	out := make([]WorkRecord, 0, len(hits))
 	for _, h := range hits {
-		rec, ok, err := r.LookupWork(h.OLWorkNum)
+		rec, ok, err := r.lookupWorkLocked(h.OLWorkNum)
 		if err != nil {
+			r.closeMu.RUnlock()
 			return nil, err
 		}
 		if ok {
 			out = append(out, rec)
 		}
 	}
+	r.closeMu.RUnlock()
 	return out, nil
 }
 

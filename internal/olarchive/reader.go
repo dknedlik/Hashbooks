@@ -8,26 +8,53 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"math"
 	"os"
-	"sort"
 	"sync"
 )
 
-// Reader provides lock-free, read-only (O_RDONLY) access to an ol-archive.bin file.
-// All lookup methods issue pread (os.File.ReadAt) calls directly and are safe for
-// heavy concurrent use without external synchronization.
-type Reader struct {
-	f      *os.File
-	header Header
-	stats  Stats
+type pooledFlate struct {
+	br bytes.Reader
+	fr io.ReadCloser
+}
 
-	// Tiny in-RAM sparse fence pointers (first key of each 4 KiB index page).
+type scratchBuf struct {
+	b []byte
+}
+
+type pageBuf struct {
+	b [PageBytes]byte
+}
+
+// Reader provides concurrent, read-only (O_RDONLY) access to an ol-archive.bin file.
+// It uses read-only mmap when available (falling back to pread), pointer-free (noscan)
+// in-RAM fence arenas and blocked Bloom filter, and a 16-shard contiguous slab cache
+// for decompressed WorksData blocks.
+type Reader struct {
+	closeMu sync.RWMutex
+	closed  bool
+	f       *os.File
+	mmap    []byte
+	header  Header
+	stats   Stats
+
+	// Pointer-free (noscan) in-RAM sparse fence arrays (first key of each 4 KiB index page).
 	workFences    []uint32
 	isbnFences    []uint64
 	editionFences []uint32
-	vocabFences   []string
+	vocabArena    []byte   // concatenated fence term bytes
+	vocabOff      []uint32 // len == numPages + 1
 
-	flatePool sync.Pool
+	// Optional pointer-free 512-bit blocked ISBN-13 Bloom filter (noscan).
+	isbnBloom isbnBloom
+
+	// Pointer-free 16-shard contiguous slab cache for uncompressed WorksData blocks.
+	blockCache blockCache
+
+	flatePool      sync.Pool // *pooledFlate
+	pagePool       sync.Pool // *pageBuf (for ReadAt fallback)
+	rawScratchPool sync.Pool // *scratchBuf
+	blkScratchPool sync.Pool // *scratchBuf (for ReadAt fallback)
 }
 
 // Open opens an archive read-only, validates the header, and scans only the first key
@@ -79,20 +106,59 @@ func Open(path string) (*Reader, error) {
 		},
 	}
 
+	if mapped, merr := mmapFileReadOnly(f, fi.Size()); merr == nil && mapped != nil {
+		r.mmap = mapped
+	}
+	defer func() {
+		if !ok && r.mmap != nil {
+			_ = munmapFile(r.mmap)
+			r.mmap = nil
+		}
+	}()
+
 	if err := r.loadFences(); err != nil {
 		return nil, err
 	}
+	if h.HasISBNFilter() {
+		bf, err := loadISBNBloom(f, r.mmap, h.ISBNFilter)
+		if err != nil {
+			return nil, err
+		}
+		r.isbnBloom = bf
+	}
+	r.blockCache.init()
 
 	ok = true
 	return r, nil
 }
 
-// Close closes the underlying archive file descriptor.
+// Close unmaps the archive (if mapped) and closes the underlying file descriptor.
+// Concurrent readers holding RLock finish safely before unmapping; subsequent reads return ErrClosed.
 func (r *Reader) Close() error {
-	if r == nil || r.f == nil {
+	if r == nil {
 		return nil
 	}
-	return r.f.Close()
+	r.closeMu.Lock()
+	defer r.closeMu.Unlock()
+	if r.closed {
+		return nil
+	}
+	r.closed = true
+
+	var err error
+	if r.mmap != nil {
+		if merr := munmapFile(r.mmap); merr != nil {
+			err = merr
+		}
+		r.mmap = nil
+	}
+	if r.f != nil {
+		if ferr := r.f.Close(); ferr != nil && err == nil {
+			err = ferr
+		}
+		r.f = nil
+	}
+	return err
 }
 
 // Header returns the parsed archive header.
@@ -117,6 +183,7 @@ func validateSectionBounds(h Header) error {
 		{"EditionIndex", h.EditionIndex, true},
 		{"ColdPostings", h.ColdPostings, false},
 		{"ColdVocab", h.ColdVocab, true},
+		{"ISBNFilter", h.ISBNFilter, false},
 	}
 	for _, sc := range sections {
 		if sc.s.Offset%PageBytes != 0 {
@@ -129,23 +196,41 @@ func validateSectionBounds(h Header) error {
 			return fmt.Errorf("%w: paged section %s length %d not multiple of 4K", ErrCorrupt, sc.name, sc.s.Length)
 		}
 	}
+	if h.HasISBNFilter() && h.ISBNFilter.Length%isbnBloomBlockBytes != 0 {
+		return fmt.Errorf("%w: ISBNFilter length %d not multiple of %d", ErrCorrupt, h.ISBNFilter.Length, isbnBloomBlockBytes)
+	}
 	return nil
+}
+
+func (r *Reader) scanSectionPage(sec SectionDesc, br *bufio.Reader, i int, scratch *[PageBytes]byte) ([]byte, error) {
+	if r.mmap != nil {
+		off := sec.Offset + uint64(i)*PageBytes
+		return r.mmap[off : off+PageBytes], nil
+	}
+	if _, err := io.ReadFull(br, scratch[:]); err != nil {
+		return nil, err
+	}
+	return scratch[:], nil
 }
 
 func (r *Reader) loadFences() error {
 	const fenceBufBytes = 256 * 1024
-	var page [PageBytes]byte
+	var pageBuf [PageBytes]byte
 
 	// Works index: stream-verify every page CRC, entry count, and monotonic boundary keys.
 	if n := pageCount(r.header.WorksIndex.Length); n > 0 {
 		r.workFences = make([]uint32, n)
-		br := bufio.NewReaderSize(io.NewSectionReader(r.f, int64(r.header.WorksIndex.Offset), int64(r.header.WorksIndex.Length)), fenceBufBytes)
+		var br *bufio.Reader
+		if r.mmap == nil {
+			br = bufio.NewReaderSize(io.NewSectionReader(r.f, int64(r.header.WorksIndex.Offset), int64(r.header.WorksIndex.Length)), fenceBufBytes)
+		}
 		var prevLast uint32
 		for i := range n {
-			if _, err := io.ReadFull(br, page[:]); err != nil {
+			page, err := r.scanSectionPage(r.header.WorksIndex, br, i, &pageBuf)
+			if err != nil {
 				return fmt.Errorf("%w: read works page %d: %v", ErrCorrupt, i, err)
 			}
-			if err := verifyPageCRC(&page); err != nil {
+			if err := verifyPageCRCBytes(page); err != nil {
 				return fmt.Errorf("works index page %d: %w", i, err)
 			}
 			cnt := int(binary.LittleEndian.Uint16(page[0:2]))
@@ -169,13 +254,17 @@ func (r *Reader) loadFences() error {
 	// ISBN index: stream-verify every page CRC, entry count, and monotonic boundary keys.
 	if n := pageCount(r.header.ISBNIndex.Length); n > 0 {
 		r.isbnFences = make([]uint64, n)
-		br := bufio.NewReaderSize(io.NewSectionReader(r.f, int64(r.header.ISBNIndex.Offset), int64(r.header.ISBNIndex.Length)), fenceBufBytes)
+		var br *bufio.Reader
+		if r.mmap == nil {
+			br = bufio.NewReaderSize(io.NewSectionReader(r.f, int64(r.header.ISBNIndex.Offset), int64(r.header.ISBNIndex.Length)), fenceBufBytes)
+		}
 		var prevLast uint64
 		for i := range n {
-			if _, err := io.ReadFull(br, page[:]); err != nil {
+			page, err := r.scanSectionPage(r.header.ISBNIndex, br, i, &pageBuf)
+			if err != nil {
 				return fmt.Errorf("%w: read isbn page %d: %v", ErrCorrupt, i, err)
 			}
-			if err := verifyPageCRC(&page); err != nil {
+			if err := verifyPageCRCBytes(page); err != nil {
 				return fmt.Errorf("isbn index page %d: %w", i, err)
 			}
 			cnt := int(binary.LittleEndian.Uint16(page[0:2]))
@@ -199,13 +288,17 @@ func (r *Reader) loadFences() error {
 	// Edition index: stream-verify every page CRC, entry count, and monotonic boundary keys.
 	if n := pageCount(r.header.EditionIndex.Length); n > 0 {
 		r.editionFences = make([]uint32, n)
-		br := bufio.NewReaderSize(io.NewSectionReader(r.f, int64(r.header.EditionIndex.Offset), int64(r.header.EditionIndex.Length)), fenceBufBytes)
+		var br *bufio.Reader
+		if r.mmap == nil {
+			br = bufio.NewReaderSize(io.NewSectionReader(r.f, int64(r.header.EditionIndex.Offset), int64(r.header.EditionIndex.Length)), fenceBufBytes)
+		}
 		var prevLast uint32
 		for i := range n {
-			if _, err := io.ReadFull(br, page[:]); err != nil {
+			page, err := r.scanSectionPage(r.header.EditionIndex, br, i, &pageBuf)
+			if err != nil {
 				return fmt.Errorf("%w: read edition page %d: %v", ErrCorrupt, i, err)
 			}
-			if err := verifyPageCRC(&page); err != nil {
+			if err := verifyPageCRCBytes(page); err != nil {
 				return fmt.Errorf("edition index page %d: %w", i, err)
 			}
 			cnt := int(binary.LittleEndian.Uint16(page[0:2]))
@@ -226,56 +319,95 @@ func (r *Reader) loadFences() error {
 		}
 	}
 
-	// Cold vocab: stream-verify every page CRC, entry count, and monotonic boundary terms.
+	// Cold vocab: stream-verify every page CRC, entry count, and monotonic boundary terms
+	// into a flat, pointer-free byte arena (vocabArena + vocabOff).
 	if r.header.HasColdIndex() {
 		if n := pageCount(r.header.ColdVocab.Length); n > 0 {
-			r.vocabFences = make([]string, n)
-			br := bufio.NewReaderSize(io.NewSectionReader(r.f, int64(r.header.ColdVocab.Offset), int64(r.header.ColdVocab.Length)), fenceBufBytes)
-			var prevLast string
+			r.vocabOff = make([]uint32, n+1)
+			r.vocabArena = make([]byte, 0, n*16)
+			var br *bufio.Reader
+			if r.mmap == nil {
+				br = bufio.NewReaderSize(io.NewSectionReader(r.f, int64(r.header.ColdVocab.Offset), int64(r.header.ColdVocab.Length)), fenceBufBytes)
+			}
+			var prevLast []byte
 			for i := range n {
-				if _, err := io.ReadFull(br, page[:]); err != nil {
+				page, err := r.scanSectionPage(r.header.ColdVocab, br, i, &pageBuf)
+				if err != nil {
 					return fmt.Errorf("%w: read vocab page %d: %v", ErrCorrupt, i, err)
 				}
-				if err := verifyPageCRC(&page); err != nil {
+				if err := verifyPageCRCBytes(page); err != nil {
 					return fmt.Errorf("vocab page %d: %w", i, err)
 				}
 				cnt := int(binary.LittleEndian.Uint16(page[0:2]))
 				if cnt <= 0 {
 					return fmt.Errorf("%w: empty vocab page %d", ErrCorrupt, i)
 				}
-				firstTerm, _, _, _, err := readVocabEntryAt(&page, 0)
+				firstTerm, _, _, _, err := readVocabEntryAtBytes(page, 0)
 				if err != nil {
 					return fmt.Errorf("vocab page %d: %w", i, err)
 				}
-				lastTerm, _, _, _, err := readVocabEntryAt(&page, cnt-1)
+				lastTerm, _, _, _, err := readVocabEntryAtBytes(page, cnt-1)
 				if err != nil {
 					return fmt.Errorf("vocab page %d: %w", i, err)
 				}
-				ft := string(firstTerm)
-				lt := string(lastTerm)
-				if i > 0 && ft <= prevLast {
-					return fmt.Errorf("%w: vocab page %d not strictly ascending (%q after %q)", ErrCorrupt, i, ft, prevLast)
+				if i > 0 && bytes.Compare(firstTerm, prevLast) <= 0 {
+					return fmt.Errorf("%w: vocab page %d not strictly ascending (%q after %q)", ErrCorrupt, i, firstTerm, prevLast)
 				}
-				if lt < ft {
-					return fmt.Errorf("%w: vocab page %d unsorted terms (%q < %q)", ErrCorrupt, i, lt, ft)
+				if bytes.Compare(lastTerm, firstTerm) < 0 {
+					return fmt.Errorf("%w: vocab page %d unsorted terms (%q < %q)", ErrCorrupt, i, lastTerm, firstTerm)
 				}
-				r.vocabFences[i] = ft
-				prevLast = lt
+				if uint64(len(r.vocabArena))+uint64(len(firstTerm)) > math.MaxUint32 {
+					return fmt.Errorf("%w: vocab fence arena overflow", ErrCorrupt)
+				}
+				r.vocabOff[i] = uint32(len(r.vocabArena))
+				r.vocabArena = append(r.vocabArena, firstTerm...)
+				prevLast = append(prevLast[:0], lastTerm...)
 			}
+			r.vocabOff[n] = uint32(len(r.vocabArena))
 		}
 	}
 	return nil
 }
 
-func (r *Reader) readVerifiedPage(secOffset uint64, pageIdx int, dst *[PageBytes]byte) error {
-	off := int64(secOffset) + int64(pageIdx)*PageBytes
-	if _, err := r.f.ReadAt(dst[:], off); err != nil {
-		return fmt.Errorf("%w: read page %d: %v", ErrCorrupt, pageIdx, err)
-	}
-	return verifyPageCRC(dst)
+func (r *Reader) vocabFence(i int) []byte {
+	return r.vocabArena[r.vocabOff[i]:r.vocabOff[i+1]]
 }
 
-func verifyPageCRC(page *[PageBytes]byte) error {
+func (r *Reader) getPageBuf() *pageBuf {
+	if v := r.pagePool.Get(); v != nil {
+		return v.(*pageBuf)
+	}
+	return &pageBuf{}
+}
+
+func (r *Reader) readPageAtLocked(secOffset uint64, pageIdx int) ([]byte, *pageBuf, error) {
+	if r.closed {
+		return nil, nil, ErrClosed
+	}
+	off := secOffset + uint64(pageIdx)*PageBytes
+	if r.mmap != nil {
+		if off > uint64(len(r.mmap)) || uint64(len(r.mmap))-off < PageBytes {
+			return nil, nil, fmt.Errorf("%w: page %d out of bounds", ErrCorrupt, pageIdx)
+		}
+		page := r.mmap[off : off+PageBytes]
+		if err := verifyPageCRCBytes(page); err != nil {
+			return nil, nil, err
+		}
+		return page, nil, nil
+	}
+	pb := r.getPageBuf()
+	if _, err := r.f.ReadAt(pb.b[:], int64(off)); err != nil {
+		r.pagePool.Put(pb)
+		return nil, nil, fmt.Errorf("%w: read page %d: %v", ErrCorrupt, pageIdx, err)
+	}
+	if err := verifyPageCRCBytes(pb.b[:]); err != nil {
+		r.pagePool.Put(pb)
+		return nil, nil, err
+	}
+	return pb.b[:], pb, nil
+}
+
+func verifyPageCRCBytes(page []byte) error {
 	want := binary.LittleEndian.Uint32(page[PageBytes-pageTrailerBytes:])
 	got := crc32.ChecksumIEEE(page[:PageBytes-pageTrailerBytes])
 	if want != got {
@@ -284,42 +416,84 @@ func verifyPageCRC(page *[PageBytes]byte) error {
 	return nil
 }
 
+func verifyPageCRC(page *[PageBytes]byte) error {
+	return verifyPageCRCBytes(page[:])
+}
+
+const maxPooledScratchBytes = 256 << 10 // 256 KiB cap prevents oversized blocks pinning memory in sync.Pool
+
 // LookupWork fetches a work and all of its editions by numeric Open Library work ID.
-// Performs exactly 2 preads (1 index page + 1 compressed work block).
+// Holds a single closeMu.RLock across both the index page and block lookup.
 func (r *Reader) LookupWork(olWorkNum uint32) (WorkRecord, bool, error) {
+	r.closeMu.RLock()
+	if r.closed {
+		r.closeMu.RUnlock()
+		return WorkRecord{}, false, ErrClosed
+	}
+	rec, ok, err := r.lookupWorkLocked(olWorkNum)
+	r.closeMu.RUnlock()
+	return rec, ok, err
+}
+
+func (r *Reader) lookupWorkLocked(olWorkNum uint32) (WorkRecord, bool, error) {
 	if olWorkNum == 0 || len(r.workFences) == 0 || olWorkNum < r.workFences[0] {
 		return WorkRecord{}, false, nil
 	}
-	pageIdx := sort.Search(len(r.workFences), func(i int) bool {
-		return r.workFences[i] > olWorkNum
-	}) - 1
+	lo, hi := 0, len(r.workFences)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if r.workFences[mid] <= olWorkNum {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	pageIdx := lo - 1
 
-	var page [PageBytes]byte
-	if err := r.readVerifiedPage(r.header.WorksIndex.Offset, pageIdx, &page); err != nil {
+	page, pb, err := r.readPageAtLocked(r.header.WorksIndex.Offset, pageIdx)
+	if err != nil {
 		return WorkRecord{}, false, err
 	}
 	cnt := int(binary.LittleEndian.Uint16(page[0:2]))
 	if cnt <= 0 || cnt > worksPerPage {
+		if pb != nil {
+			r.pagePool.Put(pb)
+		}
 		return WorkRecord{}, false, fmt.Errorf("%w: invalid works page entry count %d", ErrCorrupt, cnt)
 	}
 
-	idx := sort.Search(cnt, func(i int) bool {
-		off := pageHeaderBytes + i*workIdxEntryBytes
-		return binary.LittleEndian.Uint32(page[off:off+4]) >= olWorkNum
-	})
-	if idx >= cnt {
+	lo, hi = 0, cnt
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		off := pageHeaderBytes + mid*workIdxEntryBytes
+		if binary.LittleEndian.Uint32(page[off:off+4]) < olWorkNum {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo >= cnt {
+		if pb != nil {
+			r.pagePool.Put(pb)
+		}
 		return WorkRecord{}, false, nil
 	}
-	off := pageHeaderBytes + idx*workIdxEntryBytes
+	off := pageHeaderBytes + lo*workIdxEntryBytes
 	foundKey := binary.LittleEndian.Uint32(page[off : off+4])
 	if foundKey != olWorkNum {
+		if pb != nil {
+			r.pagePool.Put(pb)
+		}
 		return WorkRecord{}, false, nil
 	}
 	inBlockIdx := binary.LittleEndian.Uint32(page[off+4 : off+8])
 	blockOffset := binary.LittleEndian.Uint64(page[off+8 : off+16])
 	blockLen := binary.LittleEndian.Uint32(page[off+16 : off+20])
+	if pb != nil {
+		r.pagePool.Put(pb)
+	}
 
-	rec, err := r.readWorkFromBlock(blockOffset, blockLen, inBlockIdx)
+	rec, err := r.readWorkFromBlockLocked(blockOffset, blockLen, inBlockIdx)
 	if err != nil {
 		return WorkRecord{}, false, err
 	}
@@ -329,7 +503,31 @@ func (r *Reader) LookupWork(olWorkNum uint32) (WorkRecord, bool, error) {
 	return rec, true, nil
 }
 
-func (r *Reader) readWorkFromBlock(blockOffset uint64, blockLen uint32, inBlockIdx uint32) (WorkRecord, error) {
+func (r *Reader) getScratch(pool *sync.Pool, size int) *scratchBuf {
+	if v := pool.Get(); v != nil {
+		sb := v.(*scratchBuf)
+		if cap(sb.b) < size {
+			sb.b = make([]byte, size)
+		} else {
+			sb.b = sb.b[:size]
+		}
+		return sb
+	}
+	return &scratchBuf{b: make([]byte, size)}
+}
+
+func shouldPoolScratch(sb *scratchBuf) bool {
+	return sb != nil && cap(sb.b) <= maxPooledScratchBytes
+}
+
+func (r *Reader) putScratch(pool *sync.Pool, sb *scratchBuf) {
+	if !shouldPoolScratch(sb) {
+		return
+	}
+	pool.Put(sb)
+}
+
+func (r *Reader) readWorkFromBlockLocked(blockOffset uint64, blockLen uint32, inBlockIdx uint32) (WorkRecord, error) {
 	if blockLen < blockHeaderBytes+blockTrailerBytes {
 		return WorkRecord{}, fmt.Errorf("%w: work block too short (%d bytes)", ErrCorrupt, blockLen)
 	}
@@ -338,10 +536,26 @@ func (r *Reader) readWorkFromBlock(blockOffset uint64, blockLen uint32, inBlockI
 		return WorkRecord{}, fmt.Errorf("%w: work block offset %d len %d out of bounds", ErrCorrupt, blockOffset, blockLen)
 	}
 
-	buf := make([]byte, blockLen)
-	if _, err := r.f.ReadAt(buf, int64(blockOffset)); err != nil {
-		return WorkRecord{}, fmt.Errorf("%w: read work block: %v", ErrCorrupt, err)
+	// Fast path: 16-shard contiguous slab cache hit (zero CRC32, zero inflate).
+	if rec, hit, err := r.blockCache.getWork(blockOffset, inBlockIdx); err != nil {
+		return WorkRecord{}, err
+	} else if hit {
+		return rec, nil
 	}
+
+	var buf []byte
+	var blkSB *scratchBuf
+	if r.mmap != nil {
+		buf = r.mmap[blockOffset : blockOffset+uint64(blockLen)]
+	} else {
+		blkSB = r.getScratch(&r.blkScratchPool, int(blockLen))
+		defer r.putScratch(&r.blkScratchPool, blkSB)
+		buf = blkSB.b
+		if _, err := r.f.ReadAt(buf, int64(blockOffset)); err != nil {
+			return WorkRecord{}, fmt.Errorf("%w: read work block: %v", ErrCorrupt, err)
+		}
+	}
+
 	wantCRC := binary.LittleEndian.Uint32(buf[len(buf)-blockTrailerBytes:])
 	body := buf[:len(buf)-blockTrailerBytes]
 	gotCRC := crc32.ChecksumIEEE(body)
@@ -358,6 +572,7 @@ func (r *Reader) readWorkFromBlock(blockOffset uint64, blockLen uint32, inBlockI
 	}
 
 	var raw []byte
+	var rawSB *scratchBuf
 	switch flag {
 	case blockFlagRaw:
 		if uint32(len(payload)) != uncompLen {
@@ -365,11 +580,12 @@ func (r *Reader) readWorkFromBlock(blockOffset uint64, blockLen uint32, inBlockI
 		}
 		raw = payload
 	case blockFlagFlate:
-		var err error
-		raw, err = r.inflateBlock(payload, uncompLen)
-		if err != nil {
+		rawSB = r.getScratch(&r.rawScratchPool, int(uncompLen))
+		defer r.putScratch(&r.rawScratchPool, rawSB)
+		if err := r.inflateBlockInto(payload, rawSB.b); err != nil {
 			return WorkRecord{}, err
 		}
+		raw = rawSB.b
 	default:
 		return WorkRecord{}, fmt.Errorf("%w: unknown block compression flag %d", ErrCorrupt, flag)
 	}
@@ -378,27 +594,33 @@ func (r *Reader) readWorkFromBlock(blockOffset uint64, blockLen uint32, inBlockI
 	if err != nil {
 		return WorkRecord{}, err
 	}
-	return decodeWorkTLV(recBytes)
+	rec, err := decodeWorkTLV(recBytes)
+	if err == nil {
+		r.blockCache.put(blockOffset, raw)
+	}
+	return rec, err
 }
 
-func (r *Reader) inflateBlock(payload []byte, uncompLen uint32) ([]byte, error) {
-	var fr io.ReadCloser
+func (r *Reader) inflateBlockInto(payload, dst []byte) error {
+	var pf *pooledFlate
 	if pooled := r.flatePool.Get(); pooled != nil {
-		fr = pooled.(io.ReadCloser)
-		if err := fr.(flate.Resetter).Reset(bytes.NewReader(payload), nil); err != nil {
-			_ = fr.Close()
-			return nil, fmt.Errorf("%w: reset flate reader: %v", ErrCorrupt, err)
+		pf = pooled.(*pooledFlate)
+		pf.br.Reset(payload)
+		if err := pf.fr.(flate.Resetter).Reset(&pf.br, nil); err != nil {
+			_ = pf.fr.Close()
+			return fmt.Errorf("%w: reset flate reader: %v", ErrCorrupt, err)
 		}
 	} else {
-		fr = flate.NewReader(bytes.NewReader(payload))
+		pf = &pooledFlate{}
+		pf.br.Reset(payload)
+		pf.fr = flate.NewReader(&pf.br)
 	}
-	defer r.flatePool.Put(fr)
+	defer r.flatePool.Put(pf)
 
-	raw := make([]byte, uncompLen)
-	if _, err := io.ReadFull(fr, raw); err != nil {
-		return nil, fmt.Errorf("%w: inflate work block: %v", ErrCorrupt, err)
+	if _, err := io.ReadFull(pf.fr, dst); err != nil {
+		return fmt.Errorf("%w: inflate work block: %v", ErrCorrupt, err)
 	}
-	return raw, nil
+	return nil
 }
 
 func sliceBlockRecord(raw []byte, idx uint32) ([]byte, error) {
@@ -421,94 +643,186 @@ func sliceBlockRecord(raw []byte, idx uint32) ([]byte, error) {
 	return raw[start:end], nil
 }
 
-// ResolveISBN13 maps a canonical 13-digit ISBN to its owning (OLWorkNum, OLEditionNum)
-// using a single 4 KiB pread.
+// ResolveISBN13 maps a canonical 13-digit ISBN to its owning (OLWorkNum, OLEditionNum).
+// Probes the pointer-free blocked Bloom filter first to reject ~99% of misses with zero page I/O.
 func (r *Reader) ResolveISBN13(isbn13 uint64) (olWorkNum uint32, olEditionNum uint32, ok bool, err error) {
+	r.closeMu.RLock()
+	if r.closed {
+		r.closeMu.RUnlock()
+		return 0, 0, false, ErrClosed
+	}
+	wn, en, found, lerr := r.resolveISBN13Locked(isbn13)
+	r.closeMu.RUnlock()
+	return wn, en, found, lerr
+}
+
+func (r *Reader) resolveISBN13Locked(isbn13 uint64) (olWorkNum uint32, olEditionNum uint32, ok bool, err error) {
 	if isbn13 == 0 || len(r.isbnFences) == 0 || isbn13 < r.isbnFences[0] {
 		return 0, 0, false, nil
 	}
-	pageIdx := sort.Search(len(r.isbnFences), func(i int) bool {
-		return r.isbnFences[i] > isbn13
-	}) - 1
+	if !r.isbnBloom.mayContain(isbn13) {
+		return 0, 0, false, nil
+	}
+	lo, hi := 0, len(r.isbnFences)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if r.isbnFences[mid] <= isbn13 {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	pageIdx := lo - 1
 
-	var page [PageBytes]byte
-	if err := r.readVerifiedPage(r.header.ISBNIndex.Offset, pageIdx, &page); err != nil {
+	page, pb, err := r.readPageAtLocked(r.header.ISBNIndex.Offset, pageIdx)
+	if err != nil {
 		return 0, 0, false, err
 	}
 	cnt := int(binary.LittleEndian.Uint16(page[0:2]))
 	if cnt <= 0 || cnt > isbnsPerPage {
+		if pb != nil {
+			r.pagePool.Put(pb)
+		}
 		return 0, 0, false, fmt.Errorf("%w: invalid isbn page entry count %d", ErrCorrupt, cnt)
 	}
 
-	idx := sort.Search(cnt, func(i int) bool {
-		off := pageHeaderBytes + i*isbnIdxEntryBytes
-		return binary.LittleEndian.Uint64(page[off:off+8]) >= isbn13
-	})
-	if idx >= cnt {
+	lo, hi = 0, cnt
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		off := pageHeaderBytes + mid*isbnIdxEntryBytes
+		if binary.LittleEndian.Uint64(page[off:off+8]) < isbn13 {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo >= cnt {
+		if pb != nil {
+			r.pagePool.Put(pb)
+		}
 		return 0, 0, false, nil
 	}
-	off := pageHeaderBytes + idx*isbnIdxEntryBytes
+	off := pageHeaderBytes + lo*isbnIdxEntryBytes
 	if binary.LittleEndian.Uint64(page[off:off+8]) != isbn13 {
+		if pb != nil {
+			r.pagePool.Put(pb)
+		}
 		return 0, 0, false, nil
 	}
-	return binary.LittleEndian.Uint32(page[off+8 : off+12]), binary.LittleEndian.Uint32(page[off+12 : off+16]), true, nil
+	wn := binary.LittleEndian.Uint32(page[off+8 : off+12])
+	en := binary.LittleEndian.Uint32(page[off+12 : off+16])
+	if pb != nil {
+		r.pagePool.Put(pb)
+	}
+	return wn, en, true, nil
 }
 
 // LookupISBN13 resolves an ISBN-13 and returns the owning WorkRecord and matched OLEditionNum.
-// Performs 3 preads total (ISBN page + work index page + compressed work block).
+// Holds a single closeMu.RLock across the ISBN, work index, and block lookups.
 func (r *Reader) LookupISBN13(isbn13 uint64) (WorkRecord, uint32, bool, error) {
-	workNum, edNum, ok, err := r.ResolveISBN13(isbn13)
+	r.closeMu.RLock()
+	if r.closed {
+		r.closeMu.RUnlock()
+		return WorkRecord{}, 0, false, ErrClosed
+	}
+	workNum, edNum, ok, err := r.resolveISBN13Locked(isbn13)
 	if err != nil || !ok {
+		r.closeMu.RUnlock()
 		return WorkRecord{}, 0, false, err
 	}
-	rec, found, err := r.LookupWork(workNum)
+	rec, found, err := r.lookupWorkLocked(workNum)
+	r.closeMu.RUnlock()
 	if err != nil || !found {
 		return WorkRecord{}, 0, false, err
 	}
 	return rec, edNum, true, nil
 }
 
-// ResolveEdition maps a numeric Open Library edition ID (/books/OL<N>M) to its owning OLWorkNum
-// using a single 4 KiB pread.
+// ResolveEdition maps a numeric Open Library edition ID (/books/OL<N>M) to its owning OLWorkNum.
 func (r *Reader) ResolveEdition(olEditionNum uint32) (olWorkNum uint32, ok bool, err error) {
+	r.closeMu.RLock()
+	if r.closed {
+		r.closeMu.RUnlock()
+		return 0, false, ErrClosed
+	}
+	wn, found, lerr := r.resolveEditionLocked(olEditionNum)
+	r.closeMu.RUnlock()
+	return wn, found, lerr
+}
+
+func (r *Reader) resolveEditionLocked(olEditionNum uint32) (olWorkNum uint32, ok bool, err error) {
 	if olEditionNum == 0 || len(r.editionFences) == 0 || olEditionNum < r.editionFences[0] {
 		return 0, false, nil
 	}
-	pageIdx := sort.Search(len(r.editionFences), func(i int) bool {
-		return r.editionFences[i] > olEditionNum
-	}) - 1
+	lo, hi := 0, len(r.editionFences)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if r.editionFences[mid] <= olEditionNum {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	pageIdx := lo - 1
 
-	var page [PageBytes]byte
-	if err := r.readVerifiedPage(r.header.EditionIndex.Offset, pageIdx, &page); err != nil {
+	page, pb, err := r.readPageAtLocked(r.header.EditionIndex.Offset, pageIdx)
+	if err != nil {
 		return 0, false, err
 	}
 	cnt := int(binary.LittleEndian.Uint16(page[0:2]))
 	if cnt <= 0 || cnt > editionsPerPage {
+		if pb != nil {
+			r.pagePool.Put(pb)
+		}
 		return 0, false, fmt.Errorf("%w: invalid edition page entry count %d", ErrCorrupt, cnt)
 	}
 
-	idx := sort.Search(cnt, func(i int) bool {
-		off := pageHeaderBytes + i*editionIdxEntryBytes
-		return binary.LittleEndian.Uint32(page[off:off+4]) >= olEditionNum
-	})
-	if idx >= cnt {
+	lo, hi = 0, cnt
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		off := pageHeaderBytes + mid*editionIdxEntryBytes
+		if binary.LittleEndian.Uint32(page[off:off+4]) < olEditionNum {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo >= cnt {
+		if pb != nil {
+			r.pagePool.Put(pb)
+		}
 		return 0, false, nil
 	}
-	off := pageHeaderBytes + idx*editionIdxEntryBytes
+	off := pageHeaderBytes + lo*editionIdxEntryBytes
 	if binary.LittleEndian.Uint32(page[off:off+4]) != olEditionNum {
+		if pb != nil {
+			r.pagePool.Put(pb)
+		}
 		return 0, false, nil
 	}
-	return binary.LittleEndian.Uint32(page[off+4 : off+8]), true, nil
+	wn := binary.LittleEndian.Uint32(page[off+4 : off+8])
+	if pb != nil {
+		r.pagePool.Put(pb)
+	}
+	return wn, true, nil
 }
 
 // LookupEdition resolves an OLEditionNum and returns its owning WorkRecord.
-// Performs 3 preads total (edition page + work index page + compressed work block).
+// Holds a single closeMu.RLock across the edition, work index, and block lookups.
 func (r *Reader) LookupEdition(olEditionNum uint32) (WorkRecord, bool, error) {
-	workNum, ok, err := r.ResolveEdition(olEditionNum)
+	r.closeMu.RLock()
+	if r.closed {
+		r.closeMu.RUnlock()
+		return WorkRecord{}, false, ErrClosed
+	}
+	workNum, ok, err := r.resolveEditionLocked(olEditionNum)
 	if err != nil || !ok {
+		r.closeMu.RUnlock()
 		return WorkRecord{}, false, err
 	}
-	return r.LookupWork(workNum)
+	rec, found, err := r.lookupWorkLocked(workNum)
+	r.closeMu.RUnlock()
+	return rec, found, err
 }
 
 // Verify performs a complete streaming CRC32 and structural integrity check of an archive file.
@@ -638,6 +952,12 @@ func Verify(path string) (Stats, error) {
 	// Verify Section 5 (optional): ColdPostings + ColdVocab.
 	if h.HasColdIndex() {
 		if err := verifyColdSections(f, h); err != nil {
+			return Stats{}, err
+		}
+	}
+	// Verify Section 7 (optional): ISBNFilter blocked Bloom filter.
+	if h.HasISBNFilter() {
+		if err := verifyISBNFilter(f, h); err != nil {
 			return Stats{}, err
 		}
 	}

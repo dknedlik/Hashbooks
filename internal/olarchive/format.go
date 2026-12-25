@@ -10,9 +10,10 @@
 //	Section 4:  EditionIndex — 4 KiB sorted pages of (OLEditionNum, OLWorkNum) + CRC32
 //	Section 5A: ColdVocab (optional) — 4 KiB sorted term pages with uint16 offset dir + CRC32
 //	Section 5B: ColdPostings (optional) — delta-varint (OLWorkNum, SeedPopularity) lists + CRC32
+//	Section 7:  ISBNFilter (optional) — 512-bit blocked Bloom filter ([]uint64) + CRC32
 //
-// Reads use pread (os.File.ReadAt) exclusively with zero locks, making Reader safe
-// for heavy concurrent access across thousands of goroutines.
+// Reads use read-only mmap when available (with pread fallback) and a pointer-free
+// slab cache for decompressed work blocks. Reader is safe for heavy concurrent use.
 package olarchive
 
 import (
@@ -45,6 +46,8 @@ const (
 
 	// FlagHasColdIndex indicates Section 5 (ColdVocab + ColdPostings) is present.
 	FlagHasColdIndex uint16 = 1 << 0
+	// FlagHasISBNFilter indicates Section 7 (ISBNFilter blocked Bloom filter) is present.
+	FlagHasISBNFilter uint16 = 1 << 1
 
 	// Format values for EditionRecord.Format.
 	FormatUnknown   uint8 = 0
@@ -156,12 +159,18 @@ type Header struct {
 	EditionIndex     SectionDesc
 	ColdVocab        SectionDesc
 	ColdPostings     SectionDesc
+	ISBNFilter       SectionDesc
 	HeaderCRC32      uint32
 }
 
 // HasColdIndex reports whether the archive includes the optional cold inverted index.
 func (h Header) HasColdIndex() bool {
 	return h.Flags&FlagHasColdIndex != 0
+}
+
+// HasISBNFilter reports whether the archive includes the optional blocked ISBN-13 Bloom filter.
+func (h Header) HasISBNFilter() bool {
+	return h.Flags&FlagHasISBNFilter != 0
 }
 
 // Stats summarizes archive counts, layout sizes, and section metadata.
@@ -226,6 +235,7 @@ func encodeHeader(h Header) [HeaderBytes]byte {
 	putSectionDesc(buf[160:184], h.ColdVocab)
 	putSectionDesc(buf[184:208], h.ColdPostings)
 	binary.LittleEndian.PutUint64(buf[208:216], h.WorkBlockCount)
+	putSectionDesc(buf[216:240], h.ISBNFilter)
 	sum := crc32.ChecksumIEEE(buf[:HeaderBytes-4])
 	binary.LittleEndian.PutUint32(buf[HeaderBytes-4:HeaderBytes], sum)
 	return buf
@@ -267,6 +277,7 @@ func decodeHeader(buf []byte) (Header, error) {
 		EditionIndex:     getSectionDesc(buf[136:160]),
 		ColdVocab:        getSectionDesc(buf[160:184]),
 		ColdPostings:     getSectionDesc(buf[184:208]),
+		ISBNFilter:       getSectionDesc(buf[216:240]),
 		HeaderCRC32:      wantCRC,
 	}
 	if h.PageBytes != PageBytes {

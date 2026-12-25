@@ -125,42 +125,48 @@ func normalizeText(dst []byte, s string) []byte {
 	return dst
 }
 
-// eachToken emits normalized whitespace-separated tokens, using bigrams for CJK/Thai runs.
-func eachToken(phrase []byte, yield func([]byte)) {
-	for len(phrase) > 0 {
-		i := 0
-		for i < len(phrase) && phrase[i] != ' ' {
-			i++
+// eachTokenSpan yields [start, end) byte offsets of normalized whitespace-separated
+// tokens, using bigrams for CJK/Thai runs.
+func eachTokenSpan(phrase []byte, yield func(start, end int)) {
+	pos := 0
+	for pos < len(phrase) {
+		start := pos
+		for pos < len(phrase) && phrase[pos] != ' ' {
+			pos++
 		}
-		field := phrase[:i]
-		if i < len(phrase) {
-			phrase = phrase[i+1:]
-		} else {
-			phrase = nil
+		end := pos
+		if pos < len(phrase) {
+			pos++
 		}
-		if len(field) == 0 {
+		if start == end {
 			continue
 		}
-		if field[0] < utf8.RuneSelf {
-			if len(field) <= MaxTermLen {
-				yield(field)
+		if phrase[start] < utf8.RuneSelf {
+			if end-start <= MaxTermLen {
+				yield(start, end)
 			}
 			continue
 		}
-		r, width := utf8.DecodeRune(field)
-		if !isEastern(r) || width == len(field) {
-			if len(field) <= MaxTermLen {
-				yield(field)
+		r, width := utf8.DecodeRune(phrase[start:end])
+		if !isEastern(r) || width == end-start {
+			if end-start <= MaxTermLen {
+				yield(start, end)
 			}
 			continue
 		}
-		for start, middle := 0, width; middle < len(field); {
-			_, w := utf8.DecodeRune(field[middle:])
-			tok := field[start : middle+w]
-			if len(tok) <= MaxTermLen {
-				yield(tok)
+		for s, m := start, start+width; m < end; {
+			_, w := utf8.DecodeRune(phrase[m:end])
+			if m+w-s <= MaxTermLen {
+				yield(s, m+w)
 			}
-			start, middle = middle, middle+w
+			s, m = m, m+w
 		}
 	}
+}
+
+// eachToken emits normalized whitespace-separated tokens, using bigrams for CJK/Thai runs.
+func eachToken(phrase []byte, yield func([]byte)) {
+	eachTokenSpan(phrase, func(start, end int) {
+		yield(phrase[start:end])
+	})
 }

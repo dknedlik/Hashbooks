@@ -584,6 +584,11 @@ func (w *Writer) Close() (Stats, error) {
 		w.header.ColdPostings = SectionDesc{Offset: w.pos}
 	}
 
+	// Finalize Section 7 (optional): Blocked ISBN-13 Bloom filter.
+	if err := w.writeISBNFilterSection(); err != nil {
+		return fail(err)
+	}
+
 	w.header.FileSize = w.pos
 	w.header.WorkCount = w.workCount
 	w.header.EditionCount = w.editionCount
@@ -753,6 +758,63 @@ func (w *Writer) writeISBNIndexSection() error {
 		return err
 	}
 	return flushPage()
+}
+
+func (w *Writer) writeISBNFilterSection() error {
+	if w.isbnCount == 0 {
+		w.header.ISBNFilter = SectionDesc{Offset: w.pos}
+		return nil
+	}
+	if err := w.bw.Flush(); err != nil {
+		return err
+	}
+
+	bf := newISBNBloom(w.isbnCount)
+	sr := io.NewSectionReader(w.f, int64(w.header.ISBNIndex.Offset), int64(w.header.ISBNIndex.Length))
+	br := bufio.NewReaderSize(sr, fileIOBufBytes)
+	var page [PageBytes]byte
+	pages := pageCount(w.header.ISBNIndex.Length)
+	for i := range pages {
+		if _, err := io.ReadFull(br, page[:]); err != nil {
+			return err
+		}
+		if err := verifyPageCRC(&page); err != nil {
+			return fmt.Errorf("isbn index page %d: %w", i, err)
+		}
+		cnt := int(binary.LittleEndian.Uint16(page[0:2]))
+		if cnt <= 0 || cnt > isbnsPerPage {
+			return fmt.Errorf("%w: invalid isbn index page %d count %d", ErrCorrupt, i, cnt)
+		}
+		for j := range cnt {
+			off := pageHeaderBytes + j*isbnIdxEntryBytes
+			bf.add(binary.LittleEndian.Uint64(page[off : off+8]))
+		}
+	}
+
+	w.startSection()
+	var outBuf [PageBytes]byte
+	outOff := 0
+	for i := uint64(0); i < bf.numBlocks; i++ {
+		base := i * isbnBloomBlockWords
+		for j := range isbnBloomBlockWords {
+			binary.LittleEndian.PutUint64(outBuf[outOff+j*8:outOff+j*8+8], bf.words[base+uint64(j)])
+		}
+		outOff += isbnBloomBlockBytes
+		if outOff == len(outBuf) {
+			if err := w.writeSectionBytes(outBuf[:]); err != nil {
+				return err
+			}
+			outOff = 0
+		}
+	}
+	if outOff > 0 {
+		if err := w.writeSectionBytes(outBuf[:outOff]); err != nil {
+			return err
+		}
+	}
+	w.header.ISBNFilter = w.endSection()
+	w.header.Flags |= FlagHasISBNFilter
+	return w.alignPage()
 }
 
 func (w *Writer) writeEditionIndexSection() error {

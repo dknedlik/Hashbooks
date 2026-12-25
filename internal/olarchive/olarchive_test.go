@@ -1,8 +1,10 @@
 package olarchive
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -543,6 +545,12 @@ func TestCorruptionDetection(t *testing.T) {
 			openErr:   true, // caught immediately during loadFences CRC check
 		},
 		{
+			name:      "isbn filter flip",
+			mutate:    func(b []byte) []byte { b[stats.ISBNFilter.Offset+4] ^= 0x10; return b },
+			verifyErr: true,
+			openErr:   true, // caught immediately during loadISBNBloom CRC check
+		},
+		{
 			name:      "truncated file",
 			mutate:    func(b []byte) []byte { return b[:len(b)-100] },
 			verifyErr: true,
@@ -841,7 +849,7 @@ func TestWorkBlockCountPersistedOnOpen(t *testing.T) {
 	}
 }
 
-func buildBenchArchive(b *testing.B, n int) (*Reader, []WorkRecord) {
+func buildBenchArchiveOpts(b *testing.B, n int, opts WriterOptions) (*Reader, []WorkRecord) {
 	b.Helper()
 	dir := b.TempDir()
 	path := filepath.Join(dir, "bench.bin")
@@ -869,7 +877,7 @@ func buildBenchArchive(b *testing.B, n int) (*Reader, []WorkRecord) {
 			},
 		}
 	}
-	if _, err := Build(path, works, WriterOptions{}); err != nil {
+	if _, err := Build(path, works, opts); err != nil {
 		b.Fatal(err)
 	}
 	r, err := Open(path)
@@ -878,6 +886,526 @@ func buildBenchArchive(b *testing.B, n int) (*Reader, []WorkRecord) {
 	}
 	b.Cleanup(func() { _ = r.Close() })
 	return r, works
+}
+
+func buildBenchArchive(b *testing.B, n int) (*Reader, []WorkRecord) {
+	b.Helper()
+	return buildBenchArchiveOpts(b, n, WriterOptions{})
+}
+
+func TestBlockedISBNBloomAndLegacyCompat(t *testing.T) {
+	dir := t.TempDir()
+	const n = 5000
+	works := make([]WorkRecord, n)
+	inserted := make(map[uint64]struct{}, n)
+	for i := range n {
+		prefix12 := uint64(978100000000) + uint64(i*13+5)
+		isbn13 := prefix12*10 + uint64(isbn13CheckDigit(prefix12))
+		inserted[isbn13] = struct{}{}
+		works[i] = WorkRecord{
+			OLWorkNum: uint32(i + 1),
+			Title:     fmt.Sprintf("Book %d", i),
+			Editions:  []EditionRecord{{OLEditionNum: uint32(i + 1), ISBN13: isbn13}},
+		}
+	}
+
+	path := filepath.Join(dir, "bloom.bin")
+	stats, err := Build(path, works, WriterOptions{DisableColdIndex: true})
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	if !stats.HasISBNFilter() || stats.ISBNFilter.Length == 0 || stats.ISBNFilter.Length%isbnBloomBlockBytes != 0 {
+		t.Fatalf("unexpected ISBNFilter stats: flags=%d filter=%+v", stats.Flags, stats.ISBNFilter)
+	}
+	if _, err := Verify(path); err != nil {
+		t.Fatalf("Verify: %v", err)
+	}
+	r, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = r.Close() }()
+
+	// 0 false negatives across all inserted ISBNs.
+	for _, w := range works {
+		isbn := w.Editions[0].ISBN13
+		if !r.isbnBloom.mayContain(isbn) {
+			t.Fatalf("false negative for inserted ISBN %d", isbn)
+		}
+	}
+
+	// False positive rate < 3% across 10,000 missing ISBNs.
+	const probes = 10000
+	fps := 0
+	for i := range probes {
+		prefix12 := uint64(979900000000) + uint64(i*17+3)
+		isbn := prefix12*10 + uint64(isbn13CheckDigit(prefix12))
+		if _, exists := inserted[isbn]; exists {
+			continue
+		}
+		if r.isbnBloom.mayContain(isbn) {
+			fps++
+		}
+	}
+	fpRate := float64(fps) / float64(probes)
+	t.Logf("blocked ISBN Bloom FP rate: %.2f%% (%d/%d), filter=%d bytes (%.1f bits/ISBN)",
+		fpRate*100, fps, probes, stats.ISBNFilter.Length, float64(stats.ISBNFilter.Length*8)/float64(n))
+	if fpRate >= 0.03 {
+		t.Fatalf("Bloom FP rate %.2f%% exceeds 3%% threshold", fpRate*100)
+	}
+
+	// Backwards compatibility: archive without FlagHasISBNFilter still opens and resolves cleanly.
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hdr, err := decodeHeader(raw[:HeaderBytes])
+	if err != nil {
+		t.Fatal(err)
+	}
+	hdr.Flags &^= FlagHasISBNFilter
+	hdr.ISBNFilter = SectionDesc{}
+	encoded := encodeHeader(hdr)
+	copy(raw[:HeaderBytes], encoded[:])
+	legacyPath := filepath.Join(dir, "legacy.bin")
+	if err := os.WriteFile(legacyPath, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Verify(legacyPath); err != nil {
+		t.Fatalf("Verify(legacy): %v", err)
+	}
+	lr, err := Open(legacyPath)
+	if err != nil {
+		t.Fatalf("Open(legacy): %v", err)
+	}
+	defer func() { _ = lr.Close() }()
+	wn, en, ok, err := lr.ResolveISBN13(works[42].Editions[0].ISBN13)
+	if err != nil || !ok || wn != works[42].OLWorkNum || en != works[42].Editions[0].OLEditionNum {
+		t.Fatalf("legacy ResolveISBN13 = (%d,%d,%v,%v)", wn, en, ok, err)
+	}
+}
+
+func TestSlabBlockCacheEvictionAndOversizedBypass(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "cache.bin")
+
+	// Build 1 normal block + 400 small blocks (forces evictions across shards) + 1 oversized block (>20 KiB).
+	bigDesc := make([]byte, cacheSlotBytes+4096)
+	for i := range bigDesc {
+		bigDesc[i] = byte('A' + i%26)
+	}
+	var works []WorkRecord
+	works = append(works, WorkRecord{
+		OLWorkNum:   1,
+		Title:       "Oversized Work",
+		Description: string(bigDesc),
+	})
+	for i := range 400 {
+		works = append(works, WorkRecord{
+			OLWorkNum:   uint32(i + 2),
+			Title:       fmt.Sprintf("Work %d", i+2),
+			Description: fmt.Sprintf("Payload %d", i+2),
+		})
+	}
+
+	if _, err := Build(path, works, WriterOptions{BlockTargetBytes: 128, DisableColdIndex: true}); err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	r, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = r.Close() }()
+
+	// Oversized work bypasses cache safely and still decodes accurately.
+	big, ok, err := r.LookupWork(1)
+	if err != nil || !ok || big.Description != works[0].Description {
+		t.Fatalf("oversized LookupWork(1) failed: ok=%v err=%v len=%d", ok, err, len(big.Description))
+	}
+
+	// Read all 400 blocks twice (triggering fills, evictions, and re-reads).
+	for pass := range 2 {
+		for _, w := range works[1:] {
+			got, ok, err := r.LookupWork(w.OLWorkNum)
+			if err != nil || !ok || got.Title != w.Title || got.Description != w.Description {
+				t.Fatalf("pass %d LookupWork(%d): ok=%v err=%v got=%q", pass, w.OLWorkNum, ok, err, got.Title)
+			}
+		}
+	}
+
+	// Direct slab check: oversized block must never populate a cache slot.
+	for i := range cacheShards {
+		for j := range cacheSlotsPerShd {
+			sl := &r.blockCache.shards[i].slots[j]
+			if sl.valid != 0 && sl.length > cacheSlotBytes {
+				t.Fatalf("oversized slot cached: shard=%d slot=%d len=%d", i, j, sl.length)
+			}
+		}
+	}
+}
+
+func TestMmapAndReadAtParity(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "parity.bin")
+	const n = 600
+	works := make([]WorkRecord, n)
+	for i := range n {
+		prefix12 := uint64(978200000000) + uint64(i*11+7)
+		isbn13 := prefix12*10 + uint64(isbn13CheckDigit(prefix12))
+		works[i] = WorkRecord{
+			OLWorkNum:      uint32((i + 1) * 5),
+			Title:          fmt.Sprintf("Parity Title %04d", i),
+			Authors:        []string{fmt.Sprintf("ParityAuthor%04d", i)},
+			SeedPopularity: uint16(i % 100),
+			Editions: []EditionRecord{
+				{OLEditionNum: uint32(50000 + i), ISBN13: isbn13, Format: FormatPrint},
+			},
+		}
+	}
+	stats, err := Build(path, works, WriterOptions{BlockTargetBytes: 1024})
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+
+	// Open with mmap (on Unix).
+	rm, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open(mmap): %v", err)
+	}
+	defer func() { _ = rm.Close() }()
+
+	// Open a second reader and disable mmap explicitly to exercise the ReadAt fallback path.
+	rr, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open(readat): %v", err)
+	}
+	defer func() { _ = rr.Close() }()
+	rr.closeMu.Lock()
+	if rr.mmap != nil {
+		_ = munmapFile(rr.mmap)
+		rr.mmap = nil
+	}
+	rr.closeMu.Unlock()
+
+	if len(rm.vocabOff) != stats.ColdVocabPages+1 || len(rm.vocabArena) == 0 {
+		t.Fatalf("unexpected vocabArena: off=%d arena=%d pages=%d", len(rm.vocabOff), len(rm.vocabArena), stats.ColdVocabPages)
+	}
+
+	for i := range n {
+		w := works[i]
+		wm, okm, errm := rm.LookupWork(w.OLWorkNum)
+		wr, okr, errr := rr.LookupWork(w.OLWorkNum)
+		if errm != nil || errr != nil || okm != okr || !reflect.DeepEqual(wm, wr) {
+			t.Fatalf("LookupWork(%d) parity mismatch: mmap=(%v,%v) readat=(%v,%v)", w.OLWorkNum, okm, errm, okr, errr)
+		}
+		iwm, iem, iokm, ierrm := rm.ResolveISBN13(w.Editions[0].ISBN13)
+		iwr, ier, iokr, ierrr := rr.ResolveISBN13(w.Editions[0].ISBN13)
+		if ierrm != nil || ierrr != nil || iokm != iokr || iwm != iwr || iem != ier {
+			t.Fatalf("ResolveISBN13 parity mismatch at %d", i)
+		}
+		ewm, eokm, eerrm := rm.ResolveEdition(w.Editions[0].OLEditionNum)
+		ewr, eokr, eerrr := rr.ResolveEdition(w.Editions[0].OLEditionNum)
+		if eerrm != nil || eerrr != nil || eokm != eokr || ewm != ewr {
+			t.Fatalf("ResolveEdition parity mismatch at %d", i)
+		}
+		if i%25 == 0 {
+			q := fmt.Sprintf("parityauthor%04d", i)
+			hm, herrm := rm.SearchColdHits(q, 5)
+			hr, herrr := rr.SearchColdHits(q, 5)
+			if herrm != nil || herrr != nil || !reflect.DeepEqual(hm, hr) {
+				t.Fatalf("SearchColdHits(%q) parity mismatch: mmap=%+v readat=%+v", q, hm, hr)
+			}
+		}
+	}
+
+	// Missing ISBN check on both paths.
+	missISBN := uint64(9798888888881)
+	if _, _, ok, err := rm.ResolveISBN13(missISBN); err != nil || ok {
+		t.Fatalf("mmap miss ISBN = (%v, %v)", ok, err)
+	}
+	if _, _, ok, err := rr.ResolveISBN13(missISBN); err != nil || ok {
+		t.Fatalf("readat miss ISBN = (%v, %v)", ok, err)
+	}
+
+	// Verify every vocab page fence term is searchable via vocabArena.
+	for i := range len(rm.vocabOff) - 1 {
+		fenceTerm := string(rm.vocabFence(i))
+		hm, err := rm.SearchColdHits(fenceTerm, 5)
+		if err != nil || len(hm) == 0 {
+			t.Fatalf("vocabArena fence term %q (page %d) not found: len=%d err=%v", fenceTerm, i, len(hm), err)
+		}
+		hr, err := rr.SearchColdHits(fenceTerm, 5)
+		if err != nil || !reflect.DeepEqual(hm, hr) {
+			t.Fatalf("vocabArena ReadAt fence term %q mismatch: len=%d err=%v", fenceTerm, len(hr), err)
+		}
+	}
+}
+
+func TestConcurrentCloseRace(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "closerace.bin")
+	works := sampleWorks()
+	if _, err := Build(path, works, WriterOptions{BlockTargetBytes: 256}); err != nil {
+		t.Fatal(err)
+	}
+	r, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 64)
+	start := make(chan struct{})
+	for g := range 32 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			<-start
+			for i := range 200 {
+				w := works[(id+i)%len(works)]
+				if _, ok, err := r.LookupWork(w.OLWorkNum); err != nil {
+					if !errors.Is(err, ErrClosed) {
+						errs <- fmt.Errorf("LookupWork: %w", err)
+						return
+					}
+					return
+				} else if !ok {
+					errs <- fmt.Errorf("LookupWork(%d) unexpectedly missing", w.OLWorkNum)
+					return
+				}
+				if w.Editions[0].ISBN13 != 0 {
+					if _, _, _, err := r.ResolveISBN13(w.Editions[0].ISBN13); err != nil && !errors.Is(err, ErrClosed) {
+						errs <- fmt.Errorf("ResolveISBN13: %w", err)
+						return
+					}
+				}
+				if _, _, err := r.ResolveEdition(w.Editions[0].OLEditionNum); err != nil && !errors.Is(err, ErrClosed) {
+					errs <- fmt.Errorf("ResolveEdition: %w", err)
+					return
+				}
+				if i%10 == 0 {
+					if _, err := r.SearchColdHits("dune", 5); err != nil && !errors.Is(err, ErrClosed) {
+						errs <- fmt.Errorf("SearchColdHits: %w", err)
+						return
+					}
+				}
+			}
+		}(g)
+	}
+	close(start)
+	if err := r.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	// Second Close is a safe no-op.
+	if err := r.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+}
+
+func TestWriteISBNFilterRejectsCorruptPage(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "wfilter.bin")
+	w, err := NewWriter(path, WriterOptions{DisableColdIndex: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = w.Abort() }()
+
+	if err := w.AddWork(WorkRecord{
+		OLWorkNum: 1,
+		Title:     "Test",
+		Editions:  []EditionRecord{{OLEditionNum: 1, ISBN13: 9780441172719}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.flushWorkBlock(); err != nil {
+		t.Fatal(err)
+	}
+	w.header.WorksData = w.endSection()
+	if err := w.alignPage(); err != nil {
+		t.Fatal(err)
+	}
+	w.startSection()
+	if err := w.writeWorksIndexSection(); err != nil {
+		t.Fatal(err)
+	}
+	w.header.WorksIndex = w.endSection()
+	if err := w.alignPage(); err != nil {
+		t.Fatal(err)
+	}
+	w.startSection()
+	if err := w.writeISBNIndexSection(); err != nil {
+		t.Fatal(err)
+	}
+	w.header.ISBNIndex = w.endSection()
+	if err := w.bw.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Corrupt a byte in the written ISBNIndex page (CRC mismatch).
+	var b [1]byte
+	off := int64(w.header.ISBNIndex.Offset) + pageHeaderBytes
+	if _, err := w.f.ReadAt(b[:], off); err != nil {
+		t.Fatal(err)
+	}
+	b[0] ^= 0xFF
+	if _, err := w.f.WriteAt(b[:], off); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.writeISBNFilterSection(); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("writeISBNFilterSection(corrupt CRC) err = %v, want ErrCorrupt", err)
+	}
+
+	// Rewrite a page with valid CRC but invalid count > isbnsPerPage.
+	var page [PageBytes]byte
+	if _, err := w.f.ReadAt(page[:], int64(w.header.ISBNIndex.Offset)); err != nil {
+		t.Fatal(err)
+	}
+	binary.LittleEndian.PutUint16(page[0:2], uint16(isbnsPerPage+1))
+	crc := crc32.ChecksumIEEE(page[:PageBytes-pageTrailerBytes])
+	binary.LittleEndian.PutUint32(page[PageBytes-pageTrailerBytes:], crc)
+	if _, err := w.f.WriteAt(page[:], int64(w.header.ISBNIndex.Offset)); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.writeISBNFilterSection(); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("writeISBNFilterSection(bad count) err = %v, want ErrCorrupt", err)
+	}
+}
+
+func TestClosedReaderReturnsErrClosed(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "closed.bin")
+	if _, err := Build(path, sampleWorks(), WriterOptions{BlockTargetBytes: 256}); err != nil {
+		t.Fatal(err)
+	}
+	r, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Zero/out-of-range fences and Bloom misses must all deterministically return ErrClosed.
+	if _, _, err := r.LookupWork(0); !errors.Is(err, ErrClosed) {
+		t.Errorf("LookupWork(0) err = %v, want ErrClosed", err)
+	}
+	if _, _, err := r.LookupWork(99999999); !errors.Is(err, ErrClosed) {
+		t.Errorf("LookupWork(high) err = %v, want ErrClosed", err)
+	}
+	if _, _, _, err := r.ResolveISBN13(0); !errors.Is(err, ErrClosed) {
+		t.Errorf("ResolveISBN13(0) err = %v, want ErrClosed", err)
+	}
+	if _, _, _, err := r.ResolveISBN13(9799000000001); !errors.Is(err, ErrClosed) {
+		t.Errorf("ResolveISBN13(bloom miss) err = %v, want ErrClosed", err)
+	}
+	if _, _, _, err := r.LookupISBN13(9799000000001); !errors.Is(err, ErrClosed) {
+		t.Errorf("LookupISBN13(bloom miss) err = %v, want ErrClosed", err)
+	}
+	if _, _, err := r.ResolveEdition(0); !errors.Is(err, ErrClosed) {
+		t.Errorf("ResolveEdition(0) err = %v, want ErrClosed", err)
+	}
+	if _, _, err := r.LookupEdition(99999999); !errors.Is(err, ErrClosed) {
+		t.Errorf("LookupEdition(high) err = %v, want ErrClosed", err)
+	}
+	if _, err := r.SearchColdHits("dune", 5); !errors.Is(err, ErrClosed) {
+		t.Errorf("SearchColdHits err = %v, want ErrClosed", err)
+	}
+	if _, err := r.SearchCold("xyzzynotpresent", 5); !errors.Is(err, ErrClosed) {
+		t.Errorf("SearchCold err = %v, want ErrClosed", err)
+	}
+}
+
+func TestScratchPoolCap(t *testing.T) {
+	var r Reader
+	small := &scratchBuf{b: make([]byte, 0, maxPooledScratchBytes)}
+	if !shouldPoolScratch(small) {
+		t.Fatalf("expected buffer at cap %d to be eligible for pooling", maxPooledScratchBytes)
+	}
+	r.putScratch(&r.rawScratchPool, small)
+
+	large := &scratchBuf{b: make([]byte, 0, maxPooledScratchBytes+1)}
+	if shouldPoolScratch(large) {
+		t.Fatalf("expected oversized buffer (cap %d) to be excluded from pooling", cap(large.b))
+	}
+	// Drain pool and ensure the oversized buffer is never retained.
+	r.putScratch(&r.rawScratchPool, large)
+	for {
+		got := r.rawScratchPool.Get()
+		if got == nil {
+			break
+		}
+		if got == large {
+			t.Fatalf("oversized buffer (cap %d) was retained in sync.Pool", cap(large.b))
+		}
+	}
+}
+
+func BenchmarkResolveISBN13Hit(b *testing.B) {
+	r, works := buildBenchArchive(b, 5000)
+	b.ResetTimer()
+	for i := range b.N {
+		if _, _, ok, err := r.ResolveISBN13(works[i%len(works)].Editions[0].ISBN13); err != nil || !ok {
+			b.Fatalf("ResolveISBN13 failed: ok=%v err=%v", ok, err)
+		}
+	}
+}
+
+func BenchmarkResolveISBN13Miss(b *testing.B) {
+	r, _ := buildBenchArchive(b, 5000)
+	b.ResetTimer()
+	for i := range b.N {
+		miss := uint64(9799000000000) + uint64(i)
+		if _, _, _, err := r.ResolveISBN13(miss); err != nil {
+			b.Fatalf("ResolveISBN13 miss failed: err=%v", err)
+		}
+	}
+}
+
+func BenchmarkResolveEditionHit(b *testing.B) {
+	r, works := buildBenchArchive(b, 5000)
+	b.ResetTimer()
+	for i := range b.N {
+		if _, ok, err := r.ResolveEdition(works[i%len(works)].Editions[0].OLEditionNum); err != nil || !ok {
+			b.Fatalf("ResolveEdition failed: ok=%v err=%v", ok, err)
+		}
+	}
+}
+
+func BenchmarkLookupWorkCold(b *testing.B) {
+	r, works := buildBenchArchiveOpts(b, 5000, WriterOptions{BlockTargetBytes: 512, DisableColdIndex: true})
+	if r.Stats().WorkBlockCount <= cacheShards*cacheSlotsPerShd {
+		b.Fatalf("expected more blocks than cache slots, got %d", r.Stats().WorkBlockCount)
+	}
+	// Pick one representative work per distinct block (total >> 256 cache slots) to force cold misses.
+	const step = 3
+	b.ResetTimer()
+	for i := range b.N {
+		if _, ok, err := r.LookupWork(works[(i*step)%len(works)].OLWorkNum); err != nil || !ok {
+			b.Fatalf("LookupWork cold failed: ok=%v err=%v", ok, err)
+		}
+	}
+}
+
+func BenchmarkLookupWorkCached(b *testing.B) {
+	r, works := buildBenchArchive(b, 5000)
+	// Warm the slab cache once.
+	for i := range len(works) {
+		if _, ok, err := r.LookupWork(works[i].OLWorkNum); err != nil || !ok {
+			b.Fatalf("warmup failed: ok=%v err=%v", ok, err)
+		}
+	}
+	b.ResetTimer()
+	for i := range b.N {
+		if _, ok, err := r.LookupWork(works[i%len(works)].OLWorkNum); err != nil || !ok {
+			b.Fatalf("LookupWork cached failed: ok=%v err=%v", ok, err)
+		}
+	}
 }
 
 func BenchmarkLookupWork(b *testing.B) {
@@ -907,6 +1435,16 @@ func BenchmarkSearchCold(b *testing.B) {
 		q := fmt.Sprintf("benchauthor%d novel", i%1000)
 		if _, err := r.SearchCold(q, 10); err != nil {
 			b.Fatalf("SearchCold failed: %v", err)
+		}
+	}
+}
+
+func BenchmarkSearchColdMiss(b *testing.B) {
+	r, _ := buildBenchArchive(b, 5000)
+	b.ResetTimer()
+	for range b.N {
+		if hits, err := r.SearchColdHits("xyzzynotpresent", 10); err != nil || len(hits) != 0 {
+			b.Fatalf("SearchColdHits miss failed: len=%d err=%v", len(hits), err)
 		}
 	}
 }
