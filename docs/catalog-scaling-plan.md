@@ -1,6 +1,6 @@
 # HashBooks — Catalog Scaling, Seeding & Search Quality Plan
 
-> Reconciled architecture plan for scaling HashBooks' global catalog from an initial **500k–1.5M filtered launch seed** toward **2M–5M+ works** while preserving **0 external Go dependencies**, **backwards-compatible TLV persistence (`PZW1`/`PZS1`, `v1_golden`)**, **sub-millisecond live search**, and **predictable single-VPS operational headroom**.
+> Reconciled architecture plan for giving HashBooks the **full Open Library catalog locally from Day 1** — pairing a **500k–1.5M hot L1 RAM catalog** (`6–15 µs` type-ahead search) with an immutable, read-only **L2 local NVMe archive (`ol-archive.bin`, ~2–4 GB)** covering all ~20M Open Library editions, ISBNs, descriptions, and cold search in `< 0.5–3 ms` — while preserving **0 external Go dependencies**, **backwards-compatible TLV persistence (`PZW1`/`PZS1`, `v1_golden`)**, and **predictable single-VPS operational headroom**.
 
 ---
 
@@ -12,14 +12,38 @@ Real-world catalog data shows that **coverage of actual reader demand** matters 
 - **Long-tail inflation:** Goodreads' 9–10M+ core works and Open Library's 20M+ editions are heavily padded with zero-reader stubs, historical scans, government serials, and duplicate printings.
 - **Proven playbook (StoryGraph, Fable, Hardcover):** Seed a filtered high-signal core (500k–1.5M works) and grow organically via CSV imports and live L2 lookups.
 
+### Three-Tier Lookup Architecture (Full Open Library Locally From Day 1)
+
+```text
+L1 — Hot RAM (internal/store)          500k–1.5M popular works · 0–1 canonical edition/work
+     ~250–650 MiB RAM                  6–15 µs live type-ahead search (/add, /shelf)
+            │
+            ▼  (miss on ISBN, edition picker, description hydration, or Enter-key cold search)
+L2 — Local Immutable Archive (NVMe)    ALL ~20M OL editions, ISBNs, descriptions & cold index
+     ol-archive.bin (~2–4 GB disk)     0.3–0.5 ms key pread · ~2–5 ms cold search · ~20–30 MiB RAM
+     O_RDONLY · 0 locks · 0 WAL        Built offline monthly by cmd/hb-seed, swapped atomically
+            │
+            ▼  (miss: last ~30 days' new releases, KDP/ASIN-only, Audible durations)
+L3 — Live APIs (< 5% of traffic)       Open Library (≤ 3 req/s) + optional Google Books / Audnexus
+     Lazy cover JPEG fetches           Covers cached locally in data/covers/<sha256>.jpg
+```
+
+**Why `ol-archive.bin` is *not* a mutable Tier 2 B-tree:** Mutable on-disk B-trees require page splits, buffer pools, latches, WAL, and crash recovery (5k–15k LOC). `ol-archive.bin` is written **once offline** per month and opened **`O_RDONLY`** (~250 LOC reader in pure Go stdlib):
+- **Header + 4 read-only sections** (`16 KiB` `flate`-compressed TLV blocks + sorted `4 KiB` index pages + tiny in-RAM sparse fence pointers):
+  1. **`Works` (keyed by numeric `OLWorkNum uint32`):** Stores work fields, `SeedPopularity`, `Description`/`Subjects`/`Series`, and all `Editions[]` together so one lookup (`2 pread`s, `~0.3 ms`) powers Edition Picker + lazy description hydration + materialization into L1.
+  2. **`ISBN13 uint64 → (OLWorkNum, OLEditionNum)`:** Canonicalized ISBN-13 sorted table (`16 B/entry`, `~1.2 MiB` RAM fence pointers for 20M ISBNs; `3 pread`s, `~0.4 ms`) — eliminates >95% of Open Library API calls during CSV imports.
+  3. **`OLEditionNum uint32 → OLWorkNum`:** Direct `/books/OL...M` lookup (`8 B/entry`, `~0.6 MiB` RAM fence pointers).
+  4. **Cold Inverted Postings (optional section for Enter-key `/add` fallback):** Reuses HashBooks' delta-varint postings + skip pointers on NVMe (`~2–5 ms`, `~20–30 MiB` RAM vocab fence pointers) so obscure titles beyond the hot 1M RAM catalog still resolve locally with zero Open Library HTTP calls.
+- Because `ol-archive.bin` is a reproducible read-only build artifact from public dumps, it requires **zero** locks, **zero** WAL, and **zero** backups (and scales horizontally by putting the same file behind a thin internal HTTP wrapper for multi-cell hosting).
+
 ### Memory & Operational Reality
 
-Steady-state `Work` slots (`48 B`) + `Edition` slots (`84 B`) + text arenas + identifier `idHash` tables (each doubling to `64 MiB` past 4.19M entries) + search postings total `~160–250 MiB` at 500k works, `~500–750 MiB` at 1.5M works, and `~2–3+ GiB` at 5M works — *before* user libraries, `WorkMeta`, or peak transient allocations during startup search rebuild, compaction, and backup verification.
+Steady-state L1 `Work` slots (`48 B`) + `Edition` slots (`84 B`) + text arenas + identifier `idHash` tables (each doubling to `64 MiB` past 4.19M entries) + search postings total `~160–250 MiB` at 500k works, `~500–750 MiB` at 1.5M works, and `~2–3+ GiB` at 5M works — *before* user libraries, `WorkMeta`, or peak transient allocations during startup search rebuild, compaction, and backup verification.
 
-Accordingly, treat capacity in two honest tiers:
+With `ol-archive.bin` serving the full ~20M Open Library catalog from NVMe, L1 RAM stays lean and fast across two deployment tiers:
 
-1. **Launch Tier (500k–1.5M filtered works, 1 canonical edition/work):** Comfortable steady-state, startup, compaction, and backup headroom on a single 2–4 GiB VPS alongside active user libraries.
-2. **Large Catalog Tier (2M–5M works):** Unlocked after adding a derived disposable search-index sidecar, cold `WorkMeta` tier, structural live backup verification, and lazy per-user library files (see [product-roadmap.md](product-roadmap.md#7-storage-scaling-path-lazy-per-user-files--incremental-backups-superseding-tier-2-b-tree)).
+1. **Launch Tier (500k–1.5M hot L1 works + full ~20M L2 `ol-archive.bin` on NVMe):** Full Open Library coverage on day 1 with comfortable steady-state, startup, compaction, and backup headroom on a single 2–4 GiB VPS.
+2. **Large Catalog Tier (2M–5M hot L1 works):** Unlocked if needed after adding a derived disposable search-index sidecar, cold `WorkMeta` tier, structural live backup verification, and lazy per-user library files (see [product-roadmap.md](product-roadmap.md#7-storage-scaling-path-lazy-per-user-files--incremental-backups-superseding-tier-2-b-tree)).
 
 ---
 
@@ -75,7 +99,7 @@ Accordingly, treat capacity in two honest tiers:
 | **0 — Baseline** | Real Open Library dump sample, memory accounting, peak RSS & recovery harness | Measured bytes/work, bytes/edition, peak rebuild RSS, and cold-open time on real data |
 | **1 — Identity Correctness** | Shared `olID()` normalization, ISBN checksum/equivalence, independent edition resolution in importer, `/add` remote-edition + local-ISBN fixes, dedicated importer identity lookup | Zero silent substitution of conflicting editions; regression tests pass under `-race` |
 | **2 — Static Popularity** | 48 B packed `workSlot` + additive TLV tag 11 (`SeedPopularity`), lexicographic comparator, `SimilarWorks` unknown-facet fix | `v1_golden` untouched + exhaustive `TestHighDFExactEquivalence` across thresholds, limits, and repacks |
-| **3 — Offline Bootstrap (`cmd/hb-seed`)** | Streaming Open Library dump join/filter + store-owned bulk snapshot builder (`PZS1` + manifest) | Reproducible 500k snapshot built without incremental repacks and independently verified |
+| **3 — Offline Bootstrap & Local L2 Archive (`internal/olarchive`, `cmd/hb-seed`)** | Streaming Open Library dump join/filter + store-owned L1 bulk snapshot builder (`PZS1` + manifest) + read-only immutable L2 `ol-archive.bin` (`Works+Editions+Meta`, `ISBN13`, `EditionNum`, optional cold postings) + `catalog` L2 integration | Reproducible 500k–1.5M L1 snapshot + full ~20M-edition `ol-archive.bin` built offline, independently verified, `< 0.5 ms` ISBN/edition/meta lookup with 0 OL API calls |
 | **4 — Operational Hardening** | Decouple `Compact()` from `rebuildSearch()`, structural vs. semantic backup verification, OL provider-level rate limiter (≤3 req/s), arena capacity metrics & non-panicking search limits | Startup, compaction, live backup, and restore drills pass within real VPS memory/latency budgets |
 | **5 — Launch Catalog** | 500k–1.5M filtered works, sparse `WorkMeta`, 0–1 reliable edition/work, `/add` preferred-edition projection | Real `/add` live-search p99 `< 1 ms` + golden relevance suite (`Dune`, `1984`, `The Hobbit`, `Pride and Prejudice`, `Shōgun`, `三体`, `ノルウェイの森`, `أولاد حارتنا`, ISBNs) passes |
 | **6 — Organic Growth** | Async lazy `WorkMeta` hydration with freshness state, `GetSeries()` split, edition alias lookup | Measured RAM growth stays bounded under sustained imports and browsing |
