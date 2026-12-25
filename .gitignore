@@ -1,8 +1,23 @@
 # Binaries and build artifacts
 /pagezero
+/hashbooks
 *.exe
+*.exe~
+*.dll
+*.so
+*.dylib
 *.test
 *.out
+coverage.html
+coverage.txt
+coverage.xml
+*.coverprofile
+profile.cov
+
+# Go workspace and local env
+go.work
+go.work.sum
+.env
 
 # Local runtime data
 data/
