@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"pagezero/internal/model"
+	"hashbooks/internal/model"
 )
 
 type result[T any] struct {

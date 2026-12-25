@@ -1,4 +1,4 @@
-// Command pagezero runs the single-binary PageZero reading tracker server and
+// Command hashbooks runs the single-binary HashBooks reading tracker server and
 // offline store maintenance subcommands (backup, verify, inspect, salvage).
 package main
 
@@ -19,11 +19,11 @@ import (
 	"syscall"
 	"time"
 
-	"pagezero/internal/catalog"
-	"pagezero/internal/mcp"
-	"pagezero/internal/service"
-	"pagezero/internal/store"
-	"pagezero/internal/web"
+	"hashbooks/internal/catalog"
+	"hashbooks/internal/mcp"
+	"hashbooks/internal/service"
+	"hashbooks/internal/store"
+	"hashbooks/internal/web"
 )
 
 func main() {
@@ -58,7 +58,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 }
 
 func printUsage(w io.Writer) {
-	_, _ = fmt.Fprintln(w, `Usage: pagezero <command> [flags]
+	_, _ = fmt.Fprintln(w, `Usage: hashbooks <command> [flags]
 
 Commands:
   serve    Start the HTTP server (default when omitted)
@@ -68,15 +68,24 @@ Commands:
   salvage  Recover a snapshot and valid WAL prefix into a clean directory`)
 }
 
-func envString(key, fallback string) string {
-	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+func envString(primary, legacy, fallback string) string {
+	if v := strings.TrimSpace(os.Getenv(primary)); v != "" {
 		return v
+	}
+	if legacy != "" {
+		if v := strings.TrimSpace(os.Getenv(legacy)); v != "" {
+			return v
+		}
 	}
 	return fallback
 }
 
-func envBool(key string) bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv(key))) {
+func envBool(primary, legacy string) bool {
+	raw := strings.TrimSpace(os.Getenv(primary))
+	if raw == "" && legacy != "" {
+		raw = strings.TrimSpace(os.Getenv(legacy))
+	}
+	switch strings.ToLower(raw) {
 	case "1", "true", "yes", "on":
 		return true
 	default:
@@ -135,13 +144,13 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
-	addr := fs.String("addr", envString("PZ_ADDR", ":8080"), "HTTP listen address")
-	dataDir := fs.String("data", envString("PZ_DATA", "./data"), "Store data directory")
-	coversDir := fs.String("covers", envString("PZ_COVERS", ""), "Cover cache directory (default <data>/covers)")
-	baseURL := fs.String("base-url", envString("PZ_BASE_URL", ""), "Public base URL for OAuth callbacks and Origin checks")
-	insecureHTTP := fs.Bool("insecure-http", envBool("PZ_INSECURE_HTTP"), "Allow plain HTTP cookies (local development only)")
-	disableRemote := fs.Bool("disable-remote", envBool("PZ_DISABLE_REMOTE"), "Disable remote Open Library lookups and cover fetches")
-	memLimitStr := fs.String("mem-limit", envString("PZ_MEM_LIMIT", ""), "Go runtime memory limit (e.g. 3200MiB, 4GiB)")
+	addr := fs.String("addr", envString("HB_ADDR", "PZ_ADDR", ":8080"), "HTTP listen address")
+	dataDir := fs.String("data", envString("HB_DATA", "PZ_DATA", "./data"), "Store data directory")
+	coversDir := fs.String("covers", envString("HB_COVERS", "PZ_COVERS", ""), "Cover cache directory (default <data>/covers)")
+	baseURL := fs.String("base-url", envString("HB_BASE_URL", "PZ_BASE_URL", ""), "Public base URL for OAuth callbacks and Origin checks")
+	insecureHTTP := fs.Bool("insecure-http", envBool("HB_INSECURE_HTTP", "PZ_INSECURE_HTTP"), "Allow plain HTTP cookies (local development only)")
+	disableRemote := fs.Bool("disable-remote", envBool("HB_DISABLE_REMOTE", "PZ_DISABLE_REMOTE"), "Disable remote Open Library lookups and cover fetches")
+	memLimitStr := fs.String("mem-limit", envString("HB_MEM_LIMIT", "PZ_MEM_LIMIT", ""), "Go runtime memory limit (e.g. 3200MiB, 4GiB)")
 
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -165,29 +174,29 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 		resolvedCovers = filepath.Join(*dataDir, "covers")
 	}
 
-	appleKeyPath := strings.TrimSpace(os.Getenv("PZ_APPLE_PRIVATE_KEY_PATH"))
+	appleKeyPath := envString("HB_APPLE_PRIVATE_KEY_PATH", "PZ_APPLE_PRIVATE_KEY_PATH", "")
 	var applePEM string
 	if appleKeyPath != "" {
 		b, err := os.ReadFile(appleKeyPath)
 		if err != nil {
-			_, _ = fmt.Fprintf(stderr, "error reading PZ_APPLE_PRIVATE_KEY_PATH %q: %v\n", appleKeyPath, err)
+			_, _ = fmt.Fprintf(stderr, "error reading HB_APPLE_PRIVATE_KEY_PATH %q: %v\n", appleKeyPath, err)
 			return 1
 		}
 		applePEM = string(b)
 	}
 
 	googleCfg := web.OAuthConfig{
-		ClientID:     strings.TrimSpace(os.Getenv("PZ_GOOGLE_CLIENT_ID")),
-		ClientSecret: strings.TrimSpace(os.Getenv("PZ_GOOGLE_CLIENT_SECRET")),
+		ClientID:     envString("HB_GOOGLE_CLIENT_ID", "PZ_GOOGLE_CLIENT_ID", ""),
+		ClientSecret: envString("HB_GOOGLE_CLIENT_SECRET", "PZ_GOOGLE_CLIENT_SECRET", ""),
 	}
 	githubCfg := web.OAuthConfig{
-		ClientID:     strings.TrimSpace(os.Getenv("PZ_GITHUB_CLIENT_ID")),
-		ClientSecret: strings.TrimSpace(os.Getenv("PZ_GITHUB_CLIENT_SECRET")),
+		ClientID:     envString("HB_GITHUB_CLIENT_ID", "PZ_GITHUB_CLIENT_ID", ""),
+		ClientSecret: envString("HB_GITHUB_CLIENT_SECRET", "PZ_GITHUB_CLIENT_SECRET", ""),
 	}
 	appleCfg := web.AppleOAuthConfig{
-		ClientID:      strings.TrimSpace(os.Getenv("PZ_APPLE_CLIENT_ID")),
-		TeamID:        strings.TrimSpace(os.Getenv("PZ_APPLE_TEAM_ID")),
-		KeyID:         strings.TrimSpace(os.Getenv("PZ_APPLE_KEY_ID")),
+		ClientID:      envString("HB_APPLE_CLIENT_ID", "PZ_APPLE_CLIENT_ID", ""),
+		TeamID:        envString("HB_APPLE_TEAM_ID", "PZ_APPLE_TEAM_ID", ""),
+		KeyID:         envString("HB_APPLE_KEY_ID", "PZ_APPLE_KEY_ID", ""),
 		PrivateKeyPEM: applePEM,
 	}
 
@@ -238,7 +247,7 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 		IdleTimeout:       60 * time.Second,
 	}
 
-	logger.Info("pagezero starting",
+	logger.Info("hashbooks starting",
 		"addr", *addr,
 		"data", *dataDir,
 		"covers", resolvedCovers,
@@ -275,7 +284,7 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 			logger.Error("graceful shutdown failed", "err", err)
 			return 1
 		}
-		logger.Info("pagezero stopped cleanly", "lsn", st.LSN())
+		logger.Info("hashbooks stopped cleanly", "lsn", st.LSN())
 		return 0
 	}
 }
@@ -283,7 +292,7 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 func runBackup(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("backup", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	dataDir := fs.String("data", envString("PZ_DATA", "./data"), "Source store directory")
+	dataDir := fs.String("data", envString("HB_DATA", "PZ_DATA", "./data"), "Source store directory")
 	outDir := fs.String("out", "", "Destination backup directory")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -319,7 +328,7 @@ func runBackup(args []string, stdout, stderr io.Writer) int {
 func runVerify(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	dataDir := fs.String("data", envString("PZ_DATA", "./data"), "Store directory to verify")
+	dataDir := fs.String("data", envString("HB_DATA", "PZ_DATA", "./data"), "Store directory to verify")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -335,7 +344,7 @@ func runVerify(args []string, stdout, stderr io.Writer) int {
 func runInspect(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("inspect", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	dataDir := fs.String("data", envString("PZ_DATA", "./data"), "Store directory to inspect")
+	dataDir := fs.String("data", envString("HB_DATA", "PZ_DATA", "./data"), "Store directory to inspect")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}

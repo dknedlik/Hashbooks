@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"pagezero/internal/model"
-	"pagezero/internal/store"
+	"hashbooks/internal/model"
+	"hashbooks/internal/store"
 )
 
 func seedStore(t *testing.T, dir string) uint64 {
@@ -140,5 +140,26 @@ func TestCLIInvalidFlagsAndUnknownCommand(t *testing.T) {
 	errBuf.Reset()
 	if code := run([]string{"salvage"}, &out, &errBuf); code != 2 {
 		t.Errorf("salvage missing flags: expected exit 2, got %d", code)
+	}
+}
+
+func TestEnvHelpersPrecedence(t *testing.T) {
+	t.Setenv("HB_ADDR", "")
+	t.Setenv("PZ_ADDR", ":9090")
+	if got := envString("HB_ADDR", "PZ_ADDR", ":8080"); got != ":9090" {
+		t.Fatalf("expected PZ_ADDR fallback :9090, got %q", got)
+	}
+	t.Setenv("HB_ADDR", ":7070")
+	if got := envString("HB_ADDR", "PZ_ADDR", ":8080"); got != ":7070" {
+		t.Fatalf("expected HB_ADDR precedence :7070, got %q", got)
+	}
+	t.Setenv("HB_INSECURE_HTTP", "")
+	t.Setenv("PZ_INSECURE_HTTP", "true")
+	if !envBool("HB_INSECURE_HTTP", "PZ_INSECURE_HTTP") {
+		t.Fatalf("expected PZ_INSECURE_HTTP fallback true")
+	}
+	t.Setenv("HB_INSECURE_HTTP", "false")
+	if envBool("HB_INSECURE_HTTP", "PZ_INSECURE_HTTP") {
+		t.Fatalf("expected HB_INSECURE_HTTP=false to override PZ_INSECURE_HTTP=true")
 	}
 }

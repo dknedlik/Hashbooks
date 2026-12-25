@@ -11,7 +11,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"pagezero/internal/model"
+	"hashbooks/internal/model"
 )
 
 const (

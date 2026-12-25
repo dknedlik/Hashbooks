@@ -9,7 +9,7 @@ import (
 	"sync"
 	"testing"
 
-	"pagezero/internal/model"
+	"hashbooks/internal/model"
 )
 
 func TestTokenize(t *testing.T) {

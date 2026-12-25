@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"math/bits"
 
-	"pagezero/internal/model"
+	"hashbooks/internal/model"
 )
 
 const (

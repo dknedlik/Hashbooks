@@ -1,4 +1,4 @@
-# PageZero — Implementation Plan
+# HashBooks — Implementation Plan
 
 Pure Go stdlib, zero external dependencies (`go.mod` has zero `require` lines), zero bytes of client JS (`CSP: script-src 'none'`, zero `<script>` tags). **Storage-first, bottom-up complete modules:** prove the storage engine's integrity, recovery, latency, and memory footprint on a minimal core schema first, then layer full domain entities, business logic, catalog/importers, MCP, and Zero-JS UI on top.
 
@@ -13,7 +13,7 @@ internal/service/    # 2. Shared reading/account/analytics/export ops + ownershi
 internal/catalog/    # 3. Open Library client, cover thumbnailer, CSV importers, classifier
 internal/mcp/        # 4. Stdlib JSON-RPC 2.0 MCP server + scoped Bearer token auth
 internal/web/        # 5. Zero-JS SSR UI, CSP/CSRF/auth middleware, SVG analytics charts
-cmd/pagezero/        # 5. Binary entrypoint: config, store open, HTTP server, graceful shutdown
+cmd/hashbooks/       # 5. Binary entrypoint: config, store open, HTTP server, graceful shutdown
 ```
 
 ---
@@ -37,8 +37,8 @@ cmd/pagezero/        # 5. Binary entrypoint: config, store open, HTTP server, gr
 | **2** | Full `internal/model` + `internal/store` extensions | **Done** | Full canonical schema (`AuthIdentity`, `Session`, `AccessToken`, `ImportJob`/`ImportRow`, `Classification`, `WorkMeta`, `UserShelf`, `SmartShelf`, `User.YearlyGoals`, quarter-star `Rating`, BCE years, `Format`/`Mood`/`Pace`/`Focus`/`GenreTheme` masks, 5 external-ID hash tables) with 100% backwards-compatible TLV evolution. |
 | **3** | `internal/service` | **Done** | Reading/shelf/re-read/progress ops (including 100% auto-finish and edition switching), Smart Shelves, Author/Series collection filtering, cross-import Goodreads ↔ StoryGraph merge hardening, single-pass analytics, chunked CSV/JSON export, PBKDF2 + TOTP MFA + per-render XOR-masked CSRF. |
 | **4** | `internal/catalog` | **Done** | L1-first search + Open Library L2 client (batch ISBN prefetch via `/api/books?jscmd=details`, author/work caches, `archive.org` cover redirect allowlist, 12-slot cover pool, multi-path + lazy work-cover recovery, in-memory preview thumbnails), 8-worker deterministic Goodreads & StoryGraph CSV importers with review/rematch/picker queue, and classifier hook. |
-| **5** | `internal/mcp` | **Done** | Stdlib JSON-RPC 2.0 MCP server over `net/http`, scoped `Bearer pz_...` token auth, batching, and all 9 read/write tools backed by `internal/service`. |
-| **6** | `internal/web` + `cmd/pagezero` | **Done** | Complete Zero-JS SSR app (strict CSP `script-src 'none'`, OAuth2 Google/GitHub/Apple, pure-Go QR SVG, zero-reflection sub-ms `/shelf` renderer with 48/page pagination, auto-apply `<details>` filters, Smart Shelves UI, remote edition browser, pooled `gzip` middleware, clickable SVG analytics suite, live chunked import/rematch streaming) + CLI binary & `default.pgo`. |
+| **5** | `internal/mcp` | **Done** | Stdlib JSON-RPC 2.0 MCP server over `net/http`, scoped `Bearer hb_...` token auth, batching, and all 9 read/write tools backed by `internal/service`. |
+| **6** | `internal/web` + `cmd/hashbooks` | **Done** | Complete Zero-JS SSR app (strict CSP `script-src 'none'`, OAuth2 Google/GitHub/Apple, pure-Go QR SVG, zero-reflection sub-ms `/shelf` renderer with 48/page pagination, auto-apply `<details>` filters, Smart Shelves UI, remote edition browser, pooled `gzip` middleware, clickable SVG analytics suite, live chunked import/rematch streaming) + CLI binary & `default.pgo`. |
 
 ---
 

@@ -9,7 +9,7 @@ import (
 	"slices"
 	"strings"
 
-	"pagezero/internal/model"
+	"hashbooks/internal/model"
 )
 
 // TOTPKey loads or provisions the private key used to seal enrollment secrets.

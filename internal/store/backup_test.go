@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"pagezero/internal/model"
+	"hashbooks/internal/model"
 )
 
 func TestHotBackup(t *testing.T) {

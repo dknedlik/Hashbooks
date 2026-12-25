@@ -5,7 +5,7 @@ import (
 	"math/bits"
 	"time"
 
-	"pagezero/internal/model"
+	"hashbooks/internal/model"
 )
 
 type StatsFilter struct {

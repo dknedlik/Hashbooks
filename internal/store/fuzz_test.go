@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"pagezero/internal/model"
+	"hashbooks/internal/model"
 )
 
 func FuzzWALRecovery(f *testing.F) {

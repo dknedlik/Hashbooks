@@ -23,7 +23,7 @@ import (
 	"sync"
 	"time"
 
-	"pagezero/internal/service"
+	"hashbooks/internal/service"
 )
 
 const (
@@ -416,7 +416,7 @@ func (s *Server) handleOAuthCallback(w http.ResponseWriter, r *http.Request) {
 		}
 		if err := s.svc.LinkOAuthIdentity(user.ID, profile); err != nil {
 			if errors.Is(err, service.ErrConflict) {
-				s.setFlash(w, "err", "That "+provider+" account is already linked to another PageZero account.")
+				s.setFlash(w, "err", "That "+provider+" account is already linked to another HashBooks account.")
 			} else {
 				s.setFlash(w, "err", "Could not link "+provider+" account.")
 			}
@@ -557,7 +557,7 @@ func (s *Server) handleOAuthLinkCompleteGet(w http.ResponseWriter, r *http.Reque
 		Provider string
 		Email    string
 	}{
-		pageBase: s.baseData(w, r, "Confirm Account Link — PageZero", "settings", &user, &sess, "logout", "link:complete"),
+		pageBase: s.baseData(w, r, "Confirm Account Link — HashBooks", "settings", &user, &sess, "logout", "link:complete"),
 		Nonce:    nonce,
 		Provider: staged.provider,
 		Email:    staged.email,
@@ -599,7 +599,7 @@ func (s *Server) handleOAuthLinkCompletePost(w http.ResponseWriter, r *http.Requ
 	}
 	if err := s.svc.LinkOAuthIdentity(user.ID, profile); err != nil {
 		if errors.Is(err, service.ErrConflict) {
-			s.setFlash(w, "err", "That "+staged.provider+" account is already linked to another PageZero account.")
+			s.setFlash(w, "err", "That "+staged.provider+" account is already linked to another HashBooks account.")
 		} else {
 			s.setFlash(w, "err", "Could not link "+staged.provider+" account.")
 		}
@@ -646,7 +646,7 @@ func (s *Server) oauthGetJSON(r *http.Request, endpoint, accessToken string, dst
 	}
 	req.Header.Set("Authorization", "Bearer "+accessToken)
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", "PageZero/0.1")
+	req.Header.Set("User-Agent", "HashBooks/0.1 (+https://hashbooks.org)")
 	resp, err := s.httpClient().Do(req)
 	if err != nil {
 		return err

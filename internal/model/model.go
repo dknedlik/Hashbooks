@@ -1,4 +1,4 @@
-// Package model contains PageZero's persisted reading records and value types.
+// Package model contains HashBooks's persisted reading records and value types.
 package model
 
 import (

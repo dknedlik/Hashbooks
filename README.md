@@ -1,10 +1,10 @@
-# PageZero (HashBooks)
+# HashBooks
 
 **A fast, quiet, zero-JavaScript, zero-dependency Goodreads / StoryGraph alternative written in pure Go.**
 
 > *"I hate code, and I want as little of it as possible in my applications."*
 
-PageZero (upcoming brand/domain: **HashBooks** / `hashbooks.org`) is a single-binary reading tracker designed to serve an individual reader, a self-hosted group, or a multi-tenant service on a \$5/month VPS. Track physical books, ebooks, and audiobooks with first-class re-reads, StoryGraph-style analytics, smart shelves, Goodreads/StoryGraph CSV imports, and a native MCP server for your own AI agents.
+**HashBooks** (`hashbooks.org`) is a single-binary reading tracker designed to serve an individual reader, a self-hosted group, or a multi-tenant service on a \$5/month VPS. Track physical books, ebooks, and audiobooks with first-class re-reads, StoryGraph-style analytics, smart shelves, Goodreads/StoryGraph CSV imports, and a native MCP server for your own AI agents.
 
 ---
 
@@ -22,8 +22,8 @@ PageZero (upcoming brand/domain: **HashBooks** / `hashbooks.org`) is a single-bi
 * **Custom Pure-Go Storage Engine (`internal/store`)** — Pointer-free dense slices, arena-backed text, delta-varint postings, 2-level Eytzinger vocabulary router, selectively materialized Top-64 high-DF cache, leader-follower group-commit TLV+CRC32 WAL, atomic compacted snapshots, online `backup` / `verify` / `inspect` / `salvage`, 50k-step shadow-model oracle, `SIGKILL` crash loop, fault injection, golden v1 wire-compatibility tests, and fuzzers.
 * **Domain & Reading Service (`internal/model`, `internal/service`)** — Canonical `Work` vs `Edition` separation, quarter-star ratings (`0.25–5.0`), signed `int16` BCE publication years, `Status` (`TBR`, `Reading`, `Paused`, `Finished`, `DNF`), multiple `ReadThrough`s, `ProgressLog`s (auto-moving `TBR` → `Reading` and auto-finishing at `100%` / `PageCount` / `AudioSeconds`), private facet overrides, **Smart Shelves**, clickable Author & Series collections, single-pass analytics, streaming JSON/CSV export, PBKDF2 + RFC 6238 TOTP MFA + per-render XOR-masked CSRF tokens.
 * **Catalog, Covers & Smart Importers (`internal/catalog`)** — L1-first local search with Open Library L2 cache-on-miss, batch ISBN prefetch (`/api/books?jscmd=details`), bounded author/work caches, 8-worker deterministic Goodreads & StoryGraph CSV importers with cross-import merge deduplication (enriching start dates, upgrading quarter-star ratings, preserving non-downgrading status), zero-JS live streaming progress, Open Library candidate & remote edition pickers, and content-addressed local cover cache (`covers/<sha256>.jpg`) with pixel-bomb guards and SVG fallbacks.
-* **MCP Server (`internal/mcp`)** — Stdlib JSON-RPC 2.0 MCP server with scoped `pz_...` Bearer tokens and 9 read/write tools.
-* **Zero-JS Web App & CLI (`internal/web`, `cmd/pagezero`)** — Sub-millisecond zero-reflection `/shelf` renderer with 48/page pagination, auto-apply `<details>` filter menus, pooled `gzip` middleware, 6 clickable server-rendered SVG charts + 365-day heatmap, OAuth2 (Google, GitHub, Apple), pure-Go Reed-Solomon QR SVG for TOTP setup, PGO profile (`cmd/pagezero/default.pgo`), and CLI subcommands (`serve`, `backup`, `verify`, `inspect`, `salvage`).
+* **MCP Server (`internal/mcp`)** — Stdlib JSON-RPC 2.0 MCP server with scoped `hb_...` Bearer tokens and 9 read/write tools.
+* **Zero-JS Web App & CLI (`internal/web`, `cmd/hashbooks`)** — Sub-millisecond zero-reflection `/shelf` renderer with 48/page pagination, auto-apply `<details>` filter menus, pooled `gzip` middleware, 6 clickable server-rendered SVG charts + 365-day heatmap, OAuth2 (Google, GitHub, Apple), pure-Go Reed-Solomon QR SVG for TOTP setup, PGO profile (`cmd/hashbooks/default.pgo`), and CLI subcommands (`serve`, `backup`, `verify`, `inspect`, `salvage`).
 
 ---
 
@@ -45,16 +45,16 @@ PageZero (upcoming brand/domain: **HashBooks** / `hashbooks.org`) is a single-bi
 
 ```bash
 # Run locally (HTTP loopback dev mode)
-go run ./cmd/pagezero serve -addr :8080 -data ./data -insecure-http
+go run ./cmd/hashbooks serve -addr :8080 -data ./data -insecure-http
 
 # Build PGO-optimized static binary
-go build -pgo=auto ./cmd/pagezero
+go build -pgo=auto ./cmd/hashbooks
 
 # Backup, verify, inspect, or salvage a data directory
-go run ./cmd/pagezero backup  -data ./data -out ./backup-dir
-go run ./cmd/pagezero verify  -dir ./backup-dir
-go run ./cmd/pagezero inspect -dir ./data
-go run ./cmd/pagezero salvage -in ./data -out ./salvaged-dir
+go run ./cmd/hashbooks backup  -data ./data -out ./backup-dir
+go run ./cmd/hashbooks verify  -data ./backup-dir
+go run ./cmd/hashbooks inspect -data ./data
+go run ./cmd/hashbooks salvage -data ./data -out ./salvaged-dir
 
 # Full verification gate
 gofmt -l . && go build ./... && go vet ./... && staticcheck ./... && golangci-lint run ./... && go test -race ./...

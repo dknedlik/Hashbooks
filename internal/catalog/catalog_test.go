@@ -31,9 +31,9 @@ import (
 	"testing"
 	"time"
 
-	"pagezero/internal/model"
-	"pagezero/internal/service"
-	"pagezero/internal/store"
+	"hashbooks/internal/model"
+	"hashbooks/internal/service"
+	"hashbooks/internal/store"
 )
 
 func must[T any](t *testing.T, v T, err error) T {
@@ -154,7 +154,7 @@ func TestSearchAndMaterialize(t *testing.T) {
 	const isbn = "9780140449136"
 	var searches, isbnCalls, editions atomic.Int32
 	server := mock(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.UserAgent() != "PageZero/0.1 (+https://hashbooks.org)" {
+		if r.UserAgent() != "HashBooks/0.1 (+https://hashbooks.org)" {
 			t.Errorf("user agent = %q", r.UserAgent())
 		}
 		switch r.URL.Path {

@@ -17,9 +17,9 @@ import (
 	"testing"
 	"time"
 
-	"pagezero/internal/model"
-	"pagezero/internal/service"
-	"pagezero/internal/store"
+	"hashbooks/internal/model"
+	"hashbooks/internal/service"
+	"hashbooks/internal/store"
 )
 
 const password = "test password"
@@ -264,11 +264,24 @@ func TestMCPTokenIsolationAndScopes(t *testing.T) {
 	f := newFixture(t)
 	raw, tok, err := f.s.CreateAccessToken(f.alice.ID, "Reader", model.ScopeRead)
 	wantErr(t, err, nil)
-	if !strings.HasPrefix(raw, "pz_") || len(raw) != 46 || tok.TokenHash != sha256.Sum256([]byte(raw)) {
+	if !strings.HasPrefix(raw, "hb_") || len(raw) != 46 || tok.TokenHash != sha256.Sum256([]byte(raw)) {
 		t.Fatal("invalid opaque token")
 	}
-	_, _, err = f.s.AuthenticateToken(strings.TrimPrefix(raw, "pz_"), model.ScopeRead)
+	_, _, err = f.s.AuthenticateToken(strings.TrimPrefix(raw, "hb_"), model.ScopeRead)
 	wantErr(t, err, service.ErrUnauthorized)
+	// Legacy pz_ tokens persisted in existing stores remain valid.
+	legacyRaw := "pz_" + strings.TrimPrefix(raw, "hb_")
+	legacyTok, err := f.st.PutAccessToken(model.AccessToken{
+		UserID: f.alice.ID, TokenHash: sha256.Sum256([]byte(legacyRaw)),
+		Label: "Legacy", Scopes: model.ScopeRead, CreatedAt: f.now.Unix(),
+	})
+	wantErr(t, err, nil)
+	gotLegacy, _, err := f.s.AuthenticateToken(legacyRaw, model.ScopeRead)
+	wantErr(t, err, nil)
+	if gotLegacy.ID != legacyTok.ID {
+		t.Fatal("legacy pz_ token failed to authenticate")
+	}
+	wantErr(t, f.s.RevokeAccessToken(f.alice.ID, legacyTok.ID), nil)
 	_, _, err = f.s.AuthenticateToken(raw, model.ScopeRead|model.ScopeWrite)
 	wantErr(t, err, service.ErrScopeDenied)
 	*f.now = f.now.Add(time.Minute)

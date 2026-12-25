@@ -1,4 +1,4 @@
-// Package catalog discovers, materializes, and enriches books for PageZero.
+// Package catalog discovers, materializes, and enriches books for HashBooks.
 package catalog
 
 import (
@@ -14,9 +14,9 @@ import (
 	"sync"
 	"time"
 
-	"pagezero/internal/model"
-	"pagezero/internal/service"
-	"pagezero/internal/store"
+	"hashbooks/internal/model"
+	"hashbooks/internal/service"
+	"hashbooks/internal/store"
 )
 
 type Options struct {
@@ -108,7 +108,7 @@ func New(st *store.Store, svc *service.Service, opts Options) *Catalog {
 		opts.CoverDir = "covers"
 	}
 	if opts.UserAgent == "" {
-		opts.UserAgent = "PageZero/0.1 (+https://hashbooks.org)"
+		opts.UserAgent = "HashBooks/0.1 (+https://hashbooks.org)"
 	}
 	if opts.SearchTimeout <= 0 {
 		opts.SearchTimeout = 2 * time.Second

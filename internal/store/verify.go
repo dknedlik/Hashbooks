@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"math"
 
-	"pagezero/internal/model"
+	"hashbooks/internal/model"
 )
 
 // VerifyInvariants checks the store's in-memory indexes against their records.

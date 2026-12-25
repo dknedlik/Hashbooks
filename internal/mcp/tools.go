@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"pagezero/internal/model"
-	"pagezero/internal/service"
+	"hashbooks/internal/model"
+	"hashbooks/internal/service"
 )
 
 const (

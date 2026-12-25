@@ -5,7 +5,7 @@ import (
 	"slices"
 	"sync"
 
-	"pagezero/internal/model"
+	"hashbooks/internal/model"
 )
 
 type userLibrary struct {

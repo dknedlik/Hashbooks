@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"pagezero/internal/model"
-	"pagezero/internal/service"
+	"hashbooks/internal/model"
+	"hashbooks/internal/service"
 )
 
 func assertValidSafeSVG(t *testing.T, name string, raw template.HTML) {

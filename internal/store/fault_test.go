@@ -6,7 +6,7 @@ import (
 	"syscall"
 	"testing"
 
-	"pagezero/internal/model"
+	"hashbooks/internal/model"
 )
 
 func TestFaultInjection(t *testing.T) {

@@ -90,5 +90,5 @@ Inspired by Apple Books' calm visual restraint, without single-ecosystem streak 
 
 - **Mobile-First Visual UI Pass:** Mobile-first base styles with `min-width` breakpoints, thumb-friendly mobile navigation, `≥ 44 px` touch targets, cover-centric + compact shelf view toggle, and optional `<datalist>` search autocomplete.
 - **\$5 VPS Concurrency Load Test:** Benchmark sustained multi-user RPS, p50/p95/p99 latency, GC pauses, and peak RSS under `GOMAXPROCS=1` / `GOMEMLIMIT=512MiB` with 90/10 read/write mix through the group-commit WAL.
-- **Production Auth Flag:** `-disable-local-auth` (`PZ_DISABLE_LOCAL_AUTH`) for OAuth-only public deployments.
-- **Brand & Seed Tooling:** Rename `pagezero` → `hashbooks` (`hashbooks.org`), build `cmd/pz-seed` offline Open Library bulk dump seeder (top 500k–1M works into a pre-warmed `snapshot.bin`), and optionally add secondary L2 metadata fallback adapters (Google Books / Audnexus) behind explicit config.
+- **Production Auth Flag:** `-disable-local-auth` (`HB_DISABLE_LOCAL_AUTH`) for OAuth-only public deployments.
+- **Seed Tooling:** Build `cmd/hb-seed` offline Open Library bulk dump seeder (top 500k–1M works into a pre-warmed `snapshot.bin`), and optionally add secondary L2 metadata fallback adapters (Google Books / Audnexus) behind explicit config.

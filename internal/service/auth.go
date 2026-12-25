@@ -21,7 +21,7 @@ import (
 	"strings"
 	"time"
 
-	"pagezero/internal/model"
+	"hashbooks/internal/model"
 )
 
 const maxPasswordIterations = 10_000_000
@@ -589,7 +589,7 @@ func VerifyCSRF(csrfSecret [32]byte, action, token string) bool {
 }
 
 func (s *Service) CreateAccessToken(userID uint32, label string, scopes model.TokenScope) (string, model.AccessToken, error) {
-	raw, err := randomToken("pz_")
+	raw, err := randomToken("hb_")
 	if err != nil {
 		return "", model.AccessToken{}, err
 	}
@@ -604,7 +604,7 @@ func (s *Service) CreateAccessToken(userID uint32, label string, scopes model.To
 }
 
 func (s *Service) AuthenticateToken(rawToken string, required model.TokenScope) (model.AccessToken, model.User, error) {
-	if !strings.HasPrefix(rawToken, "pz_") {
+	if !strings.HasPrefix(rawToken, "hb_") && !strings.HasPrefix(rawToken, "pz_") {
 		return model.AccessToken{}, model.User{}, ErrUnauthorized
 	}
 	hash := sha256.Sum256([]byte(rawToken))

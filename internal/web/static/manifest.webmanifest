@@ -1,6 +1,6 @@
 {
-  "name": "PageZero",
-  "short_name": "PageZero",
+  "name": "HashBooks",
+  "short_name": "HashBooks",
   "description": "A quiet, fast, Zero-JS personal reading tracker.",
   "start_url": "/shelf",
   "display": "standalone",

@@ -1,5 +1,5 @@
 // Package mcp implements a pure-stdlib JSON-RPC 2.0 MCP HTTP server on top of
-// PageZero's shared service and catalog layers.
+// HashBooks's shared service and catalog layers.
 package mcp
 
 import (
@@ -11,14 +11,14 @@ import (
 	"net/http"
 	"strings"
 
-	"pagezero/internal/catalog"
-	"pagezero/internal/model"
-	"pagezero/internal/service"
+	"hashbooks/internal/catalog"
+	"hashbooks/internal/model"
+	"hashbooks/internal/service"
 )
 
 const (
 	protocolVersion = "2025-03-26"
-	serverName      = "pagezero"
+	serverName      = "hashbooks"
 	serverVersion   = "0.1.0"
 	maxRequestBody  = 1 << 20
 	maxBatchSize    = 32
@@ -277,7 +277,7 @@ func validID(raw json.RawMessage) bool {
 }
 
 func writeUnauthorized(w http.ResponseWriter) {
-	w.Header().Set("WWW-Authenticate", `Bearer realm="pagezero"`)
+	w.Header().Set("WWW-Authenticate", `Bearer realm="hashbooks"`)
 	http.Error(w, "unauthorized", http.StatusUnauthorized)
 }
 

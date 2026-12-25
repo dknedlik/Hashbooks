@@ -18,10 +18,10 @@ import (
 	"strings"
 	"time"
 
-	"pagezero/internal/catalog"
-	"pagezero/internal/model"
-	"pagezero/internal/service"
-	"pagezero/internal/store"
+	"hashbooks/internal/catalog"
+	"hashbooks/internal/model"
+	"hashbooks/internal/service"
+	"hashbooks/internal/store"
 )
 
 // Static labels and option lists for templates.
@@ -456,7 +456,7 @@ func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 		Providers []oauthProviderButton
 		AnonCSRF  string
 	}{
-		pageBase:  s.baseData(w, r, "PageZero — Quiet Reading Tracker", "", nil, nil),
+		pageBase:  s.baseData(w, r, "HashBooks — Quiet Reading Tracker", "", nil, nil),
 		Providers: s.enabledProviders(),
 		AnonCSRF:  s.ensureAnonCSRF(w, r),
 	}
@@ -483,7 +483,7 @@ func (s *Server) handleLoginGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	view := authViewData{
-		pageBase:  s.baseData(w, r, "Sign in — PageZero", "login", nil, nil),
+		pageBase:  s.baseData(w, r, "Sign in — HashBooks", "login", nil, nil),
 		Mode:      "login",
 		AnonCSRF:  s.ensureAnonCSRF(w, r),
 		Providers: s.enabledProviders(),
@@ -527,7 +527,7 @@ func (s *Server) handleAuthTOTPPost(w http.ResponseWriter, r *http.Request) {
 	s.oauth2FAMu.Unlock()
 	if !exists {
 		s.render(w, "auth.html", http.StatusUnauthorized, authViewData{
-			pageBase:  s.baseData(w, r, "Sign in — PageZero", "login", nil, nil),
+			pageBase:  s.baseData(w, r, "Sign in — HashBooks", "login", nil, nil),
 			Mode:      "login",
 			AnonCSRF:  s.ensureAnonCSRF(w, r),
 			FormError: "Two-factor verification expired. Please sign in again.",
@@ -537,7 +537,7 @@ func (s *Server) handleAuthTOTPPost(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := s.svc.VerifyUserTOTP(pending.userID, code); err != nil {
 		s.render(w, "auth.html", http.StatusUnauthorized, authViewData{
-			pageBase:      s.baseData(w, r, "Two-Factor Verification — PageZero", "login", nil, nil),
+			pageBase:      s.baseData(w, r, "Two-Factor Verification — HashBooks", "login", nil, nil),
 			Mode:          "login",
 			NeedTOTP:      true,
 			TOTPChallenge: nonce,
@@ -573,7 +573,7 @@ func (s *Server) handleLoginPost(w http.ResponseWriter, r *http.Request) {
 	res, err := s.svc.LoginLocal(identifier, password, totp)
 	if err != nil {
 		view := authViewData{
-			pageBase:   s.baseData(w, r, "Sign in — PageZero", "login", nil, nil),
+			pageBase:   s.baseData(w, r, "Sign in — HashBooks", "login", nil, nil),
 			Mode:       "login",
 			AnonCSRF:   s.ensureAnonCSRF(w, r),
 			Identifier: identifier,
@@ -600,7 +600,7 @@ func (s *Server) handleRegisterGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.render(w, "auth.html", http.StatusOK, authViewData{
-		pageBase:  s.baseData(w, r, "Create account — PageZero", "register", nil, nil),
+		pageBase:  s.baseData(w, r, "Create account — HashBooks", "register", nil, nil),
 		Mode:      "register",
 		AnonCSRF:  s.ensureAnonCSRF(w, r),
 		Providers: s.enabledProviders(),
@@ -634,7 +634,7 @@ func (s *Server) handleRegisterPost(w http.ResponseWriter, r *http.Request) {
 			status = http.StatusConflict
 		}
 		s.render(w, "auth.html", status, authViewData{
-			pageBase:  s.baseData(w, r, "Create account — PageZero", "register", nil, nil),
+			pageBase:  s.baseData(w, r, "Create account — HashBooks", "register", nil, nil),
 			Mode:      "register",
 			AnonCSRF:  s.ensureAnonCSRF(w, r),
 			Handle:    handle,
@@ -1367,7 +1367,7 @@ func (s *Server) handleBookGet(w http.ResponseWriter, r *http.Request) {
 			Label string
 		}
 	}{
-		pageBase:           s.baseData(w, r, detail.Work.Title+" — PageZero", "shelf", &user, &sess, actions...),
+		pageBase:           s.baseData(w, r, detail.Work.Title+" — HashBooks", "shelf", &user, &sess, actions...),
 		Detail:             detail,
 		CurrentEdition:     currentEd,
 		CoverURL:           s.coverURL(currentEd),
@@ -1903,7 +1903,7 @@ func (s *Server) handleAddGet(w http.ResponseWriter, r *http.Request) {
 		Formats       []optionItem
 		Statuses      []optionItem
 	}{
-		pageBase:      s.baseData(w, r, "Add Books — PageZero", "add", &user, &sess, "logout", "add", "add_manual"),
+		pageBase:      s.baseData(w, r, "Add Books — HashBooks", "add", &user, &sess, "logout", "add", "add_manual"),
 		Query:         query,
 		IncludeRemote: includeRemote,
 		Hits:          hits,
@@ -2154,7 +2154,7 @@ func (s *Server) handleImportGet(w http.ResponseWriter, r *http.Request) {
 		pageBase
 		Jobs []importJobView
 	}{
-		pageBase: s.baseData(w, r, "Import Library — PageZero", "import", &user, &sess, "logout", "import"),
+		pageBase: s.baseData(w, r, "Import Library — HashBooks", "import", &user, &sess, "logout", "import"),
 		Jobs:     jobs,
 	}
 	s.render(w, "import.html", http.StatusOK, data)
@@ -2194,7 +2194,7 @@ func (s *Server) handleImportPost(w http.ResponseWriter, r *http.Request) {
 		Heading  string
 		Subtitle string
 	}{
-		pageBase: s.baseData(w, r, "Importing Library — PageZero", "import", &user, &sess, "logout"),
+		pageBase: s.baseData(w, r, "Importing Library — HashBooks", "import", &user, &sess, "logout"),
 	}
 
 	// Stream live chunked HTML progress with zero JavaScript.
@@ -2330,7 +2330,7 @@ func (s *Server) handleImportDetail(w http.ResponseWriter, r *http.Request) {
 		ResolveCSRF string
 		RematchCSRF string
 	}{
-		pageBase: s.baseData(w, r, fmt.Sprintf("Import #%d — PageZero", job.ID), "import", &user, &sess, "logout", resolveAction, rematchAction),
+		pageBase: s.baseData(w, r, fmt.Sprintf("Import #%d — HashBooks", job.ID), "import", &user, &sess, "logout", resolveAction, rematchAction),
 		Job: importJobView{
 			ImportJob:   job,
 			SourceLabel: importSourceLabel(job.Source),
@@ -2392,7 +2392,7 @@ func (s *Server) handleImportRematch(w http.ResponseWriter, r *http.Request) {
 		Heading  string
 		Subtitle string
 	}{
-		pageBase: s.baseData(w, r, fmt.Sprintf("Re-matching Import #%d — PageZero", jobID), "import", &user, &sess, "logout"),
+		pageBase: s.baseData(w, r, fmt.Sprintf("Re-matching Import #%d — HashBooks", jobID), "import", &user, &sess, "logout"),
 		Heading:  fmt.Sprintf("Re-matching %d unresolved rows…", len(rowTitles)),
 		Subtitle: "Keep this tab open while rows are re-checked against Open Library. No JavaScript required.",
 	}
@@ -2758,7 +2758,7 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		GenreSVG    template.HTML
 		FormatSVG   template.HTML
 	}{
-		pageBase:    s.baseData(w, r, "Stats — PageZero", "stats", &user, &sess, "logout"),
+		pageBase:    s.baseData(w, r, "Stats — HashBooks", "stats", &user, &sess, "logout"),
 		Stats:       stats,
 		YearLinks:   yearLinks,
 		FilterMenus: filterMenus,
@@ -2853,7 +2853,7 @@ func (s *Server) handleSettingsGet(w http.ResponseWriter, r *http.Request) {
 		Providers     []oauthProviderButton
 		Goal          model.YearlyGoal
 	}{
-		pageBase:      s.baseData(w, r, "Settings — PageZero", "settings", &user, &sess, actions...),
+		pageBase:      s.baseData(w, r, "Settings — HashBooks", "settings", &user, &sess, actions...),
 		HasPassword:   hasPassword,
 		TOTPEnabled:   totpEnabled,
 		TOTPPending:   totpSecretB32 != "",
@@ -3168,7 +3168,7 @@ func (s *Server) handleExportJSON(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Content-Disposition", `attachment; filename="pagezero-export.json"`)
+	w.Header().Set("Content-Disposition", `attachment; filename="hashbooks-export.json"`)
 	if err := s.svc.ExportJSON(user.ID, w); err != nil {
 		http.Error(w, "export failed", http.StatusInternalServerError)
 	}
@@ -3180,7 +3180,7 @@ func (s *Server) handleExportCSV(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
-	w.Header().Set("Content-Disposition", `attachment; filename="pagezero-export.csv"`)
+	w.Header().Set("Content-Disposition", `attachment; filename="hashbooks-export.csv"`)
 	if err := s.svc.ExportCSV(user.ID, w); err != nil {
 		http.Error(w, "export failed", http.StatusInternalServerError)
 	}

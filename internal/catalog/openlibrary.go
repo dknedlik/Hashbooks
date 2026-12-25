@@ -14,8 +14,8 @@ import (
 	"time"
 	"unicode"
 
-	"pagezero/internal/model"
-	"pagezero/internal/store"
+	"hashbooks/internal/model"
+	"hashbooks/internal/store"
 )
 
 type SearchOptions struct {

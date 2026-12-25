@@ -8,7 +8,7 @@ import (
 	"strconv"
 	"sync"
 
-	"pagezero/internal/model"
+	"hashbooks/internal/model"
 )
 
 const (
@@ -336,7 +336,7 @@ func renderShelfFast(w http.ResponseWriter, data *shelfPageData) {
   <meta name="theme-color" content="#2C5530">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
-  <title>Shelf — PageZero</title>
+  <title>Shelf — HashBooks</title>
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" type="image/svg+xml" href="/static/icon.svg">
   <link rel="apple-touch-icon" href="/static/icon.svg">
@@ -346,8 +346,8 @@ func renderShelfFast(w http.ResponseWriter, data *shelfPageData) {
   <header class="site-header">
     <div class="container nav-bar">
       <a class="brand" href="/shelf">
-        <span class="brand-mark" aria-hidden="true">P</span>
-        <span>PageZero</span>
+        <span class="brand-mark" aria-hidden="true">#</span>
+        <span>HashBooks</span>
       </a>
       <nav class="nav-links" aria-label="Primary">
         <a href="/shelf" aria-current="page">Shelf</a>
@@ -696,7 +696,7 @@ func renderShelfFast(w http.ResponseWriter, data *shelfPageData) {
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <span>PageZero — quiet, private, zero-JS reading log.</span>
+      <span>HashBooks — quiet, private, zero-JS reading log.</span>
       <span>Your library, exportable anytime.</span>
     </div>
   </footer>

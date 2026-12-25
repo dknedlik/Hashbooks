@@ -9,8 +9,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"pagezero/internal/model"
-	"pagezero/internal/service"
+	"hashbooks/internal/model"
+	"hashbooks/internal/service"
 )
 
 // FacetBar represents a single labelled horizontal bar inside RenderFacetBarsSVG.

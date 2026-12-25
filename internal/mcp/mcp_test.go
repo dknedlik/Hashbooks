@@ -11,11 +11,11 @@ import (
 	"testing"
 	"time"
 
-	"pagezero/internal/catalog"
-	"pagezero/internal/mcp"
-	"pagezero/internal/model"
-	"pagezero/internal/service"
-	"pagezero/internal/store"
+	"hashbooks/internal/catalog"
+	"hashbooks/internal/mcp"
+	"hashbooks/internal/model"
+	"hashbooks/internal/service"
+	"hashbooks/internal/store"
 )
 
 const (
@@ -354,7 +354,7 @@ func TestProtocolLifecycleAndErrors(t *testing.T) {
 		ServerInfo      map[string]string `json:"serverInfo"`
 	}
 	noErr(t, json.Unmarshal(resp.Result, &initOut))
-	if initOut.ProtocolVersion != "2025-03-26" || initOut.ServerInfo["name"] != "pagezero" || initOut.ServerInfo["version"] != "0.1.0" || initOut.Capabilities["tools"] == nil {
+	if initOut.ProtocolVersion != "2025-03-26" || initOut.ServerInfo["name"] != "hashbooks" || initOut.ServerInfo["version"] != "0.1.0" || initOut.Capabilities["tools"] == nil {
 		t.Fatalf("unexpected initialize result: %+v", initOut)
 	}
 
@@ -388,12 +388,12 @@ func TestAuthScopesRevocationAndLSN(t *testing.T) {
 	ping := []byte(`{"jsonrpc":"2.0","id":1,"method":"ping"}`)
 
 	// Missing / malformed / unknown tokens -> 401 + WWW-Authenticate.
-	for _, auth := range []string{"", "Basic dXNlcjpwYXNz", "Bearer ", "Bearer a b", "Bearer pz_nonexistent", "Bearer not_pz_token"} {
+	for _, auth := range []string{"", "Basic dXNlcjpwYXNz", "Bearer ", "Bearer a b", "Bearer hb_nonexistent", "Bearer not_hb_token"} {
 		rec := e.doRaw(t, http.MethodPost, auth, ping)
 		if rec.Code != http.StatusUnauthorized {
 			t.Fatalf("auth %q status = %d, want 401", auth, rec.Code)
 		}
-		if got := rec.Header().Get("WWW-Authenticate"); got != `Bearer realm="pagezero"` {
+		if got := rec.Header().Get("WWW-Authenticate"); got != `Bearer realm="hashbooks"` {
 			t.Fatalf("WWW-Authenticate = %q", got)
 		}
 	}

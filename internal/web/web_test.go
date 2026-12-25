@@ -34,11 +34,11 @@ import (
 	"testing"
 	"time"
 
-	"pagezero/internal/catalog"
-	"pagezero/internal/mcp"
-	"pagezero/internal/model"
-	"pagezero/internal/service"
-	"pagezero/internal/store"
+	"hashbooks/internal/catalog"
+	"hashbooks/internal/mcp"
+	"hashbooks/internal/model"
+	"hashbooks/internal/service"
+	"hashbooks/internal/store"
 )
 
 var (
@@ -108,7 +108,7 @@ func newTestEnv(t *testing.T, opts Options) *testEnv {
 
 func (e *testEnv) do(method, target string, body io.Reader, contentType string, cookies []*http.Cookie, headers map[string]string) *httptest.ResponseRecorder {
 	req := httptest.NewRequest(method, target, body)
-	req.Host = "pagezero.test"
+	req.Host = "hashbooks.test"
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
 	}
@@ -391,7 +391,7 @@ func TestCSRFAandDevCookieSecurity(t *testing.T) {
 		strings.NewReader(url.Values{"csrf": {csrfTok}, "identifier": {"bob"}, "password": {"long-secret-pass"}}.Encode()),
 		"application/x-www-form-urlencoded",
 		[]*http.Cookie{csrfC},
-		map[string]string{"Origin": "https://pagezero.test"},
+		map[string]string{"Origin": "https://hashbooks.test"},
 	)
 	if recBadScheme.Code != http.StatusForbidden {
 		t.Errorf("origin scheme mismatch: expected 403, got %d", recBadScheme.Code)
@@ -585,15 +585,15 @@ func TestEndToEndFlowsAndImportAndMCPToken(t *testing.T) {
 	tokRec := env.postForm("/settings/tokens/create", url.Values{
 		"csrf": {tokCSRF}, "label": {"Test Agent"}, "scopes": {"read"},
 	}, sid)
-	newTokCookie := findCookie(tokRec, "pz_newtok")
+	newTokCookie := findCookie(tokRec, "hb_newtok")
 	if newTokCookie == nil {
 		t.Fatal("expected one-time token flash cookie")
 	}
 	firstSettings := env.get("/settings", sid, newTokCookie)
-	reTok := regexp.MustCompile(`(pz_[A-Za-z0-9_-]+)`)
+	reTok := regexp.MustCompile(`(hb_[A-Za-z0-9_-]+)`)
 	m := reTok.FindStringSubmatch(firstSettings.Body.String())
 	if len(m) != 2 {
-		t.Fatalf("expected raw pz_... token shown once on /settings")
+		t.Fatalf("expected raw hb_... token shown once on /settings")
 	}
 	rawToken := m[1]
 	// Second GET must NOT display raw token again.
@@ -727,7 +727,7 @@ func TestOAuthGoogleGitHubAppleAndAccountLinking(t *testing.T) {
 					sub = "apple-sub-ada"
 				}
 				claims, _ := json.Marshal(map[string]any{
-					"iss": "https://appleid.apple.com", "aud": "org.pagezero.web", "sub": sub,
+					"iss": "https://appleid.apple.com", "aud": "org.hashbooks.web", "sub": sub,
 					"exp":   time.Date(2026, 6, 15, 13, 0, 0, 0, time.UTC).Unix(),
 					"nonce": lastAppleNonce, "email": "apple@example.com", "email_verified": "true",
 				})
@@ -762,7 +762,7 @@ func TestOAuthGoogleGitHubAppleAndAccountLinking(t *testing.T) {
 			AuthURL: "https://mock.github/auth", TokenURL: "https://mock.github/token", UserInfoURL: "https://mock.github/user", EmailsURL: "https://mock.github/emails",
 		},
 		Apple: AppleOAuthConfig{
-			ClientID: "org.pagezero.web", TeamID: "TEAM123", KeyID: "KEY123", PrivateKeyPEM: ecPEM,
+			ClientID: "org.hashbooks.web", TeamID: "TEAM123", KeyID: "KEY123", PrivateKeyPEM: ecPEM,
 			AuthURL: "https://mock.apple/auth", TokenURL: "https://mock.apple/token", JWKSURL: "https://mock.apple/keys",
 		},
 	})
@@ -974,9 +974,9 @@ func TestIPLimiterBoundedLRU(t *testing.T) {
 
 func TestQREncoderAllSizes(t *testing.T) {
 	samples := []string{
-		"otpauth://totp/PZ:a@b.co?secret=JBSWY3DPEHPK3PXP",
-		"otpauth://totp/PageZero:reader@example.com?issuer=PageZero&secret=JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP",
-		"otpauth://totp/PageZero:very-long-account-name@subdomain.example.org?issuer=PageZero&secret=ABCDEFGHIJKLMNOPQRSTUVWXYZ234567&algorithm=SHA1&digits=6&period=30",
+		"otpauth://totp/HB:a@b.co?secret=JBSWY3DPEHPK3PXP",
+		"otpauth://totp/HashBooks:reader@example.com?issuer=HashBooks&secret=JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP",
+		"otpauth://totp/HashBooks:very-long-account-name@subdomain.example.org?issuer=HashBooks&secret=ABCDEFGHIJKLMNOPQRSTUVWXYZ234567&algorithm=SHA1&digits=6&period=30",
 		strings.Repeat("Q", 200), // Version 10-M near-max capacity
 	}
 	for i, s := range samples {

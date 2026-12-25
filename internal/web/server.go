@@ -1,4 +1,4 @@
-// Package web implements PageZero's Zero-JS server-rendered HTTP interface
+// Package web implements HashBooks's Zero-JS server-rendered HTTP interface
 // using only the Go standard library.
 package web
 
@@ -19,11 +19,11 @@ import (
 	"sync"
 	"time"
 
-	"pagezero/internal/catalog"
-	"pagezero/internal/mcp"
-	"pagezero/internal/model"
-	"pagezero/internal/service"
-	"pagezero/internal/store"
+	"hashbooks/internal/catalog"
+	"hashbooks/internal/mcp"
+	"hashbooks/internal/model"
+	"hashbooks/internal/service"
+	"hashbooks/internal/store"
 )
 
 //go:embed templates/*.html
@@ -65,7 +65,7 @@ type Options struct {
 	DisableRateLimit bool
 }
 
-// Server serves PageZero's Zero-JS HTML app, covers, static assets, and optional MCP endpoint.
+// Server serves HashBooks's Zero-JS HTML app, covers, static assets, and optional MCP endpoint.
 type Server struct {
 	st     *store.Store
 	svc    *service.Service
@@ -232,7 +232,7 @@ func New(st *store.Store, svc *service.Service, cat *catalog.Catalog, mcpSrv *mc
 		opts.Now = time.Now
 	}
 	if strings.TrimSpace(opts.Issuer) == "" {
-		opts.Issuer = "PageZero"
+		opts.Issuer = "HashBooks"
 	}
 	sub, err := fs.Sub(staticFS, "static")
 	if err != nil {
@@ -695,9 +695,9 @@ func (s *Server) requireCSRF(w http.ResponseWriter, r *http.Request, sess model.
 }
 
 func (s *Server) flashCookieName(kind string) string {
-	prefix := "__Host-pz_"
+	prefix := "__Host-hb_"
 	if s.opts.InsecureHTTP {
-		prefix = "pz_"
+		prefix = "hb_"
 	}
 	return prefix + kind
 }
@@ -740,9 +740,9 @@ func (s *Server) popFlash(w http.ResponseWriter, r *http.Request) (msg, errMsg s
 
 func (s *Server) tokFlashCookieName() string {
 	if s.opts.InsecureHTTP {
-		return "pz_newtok"
+		return "hb_newtok"
 	}
-	return "__Host-pz_newtok"
+	return "__Host-hb_newtok"
 }
 
 func (s *Server) storeOneTimeToken(w http.ResponseWriter, userID uint32, label, raw string) {
@@ -855,7 +855,7 @@ func (s *Server) renderError(w http.ResponseWriter, r *http.Request, status int,
 		Heading string
 		Message string
 	}{
-		pageBase: s.baseData(w, r, fmt.Sprintf("%d — PageZero", status), "", userPtr, sessPtr, actions...),
+		pageBase: s.baseData(w, r, fmt.Sprintf("%d — HashBooks", status), "", userPtr, sessPtr, actions...),
 		Status:   status,
 		Heading:  http.StatusText(status),
 		Message:  message,

@@ -1,4 +1,4 @@
-// Package store implements PageZero's in-process catalog, accounts, and libraries.
+// Package store implements HashBooks's in-process catalog, accounts, and libraries.
 package store
 
 import (
@@ -10,7 +10,7 @@ import (
 	"sync/atomic"
 	"syscall"
 
-	"pagezero/internal/model"
+	"hashbooks/internal/model"
 )
 
 type Options struct {

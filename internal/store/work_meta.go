@@ -1,7 +1,7 @@
 package store
 
 import (
-	"pagezero/internal/model"
+	"hashbooks/internal/model"
 )
 
 type classificationRecord struct {

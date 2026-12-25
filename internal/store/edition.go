@@ -4,7 +4,7 @@ import (
 	"math"
 	"slices"
 
-	"pagezero/internal/model"
+	"hashbooks/internal/model"
 )
 
 const (

@@ -6,7 +6,7 @@ import (
 	"maps"
 	"slices"
 
-	"pagezero/internal/model"
+	"hashbooks/internal/model"
 )
 
 type bookTextRecord struct {

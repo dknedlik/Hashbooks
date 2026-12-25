@@ -1,4 +1,4 @@
-// Package service implements PageZero's shared account and reading operations.
+// Package service implements HashBooks's shared account and reading operations.
 package service
 
 import (
@@ -6,8 +6,8 @@ import (
 	"sync"
 	"time"
 
-	"pagezero/internal/model"
-	"pagezero/internal/store"
+	"hashbooks/internal/model"
+	"hashbooks/internal/store"
 )
 
 var (
@@ -49,7 +49,7 @@ func New(st *store.Store, opts Options) *Service {
 	if opts.SessionTTL <= 0 {
 		opts.SessionTTL = 30 * 24 * time.Hour
 	}
-	dummy, _ := hashPassword("pagezero-dummy-password", opts.PBKDF2Iterations)
+	dummy, _ := hashPassword("hashbooks-dummy-password", opts.PBKDF2Iterations)
 	return &Service{st: st, opts: opts, totpKey: sync.OnceValues(st.TOTPKey), dummyHash: dummy, totpSteps: make(map[uint32]int64)}
 }
 

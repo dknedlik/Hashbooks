@@ -8,10 +8,10 @@ import (
 	"testing"
 	"time"
 
-	"pagezero/internal/catalog"
-	"pagezero/internal/model"
-	"pagezero/internal/service"
-	"pagezero/internal/store"
+	"hashbooks/internal/catalog"
+	"hashbooks/internal/model"
+	"hashbooks/internal/service"
+	"hashbooks/internal/store"
 )
 
 func seedBench500(b *testing.B) (*Server, *http.Cookie, uint32) {
@@ -203,7 +203,7 @@ func BenchmarkSSRShelf(b *testing.B) {
 	b.ResetTimer()
 	for b.Loop() {
 		req := httptest.NewRequest(http.MethodGet, "/shelf?show=all", nil)
-		req.Host = "pagezero.test"
+		req.Host = "hashbooks.test"
 		req.AddCookie(cookie)
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)
@@ -218,7 +218,7 @@ func BenchmarkSSRShelfPage(b *testing.B) {
 	b.ResetTimer()
 	for b.Loop() {
 		req := httptest.NewRequest(http.MethodGet, "/shelf", nil)
-		req.Host = "pagezero.test"
+		req.Host = "hashbooks.test"
 		req.AddCookie(cookie)
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)
@@ -234,7 +234,7 @@ func BenchmarkSSRShelfGzip(b *testing.B) {
 	b.ResetTimer()
 	for b.Loop() {
 		req := httptest.NewRequest(http.MethodGet, "/shelf?show=all", nil)
-		req.Host = "pagezero.test"
+		req.Host = "hashbooks.test"
 		req.Header.Set("Accept-Encoding", "gzip")
 		req.AddCookie(cookie)
 		rec := httptest.NewRecorder()
@@ -256,7 +256,7 @@ func BenchmarkSSRBook(b *testing.B) {
 	b.ResetTimer()
 	for b.Loop() {
 		req := httptest.NewRequest(http.MethodGet, target, nil)
-		req.Host = "pagezero.test"
+		req.Host = "hashbooks.test"
 		req.AddCookie(cookie)
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)
@@ -271,7 +271,7 @@ func BenchmarkSSRStatsSVG(b *testing.B) {
 	b.ResetTimer()
 	for b.Loop() {
 		req := httptest.NewRequest(http.MethodGet, "/stats?year=2026", nil)
-		req.Host = "pagezero.test"
+		req.Host = "hashbooks.test"
 		req.AddCookie(cookie)
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)

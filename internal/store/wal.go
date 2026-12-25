@@ -12,7 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 
-	"pagezero/internal/model"
+	"hashbooks/internal/model"
 )
 
 const (

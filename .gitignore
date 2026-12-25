@@ -1,5 +1,4 @@
 # Binaries and build artifacts
-/pagezero
 /hashbooks
 *.exe
 *.exe~

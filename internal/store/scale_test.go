@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"pagezero/internal/model"
+	"hashbooks/internal/model"
 )
 
 type scale struct {
