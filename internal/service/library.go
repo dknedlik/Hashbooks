@@ -497,6 +497,33 @@ func (s *Service) SetOwnedFormats(userID, workID uint32, owned model.OwnedFormat
 	return s.editBook(userID, workID, func(b *model.UserBook) { b.OwnedFormats = owned })
 }
 
+// ChangeEdition switches the user's selected edition for a book already in
+// their library without overwriting rating, review, shelves, or read history.
+// If an in-progress read-through exists, its edition ID is updated as well.
+func (s *Service) ChangeEdition(userID, workID, editionID uint32) (model.UserBook, error) {
+	defer s.lockUser(userID)()
+	if editionID == 0 {
+		return model.UserBook{}, ErrInvalid
+	}
+	state, err := s.readingState(userID, workID)
+	if err != nil {
+		return model.UserBook{}, err
+	}
+	if _, _, err := s.catalog(workID, editionID); err != nil {
+		return model.UserBook{}, err
+	}
+	b := state.book
+	b.EditionID = editionID
+	if state.active.ID != 0 {
+		rt := state.active
+		rt.EditionID = editionID
+		if _, err := s.st.PutReadThrough(userID, rt); err != nil {
+			return model.UserBook{}, err
+		}
+	}
+	return s.saveBook(b)
+}
+
 func (s *Service) editBook(userID, workID uint32, edit func(*model.UserBook)) (model.UserBook, error) {
 	defer s.lockUser(userID)()
 	var b model.UserBook

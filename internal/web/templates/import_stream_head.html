@@ -24,6 +24,6 @@
   </header>
   <main>
     <div class="container stack">
-      <h1>Importing your library&hellip;</h1>
-      <p class="muted small">Keep this tab open while rows are matched and merged. No JavaScript required.</p>
+      <h1>{{if .Heading}}{{.Heading}}{{else}}Importing your library&hellip;{{end}}</h1>
+      <p class="muted small">{{if .Subtitle}}{{.Subtitle}}{{else}}Keep this tab open while rows are matched and merged. No JavaScript required.{{end}}</p>
       <ul class="stream-log">

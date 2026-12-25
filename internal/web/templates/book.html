@@ -212,9 +212,19 @@
         </form>
       </div>
 
-      {{if .Detail.Editions}}
-      <div>
-        <h3>Edition</h3>
+      {{if or .Detail.Editions .IsOLWork}}
+      <div id="editions" class="stack">
+        <div class="row-between">
+          <h3>Edition</h3>
+          {{if .IsOLWork}}
+            {{if .ShowRemoteEditions}}
+              <a class="small" href="/book/{{.Detail.Work.ID}}#editions">Hide Open Library editions</a>
+            {{else}}
+              <a class="small" href="/book/{{.Detail.Work.ID}}?editions=1#editions">Browse Open Library editions</a>
+            {{end}}
+          {{end}}
+        </div>
+        {{if .Detail.Editions}}
         <form method="post" action="/book/{{.Detail.Work.ID}}/edition" class="row">
           <input type="hidden" name="csrf" value="{{index .CSRF (printf "book:%d:edition" .Detail.Work.ID)}}">
           <select name="edition_id" aria-label="Choose edition">
@@ -226,6 +236,47 @@
           </select>
           <button class="btn btn-sm" type="submit">Switch</button>
         </form>
+        {{end}}
+        {{if .ShowRemoteEditions}}
+          {{if .RemoteEditionsErr}}
+            <p class="small muted">{{.RemoteEditionsErr}}</p>
+          {{else if .RemoteEditions}}
+            <div class="edition-list">
+              {{range .RemoteEditions}}
+                <div class="edition-row">
+                  <div class="edition-thumb">
+                    {{if .Edition.OpenLibraryCoverID}}
+                      <img src="/covers/preview/{{.Edition.OpenLibraryCoverID}}" alt="Cover preview" loading="lazy" decoding="async">
+                    {{else}}
+                      <span class="tiny muted">No cover</span>
+                    {{end}}
+                  </div>
+                  <div class="edition-meta">
+                    <div class="row">
+                      <strong>{{if .Edition.Title}}{{.Edition.Title}}{{else}}{{$.Detail.Work.Title}}{{end}}</strong>
+                      <span class="badge">{{formatName .Edition.Format}}</span>
+                    </div>
+                    <div class="tiny muted">
+                      {{if .Edition.PublishYear}}{{yearStr .Edition.PublishYear}}{{end}}
+                      {{if .Edition.PageCount}} &middot; {{.Edition.PageCount}} pages{{end}}
+                      {{if .Edition.AudioSeconds}} &middot; {{audioStr .Edition.AudioSeconds}}{{end}}
+                      {{if .Edition.Publisher}} &middot; {{.Edition.Publisher}}{{end}}
+                      {{if .Edition.Language}} &middot; {{.Edition.Language}}{{end}}
+                      {{if .Edition.ISBN13}} &middot; ISBN-13 {{.Edition.ISBN13}}{{else if .Edition.ISBN10}} &middot; ISBN-10 {{.Edition.ISBN10}}{{end}}
+                    </div>
+                  </div>
+                  <form method="post" action="/book/{{$.Detail.Work.ID}}/edition">
+                    <input type="hidden" name="csrf" value="{{index $.CSRF (printf "book:%d:edition" $.Detail.Work.ID)}}">
+                    <input type="hidden" name="edition_key" value="{{.Edition.OpenLibraryKey}}">
+                    <button class="btn btn-primary btn-sm" type="submit">Use this edition</button>
+                  </form>
+                </div>
+              {{end}}
+            </div>
+          {{else}}
+            <p class="small muted">No editions found on Open Library.</p>
+          {{end}}
+        {{end}}
       </div>
       {{end}}
 

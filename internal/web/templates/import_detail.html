@@ -59,13 +59,16 @@
               {{else if .RemoteCandidates}}
                 <p class="tiny muted">Open Library matches:</p>
                 {{range .RemoteCandidates}}
-                  <form method="post" action="/import/{{$.Job.ID}}/resolve" class="row">
+                  <form method="post" action="/import/{{$.Job.ID}}/resolve" class="candidate-row">
                     <input type="hidden" name="csrf" value="{{$.ResolveCSRF}}">
                     <input type="hidden" name="row_index" value="{{$rowIndex}}">
                     <input type="hidden" name="action" value="pick_work">
                     <input type="hidden" name="work_key" value="{{.Work.Key}}">
                     {{if .Edition.OpenLibraryKey}}<input type="hidden" name="edition_key" value="{{.Edition.OpenLibraryKey}}">{{end}}
-                    <span class="small">{{.Work.Title}}{{if .Work.Authors}} — {{join .Work.Authors ", "}}{{end}}{{if .Work.Year}} ({{yearStr .Work.Year}}){{end}}{{if .EditionCount}} &middot; {{.EditionCount}} editions{{end}}</span>
+                    {{if .Edition.OpenLibraryCoverID}}
+                      <img class="candidate-thumb" src="/covers/preview/{{.Edition.OpenLibraryCoverID}}" alt="Cover preview" loading="lazy" decoding="async">
+                    {{end}}
+                    <span class="small candidate-meta">{{.Work.Title}}{{if .Work.Authors}} — {{join .Work.Authors ", "}}{{end}}{{if .Work.Year}} ({{yearStr .Work.Year}}){{end}}{{if .EditionCount}} &middot; {{.EditionCount}} editions{{end}}</span>
                     <button class="btn btn-primary btn-sm" type="submit">Pick this book</button>
                   </form>
                 {{end}}

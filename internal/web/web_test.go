@@ -2,6 +2,7 @@ package web
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto"
 	"crypto/ecdsa"
@@ -17,6 +18,8 @@ import (
 	"encoding/pem"
 	"fmt"
 	"html"
+	"image"
+	"image/png"
 	"io"
 	"math/big"
 	"mime/multipart"
@@ -1144,16 +1147,31 @@ func TestImportRematchAndRemoteCandidatePicker(t *testing.T) {
 		t.Fatalf("cross-user POST %s = %d, want 404", rematchAction, crossRec.Code)
 	}
 
-	// Owner rematch resolves Shōgun and leaves Rare Title needing review.
-	rematchRec := env.postForm(rematchAction, url.Values{"csrf": {rematchCSRF}}, aliceCookie)
-	if rematchRec.Code != http.StatusSeeOther || rematchRec.Header().Get("Location") != detailURL {
-		t.Fatalf("POST %s = %d (%s)", rematchAction, rematchRec.Code, rematchRec.Header().Get("Location"))
+	// Owner rematch streams live chunked HTML progress (bypasses gzip) and resolves Shōgun.
+	rematchRec := env.do(http.MethodPost, rematchAction,
+		strings.NewReader(url.Values{"csrf": {rematchCSRF}}.Encode()),
+		"application/x-www-form-urlencoded",
+		[]*http.Cookie{aliceCookie},
+		map[string]string{"Sec-Fetch-Site": "same-origin", "Accept-Encoding": "gzip"},
+	)
+	if rematchRec.Code != http.StatusOK {
+		t.Fatalf("POST %s = %d, want 200 streaming HTML", rematchAction, rematchRec.Code)
 	}
-	flashCookies := rematchRec.Result().Cookies()
-	afterRematch := env.get(detailURL, append([]*http.Cookie{aliceCookie}, flashCookies...)...)
-	assertZeroJSAndCSP(t, detailURL, afterRematch, true)
-	if !strings.Contains(afterRematch.Body.String(), "Re-matched 1 books; 1 still need review.") {
-		t.Fatalf("missing rematch flash message in %s", afterRematch.Body.String())
+	if rematchRec.Header().Get("Content-Encoding") != "" {
+		t.Fatalf("POST %s should bypass gzip, got Content-Encoding=%q", rematchAction, rematchRec.Header().Get("Content-Encoding"))
+	}
+	assertZeroJSAndCSP(t, rematchAction, rematchRec, true)
+	rematchBody := rematchRec.Body.String()
+	for _, want := range []string{
+		"<progress",
+		"Shōgun",
+		"matched",
+		"Re-matched 1 books; 1 still need review.",
+		fmt.Sprintf(`href="/import/%d"`, job.ID),
+	} {
+		if !strings.Contains(rematchBody, want) {
+			t.Errorf("streaming rematch missing %q", want)
+		}
 	}
 
 	// On-demand Open Library candidate picker for row 2.
@@ -1206,5 +1224,418 @@ func TestImportRematchAndRemoteCandidatePicker(t *testing.T) {
 	missRec := env.get(fmt.Sprintf("/covers/edition/%d", ed.ID))
 	if missRec.Code != http.StatusOK || missRec.Header().Get("Cache-Control") != "public, max-age=300" || !strings.Contains(missRec.Header().Get("Content-Type"), "image/svg+xml") {
 		t.Fatalf("normal fallback cover = %d, CC=%q, CT=%q", missRec.Code, missRec.Header().Get("Cache-Control"), missRec.Header().Get("Content-Type"))
+	}
+}
+
+func TestAutoApplyFiltersAndShelfPagination(t *testing.T) {
+	env := newTestEnv(t, Options{InsecureHTTP: true})
+	user, err := env.svc.RegisterLocal(service.RegisterInput{
+		Handle:   "reader",
+		Email:    "reader@example.test",
+		Password: "password123",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	loginRec := env.postAnonForm(t, "/login", url.Values{"identifier": {"reader"}, "password": {"password123"}})
+	cookie := findCookie(loginRec, env.srv.sessionCookieName())
+	if cookie == nil {
+		t.Fatal("missing session cookie")
+	}
+	shelf1, err := env.svc.CreateShelf(user.ID, "Favorites")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for i := range 60 {
+		f := model.FormatPaperback
+		if i%2 == 0 {
+			f = model.FormatAudiobook
+		}
+		w, err := env.st.PutWork(model.Work{
+			Key:         fmt.Sprintf("pg:w:%d", i+1),
+			Title:       fmt.Sprintf("Volume %02d", i+1),
+			Authors:     []string{"Jane Doe"},
+			Year:        2026,
+			Moods:       model.MoodDark,
+			GenreThemes: model.GenreSciFi,
+			Pace:        model.PaceFast,
+			Focus:       model.FocusPlot,
+			MedianPages: 300,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ed, err := env.st.PutEdition(model.Edition{WorkID: w.ID, Title: w.Title, Format: f, PageCount: 300})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := env.svc.AddBook(user.ID, service.AddBookInput{
+			WorkID:    w.ID,
+			EditionID: ed.ID,
+			Status:    model.StatusFinished,
+			Shelves:   uint64(1) << shelf1.Slot,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := env.svc.FinishBook(user.ID, w.ID, service.FinishBookInput{EndedDate: 20260501}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Default /shelf shows 48 books with auto-apply <details class="filter-menu"> controls and pagination.
+	p1Rec := env.get("/shelf?format=audiobook&mood=dark", cookie)
+	if p1Rec.Code != http.StatusOK {
+		t.Fatalf("GET filtered shelf = %d", p1Rec.Code)
+	}
+	assertZeroJSAndCSP(t, "/shelf?format=audiobook&mood=dark", p1Rec, true)
+	p1Body := p1Rec.Body.String()
+	for _, want := range []string{
+		`class="filter-menu filter-menu-active"`,
+		`Format: Audiobook`,
+		`Mood: dark`,
+		`name="format" value="audiobook"`,
+		`name="mood" value="dark"`,
+		`href="/shelf?format=audiobook&amp;mood=dark&amp;pace=fast"`,
+		`href="/shelf?mood=dark"`,
+	} {
+		if !strings.Contains(p1Body, want) {
+			t.Errorf("filtered shelf missing %q", want)
+		}
+	}
+	if strings.Contains(p1Body, "<select") {
+		t.Errorf("shelf should not contain <select> controls after Pass 3")
+	}
+
+	// Unfiltered pagination across 60 books.
+	page1 := env.get("/shelf", cookie)
+	assertZeroJSAndCSP(t, "/shelf", page1, true)
+	if got := strings.Count(page1.Body.String(), `class="book-card"`); got != 48 {
+		t.Fatalf("page 1 book-card count = %d, want 48", got)
+	}
+	if !strings.Contains(page1.Body.String(), "Page 1 of 2") || !strings.Contains(page1.Body.String(), "Show all (60)") {
+		t.Fatalf("missing pagination links on page 1")
+	}
+	page2 := env.get("/shelf?page=2", cookie)
+	if got := strings.Count(page2.Body.String(), `class="book-card"`); got != 12 {
+		t.Fatalf("page 2 book-card count = %d, want 12", got)
+	}
+	showAll := env.get("/shelf?show=all", cookie)
+	if got := strings.Count(showAll.Body.String(), `class="book-card"`); got != 60 {
+		t.Fatalf("show=all book-card count = %d, want 60", got)
+	}
+	if !strings.Contains(showAll.Body.String(), "Paginate (48/page)") {
+		t.Fatalf("show=all missing paginate link")
+	}
+
+	// Stats uses clickable year pills + auto-apply <details class="filter-menu"> links without <select>.
+	statsRec := env.get("/stats?year=2026&format=audiobook", cookie)
+	if statsRec.Code != http.StatusOK {
+		t.Fatalf("GET /stats = %d", statsRec.Code)
+	}
+	assertZeroJSAndCSP(t, "/stats", statsRec, true)
+	statsBody := statsRec.Body.String()
+	if strings.Contains(statsBody, "<select") {
+		t.Errorf("/stats should not contain <select> controls after Pass 3")
+	}
+	for _, want := range []string{
+		`class="year-pills"`,
+		`href="/stats?format=audiobook"`,
+		`class="filter-menu filter-menu-active"`,
+		`Format: Audiobook`,
+		`Reset`,
+	} {
+		if !strings.Contains(statsBody, want) {
+			t.Errorf("/stats missing %q", want)
+		}
+	}
+}
+
+func TestRemoteEditionsAndCoverPreviewAndGzip(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "db"), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	var imgBuf bytes.Buffer
+	_ = png.Encode(&imgBuf, image.NewRGBA(image.Rect(0, 0, 200, 300)))
+	samplePNG := imgBuf.Bytes()
+
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	svc := service.New(st, service.Options{Now: func() time.Time { return now }, PBKDF2Iterations: 1000})
+
+	var olCalls, previewCalls atomic.Int32
+	client := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if strings.HasPrefix(r.URL.Path, "/b/id/") {
+				previewCalls.Add(1)
+				if r.URL.Path == "/b/id/999-S.jpg" {
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": {"image/png"}},
+						Body:       io.NopCloser(bytes.NewReader(samplePNG)),
+					}, nil
+				}
+				return &http.Response{StatusCode: http.StatusNotFound, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(""))}, nil
+			}
+			olCalls.Add(1)
+			switch r.URL.Path {
+			case "/works/OL42W/editions.json":
+				return jsonResponse(http.StatusOK, map[string]any{
+					"entries": []map[string]any{
+						{
+							"key":             "/books/OL421M",
+							"title":           "Dune Collector Edition",
+							"physical_format": "hardcover",
+							"publish_date":    "2019",
+							"number_of_pages": 688,
+							"publishers":      []string{"Ace Books"},
+							"languages":       []map[string]string{{"key": "/languages/eng"}},
+							"isbn_13":         []string{"9780593099322"},
+							"covers":          []int64{999},
+						},
+					},
+				}), nil
+			case "/books/OL421M.json":
+				return jsonResponse(http.StatusOK, map[string]any{
+					"key":             "/books/OL421M",
+					"title":           "Dune Collector Edition",
+					"physical_format": "hardcover",
+					"publish_date":    "2019",
+					"number_of_pages": 688,
+					"isbn_13":         []string{"9780593099322"},
+					"covers":          []int64{999},
+					"works":           []map[string]string{{"key": "/works/OL42W"}},
+				}), nil
+			case "/works/OL42W.json":
+				return jsonResponse(http.StatusOK, map[string]any{
+					"title":   "Dune",
+					"authors": []map[string]any{{"author": map[string]string{"key": "/authors/OL42A"}}},
+				}), nil
+			case "/authors/OL42A.json":
+				return jsonResponse(http.StatusOK, map[string]any{"name": "Frank Herbert"}), nil
+			case "/search.json":
+				return jsonResponse(http.StatusOK, map[string]any{
+					"docs": []map[string]any{
+						{"key": "OL42W", "title": "Dune", "author_name": []string{"Frank Herbert"}, "edition_key": []string{"OL421M"}, "cover_i": 999},
+					},
+				}), nil
+			default:
+				return jsonResponse(http.StatusNotFound, map[string]any{}), nil
+			}
+		}),
+	}
+	cat := catalog.New(st, svc, catalog.Options{
+		CoverDir:         filepath.Join(dir, "covers"),
+		HTTPClient:       client,
+		RemoteRatePerSec: 1000,
+		Now:              func() time.Time { return now },
+	})
+	srv, err := New(st, svc, cat, nil, Options{
+		InsecureHTTP:     true,
+		DisableRateLimit: true,
+		Now:              func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := &testEnv{t: t, dir: dir, now: now, st: st, svc: svc, cat: cat, srv: srv}
+
+	alice, err := svc.RegisterLocal(service.RegisterInput{Handle: "alice", Email: "alice@example.test", Password: "password123"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = svc.RegisterLocal(service.RegisterInput{Handle: "bob", Email: "bob@example.test", Password: "password123"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliceCookie := findCookie(env.postAnonForm(t, "/login", url.Values{"identifier": {"alice"}, "password": {"password123"}}), srv.sessionCookieName())
+	bobCookie := findCookie(env.postAnonForm(t, "/login", url.Values{"identifier": {"bob"}, "password": {"password123"}}), srv.sessionCookieName())
+
+	work, _ := st.PutWork(model.Work{Key: "/works/OL42W", Title: "Dune", Authors: []string{"Frank Herbert"}, MedianPages: 412})
+	ed1, _ := st.PutEdition(model.Edition{WorkID: work.ID, Title: "Dune", Format: model.FormatPaperback, PageCount: 412})
+	_, _ = svc.AddBook(alice.ID, service.AddBookInput{WorkID: work.ID, EditionID: ed1.ID, Status: model.StatusReading})
+	rating := model.Rating(19)
+	review := "Classic desert sci-fi."
+	_, _ = svc.PatchRateReviewAndOverrides(alice.ID, work.ID, service.PatchBookInput{Rating: &rating, ReviewText: &review})
+
+	// Normal GET /book/{id} stays 100% L1 RAM (zero OL calls).
+	bookURL := fmt.Sprintf("/book/%d", work.ID)
+	normalRec := env.get(bookURL, aliceCookie)
+	assertZeroJSAndCSP(t, bookURL, normalRec, true)
+	if olCalls.Load() != 0 {
+		t.Fatalf("normal GET /book made %d OL calls, want 0", olCalls.Load())
+	}
+	if !strings.Contains(normalRec.Body.String(), "Browse Open Library editions") {
+		t.Fatalf("missing browse editions link")
+	}
+
+	// Lazy GET /book/{id}?editions=1 fetches editions and renders preview thumbnail.
+	edRec := env.get(bookURL+"?editions=1", aliceCookie)
+	assertZeroJSAndCSP(t, bookURL+"?editions=1", edRec, true)
+	edBody := edRec.Body.String()
+	for _, want := range []string{
+		"/covers/preview/999",
+		"Dune Collector Edition",
+		"Ace Books",
+		"9780593099322",
+		"Use this edition",
+		`name="edition_key" value="/books/OL421M"`,
+	} {
+		if !strings.Contains(edBody, want) {
+			t.Errorf("editions view missing %q", want)
+		}
+	}
+
+	// Missing CSRF rejected with 403; cross-user rejected with 404.
+	edAction := fmt.Sprintf("/book/%d/edition", work.ID)
+	if got := env.postForm(edAction, url.Values{"edition_key": {"/books/OL421M"}}, aliceCookie).Code; got != http.StatusForbidden {
+		t.Fatalf("missing CSRF edition switch = %d, want 403", got)
+	}
+	bobSess, _, _ := svc.AuthenticateSession(bobCookie.Value)
+	bobCSRF := service.SignCSRF(bobSess.CSRFSecret, fmt.Sprintf("book:%d:edition", work.ID))
+	if got := env.postForm(edAction, url.Values{"csrf": {bobCSRF}, "edition_key": {"/books/OL421M"}}, bobCookie).Code; got != http.StatusNotFound {
+		t.Fatalf("cross-user edition switch = %d, want 404", got)
+	}
+
+	// Switch to remote edition with a fake ISBN injected; fake ISBN must NOT be attached; rating & review stay intact.
+	csrf := extractCSRFForAction(t, edBody, edAction)
+	swRec := env.postForm(edAction, url.Values{"csrf": {csrf}, "edition_key": {"/books/OL421M"}, "isbn": {"9780000000002"}}, aliceCookie)
+	if swRec.Code != http.StatusSeeOther {
+		t.Fatalf("switch edition = %d", swRec.Code)
+	}
+	afterDetail, err := svc.GetBookDetail(alice.ID, work.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterDetail.UserBook.Rating != rating || afterDetail.UserBookText.ReviewText != review {
+		t.Fatalf("rating/review lost after edition switch: rating=%v review=%q", afterDetail.UserBook.Rating, afterDetail.UserBookText.ReviewText)
+	}
+	switchedEd, _ := st.GetEdition(afterDetail.UserBook.EditionID)
+	if switchedEd.OpenLibraryKey != "/books/OL421M" {
+		t.Fatalf("expected switched edition /books/OL421M, got %q", switchedEd.OpenLibraryKey)
+	}
+	if switchedEd.ISBN13 == "9780000000002" {
+		t.Fatalf("fake user-submitted ISBN was attached to materialized edition!")
+	}
+	flashCookies := swRec.Result().Cookies()
+	afterRec := env.get(bookURL, append([]*http.Cookie{aliceCookie}, flashCookies...)...)
+	if !strings.Contains(afterRec.Body.String(), "Switched to selected edition.") {
+		t.Errorf("missing edition switch flash message")
+	}
+
+	// /covers/preview/{id}: unauthenticated redirects; authenticated serves JPEG + caches in LRU.
+	unauthPrev := env.get("/covers/preview/999")
+	if unauthPrev.Code != http.StatusSeeOther || unauthPrev.Header().Get("Location") != "/login" {
+		t.Fatalf("unauth preview = %d -> %q, want 303 -> /login", unauthPrev.Code, unauthPrev.Header().Get("Location"))
+	}
+	prev1 := env.get("/covers/preview/999", aliceCookie)
+	if prev1.Code != http.StatusOK || prev1.Header().Get("Content-Type") != "image/jpeg" || prev1.Header().Get("Cache-Control") != "private, max-age=86400" {
+		t.Fatalf("preview = %d CT=%q CC=%q", prev1.Code, prev1.Header().Get("Content-Type"), prev1.Header().Get("Cache-Control"))
+	}
+	if got := env.get("/covers/preview/999", aliceCookie); got.Code != http.StatusOK || previewCalls.Load() != 1 {
+		t.Fatalf("expected LRU hit (1 call), got code=%d calls=%d", got.Code, previewCalls.Load())
+	}
+	if badPrev := env.get("/covers/preview/0", aliceCookie); badPrev.Code != http.StatusNotFound || badPrev.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("invalid preview id = %d CC=%q", badPrev.Code, badPrev.Header().Get("Cache-Control"))
+	}
+
+	// Import candidate picker shows preview thumbnail when OpenLibraryCoverID > 0.
+	job, _ := st.PutImportJob(alice.ID, model.ImportJob{UserID: alice.ID, Source: model.ImportGoodreadsCSV, Status: model.ImportNeedsReview, TotalRows: 1, NeedsReviewRows: 1})
+	rawJSON, _ := json.Marshal(map[string]any{"Work": map[string]any{"Title": "Dune", "Authors": []string{"Frank Herbert"}}, "Edition": map[string]any{"Title": "Dune"}, "Reading": map[string]any{"Book": map[string]any{"Status": model.StatusTBR}}})
+	_ = st.PutImportRow(alice.ID, model.ImportRow{UserID: alice.ID, JobID: job.ID, RowIndex: 1, Status: model.ImportRowUnmatched, RawTitle: "Dune", RawAuthor: "Frank Herbert", RawJSON: string(rawJSON)})
+	lookupRec := env.get(fmt.Sprintf("/import/%d?lookup=1", job.ID), aliceCookie)
+	assertZeroJSAndCSP(t, "/import/lookup", lookupRec, true)
+	if !strings.Contains(lookupRec.Body.String(), "/covers/preview/999") {
+		t.Errorf("import candidate picker missing /covers/preview/999 thumbnail")
+	}
+
+	// Gzip middleware: compresses HTML with Vary: Accept-Encoding.
+	gzRec := env.do(http.MethodGet, "/shelf", nil, "", []*http.Cookie{aliceCookie}, map[string]string{"Accept-Encoding": "gzip"})
+	if gzRec.Code != http.StatusOK || gzRec.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("gzip shelf = %d CE=%q", gzRec.Code, gzRec.Header().Get("Content-Encoding"))
+	}
+	if !strings.Contains(gzRec.Header().Get("Vary"), "Accept-Encoding") {
+		t.Fatalf("missing Vary: Accept-Encoding on gzip response: %q", gzRec.Header().Values("Vary"))
+	}
+	gr, err := gzip.NewReader(bytes.NewReader(gzRec.Body.Bytes()))
+	if err != nil {
+		t.Fatalf("gzip reader: %v", err)
+	}
+	decompressed, err := io.ReadAll(gr)
+	_ = gr.Close()
+	if err != nil || !strings.Contains(string(decompressed), "Your Shelf") {
+		t.Fatalf("decompressed shelf invalid: err=%v len=%d", err, len(decompressed))
+	}
+
+	// Gzip middleware skips /covers/.
+	prevGZ := env.do(http.MethodGet, "/covers/preview/999", nil, "", []*http.Cookie{aliceCookie}, map[string]string{"Accept-Encoding": "gzip"})
+	if prevGZ.Header().Get("Content-Encoding") != "" {
+		t.Fatalf("preview cover should not be gzipped, got %q", prevGZ.Header().Get("Content-Encoding"))
+	}
+
+	// Gzip middleware skips HEAD and tiny responses (< 512B).
+	headRec := env.do(http.MethodHead, "/shelf", nil, "", []*http.Cookie{aliceCookie}, map[string]string{"Accept-Encoding": "gzip"})
+	if headRec.Header().Get("Content-Encoding") != "" {
+		t.Fatalf("HEAD should not be gzipped, got %q", headRec.Header().Get("Content-Encoding"))
+	}
+	redirRec := env.do(http.MethodGet, "/", nil, "", []*http.Cookie{aliceCookie}, map[string]string{"Accept-Encoding": "gzip"})
+	if redirRec.Header().Get("Content-Encoding") != "" {
+		t.Fatalf("tiny redirect should not be gzipped, got %q", redirRec.Header().Get("Content-Encoding"))
+	}
+
+	// Gzip middleware does NOT wrap streaming POST /import.
+	importPage := env.get("/import", aliceCookie)
+	importCSRF := extractCSRFForAction(t, importPage.Body.String(), "/import")
+	var mp bytes.Buffer
+	mw := multipart.NewWriter(&mp)
+	_ = mw.WriteField("csrf", importCSRF)
+	_ = mw.WriteField("source", "goodreads")
+	fw, _ := mw.CreateFormFile("file", "books.csv")
+	_, _ = fw.Write([]byte("Book Id,Title,Author,ISBN,ISBN13,My Rating,Binding,Exclusive Shelf\n1,Dune,Frank Herbert,,,5,Paperback,read\n"))
+	_ = mw.Close()
+	impRec := env.do(http.MethodPost, "/import", &mp, mw.FormDataContentType(), []*http.Cookie{aliceCookie}, map[string]string{
+		"Accept-Encoding": "gzip",
+		"Sec-Fetch-Site":  "same-origin",
+	})
+	if impRec.Code != http.StatusOK || impRec.Header().Get("Content-Encoding") != "" {
+		t.Fatalf("POST /import streaming = %d CE=%q", impRec.Code, impRec.Header().Get("Content-Encoding"))
+	}
+	if !strings.Contains(impRec.Body.String(), "Row 1") {
+		t.Fatalf("streaming import missing progress output")
+	}
+
+	// Pending import row appears in /import/{jobID} review list with "Pending" label.
+	pendingJob, _ := st.PutImportJob(alice.ID, model.ImportJob{UserID: alice.ID, Source: model.ImportGoodreadsCSV, Status: model.ImportNeedsReview, TotalRows: 1, NeedsReviewRows: 1})
+	_ = st.PutImportRow(alice.ID, model.ImportRow{UserID: alice.ID, JobID: pendingJob.ID, RowIndex: 1, Status: model.ImportRowPending, RawTitle: "Interrupted Book", RawAuthor: "Someone"})
+	pendingRec := env.get(fmt.Sprintf("/import/%d", pendingJob.ID), aliceCookie)
+	if pendingRec.Code != http.StatusOK || !strings.Contains(pendingRec.Body.String(), "Pending") || !strings.Contains(pendingRec.Body.String(), "Re-match all unresolved") {
+		t.Fatalf("pending row missing from import detail review list")
+	}
+}
+
+func TestMaskedCSRFPerRender(t *testing.T) {
+	env := newTestEnv(t, Options{InsecureHTTP: true})
+	_, err := env.svc.RegisterLocal(service.RegisterInput{Handle: "breach", Email: "breach@example.test", Password: "password123"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cookie := findCookie(env.postAnonForm(t, "/login", url.Values{"identifier": {"breach"}, "password": {"password123"}}), env.srv.sessionCookieName())
+	sess, _, err := env.svc.AuthenticateSession(cookie.Value)
+	if err != nil {
+		t.Fatalf("failed to authenticate session: %v", err)
+	}
+
+	r1 := env.get("/shelf", cookie)
+	r2 := env.get("/shelf", cookie)
+	tok1 := extractCSRFForAction(t, r1.Body.String(), "/logout")
+	tok2 := extractCSRFForAction(t, r2.Body.String(), "/logout")
+	if tok1 == tok2 {
+		t.Fatalf("expected different randomly masked CSRF tokens per render, both were %q", tok1)
+	}
+	if !service.VerifyCSRF(sess.CSRFSecret, "logout", tok1) || !service.VerifyCSRF(sess.CSRFSecret, "logout", tok2) {
+		t.Fatalf("both masked CSRF tokens must verify cleanly")
 	}
 }

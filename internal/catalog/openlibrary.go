@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 
 	"pagezero/internal/model"
@@ -536,8 +537,17 @@ type olSearchDoc struct {
 	Subjects     []string `json:"subject"`
 }
 
+func (c *Catalog) jsonTimeout(ctx context.Context) time.Duration {
+	t := c.opts.SearchTimeout
+	if t >= time.Second && t < 6*time.Second &&
+		(ctx.Value(importLookup{}) != nil || ctx.Value(longLookup{}) != nil) {
+		return 6 * time.Second
+	}
+	return t
+}
+
 func (c *Catalog) getJSON(ctx context.Context, path string, dst any) error {
-	p, err := c.fetch(ctx, c.opts.OpenLibraryBaseURL, path, c.opts.SearchTimeout, maxJSON)
+	p, err := c.fetch(ctx, c.opts.OpenLibraryBaseURL, path, c.jsonTimeout(ctx), maxJSON)
 	if err != nil {
 		return err
 	}
@@ -599,6 +609,7 @@ func (c *Catalog) remoteBook(ctx context.Context, workKey, editionKey, isbn stri
 	if editionKey == "" && isbn == "" && workKey != "" {
 		return c.remoteWorkOnly(ctx, workKey)
 	}
+	fetchedByISBN := editionKey == "" && isbn != ""
 	var ed, work olBook
 	path := editionKey
 	if path == "" && isbn != "" {
@@ -658,7 +669,11 @@ func (c *Catalog) remoteBook(ctx context.Context, workKey, editionKey, isbn stri
 			return SearchHit{}, model.WorkMeta{}, err
 		}
 	}
-	edition := ed.edition(isbn)
+	isbnArg := ""
+	if fetchedByISBN {
+		isbnArg = isbn
+	}
+	edition := ed.edition(isbnArg)
 	edition.OpenLibraryKey = editionKey
 	if edition.OpenLibraryCoverID == 0 {
 		edition.OpenLibraryCoverID = firstCover(work.Covers)
@@ -754,7 +769,7 @@ type remoteBookError struct{ error }
 func (e remoteBookError) Unwrap() error { return e.error }
 
 func (c *Catalog) MaterializeOpenLibrary(ctx context.Context, workKey, editionKey, isbn string) (model.Work, model.Edition, error) {
-	return c.materialize(ctx, workKey, editionKey, isbn, SearchHit{})
+	return c.materialize(context.WithValue(ctx, longLookup{}, true), workKey, editionKey, isbn, SearchHit{})
 }
 
 func (c *Catalog) materialize(ctx context.Context, workKey, editionKey, isbn string, preview SearchHit) (model.Work, model.Edition, error) {

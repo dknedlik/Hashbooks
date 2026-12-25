@@ -557,14 +557,35 @@ func (s *Service) LogoutAll(userID uint32) error {
 	return s.st.DeleteUserSessions(userID)
 }
 
+// SignCSRF produces a per-render randomly XOR-masked HMAC-SHA256 CSRF token
+// (mask || (mac ^ mask)) to prevent BREACH compression oracle attacks on gzipped HTML.
 func SignCSRF(csrfSecret [32]byte, action string) string {
 	mac := hmac.New(sha256.New, csrfSecret[:])
 	mac.Write([]byte(action))
-	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+	sum := mac.Sum(nil)
+	var out [64]byte
+	if _, err := rand.Read(out[:32]); err != nil {
+		// Fallback to unmasked? Never silently weaken; panic matches crypto/rand failure convention.
+		panic("csrf rand failure: " + err.Error())
+	}
+	for i := range 32 {
+		out[32+i] = sum[i] ^ out[i]
+	}
+	return base64.RawURLEncoding.EncodeToString(out[:])
 }
 
 func VerifyCSRF(csrfSecret [32]byte, action, token string) bool {
-	return subtle.ConstantTimeCompare([]byte(token), []byte(SignCSRF(csrfSecret, action))) == 1
+	raw, err := base64.RawURLEncoding.DecodeString(token)
+	if err != nil || len(raw) != 64 {
+		return false
+	}
+	var recovered [32]byte
+	for i := range 32 {
+		recovered[i] = raw[32+i] ^ raw[i]
+	}
+	mac := hmac.New(sha256.New, csrfSecret[:])
+	mac.Write([]byte(action))
+	return subtle.ConstantTimeCompare(recovered[:], mac.Sum(nil)) == 1
 }
 
 func (s *Service) CreateAccessToken(userID uint32, label string, scopes model.TokenScope) (string, model.AccessToken, error) {

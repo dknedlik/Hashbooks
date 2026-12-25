@@ -1,6 +1,8 @@
       </ul>
       {{if .ErrMsg}}
         <div class="flash flash-err">Import finished with an error: {{.ErrMsg}}</div>
+      {{else if .Summary}}
+        <div class="flash flash-ok">{{.Summary}}</div>
       {{else}}
         <div class="flash flash-ok">
           Import complete: {{.Job.TotalRows}} rows processed ({{.Job.MatchedRows}} matched, {{.Job.NeedsReviewRows}} need review, {{.Job.SkippedRows}} skipped).

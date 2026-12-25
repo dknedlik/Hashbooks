@@ -389,6 +389,7 @@ func (s *Server) registerRoutes() {
 
 	// Covers
 	s.mux.HandleFunc("GET /covers/edition/{id}", s.handleEditionCover)
+	s.mux.HandleFunc("GET /covers/preview/{id}", s.handleCoverPreview)
 	s.mux.HandleFunc("GET /covers/{file}", s.handleCoverFile)
 
 	// Auth & Landing
@@ -488,7 +489,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		r.Body = http.MaxBytesReader(w, r.Body, limit)
 	}
 
-	s.mux.ServeHTTP(w, r)
+	withGzip(w, r, s.mux.ServeHTTP)
 }
 
 func clientIP(r *http.Request) string {

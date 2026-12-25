@@ -12,6 +12,7 @@ import (
 	"image/color"
 	"image/jpeg"
 	_ "image/png" // Register PNG covers with image.Decode.
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -23,7 +24,132 @@ import (
 	"pagezero/internal/store"
 )
 
-const coverQueueTimeout = 20 * time.Second
+const (
+	coverQueueTimeout = 20 * time.Second
+	previewMaxWidth   = 160
+	previewJPEGQual   = 80
+)
+
+type previewEntry struct {
+	coverID uint32
+	data    []byte
+}
+
+func (c *Catalog) cachedPreview(coverID uint32) ([]byte, bool) {
+	c.previewMu.Lock()
+	defer c.previewMu.Unlock()
+	if el := c.previewCache[coverID]; el != nil {
+		c.previewLRU.MoveToFront(el)
+		return el.Value.(previewEntry).data, true
+	}
+	return nil, false
+}
+
+func (c *Catalog) rememberPreview(coverID uint32, data []byte) {
+	c.previewMu.Lock()
+	defer c.previewMu.Unlock()
+	if el := c.previewCache[coverID]; el != nil {
+		el.Value = previewEntry{coverID: coverID, data: data}
+		c.previewLRU.MoveToFront(el)
+		return
+	}
+	if c.previewLRU.Len() >= previewCacheSize {
+		if last := c.previewLRU.Back(); last != nil {
+			delete(c.previewCache, last.Value.(previewEntry).coverID)
+			c.previewLRU.Remove(last)
+		}
+	}
+	c.previewCache[coverID] = c.previewLRU.PushFront(previewEntry{coverID: coverID, data: data})
+}
+
+// PreviewCoverByID fetches a small Open Library cover thumbnail (-S.jpg),
+// validates and re-encodes it to JPEG (max width 160px, quality 80), and
+// caches the bytes in a bounded in-memory LRU without writing to disk.
+// Callers must treat the returned slice as immutable.
+func (c *Catalog) PreviewCoverByID(ctx context.Context, coverID uint32) ([]byte, error) {
+	if coverID == 0 {
+		return nil, store.ErrInvalid
+	}
+	if data, ok := c.cachedPreview(coverID); ok {
+		return data, nil
+	}
+	if c.opts.DisableRemote {
+		return nil, errOffline
+	}
+	key := fmt.Sprintf("preview:%d", coverID)
+	data, err := c.previews.do(ctx, key, func(flightCtx context.Context) ([]byte, error) {
+		if cached, ok := c.cachedPreview(coverID); ok {
+			return cached, nil
+		}
+		release, err := c.acquireCoverSlot(flightCtx)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+
+		coverCtx, cancel := context.WithTimeout(flightCtx, c.opts.CoverTimeout)
+		defer cancel()
+		path := fmt.Sprintf("/b/id/%d-S.jpg?default=false", coverID)
+		raw, err := c.fetch(coverCtx, c.opts.CoversBaseURL, path, c.opts.CoverTimeout, maxCover)
+		if err != nil {
+			if coverCtx.Err() != nil {
+				return nil, coverCtx.Err()
+			}
+			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+				return nil, err
+			}
+			var st remoteStatus
+			if errors.As(err, &st) && st == http.StatusNotFound {
+				return nil, store.ErrNotFound
+			}
+			return nil, err
+		}
+		encoded, ok, err := encodeCoverJPEG(raw, previewMaxWidth, previewJPEGQual)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return nil, store.ErrNotFound
+		}
+		c.rememberPreview(coverID, encoded)
+		return encoded, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+func (c *Catalog) acquireCoverSlot(ctx context.Context) (func(), error) {
+	queueCtx, cancelQueue := context.WithTimeout(ctx, coverQueueTimeout)
+	defer cancelQueue()
+	select {
+	case c.coverSlots <- struct{}{}:
+		return func() { <-c.coverSlots }, nil
+	case <-queueCtx.Done():
+		return nil, queueCtx.Err()
+	}
+}
+
+func encodeCoverJPEG(raw []byte, maxWidth, quality int) ([]byte, bool, error) {
+	cfg, format, err := image.DecodeConfig(bytes.NewReader(raw))
+	if err != nil || (format != "jpeg" && format != "png") ||
+		cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > 4096 || cfg.Height > 4096 || cfg.Width*cfg.Height > 16_000_000 {
+		return nil, false, nil
+	}
+	img, _, err := image.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return nil, false, nil
+	}
+	if cfg.Width > maxWidth {
+		img = scaleCover(img, maxWidth, max(1, cfg.Height*maxWidth/cfg.Width))
+	}
+	var encoded bytes.Buffer
+	if err := jpeg.Encode(&encoded, img, &jpeg.Options{Quality: quality}); err != nil {
+		return nil, false, err
+	}
+	return encoded.Bytes(), true, nil
+}
 
 type CoverResult struct {
 	FilePath    string
@@ -205,14 +331,11 @@ func (c *Catalog) downloadCover(ctx context.Context, path string) ([32]byte, err
 	var zero [32]byte
 	// Wait on the dedicated cover semaphore with a generous queue timeout so
 	// bursty shelf loads do not expire before acquiring a download slot.
-	queueCtx, cancelQueue := context.WithTimeout(ctx, coverQueueTimeout)
-	defer cancelQueue()
-	select {
-	case c.coverSlots <- struct{}{}:
-		defer func() { <-c.coverSlots }()
-	case <-queueCtx.Done():
-		return zero, queueCtx.Err()
+	release, err := c.acquireCoverSlot(ctx)
+	if err != nil {
+		return zero, err
 	}
+	defer release()
 	coverCtx, cancel := context.WithTimeout(ctx, c.opts.CoverTimeout)
 	defer cancel()
 	raw, err := c.fetch(coverCtx, c.opts.CoversBaseURL, path, c.opts.CoverTimeout, maxCover)
@@ -225,23 +348,11 @@ func (c *Catalog) downloadCover(ctx context.Context, path string) ([32]byte, err
 		}
 		return zero, nil
 	}
-	cfg, format, err := image.DecodeConfig(bytes.NewReader(raw))
-	if err != nil || (format != "jpeg" && format != "png") ||
-		cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > 4096 || cfg.Height > 4096 || cfg.Width*cfg.Height > 16_000_000 {
-		return zero, nil
-	}
-	img, _, err := image.Decode(bytes.NewReader(raw))
-	if err != nil {
-		return zero, nil
-	}
-	if cfg.Width > 360 {
-		img = scaleCover(img, 360, max(1, cfg.Height*360/cfg.Width))
-	}
-	var encoded bytes.Buffer
-	if err := jpeg.Encode(&encoded, img, &jpeg.Options{Quality: 82}); err != nil {
+	encodedBytes, ok, err := encodeCoverJPEG(raw, 360, 82)
+	if err != nil || !ok {
 		return zero, err
 	}
-	digest := sha256.Sum256(encoded.Bytes())
+	digest := sha256.Sum256(encodedBytes)
 	if _, ok := c.cachedCover(digest); ok {
 		return digest, nil
 	}
@@ -254,7 +365,7 @@ func (c *Catalog) downloadCover(ctx context.Context, path string) ([32]byte, err
 	if err != nil || !info.IsDir() {
 		return zero, errors.New("invalid cover cache directory")
 	}
-	if err := writeCover(dir, hex+".jpg", encoded.Bytes()); err != nil {
+	if err := writeCover(dir, hex+".jpg", encodedBytes); err != nil {
 		return zero, err
 	}
 	return digest, nil

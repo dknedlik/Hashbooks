@@ -1253,3 +1253,292 @@ func TestCoverArchiveRedirectAndMultiPathFallback(t *testing.T) {
 		t.Fatalf("expected persisted OpenLibraryCoverID 77701, got %d", e3Reload.OpenLibraryCoverID)
 	}
 }
+
+type previewRTFunc func(*http.Request) (*http.Response, error)
+
+func (f previewRTFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestPreviewCoverByIDAndLRU(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "db"), store.Options{DisableSync: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	wide := image.NewRGBA(image.Rect(0, 0, 320, 480))
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, wide); err != nil {
+		t.Fatal(err)
+	}
+	rawPNG := pngBuf.Bytes()
+
+	var hits atomic.Int32
+	client := &http.Client{
+		Transport: previewRTFunc(func(r *http.Request) (*http.Response, error) {
+			hits.Add(1)
+			if r.URL.Host == "covers.openlibrary.org" && r.URL.Path == "/b/id/999-S.jpg" {
+				return &http.Response{
+					StatusCode: http.StatusFound,
+					Header:     http.Header{"Location": {"https://ia800001.us.archive.org/covers/999-S.jpg"}},
+					Body:       io.NopCloser(strings.NewReader("")),
+				}, nil
+			}
+			if r.URL.Path == "/b/id/404-S.jpg" {
+				return &http.Response{StatusCode: http.StatusNotFound, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(""))}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"image/png"}},
+				Body:       io.NopCloser(bytes.NewReader(rawPNG)),
+			}, nil
+		}),
+	}
+	coverDir := filepath.Join(dir, "covers")
+	cat := New(st, nil, Options{
+		CoverDir:         coverDir,
+		HTTPClient:       client,
+		RemoteRatePerSec: 1000,
+	})
+
+	if _, err := cat.PreviewCoverByID(context.Background(), 0); !errors.Is(err, store.ErrInvalid) {
+		t.Fatalf("coverID 0 error = %v, want ErrInvalid", err)
+	}
+	if _, err := cat.PreviewCoverByID(context.Background(), 404); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("coverID 404 error = %v, want ErrNotFound", err)
+	}
+
+	got, err := cat.PreviewCoverByID(context.Background(), 999)
+	if err != nil {
+		t.Fatalf("PreviewCoverByID(999): %v", err)
+	}
+	cfg, format, err := image.DecodeConfig(bytes.NewReader(got))
+	if err != nil || format != "jpeg" || cfg.Width != 160 || cfg.Height != 240 {
+		t.Fatalf("unexpected decoded preview: format=%q %dx%d err=%v", format, cfg.Width, cfg.Height, err)
+	}
+	if entries, _ := os.ReadDir(coverDir); len(entries) != 0 {
+		t.Fatalf("expected zero disk writes for preview covers, found %d entries", len(entries))
+	}
+
+	hitsAfterFirst := hits.Load()
+	got2, err := cat.PreviewCoverByID(context.Background(), 999)
+	if err != nil || !bytes.Equal(got, got2) {
+		t.Fatalf("cached preview mismatch: err=%v", err)
+	}
+	if hits.Load() != hitsAfterFirst {
+		t.Fatalf("expected LRU cache hit with no extra remote calls: got %d vs %d", hits.Load(), hitsAfterFirst)
+	}
+
+	for i := range previewCacheSize + 10 {
+		if _, err := cat.PreviewCoverByID(context.Background(), uint32(1000+i)); err != nil {
+			t.Fatalf("fill preview %d: %v", i, err)
+		}
+	}
+	cat.previewMu.Lock()
+	cacheLen := len(cat.previewCache)
+	lruLen := cat.previewLRU.Len()
+	cat.previewMu.Unlock()
+	if cacheLen != previewCacheSize || lruLen != previewCacheSize {
+		t.Fatalf("preview LRU not bounded: map=%d list=%d want=%d", cacheLen, lruLen, previewCacheSize)
+	}
+}
+
+func TestUnresolvedRawJSONPreservedAndFallbackResolve(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "db"), store.Options{DisableSync: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	svc := service.New(st, service.Options{PBKDF2Iterations: 1000})
+	u, err := svc.RegisterLocal(service.RegisterInput{Handle: "reader", Email: "reader@example.test", Password: "password123"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cat := New(st, svc, Options{CoverDir: filepath.Join(dir, "covers"), DisableRemote: true})
+
+	csvData := "Book Id,Title,Author,ISBN,ISBN13,My Rating,My Review,Bookshelves,Exclusive Shelf\n" +
+		"1,Mystery Unresolved,Unknown Author,,,4,Private review text,favorites,read\n"
+	job, err := cat.RunImport(context.Background(), u.ID, model.ImportGoodreadsCSV, strings.NewReader(csvData), nil)
+	if err != nil {
+		t.Fatalf("RunImport: %v", err)
+	}
+	if job.NeedsReviewRows != 1 {
+		t.Fatalf("NeedsReviewRows = %d, want 1", job.NeedsReviewRows)
+	}
+
+	readRow := func() model.ImportRow {
+		var out model.ImportRow
+		_ = st.ViewLibrary(u.ID, func(v store.LibraryView) error {
+			v.ImportRows(job.ID, func(r model.ImportRow) bool {
+				out = r
+				return false
+			})
+			return nil
+		})
+		return out
+	}
+
+	r1 := readRow()
+	if r1.RawJSON == "" || !strings.Contains(r1.RawJSON, "Private review text") {
+		t.Fatalf("RawJSON lost after RunImport: %q", r1.RawJSON)
+	}
+
+	// ReRunImportReview leaving it unresolved must still preserve RawJSON.
+	if _, err := cat.ReRunImportReview(context.Background(), u.ID, job.ID, nil); err != nil {
+		t.Fatalf("ReRunImportReview: %v", err)
+	}
+	r2 := readRow()
+	if r2.RawJSON == "" || !strings.Contains(r2.RawJSON, "Private review text") {
+		t.Fatalf("RawJSON lost after ReRunImportReview: %q", r2.RawJSON)
+	}
+
+	// Resolving via ResolvePickWork preserves rating & review.
+	targetWork, err := st.PutWork(model.Work{Key: "/works/OL999W", Title: "Mystery Unresolved", Authors: []string{"Unknown Author"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetEd, err := st.PutEdition(model.Edition{WorkID: targetWork.ID, Title: "Mystery Unresolved", Format: model.FormatPaperback})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cat.ResolveImportRow(context.Background(), u.ID, job.ID, r2.RowIndex, ResolveAction{
+		Kind: ResolvePickWork, WorkID: targetWork.ID, EditionID: targetEd.ID,
+	}); err != nil {
+		t.Fatalf("ResolveImportRow pick_work: %v", err)
+	}
+	detail, err := svc.GetBookDetail(u.ID, targetWork.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if detail.UserBook.Rating != 16 || detail.UserBookText.ReviewText != "Private review text" {
+		t.Fatalf("lost rating/review on resolve: rating=%v review=%q", detail.UserBook.Rating, detail.UserBookText.ReviewText)
+	}
+	// Note: store.PutImportRow intentionally retains old.RawJSON when an update omits it.
+	if readRow().Status != model.ImportRowMatched {
+		t.Fatalf("expected row status Matched, got %v", readRow().Status)
+	}
+
+	// Legacy wiped row (empty RawJSON) still resolves cleanly via fallbackImportData.
+	legacyJob, err := st.PutImportJob(u.ID, model.ImportJob{UserID: u.ID, Source: model.ImportGoodreadsCSV, Status: model.ImportNeedsReview, TotalRows: 1, NeedsReviewRows: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutImportRow(u.ID, model.ImportRow{
+		UserID: u.ID, JobID: legacyJob.ID, RowIndex: 1, Status: model.ImportRowUnmatched,
+		RawTitle: "Legacy Book", RawAuthor: "Old Author", RawFormat: "Paperback", RawStatus: "to-read", RawJSON: "",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := cat.ResolveImportRow(context.Background(), u.ID, legacyJob.ID, 1, ResolveAction{Kind: ResolveCreateLocal}); err != nil {
+		t.Fatalf("legacy empty RawJSON ResolveCreateLocal failed: %v", err)
+	}
+}
+
+func TestConcurrentImportDeterministicOrder(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "db"), store.Options{DisableSync: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	svc := service.New(st, service.Options{PBKDF2Iterations: 1000})
+	u, err := svc.RegisterLocal(service.RegisterInput{Handle: "reader", Email: "reader@example.test", Password: "password123"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Force row 1's lookup to wait until row 2's lookup has completed.
+	row2Done := make(chan struct{})
+	var closeOnce sync.Once
+	client := &http.Client{
+		Transport: previewRTFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/search.json" {
+				isbn := r.URL.Query().Get("q")
+				if strings.Contains(isbn, "9780441172719") {
+					select {
+					case <-row2Done:
+					case <-time.After(2 * time.Second):
+					}
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": {"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"docs":[{"key":"OL1W","title":"Dune","author_name":["Frank Herbert"],"edition_key":["OL1M"],"edition_count":10}]}`)),
+					}, nil
+				}
+				closeOnce.Do(func() { close(row2Done) })
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"docs":[{"key":"OL1W","title":"Dune","author_name":["Frank Herbert"],"edition_key":["OL1M"],"edition_count":10}]}`)),
+				}, nil
+			}
+			switch r.URL.Path {
+			case "/books/OL1M.json":
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"key":"/books/OL1M","title":"Dune","works":[{"key":"/works/OL1W"}]}`))}, nil
+			case "/works/OL1W.json":
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"title":"Dune","authors":[{"author":{"key":"/authors/OL1A"}}]}`))}, nil
+			case "/authors/OL1A.json":
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"name":"Frank Herbert"}`))}, nil
+			default:
+				return &http.Response{StatusCode: http.StatusNotFound, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
+			}
+		}),
+	}
+	cat := New(st, svc, Options{CoverDir: filepath.Join(dir, "covers"), HTTPClient: client, RemoteRatePerSec: 1000})
+
+	csvData := "Book Id,Title,Author,ISBN,ISBN13,My Rating,Exclusive Shelf\n" +
+		"1,Dune,Frank Herbert,,9780441172719,2,read\n" +
+		"2,Dune,Frank Herbert,,9780593099322,5,read\n"
+	var order []uint32
+	_, err = cat.RunImport(context.Background(), u.ID, model.ImportGoodreadsCSV, strings.NewReader(csvData), func(p ImportProgress) {
+		order = append(order, p.RowIndex)
+	})
+	if err != nil {
+		t.Fatalf("RunImport: %v", err)
+	}
+	if !reflect.DeepEqual(order, []uint32{1, 2}) {
+		t.Fatalf("progress commit order = %v, want [1 2]", order)
+	}
+	w, ok := st.FindWorkByKey("/works/OL1W")
+	if !ok {
+		t.Fatal("missing materialized work")
+	}
+	detail, err := svc.GetBookDetail(u.ID, w.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// MergeImportedBook keeps the first non-zero rating: row 1 (rating 2 = 8 quarter-stars)
+	// must win even though row 2 (rating 5 = 20) completed its Open Library lookup first.
+	if detail.UserBook.Rating != 8 {
+		t.Fatalf("deterministic rating = %v, want 2.0 / 8 (row 1 committed before row 2)", detail.UserBook.Rating)
+	}
+}
+
+func TestImportMaxRowsLimit(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "db"), store.Options{DisableSync: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	svc := service.New(st, service.Options{PBKDF2Iterations: 1000})
+	u, err := svc.RegisterLocal(service.RegisterInput{Handle: "reader", Email: "reader@example.test", Password: "password123"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cat := New(st, svc, Options{CoverDir: filepath.Join(dir, "covers"), DisableRemote: true})
+
+	var b strings.Builder
+	b.WriteString("Book Id,Title,Author,Exclusive Shelf\n")
+	for i := range maxImportRows + 2 {
+		fmt.Fprintf(&b, "%d,T%d,A,to-read\n", i+1, i+1)
+	}
+	_, err = cat.RunImport(context.Background(), u.ID, model.ImportGoodreadsCSV, strings.NewReader(b.String()), nil)
+	if err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("expected maxImportRows error, got %v", err)
+	}
+}

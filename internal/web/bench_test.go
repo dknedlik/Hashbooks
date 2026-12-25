@@ -202,6 +202,21 @@ func BenchmarkSSRShelf(b *testing.B) {
 	srv, cookie, _ := seedBench500(b)
 	b.ResetTimer()
 	for b.Loop() {
+		req := httptest.NewRequest(http.MethodGet, "/shelf?show=all", nil)
+		req.Host = "pagezero.test"
+		req.AddCookie(cookie)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			b.Fatalf("expected 200, got %d", rec.Code)
+		}
+	}
+}
+
+func BenchmarkSSRShelfPage(b *testing.B) {
+	srv, cookie, _ := seedBench500(b)
+	b.ResetTimer()
+	for b.Loop() {
 		req := httptest.NewRequest(http.MethodGet, "/shelf", nil)
 		req.Host = "pagezero.test"
 		req.AddCookie(cookie)
@@ -211,6 +226,28 @@ func BenchmarkSSRShelf(b *testing.B) {
 			b.Fatalf("expected 200, got %d", rec.Code)
 		}
 	}
+}
+
+func BenchmarkSSRShelfGzip(b *testing.B) {
+	srv, cookie, _ := seedBench500(b)
+	var gzBytes int
+	b.ResetTimer()
+	for b.Loop() {
+		req := httptest.NewRequest(http.MethodGet, "/shelf?show=all", nil)
+		req.Host = "pagezero.test"
+		req.Header.Set("Accept-Encoding", "gzip")
+		req.AddCookie(cookie)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			b.Fatalf("expected 200, got %d", rec.Code)
+		}
+		if rec.Header().Get("Content-Encoding") != "gzip" {
+			b.Fatalf("expected gzip Content-Encoding, got %q", rec.Header().Get("Content-Encoding"))
+		}
+		gzBytes = rec.Body.Len()
+	}
+	b.ReportMetric(float64(gzBytes), "gz_B/op")
 }
 
 func BenchmarkSSRBook(b *testing.B) {

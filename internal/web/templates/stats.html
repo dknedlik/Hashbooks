@@ -2,66 +2,28 @@
 <div class="stack">
   <h1>Reading Stats</h1>
 
-  <form method="get" action="/stats" class="card filter-grid">
-    <div class="field">
-      <label for="s-year">Year</label>
-      <select id="s-year" name="year">
-        <option value="">All time</option>
-        {{range .Stats.AvailableYears}}
-          <option value="{{.}}"{{if eq $.YearParam (printf "%d" .)}} selected{{end}}>{{.}}</option>
-        {{end}}
-      </select>
+  <section class="card stats-filter-card" aria-label="Stats filters">
+    <div class="year-pills" role="navigation" aria-label="Filter by year">
+      {{range .YearLinks}}
+        <a class="year-pill{{if .Active}} is-active{{end}}" href="{{.Href}}">{{.Label}}</a>
+      {{end}}
     </div>
-    <div class="field">
-      <label for="s-format">Format</label>
-      <select id="s-format" name="format">
-        <option value="">All formats</option>
-        {{range .Formats}}
-          <option value="{{.Value}}"{{if eq $.FormatParam .Value}} selected{{end}}>{{.Label}}</option>
-        {{end}}
-      </select>
+    <div class="filter-bar">
+      {{range .FilterMenus}}
+        <details class="filter-menu{{if .Active}} filter-menu-active{{end}}">
+          <summary>{{.Label}}{{if and .Active .ActiveLabel}}: {{.ActiveLabel}}{{end}}</summary>
+          <div class="filter-menu-panel" role="menu">
+            {{range .Links}}
+              <a class="filter-menu-item{{if .Active}} is-active{{end}}" href="{{.Href}}">{{.Label}}</a>
+            {{end}}
+          </div>
+        </details>
+      {{end}}
+      {{if .HasFilters}}
+        <a class="btn btn-sm" href="/stats">Reset</a>
+      {{end}}
     </div>
-    <div class="field">
-      <label for="s-mood">Mood</label>
-      <select id="s-mood" name="mood">
-        <option value="">All moods</option>
-        {{range .Moods}}
-          <option value="{{.}}"{{if eq $.MoodParam .}} selected{{end}}>{{.}}</option>
-        {{end}}
-      </select>
-    </div>
-    <div class="field">
-      <label for="s-pace">Pace</label>
-      <select id="s-pace" name="pace">
-        <option value="">All paces</option>
-        {{range .Paces}}
-          <option value="{{.Value}}"{{if eq $.PaceParam .Value}} selected{{end}}>{{.Label}}</option>
-        {{end}}
-      </select>
-    </div>
-    <div class="field">
-      <label for="s-focus">Focus</label>
-      <select id="s-focus" name="focus">
-        <option value="">All focus</option>
-        {{range .Focuses}}
-          <option value="{{.Value}}"{{if eq $.FocusParam .Value}} selected{{end}}>{{.Label}}</option>
-        {{end}}
-      </select>
-    </div>
-    <div class="field">
-      <label for="s-shelf">Shelf</label>
-      <select id="s-shelf" name="shelf">
-        <option value="">All shelves</option>
-        {{range .Shelves}}
-          <option value="{{.Slot}}"{{if eq $.ShelfParam (printf "%d" .Slot)}} selected{{end}}>{{.Name}}</option>
-        {{end}}
-      </select>
-    </div>
-    <div class="row">
-      <button class="btn btn-primary btn-sm" type="submit">Filter</button>
-      <a class="btn btn-sm" href="/stats">Reset</a>
-    </div>
-  </form>
+  </section>
 
   <section class="grid-3">
     <div class="card">

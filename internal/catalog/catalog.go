@@ -41,6 +41,7 @@ type Catalog struct {
 
 	searches   flight[[]SearchHit]
 	covers     flight[[32]byte]
+	previews   flight[[]byte]
 	workCovers flight[uint32]
 	classes    flight[model.Classification]
 	coverSlots chan struct{}
@@ -48,6 +49,10 @@ type Catalog struct {
 	cacheMu sync.Mutex
 	cache   map[string]*list.Element
 	lru     list.List
+
+	previewMu    sync.Mutex
+	previewCache map[uint32]*list.Element
+	previewLRU   list.List
 
 	rateMu sync.Mutex
 	next   time.Time
@@ -67,6 +72,7 @@ const (
 	maxCover           = 5 << 20
 	cacheSize          = 2000
 	cacheTTL           = 15 * time.Minute
+	previewCacheSize   = 256
 )
 
 func New(st *store.Store, svc *service.Service, opts Options) *Catalog {
@@ -133,7 +139,9 @@ func New(st *store.Store, svc *service.Service, opts Options) *Catalog {
 	}
 	client.Transport = guardedTransport{transport, explicit}
 	return &Catalog{st: st, svc: svc, opts: opts, http: client,
-		coverSlots: make(chan struct{}, 12), cache: make(map[string]*list.Element)}
+		coverSlots:   make(chan struct{}, 12),
+		cache:        make(map[string]*list.Element),
+		previewCache: make(map[uint32]*list.Element)}
 }
 
 type guardedTransport struct {
@@ -164,6 +172,8 @@ func (t guardedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 type importLookup struct{}
+
+type longLookup struct{}
 
 type remoteStatus int
 

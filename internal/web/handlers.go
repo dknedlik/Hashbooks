@@ -1,14 +1,17 @@
 package web
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/base32"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"html"
 	"html/template"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"path"
 	"slices"
 	"strconv"
@@ -415,6 +418,28 @@ func (s *Server) handleEditionCover(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(res.SVGFallback)
 }
 
+func (s *Server) handleCoverPreview(w http.ResponseWriter, r *http.Request) {
+	if _, _, ok := s.requireSession(w, r); !ok {
+		return
+	}
+	coverID, ok := parseUint32Path(r, "id")
+	if !ok {
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	data, err := s.cat.PreviewCoverByID(r.Context(), coverID)
+	if err != nil {
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", "image/jpeg")
+	w.Header().Set("Cache-Control", "private, max-age=86400")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+}
+
 // ---------- Landing & Auth ----------
 
 func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
@@ -706,18 +731,21 @@ func (s *Server) handleShelf(w http.ResponseWriter, r *http.Request) {
 	if f, valid := parseFocus(focusParam); valid {
 		filter.Focus = f
 	}
-	if genreParam := strings.TrimSpace(q.Get("genre")); genreParam != "" {
+	genreParam := strings.TrimSpace(q.Get("genre"))
+	if genreParam != "" {
 		if g, valid := model.ParseGenreTheme(genreParam); valid {
 			filter.GenreTheme = g
 		}
 	}
-	if rawMin := strings.TrimSpace(q.Get("min_rating")); rawMin != "" {
-		if rVal, err := parseRatingInput(rawMin); err == nil {
+	minRatingParam := strings.TrimSpace(q.Get("min_rating"))
+	if minRatingParam != "" {
+		if rVal, err := parseRatingInput(minRatingParam); err == nil {
 			filter.MinRating = rVal
 		}
 	}
-	if rawMax := strings.TrimSpace(q.Get("max_rating")); rawMax != "" {
-		if rVal, err := parseRatingInput(rawMax); err == nil {
+	maxRatingParam := strings.TrimSpace(q.Get("max_rating"))
+	if maxRatingParam != "" {
+		if rVal, err := parseRatingInput(maxRatingParam); err == nil {
 			filter.MaxRating = rVal
 		}
 	}
@@ -729,72 +757,122 @@ func (s *Server) handleShelf(w http.ResponseWriter, r *http.Request) {
 	}
 	shelves, _ := s.svc.ListShelves(user.ID)
 
-	// Gather status counts & progress snapshots in a single read lock.
+	showParam := strings.ToLower(strings.TrimSpace(q.Get("show")))
+	showAll := showParam == "all"
+	showAllCapped := false
+	pageSize := defaultShelfPageSize
+	curPage := 1
+	totalPages := 1
+	var visibleBooks []service.BookSummary
+	if showAll {
+		showParam = "all"
+		if len(page.Books) > maxShelfShowAll {
+			visibleBooks = page.Books[:maxShelfShowAll]
+			showAllCapped = true
+		} else {
+			visibleBooks = page.Books
+		}
+	} else {
+		showParam = ""
+		totalPages = max(1, (page.Total+pageSize-1)/pageSize)
+		if rawPage := strings.TrimSpace(q.Get("page")); rawPage != "" {
+			if pv, err := strconv.Atoi(rawPage); err == nil && pv >= 1 {
+				curPage = min(pv, totalPages)
+			}
+		}
+		start := (curPage - 1) * pageSize
+		end := min(start+pageSize, len(page.Books))
+		if start < len(page.Books) {
+			visibleBooks = page.Books[start:end]
+		}
+	}
+
+	visibleNeedProgress := make(map[uint32]struct{}, len(visibleBooks))
+	for _, bs := range visibleBooks {
+		if bs.UserBook.Status == model.StatusReading || bs.UserBook.Status == model.StatusPaused || bs.UserBook.Status == model.StatusDNF {
+			visibleNeedProgress[bs.Work.ID] = struct{}{}
+		}
+	}
+
+	// Gather status counts, available years, and visible progress snapshots in a single read lock.
 	var statusCounts [5]int
+	yearsSeen := make(map[int]struct{}, 8)
 	progressMap := make(map[uint32]struct {
 		pct  int
 		text string
-	})
+	}, len(visibleNeedProgress))
+	addYear := func(y int) {
+		if y > 0 && y <= 9999 {
+			yearsSeen[y] = struct{}{}
+		}
+	}
 	_ = s.st.ViewLibrary(user.ID, func(v store.LibraryView) error {
 		v.Books(func(b model.UserBook) bool {
 			if b.Status.Valid() {
 				statusCounts[b.Status]++
 			}
-			if b.Status == model.StatusReading || b.Status == model.StatusPaused || b.Status == model.StatusDNF {
-				var latestRead model.ReadThrough
-				v.ReadThroughs(b.ID, func(rt model.ReadThrough) bool {
-					latestRead = rt
+			_, wantProg := visibleNeedProgress[b.WorkID]
+			var latestRead model.ReadThrough
+			v.ReadThroughs(b.ID, func(rt model.ReadThrough) bool {
+				addYear(int(rt.StartedDate) / 10000)
+				addYear(int(rt.EndedDate) / 10000)
+				latestRead = rt
+				return true
+			})
+			if wantProg && latestRead.ID != 0 {
+				var latestLog model.ProgressLog
+				v.ProgressLogs(latestRead.ID, func(pl model.ProgressLog) bool {
+					if pl.LoggedAt >= latestLog.LoggedAt {
+						latestLog = pl
+					}
 					return true
 				})
-				if latestRead.ID != 0 {
-					var latestLog model.ProgressLog
-					v.ProgressLogs(latestRead.ID, func(pl model.ProgressLog) bool {
-						if pl.LoggedAt >= latestLog.LoggedAt {
-							latestLog = pl
+				if latestLog.ID != 0 {
+					work, _ := s.st.GetWork(b.WorkID)
+					ed, _ := s.st.GetEdition(firstUint32(latestRead.EditionID, b.EditionID))
+					pages := firstUint32(ed.PageCount, work.MedianPages)
+					pct := 0
+					text := ""
+					switch latestLog.Unit {
+					case model.UnitPercent:
+						pct = min(100, int(latestLog.Value))
+						text = strconv.Itoa(pct) + "%"
+					case model.UnitPages:
+						if pages > 0 {
+							pct = min(100, int(latestLog.Value*100/pages))
+							text = "p. " + strconv.FormatUint(uint64(latestLog.Value), 10) + " / " + strconv.FormatUint(uint64(pages), 10) + " (" + strconv.Itoa(pct) + "%)"
+						} else {
+							text = "p. " + strconv.FormatUint(uint64(latestLog.Value), 10)
 						}
-						return true
-					})
-					if latestLog.ID != 0 {
-						work, _ := s.st.GetWork(b.WorkID)
-						ed, _ := s.st.GetEdition(firstUint32(latestRead.EditionID, b.EditionID))
-						pages := firstUint32(ed.PageCount, work.MedianPages)
-						pct := 0
-						text := ""
-						switch latestLog.Unit {
-						case model.UnitPercent:
-							pct = min(100, int(latestLog.Value))
-							text = fmt.Sprintf("%d%%", pct)
-						case model.UnitPages:
-							if pages > 0 {
-								pct = min(100, int(latestLog.Value*100/pages))
-								text = fmt.Sprintf("p. %d / %d (%d%%)", latestLog.Value, pages, pct)
-							} else {
-								text = fmt.Sprintf("p. %d", latestLog.Value)
-							}
-						case model.UnitAudioSeconds:
-							if ed.AudioSeconds > 0 {
-								pct = min(100, int(latestLog.Value*100/ed.AudioSeconds))
-								text = fmt.Sprintf("%s (%d%%)", formatAudioDuration(latestLog.Value), pct)
-							} else {
-								text = formatAudioDuration(latestLog.Value)
-							}
+					case model.UnitAudioSeconds:
+						if ed.AudioSeconds > 0 {
+							pct = min(100, int(latestLog.Value*100/ed.AudioSeconds))
+							text = formatAudioDuration(latestLog.Value) + " (" + strconv.Itoa(pct) + "%)"
+						} else {
+							text = formatAudioDuration(latestLog.Value)
 						}
-						progressMap[b.WorkID] = struct {
-							pct  int
-							text string
-						}{pct: pct, text: text}
-					} else if latestRead.DNFPercent > 0 {
-						progressMap[b.WorkID] = struct {
-							pct  int
-							text string
-						}{pct: int(latestRead.DNFPercent), text: fmt.Sprintf("Stopped at %d%%", latestRead.DNFPercent)}
 					}
+					progressMap[b.WorkID] = struct {
+						pct  int
+						text string
+					}{pct: pct, text: text}
+				} else if latestRead.DNFPercent > 0 {
+					progressMap[b.WorkID] = struct {
+						pct  int
+						text string
+					}{pct: int(latestRead.DNFPercent), text: "Stopped at " + strconv.Itoa(int(latestRead.DNFPercent)) + "%"}
 				}
 			}
 			return true
 		})
 		return nil
 	})
+
+	years := make([]int, 0, len(yearsSeen))
+	for y := range yearsSeen {
+		years = append(years, y)
+	}
+	slices.SortFunc(years, func(a, b int) int { return b - a })
 
 	totalAll := 0
 	for _, c := range statusCounts {
@@ -809,8 +887,8 @@ func (s *Server) handleShelf(w http.ResponseWriter, r *http.Request) {
 		{Key: "dnf", Label: "DNF", Count: statusCounts[model.StatusDNF], Active: activeStatus == "dnf"},
 	}
 
-	cards := make([]shelfCard, 0, len(page.Books))
-	for _, bs := range page.Books {
+	cards := make([]shelfCard, 0, len(visibleBooks))
+	for _, bs := range visibleBooks {
 		card := shelfCard{
 			BookSummary: bs,
 			CoverURL:    s.coverURL(bs.Edition),
@@ -824,55 +902,47 @@ func (s *Server) handleShelf(w http.ResponseWriter, r *http.Request) {
 		cards = append(cards, card)
 	}
 
-	stats, _ := s.svc.GetStats(user.ID, service.StatsFilter{ShelfSlot: -1})
-	data := struct {
-		pageBase
-		Cards         []shelfCard
-		Total         int
-		Tabs          []statusTab
-		Shelves       []model.UserShelf
-		Years         []int
-		Moods         []string
-		Formats       []optionItem
-		Paces         []optionItem
-		Focuses       []optionItem
-		Sorts         []optionItem
-		Status        string
-		ShelfParam    string
-		FormatParam   string
-		YearParam     string
-		MoodParam     string
-		PaceParam     string
-		FocusParam    string
-		GenreParam    string
-		Query         string
-		Sort          string
-		HasAnyFilters bool
-	}{
-		pageBase:      s.baseData(w, r, "Shelf — PageZero", "shelf", &user, &sess, "logout"),
+	msg, errMsg := s.popFlash(w, r)
+	data := shelfPageData{
+		User:          user,
+		LogoutCSRF:    service.SignCSRF(sess.CSRFSecret, "logout"),
+		FlashMsg:      msg,
+		FlashErr:      errMsg,
 		Cards:         cards,
 		Total:         page.Total,
+		ShownCount:    len(cards),
+		Page:          curPage,
+		TotalPages:    totalPages,
+		PageSize:      pageSize,
+		ShowAll:       showAll,
+		ShowAllCapped: showAllCapped,
 		Tabs:          tabs,
 		Shelves:       shelves,
-		Years:         stats.AvailableYears,
+		Years:         years,
 		Moods:         allMoodNames,
+		Genres:        allGenreNames,
 		Formats:       allFormatOptions,
 		Paces:         allPaceOptions,
 		Focuses:       allFocusOptions,
 		Sorts:         allSortOptions,
-		Status:        activeStatus,
-		ShelfParam:    q.Get("shelf"),
-		FormatParam:   formatParam,
-		YearParam:     yearParam,
-		MoodParam:     moodParam,
-		PaceParam:     paceParam,
-		FocusParam:    focusParam,
-		GenreParam:    strings.TrimSpace(q.Get("genre")),
-		Query:         filter.Query,
-		Sort:          filter.Sort,
+		Params: shelfQueryParams{
+			Q:         filter.Query,
+			Status:    activeStatus,
+			Shelf:     strings.TrimSpace(q.Get("shelf")),
+			Format:    formatParam,
+			Year:      yearParam,
+			Mood:      moodParam,
+			Pace:      paceParam,
+			Focus:     focusParam,
+			Genre:     genreParam,
+			MinRating: minRatingParam,
+			MaxRating: maxRatingParam,
+			Sort:      filter.Sort,
+			Show:      showParam,
+		},
 		HasAnyFilters: filter.Query != "" || filter.ShelfSlot != -1 || filter.Format != 0 || filter.YearFinished != 0 || filter.Mood != 0 || filter.Pace != 0 || filter.Focus != 0 || filter.GenreTheme != 0 || filter.MinRating != 0 || filter.MaxRating != 0,
 	}
-	s.render(w, "shelf.html", http.StatusOK, data)
+	renderShelfFast(w, &data)
 }
 
 func (s *Server) coverURL(ed model.Edition) string {
@@ -883,7 +953,7 @@ func (s *Server) coverURL(ed model.Edition) string {
 		}
 	}
 	if ed.ID != 0 {
-		return fmt.Sprintf("/covers/edition/%d", ed.ID)
+		return "/covers/edition/" + strconv.FormatUint(uint64(ed.ID), 10)
 	}
 	return ""
 }
@@ -905,6 +975,22 @@ type similarCard struct {
 	Score    int
 }
 
+func isOLKey(key, prefix string, suffix byte) bool {
+	if !strings.HasPrefix(key, prefix+"OL") || len(key) < len(prefix)+4 || key[len(key)-1] != suffix {
+		return false
+	}
+	digits := key[len(prefix)+2 : len(key)-1]
+	for i := range len(digits) {
+		if digits[i] < '0' || digits[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isOLWorkKey(key string) bool    { return isOLKey(key, "/works/", 'W') }
+func isOLEditionKey(key string) bool { return isOLKey(key, "/books/", 'M') }
+
 func (s *Server) handleBookGet(w http.ResponseWriter, r *http.Request) {
 	sess, user, ok := s.requireSession(w, r)
 	if !ok {
@@ -921,6 +1007,19 @@ func (s *Server) handleBookGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	allShelves, _ := s.svc.ListShelves(user.ID)
+
+	isOLWork := isOLWorkKey(detail.Work.Key)
+	showRemoteEditions := isOLWork && detail.HasUserBook && r.URL.Query().Get("editions") == "1"
+	var remoteEditions []catalog.RemoteEdition
+	var remoteEditionsErr string
+	if showRemoteEditions {
+		eds, err := s.cat.ListRemoteEditions(r.Context(), detail.Work.Key, 25)
+		if err != nil {
+			remoteEditionsErr = "Could not load Open Library editions right now."
+		} else {
+			remoteEditions = eds
+		}
+	}
 
 	var currentEd model.Edition
 	for _, ed := range detail.Editions {
@@ -970,43 +1069,51 @@ func (s *Server) handleBookGet(w http.ResponseWriter, r *http.Request) {
 
 	data := struct {
 		pageBase
-		Detail          service.BookDetail
-		CurrentEdition  model.Edition
-		CoverURL        string
-		StatusKey       string
-		HasActiveRead   bool
-		AllShelves      []model.UserShelf
-		Statuses        []optionItem
-		Moods           []string
-		Paces           []optionItem
-		Focuses         []optionItem
-		RatingSteps     []ratingStep
-		Today           string
-		Similar         []similarCard
-		EffectivePaceK  string
-		EffectiveFocusK string
-		OwnedOptions    []struct {
+		Detail             service.BookDetail
+		CurrentEdition     model.Edition
+		CoverURL           string
+		StatusKey          string
+		HasActiveRead      bool
+		AllShelves         []model.UserShelf
+		Statuses           []optionItem
+		Moods              []string
+		Paces              []optionItem
+		Focuses            []optionItem
+		RatingSteps        []ratingStep
+		Today              string
+		Similar            []similarCard
+		EffectivePaceK     string
+		EffectiveFocusK    string
+		IsOLWork           bool
+		ShowRemoteEditions bool
+		RemoteEditions     []catalog.RemoteEdition
+		RemoteEditionsErr  string
+		OwnedOptions       []struct {
 			Bit   model.OwnedFormats
 			Name  string
 			Label string
 		}
 	}{
-		pageBase:        s.baseData(w, r, detail.Work.Title+" — PageZero", "shelf", &user, &sess, actions...),
-		Detail:          detail,
-		CurrentEdition:  currentEd,
-		CoverURL:        s.coverURL(currentEd),
-		StatusKey:       statusKey(detail.UserBook.Status),
-		HasActiveRead:   hasActiveRead,
-		AllShelves:      allShelves,
-		Statuses:        allStatusOptions,
-		Moods:           allMoodNames,
-		Paces:           allPaceOptions,
-		Focuses:         allFocusOptions,
-		RatingSteps:     quarterRatingSteps(),
-		Today:           s.now().Format("2006-01-02"),
-		Similar:         simCards,
-		EffectivePaceK:  strings.ToLower(paceLabel(detail.EffectivePace)),
-		EffectiveFocusK: strings.ToLower(focusLabel(detail.EffectiveFocus)),
+		pageBase:           s.baseData(w, r, detail.Work.Title+" — PageZero", "shelf", &user, &sess, actions...),
+		Detail:             detail,
+		CurrentEdition:     currentEd,
+		CoverURL:           s.coverURL(currentEd),
+		StatusKey:          statusKey(detail.UserBook.Status),
+		HasActiveRead:      hasActiveRead,
+		AllShelves:         allShelves,
+		Statuses:           allStatusOptions,
+		Moods:              allMoodNames,
+		Paces:              allPaceOptions,
+		Focuses:            allFocusOptions,
+		RatingSteps:        quarterRatingSteps(),
+		Today:              s.now().Format("2006-01-02"),
+		Similar:            simCards,
+		EffectivePaceK:     strings.ToLower(paceLabel(detail.EffectivePace)),
+		EffectiveFocusK:    strings.ToLower(focusLabel(detail.EffectiveFocus)),
+		IsOLWork:           isOLWork,
+		ShowRemoteEditions: showRemoteEditions,
+		RemoteEditions:     remoteEditions,
+		RemoteEditionsErr:  remoteEditionsErr,
 		OwnedOptions: []struct {
 			Bit   model.OwnedFormats
 			Name  string
@@ -1406,6 +1513,34 @@ func (s *Server) handleBookEdition(w http.ResponseWriter, r *http.Request) {
 	if !s.requireCSRF(w, r, sess, fmt.Sprintf("book:%d:edition", workID)) {
 		return
 	}
+	detail, err := s.svc.GetBookDetail(user.ID, workID)
+	if err != nil || !detail.HasUserBook {
+		s.renderError(w, r, http.StatusNotFound, "Book not found.")
+		return
+	}
+
+	if editionKey := strings.TrimSpace(r.FormValue("edition_key")); editionKey != "" {
+		if !isOLEditionKey(editionKey) || !isOLWorkKey(detail.Work.Key) {
+			s.setFlash(w, "err", "Invalid Open Library edition key.")
+			http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+			return
+		}
+		_, ed, err := s.cat.MaterializeOpenLibrary(r.Context(), detail.Work.Key, editionKey, "")
+		if err != nil || ed.ID == 0 || ed.WorkID != workID {
+			s.setFlash(w, "err", "Could not switch to that Open Library edition.")
+			http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+			return
+		}
+		if _, err := s.svc.ChangeEdition(user.ID, workID, ed.ID); err != nil {
+			s.setFlash(w, "err", "Could not switch edition.")
+			http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+			return
+		}
+		s.setFlash(w, "msg", "Switched to selected edition.")
+		http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+		return
+	}
+
 	edID64, err := strconv.ParseUint(strings.TrimSpace(r.FormValue("edition_id")), 10, 32)
 	if err != nil || edID64 == 0 {
 		s.setFlash(w, "err", "Select a valid edition.")
@@ -1419,24 +1554,7 @@ func (s *Server) handleBookEdition(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
 		return
 	}
-	detail, err := s.svc.GetBookDetail(user.ID, workID)
-	if err != nil || !detail.HasUserBook {
-		s.setFlash(w, "err", "Add this book to your shelf first.")
-		http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
-		return
-	}
-	if detail.UserBook.Status == model.StatusReading {
-		_, err = s.svc.UpdateStatus(user.ID, workID, model.StatusReading, edID, 0)
-	} else {
-		_, err = s.svc.AddBook(user.ID, service.AddBookInput{
-			WorkID:       workID,
-			EditionID:    edID,
-			Status:       detail.UserBook.Status,
-			Shelves:      detail.UserBook.Shelves,
-			OwnedFormats: detail.UserBook.OwnedFormats,
-		})
-	}
-	if err != nil {
+	if _, err := s.svc.ChangeEdition(user.ID, workID, edID); err != nil {
 		s.setFlash(w, "err", "Could not switch edition.")
 		http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
 		return
@@ -1793,7 +1911,13 @@ func (s *Server) handleImportPost(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Prepare template data before WriteHeader so flash cookies clear properly.
-	headData := s.baseData(w, r, "Importing Library — PageZero", "import", &user, &sess, "logout")
+	headData := struct {
+		pageBase
+		Heading  string
+		Subtitle string
+	}{
+		pageBase: s.baseData(w, r, "Importing Library — PageZero", "import", &user, &sess, "logout"),
+	}
 
 	// Stream live chunked HTML progress with zero JavaScript.
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -1824,8 +1948,9 @@ func (s *Server) handleImportPost(w http.ResponseWriter, r *http.Request) {
 	})
 
 	footData := struct {
-		Job    model.ImportJob
-		ErrMsg string
+		Job     model.ImportJob
+		ErrMsg  string
+		Summary string
 	}{
 		Job: job,
 	}
@@ -1877,10 +2002,13 @@ func (s *Server) handleImportDetail(w http.ResponseWriter, r *http.Request) {
 			return nil
 		}
 		v.ImportRows(jobID, func(row model.ImportRow) bool {
-			if row.Status == model.ImportRowAmbiguous || row.Status == model.ImportRowUnmatched {
+			if row.Status == model.ImportRowAmbiguous || row.Status == model.ImportRowUnmatched || row.Status == model.ImportRowPending {
 				label := "Unmatched"
-				if row.Status == model.ImportRowAmbiguous {
+				switch row.Status {
+				case model.ImportRowAmbiguous:
 					label = "Ambiguous"
+				case model.ImportRowPending:
+					label = "Pending"
 				}
 				var candidates []model.Work
 				if row.RawTitle != "" {
@@ -1950,14 +2078,26 @@ func (s *Server) handleImportRematch(w http.ResponseWriter, r *http.Request) {
 	if !s.requireCSRF(w, r, sess, fmt.Sprintf("import:%d:rematch", jobID)) {
 		return
 	}
+	var job model.ImportJob
 	var prevMatched uint32
+	rowTitles := make(map[uint32]string)
 	var found bool
 	_ = s.st.ViewLibrary(user.ID, func(v store.LibraryView) error {
 		v.ImportJobs(func(j model.ImportJob) bool {
 			if j.ID == jobID {
+				job = j
 				prevMatched = j.MatchedRows
 				found = true
 				return false
+			}
+			return true
+		})
+		if !found {
+			return nil
+		}
+		v.ImportRows(jobID, func(row model.ImportRow) bool {
+			if row.Status == model.ImportRowAmbiguous || row.Status == model.ImportRowUnmatched {
+				rowTitles[row.RowIndex] = row.RawTitle
 			}
 			return true
 		})
@@ -1967,26 +2107,79 @@ func (s *Server) handleImportRematch(w http.ResponseWriter, r *http.Request) {
 		s.renderError(w, r, http.StatusNotFound, "Import job not found.")
 		return
 	}
-	updated, err := s.cat.ReRunImportReview(r.Context(), user.ID, jobID, nil)
+
+	totalRows := max(1, len(rowTitles))
+	headData := struct {
+		pageBase
+		Heading  string
+		Subtitle string
+	}{
+		pageBase: s.baseData(w, r, fmt.Sprintf("Re-matching Import #%d — PageZero", jobID), "import", &user, &sess, "logout"),
+		Heading:  fmt.Sprintf("Re-matching %d unresolved rows…", len(rowTitles)),
+		Subtitle: "Keep this tab open while rows are re-checked against Open Library. No JavaScript required.",
+	}
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+
+	flusher, canFlush := w.(http.Flusher)
+	_ = s.importHeadTmpl.Execute(w, headData)
+	if canFlush {
+		flusher.Flush()
+	}
+
+	done := 0
+	updated, err := s.cat.ReRunImportReview(r.Context(), user.ID, jobID, func(p catalog.ImportProgress) {
+		done++
+		statusText := "matched"
+		switch p.RowStatus {
+		case model.ImportRowAmbiguous:
+			statusText = "ambiguous (needs review)"
+		case model.ImportRowUnmatched:
+			statusText = "unmatched (needs review)"
+		case model.ImportRowSkipped:
+			statusText = "skipped"
+		}
+		title := html.EscapeString(rowTitles[p.RowIndex])
+		if title != "" {
+			_, _ = fmt.Fprintf(w, "<li><progress value=\"%d\" max=\"%d\"></progress> Row %d — %s: %s (matched: %d, review: %d)</li>\n",
+				min(done, totalRows), totalRows, p.RowIndex, title, statusText, p.MatchedRows, p.NeedsReviewRows)
+		} else {
+			_, _ = fmt.Fprintf(w, "<li><progress value=\"%d\" max=\"%d\"></progress> Row %d — %s (matched: %d, review: %d)</li>\n",
+				min(done, totalRows), totalRows, p.RowIndex, statusText, p.MatchedRows, p.NeedsReviewRows)
+		}
+		if canFlush {
+			flusher.Flush()
+		}
+	})
+
+	footData := struct {
+		Job     model.ImportJob
+		ErrMsg  string
+		Summary string
+	}{
+		Job: job,
+	}
 	if err != nil {
 		switch {
-		case errors.Is(err, store.ErrNotFound):
-			s.renderError(w, r, http.StatusNotFound, "Import job not found.")
 		case errors.Is(err, store.ErrConflict):
-			s.setFlash(w, "err", "This import is currently running. Please wait and try again.")
-			http.Redirect(w, r, fmt.Sprintf("/import/%d", jobID), http.StatusSeeOther)
+			footData.ErrMsg = "This import is currently running. Please wait and try again."
 		default:
-			s.setFlash(w, "err", "Could not re-match unresolved rows right now.")
-			http.Redirect(w, r, fmt.Sprintf("/import/%d", jobID), http.StatusSeeOther)
+			footData.ErrMsg = "Could not re-match unresolved rows right now."
 		}
-		return
+	} else {
+		footData.Job = updated
+		rematched := 0
+		if updated.MatchedRows > prevMatched {
+			rematched = int(updated.MatchedRows - prevMatched)
+		}
+		footData.Summary = fmt.Sprintf("Re-matched %d books; %d still need review.", rematched, updated.NeedsReviewRows)
 	}
-	rematched := 0
-	if updated.MatchedRows > prevMatched {
-		rematched = int(updated.MatchedRows - prevMatched)
+	_ = s.importFootTmpl.Execute(w, footData)
+	if canFlush {
+		flusher.Flush()
 	}
-	s.setFlash(w, "msg", fmt.Sprintf("Re-matched %d books; %d still need review.", rematched, updated.NeedsReviewRows))
-	http.Redirect(w, r, fmt.Sprintf("/import/%d", jobID), http.StatusSeeOther)
 }
 
 func (s *Server) handleImportResolve(w http.ResponseWriter, r *http.Request) {
@@ -2042,7 +2235,14 @@ func (s *Server) handleImportResolve(w http.ResponseWriter, r *http.Request) {
 			s.renderError(w, r, http.StatusNotFound, "Import job or row not found.")
 			return
 		}
-		s.setFlash(w, "err", "Could not resolve import row.")
+		switch {
+		case errors.Is(err, context.DeadlineExceeded):
+			s.setFlash(w, "err", "Open Library timed out. Please try again.")
+		case errors.Is(err, store.ErrConflict):
+			s.setFlash(w, "err", "That book conflicts with an existing catalog entry.")
+		default:
+			s.setFlash(w, "err", "Could not resolve import row.")
+		}
 		http.Redirect(w, r, fmt.Sprintf("/import/%d", jobID), http.StatusSeeOther)
 		return
 	}
@@ -2062,6 +2262,45 @@ type ratingBucket struct {
 	Label string
 	Count uint32
 	Pct   int
+}
+
+type statsFilterLink struct {
+	Label  string
+	Href   string
+	Active bool
+}
+
+type statsFilterMenu struct {
+	Label       string
+	ActiveLabel string
+	Active      bool
+	Links       []statsFilterLink
+}
+
+func buildStatsHref(year, format, mood, pace, focus, shelf string) string {
+	vals := url.Values{}
+	if year != "" {
+		vals.Set("year", year)
+	}
+	if format != "" {
+		vals.Set("format", format)
+	}
+	if mood != "" {
+		vals.Set("mood", mood)
+	}
+	if pace != "" {
+		vals.Set("pace", pace)
+	}
+	if focus != "" {
+		vals.Set("focus", focus)
+	}
+	if shelf != "" {
+		vals.Set("shelf", shelf)
+	}
+	if enc := vals.Encode(); enc != "" {
+		return "/stats?" + enc
+	}
+	return "/stats"
 }
 
 func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
@@ -2160,20 +2399,71 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	yearLinks := make([]statsFilterLink, 0, len(stats.AvailableYears)+1)
+	yearLinks = append(yearLinks, statsFilterLink{
+		Label:  "All time",
+		Href:   buildStatsHref("", formatParam, moodParam, paceParam, focusParam, shelfParam),
+		Active: yearParam == "",
+	})
+	for _, y := range stats.AvailableYears {
+		ys := strconv.Itoa(y)
+		yearLinks = append(yearLinks, statsFilterLink{
+			Label:  ys,
+			Href:   buildStatsHref(ys, formatParam, moodParam, paceParam, focusParam, shelfParam),
+			Active: yearParam == ys,
+		})
+	}
+
+	makeStatsMenu := func(label, activeVal, anyLabel string, opts []optionItem, set func(string) string) statsFilterMenu {
+		links := make([]statsFilterLink, 0, len(opts)+1)
+		links = append(links, statsFilterLink{Label: anyLabel, Href: set(""), Active: activeVal == ""})
+		activeLabel := ""
+		for _, opt := range opts {
+			isAct := activeVal == opt.Value
+			if isAct {
+				activeLabel = opt.Label
+			}
+			links = append(links, statsFilterLink{Label: opt.Label, Href: set(opt.Value), Active: isAct})
+		}
+		return statsFilterMenu{Label: label, ActiveLabel: activeLabel, Active: activeVal != "", Links: links}
+	}
+
+	moodOpts := make([]optionItem, len(allMoodNames))
+	for i, m := range allMoodNames {
+		moodOpts[i] = optionItem{Value: m, Label: m}
+	}
+	shelfOpts := make([]optionItem, len(shelves))
+	for i, sh := range shelves {
+		shelfOpts[i] = optionItem{Value: strconv.Itoa(int(sh.Slot)), Label: sh.Name}
+	}
+	filterMenus := []statsFilterMenu{
+		makeStatsMenu("Format", formatParam, "All formats", allFormatOptions, func(v string) string {
+			return buildStatsHref(yearParam, v, moodParam, paceParam, focusParam, shelfParam)
+		}),
+		makeStatsMenu("Mood", moodParam, "All moods", moodOpts, func(v string) string {
+			return buildStatsHref(yearParam, formatParam, v, paceParam, focusParam, shelfParam)
+		}),
+		makeStatsMenu("Pace", paceParam, "All paces", allPaceOptions, func(v string) string {
+			return buildStatsHref(yearParam, formatParam, moodParam, v, focusParam, shelfParam)
+		}),
+		makeStatsMenu("Focus", focusParam, "All focus", allFocusOptions, func(v string) string {
+			return buildStatsHref(yearParam, formatParam, moodParam, paceParam, v, shelfParam)
+		}),
+	}
+	if len(shelfOpts) > 0 {
+		filterMenus = append(filterMenus, makeStatsMenu("Shelf", shelfParam, "All shelves", shelfOpts, func(v string) string {
+			return buildStatsHref(yearParam, formatParam, moodParam, paceParam, focusParam, v)
+		}))
+	}
+
+	hasFilters := yearParam != "" || formatParam != "" || moodParam != "" || paceParam != "" || focusParam != "" || shelfParam != ""
+
 	data := struct {
 		pageBase
 		Stats       service.StatsView
-		Shelves     []model.UserShelf
-		Moods       []string
-		Formats     []optionItem
-		Paces       []optionItem
-		Focuses     []optionItem
-		YearParam   string
-		FormatParam string
-		MoodParam   string
-		PaceParam   string
-		FocusParam  string
-		ShelfParam  string
+		YearLinks   []statsFilterLink
+		FilterMenus []statsFilterMenu
+		HasFilters  bool
 		Ratings     []ratingBucket
 		MoodRows    []facetCount
 		PaceRows    []facetCount
@@ -2192,17 +2482,9 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	}{
 		pageBase:    s.baseData(w, r, "Stats — PageZero", "stats", &user, &sess, "logout"),
 		Stats:       stats,
-		Shelves:     shelves,
-		Moods:       allMoodNames,
-		Formats:     allFormatOptions,
-		Paces:       allPaceOptions,
-		Focuses:     allFocusOptions,
-		YearParam:   yearParam,
-		FormatParam: formatParam,
-		MoodParam:   moodParam,
-		PaceParam:   paceParam,
-		FocusParam:  focusParam,
-		ShelfParam:  shelfParam,
+		YearLinks:   yearLinks,
+		FilterMenus: filterMenus,
+		HasFilters:  hasFilters,
 		Ratings:     ratings,
 		MoodRows:    moodRows,
 		PaceRows:    paceRows,
