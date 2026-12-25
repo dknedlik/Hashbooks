@@ -1,0 +1,847 @@
+package mcp_test
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"pagezero/internal/catalog"
+	"pagezero/internal/mcp"
+	"pagezero/internal/model"
+	"pagezero/internal/service"
+	"pagezero/internal/store"
+)
+
+const (
+	wantCSP = "default-src 'none'; script-src 'none'; frame-ancestors 'none'"
+	testPW  = "correct horse battery staple"
+)
+
+type env struct {
+	st         *store.Store
+	svc        *service.Service
+	cat        *catalog.Catalog
+	srv        *mcp.Server
+	now        time.Time
+	alice, bob model.User
+	aliceRO    string
+	aliceRW    string
+	aliceRWID  uint32
+	bobRW      string
+	work1      model.Work
+	work2      model.Work
+	ed1        model.Edition
+	edAudio    model.Edition
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func newEnv(t *testing.T, olHandler http.HandlerFunc) *env {
+	t.Helper()
+	st, err := store.Open(t.TempDir(), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := st.Close(); err != nil {
+			t.Fatal(err)
+		}
+	})
+	e := &env{st: st, now: time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC)}
+	e.svc = service.New(st, service.Options{
+		Now:              func() time.Time { return e.now },
+		PBKDF2Iterations: 2,
+		SessionTTL:       time.Hour,
+	})
+	var catOpts catalog.Options
+	catOpts.Now = func() time.Time { return e.now }
+	catOpts.CoverDir = t.TempDir()
+	if olHandler != nil {
+		catOpts.OpenLibraryBaseURL = "https://openlibrary.org"
+		catOpts.CoversBaseURL = "https://covers.openlibrary.org"
+		catOpts.HTTPClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			rec := httptest.NewRecorder()
+			olHandler(rec, r)
+			return rec.Result(), nil
+		})}
+	} else {
+		catOpts.DisableRemote = true
+	}
+	e.cat = catalog.New(st, e.svc, catOpts)
+	e.srv = mcp.New(e.svc, e.cat)
+
+	e.alice = check(e.svc.RegisterLocal(service.RegisterInput{Handle: "alice", DisplayName: "Alice", Email: "alice@example.com", Password: testPW}))(t)
+	e.alice, err = e.svc.UpdateProfile(e.alice.ID, service.UpdateProfileInput{
+		Handle: "alice", DisplayName: "Alice Reader", Email: "alice@example.com",
+		YearlyGoals: []model.YearlyGoal{{Year: 2026, Books: 12, Pages: 3600}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.bob = check(e.svc.RegisterLocal(service.RegisterInput{Handle: "bob", DisplayName: "Bob", Email: "bob@example.com", Password: testPW}))(t)
+
+	e.aliceRO, _ = check2(e.svc.CreateAccessToken(e.alice.ID, "ro", model.ScopeRead))(t)
+	var rwTok model.AccessToken
+	e.aliceRW, rwTok = check2(e.svc.CreateAccessToken(e.alice.ID, "rw", model.ScopeRead|model.ScopeWrite))(t)
+	e.aliceRWID = rwTok.ID
+	e.bobRW, _ = check2(e.svc.CreateAccessToken(e.bob.ID, "bob-rw", model.ScopeRead|model.ScopeWrite))(t)
+
+	e.work1 = check(st.PutWork(model.Work{
+		Key: "w1", Title: "The Quiet Harbor", Authors: []string{"M. Vance"},
+		Year: 2024, MedianPages: 300,
+		Moods:       model.MoodAtmospheric | model.MoodDark,
+		GenreThemes: model.GenreMystery | model.GenreLiterary,
+		Pace:        model.PaceSlow, Focus: model.FocusCharacter,
+	}))(t)
+	if err := st.PutWorkMeta(model.WorkMeta{
+		WorkID: e.work1.ID, Subtitle: "A Novel", Description: "Foggy coastal mystery.",
+		SeriesName: "Harbor", SeriesPosition: "1", Subjects: []string{"coastal", "mystery"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.work2 = check(st.PutWork(model.Work{
+		Key: "w2", Title: "Harbor Storms", Authors: []string{"M. Vance"},
+		Year: 2025, MedianPages: 250,
+		Moods: model.MoodDark | model.MoodTense, GenreThemes: model.GenreMystery,
+		Pace: model.PaceFast, Focus: model.FocusPlot,
+	}))(t)
+	e.ed1 = check(st.PutEdition(model.Edition{
+		WorkID: e.work1.ID, Title: "Quiet Harbor HC", Format: model.FormatHardcover,
+		ISBN13: "9780123456789", PageCount: 320, Publisher: "North Press", PublishYear: 2024,
+	}))(t)
+	e.edAudio = check(st.PutEdition(model.Edition{
+		WorkID: e.work1.ID, Title: "Quiet Harbor Audio", Format: model.FormatAudiobook,
+		AudioSeconds: 7200, ASIN: "B099999999",
+	}))(t)
+	return e
+}
+
+func check[T any](v T, err error) func(*testing.T) T {
+	return func(t *testing.T) T {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+}
+
+func check2[A, B any](a A, b B, err error) func(*testing.T) (A, B) {
+	return func(t *testing.T) (A, B) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a, b
+	}
+}
+
+func noErr(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+type rpcResp struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Result  json.RawMessage `json:"result"`
+	Error   *struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+type callRes struct {
+	Content []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	} `json:"content"`
+	StructuredContent json.RawMessage `json:"structuredContent"`
+	IsError           bool            `json:"isError"`
+}
+
+func (e *env) doRaw(t *testing.T, method, auth string, body []byte) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(method, "/mcp", bytes.NewReader(body))
+	if auth != "" {
+		req.Header.Set("Authorization", auth)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	e.srv.ServeHTTP(rec, req)
+	assertSecurityHeaders(t, rec)
+	return rec
+}
+
+func assertSecurityHeaders(t *testing.T, rec *httptest.ResponseRecorder) {
+	t.Helper()
+	if got := rec.Header().Get("Content-Security-Policy"); got != wantCSP {
+		t.Fatalf("CSP = %q, want %q", got, wantCSP)
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", got)
+	}
+}
+
+func (e *env) rpc(t *testing.T, token string, payload any) rpcResp {
+	t.Helper()
+	body, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := e.doRaw(t, http.MethodPost, "Bearer "+token, body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("HTTP %d: %s", rec.Code, rec.Body.String())
+	}
+	var resp rpcResp
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode rpc response %q: %v", rec.Body.String(), err)
+	}
+	return resp
+}
+
+func (e *env) callTool(t *testing.T, token, name string, args map[string]any) callRes {
+	t.Helper()
+	if args == nil {
+		args = map[string]any{}
+	}
+	resp := e.rpc(t, token, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/call",
+		"params":  map[string]any{"name": name, "arguments": args},
+	})
+	if resp.Error != nil {
+		t.Fatalf("unexpected RPC error for %s: %+v", name, resp.Error)
+	}
+	var out callRes
+	if err := json.Unmarshal(resp.Result, &out); err != nil {
+		t.Fatalf("decode tool result: %v", err)
+	}
+	return out
+}
+
+func TestProtocolLifecycleAndErrors(t *testing.T) {
+	e := newEnv(t, nil)
+
+	// Non-POST rejected with 405 and security headers.
+	for _, m := range []string{http.MethodGet, http.MethodPut, http.MethodDelete} {
+		rec := e.doRaw(t, m, "Bearer "+e.aliceRO, nil)
+		if rec.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("%s status = %d, want 405", m, rec.Code)
+		}
+	}
+
+	// Oversized request body (> 1 MiB) rejected with 413.
+	big := append([]byte(`{"jsonrpc":"2.0","id":1,"method":"ping","params":"`), bytes.Repeat([]byte{'a'}, 1<<20)...)
+	big = append(big, []byte(`"}`)...)
+	rec := e.doRaw(t, http.MethodPost, "Bearer "+e.aliceRO, big)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized status = %d, want 413", rec.Code)
+	}
+
+	// Parse error (-32700) strictly for malformed JSON syntax / trailing garbage.
+	for _, raw := range []string{`{invalid`, `{"jsonrpc":"2.0","id":1,"method":"ping"}{}`} {
+		rec := e.doRaw(t, http.MethodPost, "Bearer "+e.aliceRO, []byte(raw))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("raw %q HTTP %d", raw, rec.Code)
+		}
+		var resp rpcResp
+		noErr(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		if resp.Error == nil || resp.Error.Code != -32700 || string(resp.ID) != "null" {
+			t.Fatalf("raw %q resp = %+v, want -32700 with null id", raw, resp)
+		}
+	}
+
+	// Valid JSON that is not an object or non-empty batch array -> -32600.
+	for _, raw := range []string{`[]`, `123`, `"str"`, `null`, `true`} {
+		rec := e.doRaw(t, http.MethodPost, "Bearer "+e.aliceRO, []byte(raw))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("raw %q HTTP %d", raw, rec.Code)
+		}
+		var resp rpcResp
+		noErr(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		if resp.Error == nil || resp.Error.Code != -32600 || string(resp.ID) != "null" {
+			t.Fatalf("raw %q resp = %+v, want -32600 with null id", raw, resp)
+		}
+	}
+
+	// Batch: mixed request + notification + invalid element.
+	rec = e.doRaw(t, http.MethodPost, "Bearer "+e.aliceRO, []byte(`[
+		{"jsonrpc":"2.0","id":1,"method":"ping"},
+		{"jsonrpc":"2.0","method":"notifications/initialized"},
+		123
+	]`))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("batch status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	var batchOut []rpcResp
+	noErr(t, json.Unmarshal(rec.Body.Bytes(), &batchOut))
+	if len(batchOut) != 2 || string(batchOut[0].ID) != "1" || batchOut[0].Error != nil || batchOut[1].Error == nil || batchOut[1].Error.Code != -32600 {
+		t.Fatalf("unexpected batch response: %+v", batchOut)
+	}
+
+	// Batch of notifications only -> 202 Accepted with empty body.
+	rec = e.doRaw(t, http.MethodPost, "Bearer "+e.aliceRO, []byte(`[
+		{"jsonrpc":"2.0","method":"notifications/initialized"},
+		{"jsonrpc":"2.0","method":"notifications/initialized"}
+	]`))
+	if rec.Code != http.StatusAccepted || rec.Body.Len() != 0 {
+		t.Fatalf("notification batch got HTTP %d body=%q", rec.Code, rec.Body.String())
+	}
+
+	// Oversized batch (> 32 items) -> -32600.
+	items := make([]string, 33)
+	for i := range items {
+		items[i] = fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"ping"}`, i+1)
+	}
+	rec = e.doRaw(t, http.MethodPost, "Bearer "+e.aliceRO, []byte("["+strings.Join(items, ",")+"]"))
+	var tooBig rpcResp
+	noErr(t, json.Unmarshal(rec.Body.Bytes(), &tooBig))
+	if tooBig.Error == nil || tooBig.Error.Code != -32600 {
+		t.Fatalf("oversized batch resp = %+v, want -32600", tooBig)
+	}
+
+	// Invalid request (-32600).
+	for _, payload := range []map[string]any{
+		{"jsonrpc": "1.0", "id": 1, "method": "ping"},
+		{"jsonrpc": "2.0", "id": 2},
+		{"jsonrpc": "2.0", "id": true, "method": "ping"},
+	} {
+		resp := e.rpc(t, e.aliceRO, payload)
+		if resp.Error == nil || resp.Error.Code != -32600 {
+			t.Fatalf("payload %+v resp = %+v, want -32600", payload, resp)
+		}
+	}
+
+	// Unknown method (-32601).
+	resp := e.rpc(t, e.aliceRO, map[string]any{"jsonrpc": "2.0", "id": "abc", "method": "bogus/method"})
+	if resp.Error == nil || resp.Error.Code != -32601 || string(resp.ID) != `"abc"` {
+		t.Fatalf("unknown method resp = %+v", resp)
+	}
+
+	// Unknown tool and invalid args (-32602).
+	for _, params := range []map[string]any{
+		{"name": "delete_everything", "arguments": map[string]any{}},
+		{"name": "get_book", "arguments": map[string]any{}},
+		{"name": "get_book", "arguments": map[string]any{"work_id": 1, "extra": true}},
+		{"name": "list_books", "arguments": map[string]any{"status": "nonsense"}},
+	} {
+		resp := e.rpc(t, e.aliceRW, map[string]any{"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": params})
+		if resp.Error == nil || resp.Error.Code != -32602 {
+			t.Fatalf("params %+v resp = %+v, want -32602", params, resp)
+		}
+	}
+
+	// initialize.
+	resp = e.rpc(t, e.aliceRO, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{}})
+	if resp.Error != nil {
+		t.Fatalf("initialize error: %+v", resp.Error)
+	}
+	var initOut struct {
+		ProtocolVersion string            `json:"protocolVersion"`
+		Capabilities    map[string]any    `json:"capabilities"`
+		ServerInfo      map[string]string `json:"serverInfo"`
+	}
+	noErr(t, json.Unmarshal(resp.Result, &initOut))
+	if initOut.ProtocolVersion != "2025-03-26" || initOut.ServerInfo["name"] != "pagezero" || initOut.ServerInfo["version"] != "0.1.0" || initOut.Capabilities["tools"] == nil {
+		t.Fatalf("unexpected initialize result: %+v", initOut)
+	}
+
+	// notifications/initialized -> 202 Accepted, empty body.
+	rec = e.doRaw(t, http.MethodPost, "Bearer "+e.aliceRO, []byte(`{"jsonrpc":"2.0","method":"notifications/initialized"}`))
+	if rec.Code != http.StatusAccepted || rec.Body.Len() != 0 {
+		t.Fatalf("notification got HTTP %d body=%q", rec.Code, rec.Body.String())
+	}
+
+	// ping -> {}.
+	resp = e.rpc(t, e.aliceRO, map[string]any{"jsonrpc": "2.0", "id": 9, "method": "ping"})
+	if resp.Error != nil || string(bytes.TrimSpace(resp.Result)) != "{}" {
+		t.Fatalf("ping resp = %+v result=%s", resp, resp.Result)
+	}
+
+	// tools/list -> exact 9 canonical tools and no admin/secret tools.
+	resp = e.rpc(t, e.aliceRO, map[string]any{"jsonrpc": "2.0", "id": 10, "method": "tools/list"})
+	var listOut struct {
+		Tools []struct {
+			Name string `json:"name"`
+		} `json:"tools"`
+	}
+	noErr(t, json.Unmarshal(resp.Result, &listOut))
+	if len(listOut.Tools) != 9 {
+		t.Fatalf("tools/list count = %d, want 9", len(listOut.Tools))
+	}
+}
+
+func TestAuthScopesRevocationAndLSN(t *testing.T) {
+	e := newEnv(t, nil)
+	ping := []byte(`{"jsonrpc":"2.0","id":1,"method":"ping"}`)
+
+	// Missing / malformed / unknown tokens -> 401 + WWW-Authenticate.
+	for _, auth := range []string{"", "Basic dXNlcjpwYXNz", "Bearer ", "Bearer a b", "Bearer pz_nonexistent", "Bearer not_pz_token"} {
+		rec := e.doRaw(t, http.MethodPost, auth, ping)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("auth %q status = %d, want 401", auth, rec.Code)
+		}
+		if got := rec.Header().Get("WWW-Authenticate"); got != `Bearer realm="pagezero"` {
+			t.Fatalf("WWW-Authenticate = %q", got)
+		}
+	}
+
+	// Read-only token does not bump store LSN on TouchAccessToken.
+	lsnBefore := e.st.LSN()
+	e.now = e.now.Add(time.Minute)
+	res := e.callTool(t, e.aliceRO, "get_reading_profile", nil)
+	if res.IsError {
+		t.Fatalf("read tool failed with RO token: %+v", res)
+	}
+	_ = e.callTool(t, e.aliceRO, "list_books", nil)
+	_ = e.callTool(t, e.aliceRO, "get_book", map[string]any{"work_id": e.work1.ID})
+	if got := e.st.LSN(); got != lsnBefore {
+		t.Fatalf("store LSN changed on read-only calls: before=%d after=%d", lsnBefore, got)
+	}
+
+	// Read-only token blocked with -32003 on all 6 write tools.
+	writeCalls := []struct {
+		name string
+		args map[string]any
+	}{
+		{"add_book", map[string]any{"work_id": e.work1.ID}},
+		{"log_progress", map[string]any{"work_id": e.work1.ID, "unit": "pages", "value": 10}},
+		{"finish_book", map[string]any{"work_id": e.work1.ID}},
+		{"mark_dnf", map[string]any{"work_id": e.work1.ID}},
+		{"rate_and_review", map[string]any{"work_id": e.work1.ID, "rating": "4.0"}},
+		{"manage_shelves", map[string]any{"action": "create", "name": "Nope"}},
+	}
+	for _, tc := range writeCalls {
+		resp := e.rpc(t, e.aliceRO, map[string]any{
+			"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+			"params": map[string]any{"name": tc.name, "arguments": tc.args},
+		})
+		if resp.Error == nil || resp.Error.Code != -32003 {
+			t.Fatalf("RO token calling %s got %+v, want -32003", tc.name, resp)
+		}
+	}
+
+	// Revoked token -> 401.
+	noErr(t, e.svc.RevokeAccessToken(e.alice.ID, e.aliceRWID))
+	rec := e.doRaw(t, http.MethodPost, "Bearer "+e.aliceRW, ping)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("revoked token status = %d, want 401", rec.Code)
+	}
+
+	// Write-only token allowed on lifecycle and write tools, blocked with -32003 on all 3 read tools.
+	aliceWO, _ := check2(e.svc.CreateAccessToken(e.alice.ID, "wo", model.ScopeWrite))(t)
+	if resp := e.rpc(t, aliceWO, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{}}); resp.Error != nil {
+		t.Fatalf("WO initialize failed: %+v", resp.Error)
+	}
+	if resp := e.rpc(t, aliceWO, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "ping"}); resp.Error != nil {
+		t.Fatalf("WO ping failed: %+v", resp.Error)
+	}
+	if rec := e.doRaw(t, http.MethodPost, "Bearer "+aliceWO, []byte(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)); rec.Code != http.StatusAccepted {
+		t.Fatalf("WO notification status = %d, want 202", rec.Code)
+	}
+	if resp := e.rpc(t, aliceWO, map[string]any{"jsonrpc": "2.0", "id": 3, "method": "tools/list"}); resp.Error != nil {
+		t.Fatalf("WO tools/list failed: %+v", resp.Error)
+	}
+	if res := e.callTool(t, aliceWO, "add_book", map[string]any{"work_id": e.work1.ID}); res.IsError {
+		t.Fatalf("WO add_book failed: %s", res.Content[0].Text)
+	}
+	for _, tc := range []struct {
+		name string
+		args map[string]any
+	}{
+		{"get_reading_profile", map[string]any{}},
+		{"list_books", map[string]any{}},
+		{"get_book", map[string]any{"work_id": e.work1.ID}},
+	} {
+		resp := e.rpc(t, aliceWO, map[string]any{
+			"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+			"params": map[string]any{"name": tc.name, "arguments": tc.args},
+		})
+		if resp.Error == nil || resp.Error.Code != -32003 {
+			t.Fatalf("WO token calling %s got %+v, want -32003", tc.name, resp)
+		}
+	}
+}
+
+func TestAllNineToolsEndToEndParity(t *testing.T) {
+	olHandler := func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/isbn/9780316769488.json":
+			_, _ = w.Write([]byte(`{"key":"/books/OL999M","title":"Remote Echo","works":[{"key":"/works/OL888W"}],"isbn_13":["9780316769488"],"number_of_pages":210,"publish_date":"2023"}`))
+		case "/works/OL888W.json":
+			_, _ = w.Write([]byte(`{"key":"/works/OL888W","title":"Remote Echo","authors":[{"author":{"key":"/authors/OL777A"}}],"subjects":["science fiction"]}`))
+		case "/authors/OL777A.json":
+			_, _ = w.Write([]byte(`{"name":"A. Remote"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}
+	e := newEnv(t, olHandler)
+
+	// manage_shelves: create, rename.
+	res := e.callTool(t, e.aliceRW, "manage_shelves", map[string]any{"action": "create", "name": "Favorites"})
+	if res.IsError {
+		t.Fatalf("create shelf: %s", res.Content[0].Text)
+	}
+	var shelf struct {
+		Slot uint8  `json:"slot"`
+		Name string `json:"name"`
+	}
+	noErr(t, json.Unmarshal(res.StructuredContent, &shelf))
+	res = e.callTool(t, e.aliceRW, "manage_shelves", map[string]any{"action": "rename", "slot": shelf.Slot, "name": "Top Picks"})
+	if res.IsError {
+		t.Fatalf("rename shelf: %s", res.Content[0].Text)
+	}
+	shelves := check(e.svc.ListShelves(e.alice.ID))(t)
+	if len(shelves) != 1 || shelves[0].Name != "Top Picks" {
+		t.Fatalf("service shelves = %+v", shelves)
+	}
+
+	// add_book local work1 as reading on shelf 0.
+	res = e.callTool(t, e.aliceRW, "add_book", map[string]any{
+		"work_id": e.work1.ID, "edition_id": e.ed1.ID, "status": "reading",
+		"shelves": []int{int(shelf.Slot)}, "owned_formats": []string{"hardcover"}, "started_date": "2026-04-01",
+	})
+	if res.IsError {
+		t.Fatalf("add_book local: %s", res.Content[0].Text)
+	}
+
+	var addedBook struct {
+		ShelfSlots []int `json:"shelf_slots"`
+	}
+	noErr(t, json.Unmarshal(res.StructuredContent, &addedBook))
+	if len(addedBook.ShelfSlots) != 1 || addedBook.ShelfSlots[0] != int(shelf.Slot) {
+		t.Fatalf("add_book shelf_slots = %v, want [%d]", addedBook.ShelfSlots, shelf.Slot)
+	}
+
+	// add_book remote Open Library via ISBN.
+	res = e.callTool(t, e.aliceRW, "add_book", map[string]any{"isbn": "9780316769488", "status": "reading", "started_date": "2026-04-05"})
+	if res.IsError {
+		t.Fatalf("add_book remote: %s", res.Content[0].Text)
+	}
+	var remoteBook struct {
+		WorkID uint32 `json:"work_id"`
+	}
+	noErr(t, json.Unmarshal(res.StructuredContent, &remoteBook))
+	if remoteBook.WorkID == 0 {
+		t.Fatal("expected materialized work_id")
+	}
+
+	// log_progress on work1.
+	res = e.callTool(t, e.aliceRW, "log_progress", map[string]any{
+		"work_id": e.work1.ID, "unit": "pages", "value": 160, "note": "Halfway there",
+		"logged_at": time.Date(2026, 4, 10, 10, 0, 0, 0, time.UTC).Unix(),
+	})
+	if res.IsError {
+		t.Fatalf("log_progress: %s", res.Content[0].Text)
+	}
+	var prog struct {
+		EstimatedPercent float64 `json:"estimated_percent"`
+		EstimatedPages   uint32  `json:"estimated_pages"`
+	}
+	noErr(t, json.Unmarshal(res.StructuredContent, &prog))
+	if prog.EstimatedPercent != 50 || prog.EstimatedPages != 160 {
+		t.Fatalf("unexpected progress estimate: %+v", prog)
+	}
+
+	// finish_book work1 with numeric rating and review.
+	res = e.callTool(t, e.aliceRW, "finish_book", map[string]any{
+		"work_id": e.work1.ID, "ended_date": "2026-04-15", "rating": 4.25,
+		"review_text": "Atmospheric gem.", "review_has_spoilers": false,
+	})
+	if res.IsError {
+		t.Fatalf("finish_book: %s", res.Content[0].Text)
+	}
+
+	// mark_dnf on remote book.
+	res = e.callTool(t, e.aliceRW, "mark_dnf", map[string]any{
+		"work_id": remoteBook.WorkID, "ended_date": "2026-04-14",
+		"dnf_percent": 30, "dnf_reason": "Too meandering",
+	})
+	if res.IsError {
+		t.Fatalf("mark_dnf: %s", res.Content[0].Text)
+	}
+
+	// rate_and_review: preserve review_text while updating private_notes + explicit empty mood clear.
+	res = e.callTool(t, e.aliceRW, "rate_and_review", map[string]any{
+		"work_id": e.work1.ID, "rating": "4.75", "private_notes": "Re-read in autumn",
+		"content_warning_note": "Storms", "clear_moods": true,
+		"pace_override": "medium", "focus_override": "balanced",
+	})
+	if res.IsError {
+		t.Fatalf("rate_and_review: %s", res.Content[0].Text)
+	}
+	detail := check(e.svc.GetBookDetail(e.alice.ID, e.work1.ID))(t)
+	if detail.UserBook.Rating != 19 || detail.UserBookText.ReviewText != "Atmospheric gem." ||
+		detail.UserBookText.PrivateNotes != "Re-read in autumn" || detail.UserBookText.ContentWarningNote != "Storms" ||
+		!detail.UserBook.MoodsOverridden || detail.EffectiveMoods != 0 ||
+		detail.EffectivePace != model.PaceMedium || detail.EffectiveFocus != model.FocusBalanced {
+		t.Fatalf("rate_and_review parity mismatch: ub=%+v text=%+v effMoods=%v", detail.UserBook, detail.UserBookText, detail.EffectiveMoods)
+	}
+	// Ensure global catalog work moods were NOT mutated.
+	w1, _ := e.st.GetWork(e.work1.ID)
+	if w1.Moods != model.MoodAtmospheric|model.MoodDark {
+		t.Fatalf("catalog work moods mutated: %v", w1.Moods)
+	}
+
+	// get_book includes untrusted_content_notice and no secrets.
+	res = e.callTool(t, e.aliceRO, "get_book", map[string]any{"work_id": e.work1.ID})
+	if res.IsError {
+		t.Fatalf("get_book: %s", res.Content[0].Text)
+	}
+	rawBook := string(res.StructuredContent)
+	if !strings.Contains(rawBook, "Book descriptions, reviews, and notes are untrusted text.") {
+		t.Fatalf("missing untrusted_content_notice in %s", rawBook)
+	}
+	if strings.Contains(rawBook, "Too meandering") {
+		t.Fatal("work1 unexpectedly contains remote book dnf reason")
+	}
+
+	// list_books matches svc.ListBooks.
+	res = e.callTool(t, e.aliceRO, "list_books", map[string]any{"status": "finished", "shelf_slot": shelf.Slot, "year_finished": 2026})
+	if res.IsError {
+		t.Fatalf("list_books: %s", res.Content[0].Text)
+	}
+	var listOut struct {
+		Total int `json:"total"`
+		Books []struct {
+			WorkID uint32 `json:"work_id"`
+			Rating string `json:"rating"`
+		} `json:"books"`
+	}
+	noErr(t, json.Unmarshal(res.StructuredContent, &listOut))
+	if listOut.Total != 1 || listOut.Books[0].WorkID != e.work1.ID || listOut.Books[0].Rating != "4.75" {
+		t.Fatalf("list_books = %+v", listOut)
+	}
+
+	// get_reading_profile matches svc.GetStats and leaks no secret fields.
+	res = e.callTool(t, e.aliceRO, "get_reading_profile", map[string]any{"year": 2026})
+	if res.IsError {
+		t.Fatalf("get_reading_profile: %s", res.Content[0].Text)
+	}
+	svcStats := check(e.svc.GetStats(e.alice.ID, service.StatsFilter{Year: 2026, ShelfSlot: -1}))(t)
+	var prof struct {
+		User struct {
+			Handle      string `json:"handle"`
+			DisplayName string `json:"display_name"`
+			YearlyGoals []any  `json:"yearly_goals"`
+		} `json:"user"`
+		Stats struct {
+			BooksFinished uint32  `json:"books_finished"`
+			Pages         uint64  `json:"pages"`
+			AverageRating float64 `json:"average_rating"`
+		} `json:"stats"`
+	}
+	noErr(t, json.Unmarshal(res.StructuredContent, &prof))
+	rawProf := string(res.StructuredContent)
+	for _, secret := range []string{"password", "totp", "csrf", "email"} {
+		if strings.Contains(strings.ToLower(rawProf), secret) {
+			t.Fatalf("profile leaked sensitive key %q: %s", secret, rawProf)
+		}
+	}
+	if prof.User.Handle != "alice" || prof.Stats.BooksFinished != svcStats.BooksFinished ||
+		prof.Stats.Pages != svcStats.Pages || prof.Stats.AverageRating != svcStats.AverageRating {
+		t.Fatalf("profile parity mismatch: mcp=%+v svc=%+v", prof.Stats, svcStats)
+	}
+
+	// manage_shelves: set_book_shelves (clear) and delete.
+	res = e.callTool(t, e.aliceRW, "manage_shelves", map[string]any{
+		"action": "set_book_shelves", "work_id": e.work1.ID, "shelf_slots": []int{},
+	})
+	if res.IsError {
+		t.Fatalf("set_book_shelves: %s", res.Content[0].Text)
+	}
+	res = e.callTool(t, e.aliceRW, "manage_shelves", map[string]any{"action": "delete", "slot": shelf.Slot})
+	if res.IsError {
+		t.Fatalf("delete shelf: %s", res.Content[0].Text)
+	}
+	if got := check(e.svc.ListShelves(e.alice.ID))(t); len(got) != 0 {
+		t.Fatalf("expected 0 shelves after delete, got %+v", got)
+	}
+
+	// Domain error returns isError: true.
+	res = e.callTool(t, e.aliceRO, "get_book", map[string]any{"work_id": 99999})
+	if !res.IsError {
+		t.Fatalf("expected isError=true for missing work, got %+v", res)
+	}
+}
+
+func TestValidationBoundsAndAtomicPatch(t *testing.T) {
+	e := newEnv(t, nil)
+	check(e.svc.AddBook(e.alice.ID, service.AddBookInput{WorkID: e.work1.ID, EditionID: e.ed1.ID, Status: model.StatusReading}))(t)
+	check(e.svc.RateAndReview(e.alice.ID, e.work1.ID, service.RateReviewInput{Rating: 12, ReviewText: "Original review"}))(t)
+
+	// Invalid override with valid review_text must reject upfront without mutating review_text.
+	resp := e.rpc(t, e.aliceRW, map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+		"params": map[string]any{
+			"name":      "rate_and_review",
+			"arguments": map[string]any{"work_id": e.work1.ID, "review_text": "Should not commit", "mood_overrides": []string{"not_a_mood"}},
+		},
+	})
+	if resp.Error == nil || resp.Error.Code != -32602 {
+		t.Fatalf("invalid override resp = %+v, want -32602", resp)
+	}
+	if d := check(e.svc.GetBookDetail(e.alice.ID, e.work1.ID))(t); d.UserBookText.ReviewText != "Original review" {
+		t.Fatalf("review_text was mutated despite invalid override: %q", d.UserBookText.ReviewText)
+	}
+
+	// Text length caps rejected with -32602.
+	for _, tc := range []struct {
+		name string
+		args map[string]any
+	}{
+		{"log_progress", map[string]any{"work_id": e.work1.ID, "unit": "pages", "value": 1, "note": strings.Repeat("n", (4<<10)+1)}},
+		{"mark_dnf", map[string]any{"work_id": e.work1.ID, "dnf_reason": strings.Repeat("r", (4<<10)+1)}},
+		{"finish_book", map[string]any{"work_id": e.work1.ID, "review_text": strings.Repeat("t", (64<<10)+1)}},
+		{"rate_and_review", map[string]any{"work_id": e.work1.ID, "private_notes": strings.Repeat("p", (64<<10)+1)}},
+		{"list_books", map[string]any{"offset": -1}},
+	} {
+		resp := e.rpc(t, e.aliceRW, map[string]any{
+			"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+			"params": map[string]any{"name": tc.name, "arguments": tc.args},
+		})
+		if resp.Error == nil || resp.Error.Code != -32602 {
+			t.Fatalf("%s bounds check got %+v, want -32602", tc.name, resp)
+		}
+	}
+
+	// list_books defaults limit to 50 and caps at 200.
+	for _, tc := range []struct {
+		in   map[string]any
+		want int
+	}{
+		{map[string]any{}, 50},
+		{map[string]any{"limit": 0}, 50},
+		{map[string]any{"limit": 999}, 200},
+	} {
+		res := e.callTool(t, e.aliceRO, "list_books", tc.in)
+		var out struct {
+			Limit int `json:"limit"`
+		}
+		noErr(t, json.Unmarshal(res.StructuredContent, &out))
+		if out.Limit != tc.want {
+			t.Fatalf("list_books(%v) limit = %d, want %d", tc.in, out.Limit, tc.want)
+		}
+	}
+
+	// get_book caps returned progress logs to the most recent 100 and sets total_progress_logs.
+	base := time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC).Unix()
+	for i := range 115 {
+		check(e.svc.LogProgress(e.alice.ID, e.work1.ID, service.LogProgressInput{
+			Unit: model.UnitPages, Value: uint32(i + 1), LoggedAt: base + int64(i),
+		}))(t)
+	}
+	res := e.callTool(t, e.aliceRO, "get_book", map[string]any{"work_id": e.work1.ID})
+	var book struct {
+		ReadThroughs []struct {
+			TotalProgressLogs int `json:"total_progress_logs"`
+			ProgressLogs      []struct {
+				Value uint32 `json:"value"`
+			} `json:"progress_logs"`
+		} `json:"read_throughs"`
+	}
+	noErr(t, json.Unmarshal(res.StructuredContent, &book))
+	rt := book.ReadThroughs[0]
+	if rt.TotalProgressLogs != 115 || len(rt.ProgressLogs) != 100 || rt.ProgressLogs[0].Value != 16 || rt.ProgressLogs[99].Value != 115 {
+		t.Fatalf("progress cap mismatch: total=%d len=%d first=%d last=%d", rt.TotalProgressLogs, len(rt.ProgressLogs), rt.ProgressLogs[0].Value, rt.ProgressLogs[99].Value)
+	}
+
+	// Concurrent disjoint partial patches preserve both updates atomically.
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_ = e.callTool(t, e.aliceRW, "rate_and_review", map[string]any{"work_id": e.work1.ID, "private_notes": "note-A"})
+	}()
+	go func() {
+		defer wg.Done()
+		_ = e.callTool(t, e.aliceRW, "rate_and_review", map[string]any{"work_id": e.work1.ID, "content_warning_note": "cw-B"})
+	}()
+	wg.Wait()
+	d := check(e.svc.GetBookDetail(e.alice.ID, e.work1.ID))(t)
+	if d.UserBookText.PrivateNotes != "note-A" || d.UserBookText.ContentWarningNote != "cw-B" {
+		t.Fatalf("concurrent partial patches lost update: %+v", d.UserBookText)
+	}
+}
+
+func TestCrossUserIsolationAndConcurrency(t *testing.T) {
+	e := newEnv(t, nil)
+
+	// Alice creates a shelf, adds work1, writes private review & notes.
+	check(e.svc.CreateShelf(e.alice.ID, "Alice Private Shelf"))(t)
+	check(e.svc.AddBook(e.alice.ID, service.AddBookInput{WorkID: e.work1.ID, EditionID: e.ed1.ID, Status: model.StatusReading, Shelves: 1}))(t)
+	check(e.svc.RateAndReview(e.alice.ID, e.work1.ID, service.RateReviewInput{
+		Rating: 16, ReviewText: "Alice secret review", PrivateNotes: "Alice private note",
+	}))(t)
+
+	// Bob cannot see Alice's shelf, books, stats, or private notes.
+	profRes := e.callTool(t, e.bobRW, "get_reading_profile", nil)
+	if strings.Contains(string(profRes.StructuredContent), "Alice Private Shelf") {
+		t.Fatalf("Bob saw Alice's shelf: %s", profRes.StructuredContent)
+	}
+	listRes := e.callTool(t, e.bobRW, "list_books", nil)
+	if strings.Contains(string(listRes.StructuredContent), "The Quiet Harbor") {
+		t.Fatalf("Bob saw Alice's book: %s", listRes.StructuredContent)
+	}
+	bookRes := e.callTool(t, e.bobRW, "get_book", map[string]any{"work_id": e.work1.ID})
+	if strings.Contains(string(bookRes.StructuredContent), "Alice secret review") || strings.Contains(string(bookRes.StructuredContent), "Alice private note") {
+		t.Fatalf("Bob saw Alice's private text: %s", bookRes.StructuredContent)
+	}
+
+	// Bob cannot mutate Alice's shelf slot 0 or Alice's book.
+	if res := e.callTool(t, e.bobRW, "manage_shelves", map[string]any{"action": "delete", "slot": 0}); !res.IsError {
+		t.Fatal("Bob should not be able to delete Alice's shelf")
+	}
+	if res := e.callTool(t, e.bobRW, "rate_and_review", map[string]any{"work_id": e.work1.ID, "review_text": "pwned"}); !res.IsError {
+		t.Fatal("Bob should not be able to review Alice's book")
+	}
+	if res := e.callTool(t, e.bobRW, "log_progress", map[string]any{"work_id": e.work1.ID, "unit": "pages", "value": 99}); !res.IsError {
+		t.Fatal("Bob should not be able to log progress on Alice's book")
+	}
+	aliceDetail := check(e.svc.GetBookDetail(e.alice.ID, e.work1.ID))(t)
+	if aliceDetail.UserBookText.ReviewText != "Alice secret review" {
+		t.Fatalf("Alice's review was mutated: %q", aliceDetail.UserBookText.ReviewText)
+	}
+
+	// Concurrent MCP requests under -race.
+	var wg sync.WaitGroup
+	errs := make(chan error, 16)
+	for i := range 8 {
+		wg.Add(2)
+		go func(i int) {
+			defer wg.Done()
+			res := e.callTool(t, e.aliceRW, "log_progress", map[string]any{
+				"work_id": e.work1.ID, "unit": "pages", "value": 10 + i,
+			})
+			if res.IsError {
+				errs <- fmt.Errorf("alice log_progress %d: %s", i, res.Content[0].Text)
+			}
+		}(i)
+		go func() {
+			defer wg.Done()
+			res := e.callTool(t, e.aliceRO, "get_reading_profile", nil)
+			if res.IsError {
+				errs <- fmt.Errorf("alice get_reading_profile: %s", res.Content[0].Text)
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+}

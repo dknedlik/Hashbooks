@@ -415,6 +415,84 @@ func (s *Service) SetOverrides(userID, workID uint32, in OverridesInput) (model.
 	})
 }
 
+type PatchBookInput struct {
+	Rating             *model.Rating
+	ReviewHasSpoilers  *bool
+	ReviewText         *string
+	PrivateNotes       *string
+	ContentWarningNote *string
+	MoodsOverridden    *bool
+	MoodOverrides      *model.MoodMask
+	PaceOverridden     *bool
+	PaceOverride       *model.Pace
+	FocusOverridden    *bool
+	FocusOverride      *model.Focus
+}
+
+func (s *Service) PatchRateReviewAndOverrides(userID, workID uint32, in PatchBookInput) (model.UserBook, error) {
+	if (in.Rating != nil && !in.Rating.Valid()) ||
+		(in.MoodOverrides != nil && !in.MoodOverrides.Valid()) ||
+		(in.PaceOverride != nil && !in.PaceOverride.Valid()) ||
+		(in.FocusOverride != nil && !in.FocusOverride.Valid()) {
+		return model.UserBook{}, ErrInvalid
+	}
+	defer s.lockUser(userID)()
+	state, err := s.readingState(userID, workID)
+	if err != nil {
+		return model.UserBook{}, err
+	}
+	b, text := state.book, state.text
+	text.UserBookID = b.ID
+	touchBook, touchText := false, false
+	if in.Rating != nil {
+		b.Rating, touchBook = *in.Rating, true
+	}
+	if in.ReviewHasSpoilers != nil {
+		b.ReviewHasSpoilers, touchBook = *in.ReviewHasSpoilers, true
+	}
+	if in.ReviewText != nil {
+		text.ReviewText, touchText = *in.ReviewText, true
+	}
+	if in.PrivateNotes != nil {
+		text.PrivateNotes, touchText = *in.PrivateNotes, true
+	}
+	if in.ContentWarningNote != nil {
+		text.ContentWarningNote, touchText = *in.ContentWarningNote, true
+	}
+	if in.MoodsOverridden != nil {
+		b.MoodsOverridden, touchBook = *in.MoodsOverridden, true
+	}
+	if in.MoodOverrides != nil {
+		b.MoodOverrides, touchBook = *in.MoodOverrides, true
+	}
+	if in.PaceOverridden != nil {
+		b.PaceOverridden, touchBook = *in.PaceOverridden, true
+	}
+	if in.PaceOverride != nil {
+		b.PaceOverride, touchBook = *in.PaceOverride, true
+	}
+	if in.FocusOverridden != nil {
+		b.FocusOverridden, touchBook = *in.FocusOverridden, true
+	}
+	if in.FocusOverride != nil {
+		b.FocusOverride, touchBook = *in.FocusOverride, true
+	}
+	if touchBook && b.Validate() != nil {
+		return model.UserBook{}, ErrInvalid
+	}
+	if touchBook {
+		if b, err = s.saveBook(b); err != nil {
+			return model.UserBook{}, err
+		}
+	}
+	if touchText {
+		if err = s.st.PutUserBookText(userID, text); err != nil {
+			return b, err
+		}
+	}
+	return b, nil
+}
+
 func (s *Service) SetOwnedFormats(userID, workID uint32, owned model.OwnedFormats) (model.UserBook, error) {
 	return s.editBook(userID, workID, func(b *model.UserBook) { b.OwnedFormats = owned })
 }
