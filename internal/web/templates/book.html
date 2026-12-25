@@ -9,10 +9,10 @@
         <h1>{{.Detail.Work.Title}}</h1>
         {{if .Detail.WorkMeta.Subtitle}}<p class="muted">{{.Detail.WorkMeta.Subtitle}}</p>{{end}}
         <p class="muted">
-          {{if .Detail.Work.Authors}}{{join .Detail.Work.Authors ", "}}{{end}}{{if .Detail.Work.Year}} &middot; {{yearStr .Detail.Work.Year}}{{end}}{{if .CurrentEdition.PageCount}} &middot; {{.CurrentEdition.PageCount}} pages{{end}}{{if .CurrentEdition.AudioSeconds}} &middot; {{audioStr .CurrentEdition.AudioSeconds}}{{end}}
+          {{if .Detail.Work.Authors}}{{range $i, $a := .Detail.Work.Authors}}{{if $i}}, {{end}}<a class="author-link" href="/shelf?author={{urlquery $a}}">{{$a}}</a>{{end}}{{end}}{{if .Detail.Work.Year}} &middot; {{yearStr .Detail.Work.Year}}{{end}}{{if .CurrentEdition.PageCount}} &middot; {{.CurrentEdition.PageCount}} pages{{end}}{{if .CurrentEdition.AudioSeconds}} &middot; {{audioStr .CurrentEdition.AudioSeconds}}{{end}}
         </p>
         {{if .Detail.WorkMeta.SeriesName}}
-          <p class="small muted">{{.Detail.WorkMeta.SeriesName}}{{if .Detail.WorkMeta.SeriesPosition}} #{{.Detail.WorkMeta.SeriesPosition}}{{end}}</p>
+          <p class="small muted"><a class="tag" href="/shelf?series={{urlquery .Detail.WorkMeta.SeriesName}}">{{.Detail.WorkMeta.SeriesName}}{{if .Detail.WorkMeta.SeriesPosition}} #{{.Detail.WorkMeta.SeriesPosition}}{{end}}</a></p>
         {{end}}
       </div>
 

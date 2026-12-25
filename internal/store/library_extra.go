@@ -1,6 +1,7 @@
 package store
 
 import (
+	"cmp"
 	"encoding/binary"
 	"maps"
 	"slices"
@@ -23,6 +24,19 @@ type shelfRecord struct {
 	model.UserShelf
 }
 
+type smartShelfRecord struct {
+	user  uint32
+	shelf model.SmartShelf
+}
+
+type smartShelfDelete struct {
+	user, id uint32
+}
+
+type smartShelfSeq struct {
+	user, next uint32
+}
+
 func (s *Store) PutUserBookText(userID uint32, text model.UserBookText) error {
 	return s.put(opUserBookText, &bookTextRecord{userID, text})
 }
@@ -41,6 +55,18 @@ func (s *Store) PutUserShelf(userID uint32, shelf model.UserShelf) error {
 
 func (s *Store) DeleteUserShelf(userID uint32, slot uint8) error {
 	return s.put(opDeleteUserShelf, &shelfRecord{userID, model.UserShelf{Slot: slot}})
+}
+
+func (s *Store) PutSmartShelf(userID uint32, shelf model.SmartShelf) (model.SmartShelf, error) {
+	rec := smartShelfRecord{user: userID, shelf: shelf}
+	if err := s.put(opSmartShelf, &rec); err != nil {
+		return model.SmartShelf{}, err
+	}
+	return rec.shelf, nil
+}
+
+func (s *Store) DeleteSmartShelf(userID, smartShelfID uint32) error {
+	return s.put(opDeleteSmartShelf, &smartShelfDelete{user: userID, id: smartShelfID})
 }
 
 func (s *Store) PutImportJob(userID uint32, job model.ImportJob) (model.ImportJob, error) {
@@ -128,6 +154,129 @@ func (lib *userLibrary) listShelves() []model.UserShelf {
 	return shelves
 }
 
+func (lib *userLibrary) listSmartShelves() []model.SmartShelf {
+	if len(lib.smartShelves) == 0 {
+		return nil
+	}
+	out := slices.Clone(lib.smartShelves)
+	slices.SortFunc(out, func(a, b model.SmartShelf) int {
+		return cmp.Compare(a.ID, b.ID)
+	})
+	return out
+}
+
+func (s *Store) putSmartShelf(v *smartShelfRecord, m mutation) error {
+	if !exists(v.user, len(s.libs)) {
+		return ErrNotFound
+	}
+	v.shelf.Name = model.NormalizeWhitespace(v.shelf.Name)
+	if err := v.shelf.Validate(); err != nil {
+		return invalid(err)
+	}
+	lib := s.libs[v.user]
+	name := normalizeName(v.shelf.Name)
+	if m.mode == recovery || m.mode == publishing {
+		if v.shelf.ID == 0 {
+			return ErrInvalid
+		}
+	} else if v.shelf.ID == 0 {
+		if len(lib.smartShelves) >= model.MaxSmartShelves {
+			return ErrConflict
+		}
+		if lib.nextSmartShelf == ^uint32(0) {
+			return ErrInvalid
+		}
+		v.shelf.ID = lib.nextSmartShelf + 1
+	} else {
+		found := false
+		for _, sh := range lib.smartShelves {
+			if sh.ID == v.shelf.ID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return ErrNotFound
+		}
+	}
+	for _, sh := range lib.smartShelves {
+		if sh.ID != v.shelf.ID && normalizeName(sh.Name) == name {
+			return ErrConflict
+		}
+	}
+	if err := s.commit(opSmartShelf, v, m); err != nil || m.mode == staging {
+		return err
+	}
+	lib.mu.Lock()
+	defer lib.mu.Unlock()
+	if v.shelf.ID > lib.nextSmartShelf {
+		lib.nextSmartShelf = v.shelf.ID
+	}
+	replaced := false
+	for i := range lib.smartShelves {
+		if lib.smartShelves[i].ID == v.shelf.ID {
+			lib.smartShelves[i] = v.shelf
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		lib.smartShelves = append(lib.smartShelves, v.shelf)
+	}
+	s.applied(m)
+	return nil
+}
+
+func (s *Store) deleteSmartShelf(v *smartShelfDelete, m mutation) error {
+	if !exists(v.user, len(s.libs)) {
+		return ErrNotFound
+	}
+	lib := s.libs[v.user]
+	idx := -1
+	for i := range lib.smartShelves {
+		if lib.smartShelves[i].ID == v.id {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return ErrNotFound
+	}
+	if err := s.commit(opDeleteSmartShelf, v, m); err != nil || m.mode == staging {
+		return err
+	}
+	lib.mu.Lock()
+	defer lib.mu.Unlock()
+	for i := range lib.smartShelves {
+		if lib.smartShelves[i].ID == v.id {
+			lib.smartShelves = slices.Delete(lib.smartShelves, i, i+1)
+			break
+		}
+	}
+	if len(lib.smartShelves) == 0 {
+		lib.smartShelves = nil
+	}
+	s.applied(m)
+	return nil
+}
+
+func (s *Store) putSmartShelfSeq(v *smartShelfSeq, m mutation) error {
+	if !exists(v.user, len(s.libs)) {
+		return ErrNotFound
+	}
+	if err := s.commit(opSmartShelfSeq, v, m); err != nil || m.mode == staging {
+		return err
+	}
+	lib := s.libs[v.user]
+	lib.mu.Lock()
+	defer lib.mu.Unlock()
+	if v.next > lib.nextSmartShelf {
+		lib.nextSmartShelf = v.next
+	}
+	s.applied(m)
+	return nil
+}
+
 func (s *Store) putShelf(op byte, v *shelfRecord, m mutation) error {
 	if !exists(v.user, len(s.libs)) {
 		return ErrNotFound
@@ -158,6 +307,11 @@ func (s *Store) putShelf(op byte, v *shelfRecord, m mutation) error {
 		mask := uint64(1) << v.Slot
 		for i := range lib.books[1:] {
 			lib.books[i+1].Shelves &^= mask
+		}
+		for i := range lib.smartShelves {
+			if lib.smartShelves[i].ShelfSlot == int8(v.Slot) {
+				lib.smartShelves[i].ShelfSlot = -1
+			}
 		}
 	}
 	s.applied(m)

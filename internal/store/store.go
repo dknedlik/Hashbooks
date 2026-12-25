@@ -246,6 +246,12 @@ func (s *Store) mutate(op byte, record any, m mutation) error {
 		return s.putLibraryNote(op, v, m)
 	case *shelfRecord:
 		return s.putShelf(op, v, m)
+	case *smartShelfRecord:
+		return s.putSmartShelf(v, m)
+	case *smartShelfDelete:
+		return s.deleteSmartShelf(v, m)
+	case *smartShelfSeq:
+		return s.putSmartShelfSeq(v, m)
 	case *model.ImportJob:
 		return s.putImportJob(v, m)
 	case *model.ImportRow:

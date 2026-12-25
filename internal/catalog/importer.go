@@ -692,7 +692,7 @@ func (c *Catalog) matchRemoteImport(ctx context.Context, data importData, prefet
 			return model.Work{}, model.Edition{}, model.ImportRowPending, err
 		}
 		// If a prefetched batch entry was incomplete, fall back once to /isbn/<isbn>.json.
-		if pre != nil && errors.Is(err, store.ErrInvalid) {
+		if pre != nil {
 			w, ed, err = c.materializeWith(ctx, "", "", isbn, SearchHit{}, nil)
 			if err == nil {
 				return w, ed, model.ImportRowMatched, nil
@@ -957,7 +957,25 @@ func normalizeImport(source model.ImportSource, get func(string) string) importD
 		data.Work.Year = year(get("original publication year"))
 		readCount = number(get("read count"))
 		owned = number(get("owned copies")) > 0
-		data.Reading.Shelves = importShelves(get("bookshelves"), true)
+		rawBookshelves := get("bookshelves")
+		data.Reading.Shelves = importShelves(rawBookshelves, true)
+		curStatus := importStatus(data.RawStatus)
+		if curStatus != model.StatusFinished && curStatus != model.StatusDNF {
+			isDNF, isPaused := false, false
+			for s := range strings.SplitSeq(rawBookshelves, ",") {
+				switch normalized(s) {
+				case "dnf", "did-not-finish", "did not finish", "abandoned":
+					isDNF = true
+				case "paused":
+					isPaused = true
+				}
+			}
+			if isDNF {
+				data.RawStatus = "dnf"
+			} else if isPaused && (curStatus == model.StatusTBR || curStatus == model.StatusReading) {
+				data.RawStatus = "paused"
+			}
+		}
 		title, data.Series, data.SeriesNumbers = titleSeries(title)
 		end := importDate(get("date read"))
 		if end != 0 {
@@ -1116,7 +1134,7 @@ func importShelves(s string, goodreads bool) []string {
 	if goodreads {
 		shelves = slices.DeleteFunc(shelves, func(s string) bool {
 			switch normalized(s) {
-			case "read", "currently-reading", "to-read", "did-not-finish":
+			case "read", "currently-reading", "to-read", "did-not-finish", "did not finish", "dnf", "abandoned", "paused":
 				return true
 			}
 			return false

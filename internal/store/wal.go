@@ -324,6 +324,15 @@ func (s *Store) groupAccesses(r *commitReq, keys []groupAccess) []groupAccess {
 		if exists(v.user, len(s.libs)) {
 			addKey(opUserShelf, v.user, normalizeName(s.libs[v.user].shelves[v.Slot].Name))
 		}
+	case *smartShelfRecord:
+		addID(opUser, v.user, false)
+		addID(opSmartShelf, v.user, true)
+	case *smartShelfDelete:
+		addID(opUser, v.user, false)
+		addID(opSmartShelf, v.user, true)
+	case *smartShelfSeq:
+		addID(opUser, v.user, false)
+		addID(opSmartShelf, v.user, true)
 	case *model.ImportJob:
 		addID(opUser, v.UserID, false)
 		addID(opImportJob, v.ID, true)

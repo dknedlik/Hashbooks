@@ -314,6 +314,16 @@ func (s *Store) writeLibrarySnapshot(w *snapshotWriter) {
 		for _, shelf := range lib.listShelves() {
 			w.record(opUserShelf, &shelfRecord{id, shelf})
 		}
+		var maxSmartID uint32
+		for _, smart := range lib.listSmartShelves() {
+			if smart.ID > maxSmartID {
+				maxSmartID = smart.ID
+			}
+			w.record(opSmartShelf, &smartShelfRecord{user: id, shelf: smart})
+		}
+		if lib.nextSmartShelf > maxSmartID {
+			w.record(opSmartShelfSeq, &smartShelfSeq{user: id, next: lib.nextSmartShelf})
+		}
 	}
 	for _, loc := range s.jobs[1:] {
 		if w.err != nil {
@@ -459,7 +469,7 @@ func readSnapshot(path string, s *Store) (uint64, error) {
 
 func validSnapshotOp(op byte) bool {
 	switch op {
-	case opUpdateUser, opSessionDelete, opDeleteUserSessions, opRevokeAccessToken, opDeleteUserShelf:
+	case opUpdateUser, opSessionDelete, opDeleteUserSessions, opRevokeAccessToken, opDeleteUserShelf, opDeleteSmartShelf:
 		return false
 	default:
 		return validOp(op)

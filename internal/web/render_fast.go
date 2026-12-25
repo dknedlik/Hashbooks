@@ -24,45 +24,80 @@ var shelfBufPool = sync.Pool{
 }
 
 type shelfQueryParams struct {
-	Q         string
-	Status    string
-	Shelf     string
-	Format    string
-	Year      string
-	Mood      string
-	Pace      string
-	Focus     string
-	Genre     string
-	MinRating string
-	MaxRating string
-	Sort      string
-	Show      string
+	Smart      string
+	Q          string
+	Status     string
+	Shelf      string
+	Format     string
+	Year       string
+	Mood       string
+	Pace       string
+	Focus      string
+	Genre      string
+	MinRating  string
+	MaxRating  string
+	Owned      string
+	MinPages   string
+	MaxPages   string
+	MinPubYear string
+	MaxPubYear string
+	Author     string
+	Series     string
+	Sort       string
+	Show       string
 }
 
 type shelfPageData struct {
-	User          model.User
-	LogoutCSRF    string
-	FlashMsg      string
-	FlashErr      string
-	Cards         []shelfCard
-	Total         int
-	ShownCount    int
-	Page          int
-	TotalPages    int
-	PageSize      int
-	ShowAll       bool
-	ShowAllCapped bool
-	Tabs          []statusTab
-	Shelves       []model.UserShelf
-	Years         []int
-	Moods         []string
-	Genres        []string
-	Formats       []optionItem
-	Paces         []optionItem
-	Focuses       []optionItem
-	Sorts         []optionItem
-	Params        shelfQueryParams
-	HasAnyFilters bool
+	User            model.User
+	LogoutCSRF      string
+	SmartCreateCSRF string
+	SmartDeleteCSRF string
+	FlashMsg        string
+	FlashErr        string
+	Cards           []shelfCard
+	Total           int
+	ShownCount      int
+	Page            int
+	TotalPages      int
+	PageSize        int
+	ShowAll         bool
+	ShowAllCapped   bool
+	Tabs            []statusTab
+	Shelves         []model.UserShelf
+	SmartShelves    []model.SmartShelf
+	ActiveSmartID   uint32
+	ActiveSmartName string
+	Years           []int
+	Moods           []string
+	Genres          []string
+	Formats         []optionItem
+	Paces           []optionItem
+	Focuses         []optionItem
+	Sorts           []optionItem
+	Params          shelfQueryParams
+	HasAnyFilters   bool
+}
+
+var (
+	allRatingFilterOptions = []optionItem{
+		{"20", "5★"},
+		{"18", "4.5★+"},
+		{"16", "4★+"},
+		{"12", "3★+"},
+	}
+)
+
+type lengthOption struct {
+	Min   string
+	Max   string
+	Label string
+}
+
+var allLengthFilterOptions = []lengthOption{
+	{"", "249", "Short (<250p)"},
+	{"250", "500", "Medium (250–500p)"},
+	{"500", "", "Long (500p+)"},
+	{"700", "", "Doorstoppers (700p+)"},
 }
 
 func appendQueryParam(buf *bytes.Buffer, first *bool, k, v string) {
@@ -81,13 +116,49 @@ func appendQueryParam(buf *bytes.Buffer, first *bool, k, v string) {
 }
 
 func writeShelfHref(buf *bytes.Buffer, p shelfQueryParams, overrideKey, overrideVal string, page int) {
+	writeShelfHrefBase(buf, p, overrideKey, overrideVal, "", "", page)
+}
+
+func writeShelfHrefPair(buf *bytes.Buffer, p shelfQueryParams, k1, v1, k2, v2 string) {
+	writeShelfHrefBase(buf, p, k1, v1, k2, v2, 0)
+}
+
+func writeShelfHrefBase(buf *bytes.Buffer, p shelfQueryParams, k1, v1, k2, v2 string, page int) {
 	buf.WriteString("/shelf")
 	first := true
 	pick := func(k, cur string) string {
-		if k == overrideKey {
-			return overrideVal
+		if k == k1 {
+			return v1
+		}
+		if k == k2 {
+			return v2
 		}
 		return cur
+	}
+	// Editing any filter leaves the saved smart-shelf view so the change takes effect.
+	if k1 != "" && k1 != "sort" && k1 != "show" && k1 != "smart" {
+		if k1 != "page" {
+			p.Smart = ""
+		}
+	}
+	if p.Smart != "" && k1 == "" && page >= 1 {
+		appendQueryParam(buf, &first, "smart", p.Smart)
+		if p.Sort != "" {
+			appendQueryParam(buf, &first, "sort", p.Sort)
+		}
+		if p.Show != "" {
+			appendQueryParam(buf, &first, "show", p.Show)
+		}
+		if page > 1 {
+			appendQueryParam(buf, &first, "page", strconv.Itoa(page))
+		}
+		return
+	}
+	if p.Smart != "" && (k1 == "sort" || k1 == "show") {
+		appendQueryParam(buf, &first, "smart", p.Smart)
+		appendQueryParam(buf, &first, "sort", pick("sort", p.Sort))
+		appendQueryParam(buf, &first, "show", pick("show", p.Show))
+		return
 	}
 	appendQueryParam(buf, &first, "status", pick("status", p.Status))
 	appendQueryParam(buf, &first, "q", pick("q", p.Q))
@@ -100,6 +171,13 @@ func writeShelfHref(buf *bytes.Buffer, p shelfQueryParams, overrideKey, override
 	appendQueryParam(buf, &first, "genre", pick("genre", p.Genre))
 	appendQueryParam(buf, &first, "min_rating", pick("min_rating", p.MinRating))
 	appendQueryParam(buf, &first, "max_rating", pick("max_rating", p.MaxRating))
+	appendQueryParam(buf, &first, "owned", pick("owned", p.Owned))
+	appendQueryParam(buf, &first, "min_pages", pick("min_pages", p.MinPages))
+	appendQueryParam(buf, &first, "max_pages", pick("max_pages", p.MaxPages))
+	appendQueryParam(buf, &first, "min_pub_year", pick("min_pub_year", p.MinPubYear))
+	appendQueryParam(buf, &first, "max_pub_year", pick("max_pub_year", p.MaxPubYear))
+	appendQueryParam(buf, &first, "author", pick("author", p.Author))
+	appendQueryParam(buf, &first, "series", pick("series", p.Series))
 	appendQueryParam(buf, &first, "sort", pick("sort", p.Sort))
 	appendQueryParam(buf, &first, "show", pick("show", p.Show))
 	if page > 1 {
@@ -155,6 +233,56 @@ func writeFilterMenu(buf *bytes.Buffer, label, activeLabel, paramKey, activeVal,
 	buf.WriteString(`</div></details>`)
 }
 
+func writeLengthFilterMenu(buf *bytes.Buffer, p shelfQueryParams) {
+	active := p.MinPages != "" || p.MaxPages != ""
+	activeLabel := ""
+	for _, opt := range allLengthFilterOptions {
+		if p.MinPages == opt.Min && p.MaxPages == opt.Max {
+			activeLabel = opt.Label
+			break
+		}
+	}
+	if active && activeLabel == "" {
+		switch {
+		case p.MinPages != "" && p.MaxPages != "":
+			activeLabel = p.MinPages + "–" + p.MaxPages + "p"
+		case p.MinPages != "":
+			activeLabel = p.MinPages + "p+"
+		default:
+			activeLabel = "≤" + p.MaxPages + "p"
+		}
+	}
+	buf.WriteString(`<details class="filter-menu`)
+	if active {
+		buf.WriteString(` filter-menu-active`)
+	}
+	buf.WriteString(`"><summary>Length`)
+	if activeLabel != "" {
+		buf.WriteString(`: `)
+		buf.WriteString(html.EscapeString(activeLabel))
+	}
+	buf.WriteString(`</summary><div class="filter-menu-panel" role="menu">`)
+	buf.WriteString(`<a class="filter-menu-item`)
+	if !active {
+		buf.WriteString(` is-active`)
+	}
+	buf.WriteString(`" href="`)
+	writeShelfHrefPair(buf, p, "min_pages", "", "max_pages", "")
+	buf.WriteString(`">Any length</a>`)
+	for _, opt := range allLengthFilterOptions {
+		buf.WriteString(`<a class="filter-menu-item`)
+		if p.MinPages == opt.Min && p.MaxPages == opt.Max {
+			buf.WriteString(` is-active`)
+		}
+		buf.WriteString(`" href="`)
+		writeShelfHrefPair(buf, p, "min_pages", opt.Min, "max_pages", opt.Max)
+		buf.WriteString(`">`)
+		buf.WriteString(html.EscapeString(opt.Label))
+		buf.WriteString(`</a>`)
+	}
+	buf.WriteString(`</div></details>`)
+}
+
 func activeOptionLabel(opts []optionItem, val string) string {
 	for _, opt := range opts {
 		if opt.Value == val {
@@ -172,6 +300,18 @@ func writeInt(buf *bytes.Buffer, n int) {
 func writeUint(buf *bytes.Buffer, n uint64) {
 	var tmp [20]byte
 	buf.Write(strconv.AppendUint(tmp[:0], n, 10))
+}
+
+func writeFilterChip(buf *bytes.Buffer, p shelfQueryParams, label, val, k1, k2 string) {
+	buf.WriteString(`<a class="filter-chip" href="`)
+	writeShelfHrefPair(buf, p, k1, "", k2, "")
+	buf.WriteString(`"><span>`)
+	buf.WriteString(html.EscapeString(label))
+	if val != "" {
+		buf.WriteString(`: `)
+		buf.WriteString(html.EscapeString(val))
+	}
+	buf.WriteString(`</span> <span aria-hidden="true">&times;</span></a>`)
 }
 
 // renderShelfFast writes the entire /shelf HTML page using a pooled bytes.Buffer
@@ -241,7 +381,13 @@ func renderShelfFast(w http.ResponseWriter, data *shelfPageData) {
 	}
 
 	buf.WriteString(`<div class="row-between">
-  <h1>Your Shelf</h1>
+  <h1>`)
+	if data.ActiveSmartName != "" {
+		buf.WriteString(html.EscapeString(data.ActiveSmartName))
+	} else {
+		buf.WriteString(`Your Shelf`)
+	}
+	buf.WriteString(`</h1>
   <a class="btn btn-primary btn-sm" href="/add">+ Add book</a>
 </div>
 <nav class="tabs" aria-label="Reading status">`)
@@ -258,8 +404,58 @@ func renderShelfFast(w http.ResponseWriter, data *shelfPageData) {
 		writeInt(buf, tab.Count)
 		buf.WriteString(`</span></a>`)
 	}
-	buf.WriteString(`</nav>
+	buf.WriteString(`</nav>`)
 
+	// Smart Shelves row (only shown when the user has saved shelves, is viewing a filter, or has an active smart shelf).
+	canSaveSmart := data.ActiveSmartID == 0 && (data.HasAnyFilters || p.Status != "")
+	if len(data.SmartShelves) > 0 || canSaveSmart || data.ActiveSmartID != 0 {
+		buf.WriteString(`<div class="smart-shelf-bar" aria-label="Smart shelves">`)
+		for _, sh := range data.SmartShelves {
+			buf.WriteString(`<a class="smart-pill`)
+			if data.ActiveSmartID == sh.ID {
+				buf.WriteString(` smart-pill-active`)
+			}
+			buf.WriteString(`" href="/shelf?smart=`)
+			writeUint(buf, uint64(sh.ID))
+			buf.WriteString(`">`)
+			buf.WriteString(html.EscapeString(sh.Name))
+			buf.WriteString(`</a>`)
+		}
+		if data.ActiveSmartID != 0 {
+			buf.WriteString(`<form class="smart-delete-form" method="post" action="/shelf/smart/`)
+			writeUint(buf, uint64(data.ActiveSmartID))
+			buf.WriteString(`/delete"><input type="hidden" name="csrf" value="`)
+			buf.WriteString(html.EscapeString(data.SmartDeleteCSRF))
+			buf.WriteString(`"><button class="btn btn-sm btn-danger" type="submit">Delete smart shelf</button></form>`)
+		}
+		if canSaveSmart {
+			buf.WriteString(`<details class="filter-menu smart-save-menu"><summary>+ Save as Smart Shelf</summary><div class="filter-menu-panel smart-save-panel"><form method="post" action="/shelf/smart" class="stack">`)
+			writeHiddenInput(buf, "csrf", data.SmartCreateCSRF)
+			writeHiddenInput(buf, "status", p.Status)
+			writeHiddenInput(buf, "shelf", p.Shelf)
+			writeHiddenInput(buf, "format", p.Format)
+			writeHiddenInput(buf, "year", p.Year)
+			writeHiddenInput(buf, "mood", p.Mood)
+			writeHiddenInput(buf, "pace", p.Pace)
+			writeHiddenInput(buf, "focus", p.Focus)
+			writeHiddenInput(buf, "genre", p.Genre)
+			writeHiddenInput(buf, "min_rating", p.MinRating)
+			writeHiddenInput(buf, "max_rating", p.MaxRating)
+			writeHiddenInput(buf, "owned", p.Owned)
+			writeHiddenInput(buf, "min_pages", p.MinPages)
+			writeHiddenInput(buf, "max_pages", p.MaxPages)
+			writeHiddenInput(buf, "min_pub_year", p.MinPubYear)
+			writeHiddenInput(buf, "max_pub_year", p.MaxPubYear)
+			writeHiddenInput(buf, "author", p.Author)
+			writeHiddenInput(buf, "series", p.Series)
+			writeHiddenInput(buf, "q", p.Q)
+			writeHiddenInput(buf, "sort", p.Sort)
+			buf.WriteString(`<label class="sr-only" for="smart-name">Smart shelf name</label><input id="smart-name" name="name" type="text" maxlength="64" required placeholder="e.g. Cozy Fantasy 4★+"><button class="btn btn-primary btn-sm" type="submit">Save</button></form></div></details>`)
+		}
+		buf.WriteString(`</div>`)
+	}
+
+	buf.WriteString(`
 <section class="shelf-toolbar" aria-label="Search and filters">
   <form method="get" action="/shelf" class="shelf-search-form">`)
 	writeHiddenInput(buf, "status", p.Status)
@@ -272,6 +468,13 @@ func renderShelfFast(w http.ResponseWriter, data *shelfPageData) {
 	writeHiddenInput(buf, "genre", p.Genre)
 	writeHiddenInput(buf, "min_rating", p.MinRating)
 	writeHiddenInput(buf, "max_rating", p.MaxRating)
+	writeHiddenInput(buf, "owned", p.Owned)
+	writeHiddenInput(buf, "min_pages", p.MinPages)
+	writeHiddenInput(buf, "max_pages", p.MaxPages)
+	writeHiddenInput(buf, "min_pub_year", p.MinPubYear)
+	writeHiddenInput(buf, "max_pub_year", p.MaxPubYear)
+	writeHiddenInput(buf, "author", p.Author)
+	writeHiddenInput(buf, "series", p.Series)
 	writeHiddenInput(buf, "sort", p.Sort)
 	writeHiddenInput(buf, "show", p.Show)
 	buf.WriteString(`    <label class="sr-only" for="f-q">Search shelf</label>
@@ -302,6 +505,19 @@ func renderShelfFast(w http.ResponseWriter, data *shelfPageData) {
 		writeFilterMenu(buf, "Year", p.Year, "year", p.Year, "Any year", p, yearOpts)
 	}
 
+	writeFilterMenu(buf, "Rating", activeOptionLabel(allRatingFilterOptions, p.MinRating), "min_rating", p.MinRating, "Any rating", p, allRatingFilterOptions)
+	writeLengthFilterMenu(buf, p)
+
+	buf.WriteString(`<a class="filter-toggle`)
+	nextOwned := "1"
+	if p.Owned == "1" {
+		buf.WriteString(` filter-toggle-active`)
+		nextOwned = ""
+	}
+	buf.WriteString(`" href="`)
+	writeShelfHref(buf, p, "owned", nextOwned, 0)
+	buf.WriteString(`">Owned</a>`)
+
 	moodOpts := make([]optionItem, len(data.Moods))
 	for i, m := range data.Moods {
 		moodOpts[i] = optionItem{Value: m, Label: m}
@@ -318,10 +534,14 @@ func renderShelfFast(w http.ResponseWriter, data *shelfPageData) {
 	writeFilterMenu(buf, "Genre", p.Genre, "genre", p.Genre, "Any genre", p, genreOpts)
 
 	sortVal := p.Sort
-	if sortVal == "" {
+	if sortVal == "" && p.Series == "" {
 		sortVal = "added_desc"
 	}
-	writeFilterMenu(buf, "Sort", activeOptionLabel(data.Sorts, sortVal), "sort", sortVal, "", p, data.Sorts)
+	sortLabel := activeOptionLabel(data.Sorts, sortVal)
+	if sortVal == "" && p.Series != "" {
+		sortLabel = "Series order"
+	}
+	writeFilterMenu(buf, "Sort", sortLabel, "sort", sortVal, "", p, data.Sorts)
 
 	if data.HasAnyFilters {
 		buf.WriteString(`<a class="btn btn-sm" href="/shelf">Clear</a>`)
@@ -334,7 +554,32 @@ func renderShelfFast(w http.ResponseWriter, data *shelfPageData) {
 		writeInt(buf, data.Total)
 	}
 	buf.WriteString(` books</span>
-  </div>
+  </div>`)
+
+	if p.Author != "" || p.Series != "" || p.MinPubYear != "" || p.MaxPubYear != "" {
+		buf.WriteString(`<div class="filter-chips" aria-label="Active collection filters">`)
+		if p.Author != "" {
+			writeFilterChip(buf, p, "Author", p.Author, "author", "")
+		}
+		if p.Series != "" {
+			writeFilterChip(buf, p, "Series", p.Series, "series", "")
+		}
+		if p.MinPubYear != "" || p.MaxPubYear != "" {
+			pubLabel := ""
+			switch {
+			case p.MinPubYear != "" && p.MaxPubYear != "":
+				pubLabel = p.MinPubYear + "–" + p.MaxPubYear
+			case p.MinPubYear != "":
+				pubLabel = p.MinPubYear + "+"
+			default:
+				pubLabel = "Pre-" + p.MaxPubYear
+			}
+			writeFilterChip(buf, p, "Published", pubLabel, "min_pub_year", "max_pub_year")
+		}
+		buf.WriteString(`</div>`)
+	}
+
+	buf.WriteString(`
 </section>
 `)
 

@@ -695,59 +695,195 @@ func (s *Server) handleShelf(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	filter := service.BooksFilter{
-		ShelfSlot: -1,
-		Query:     strings.TrimSpace(q.Get("q")),
-		Sort:      strings.TrimSpace(q.Get("sort")),
+	smartShelves, _ := s.svc.ListSmartShelves(user.ID)
+	var activeSmart model.SmartShelf
+	smartParam := strings.TrimSpace(q.Get("smart"))
+	if smartParam != "" {
+		if smartID, err := strconv.ParseUint(smartParam, 10, 32); err == nil && smartID > 0 {
+			for _, sh := range smartShelves {
+				if sh.ID == uint32(smartID) {
+					activeSmart = sh
+					break
+				}
+			}
+		}
+		if activeSmart.ID == 0 {
+			http.Redirect(w, r, "/shelf", http.StatusSeeOther)
+			return
+		}
 	}
-	activeStatus := strings.ToLower(strings.TrimSpace(q.Get("status")))
-	if st, valid := parseStatus(activeStatus); valid {
-		filter.Status = &st
+
+	var filter service.BooksFilter
+	var activeStatus, shelfParam, formatParam, yearParam, moodParam, paceParam, focusParam, genreParam string
+	var minRatingParam, maxRatingParam, ownedParam, minPagesParam, maxPagesParam, minPubYearParam, maxPubYearParam string
+	var authorParam, seriesParam string
+
+	if activeSmart.ID != 0 {
+		filter = service.SmartShelfFilter(activeSmart)
+		if overrideSort := strings.TrimSpace(q.Get("sort")); overrideSort != "" {
+			filter.Sort = overrideSort
+		}
+		if activeSmart.HasStatus {
+			activeStatus = statusKey(activeSmart.Status)
+		}
+		if activeSmart.ShelfSlot >= 0 {
+			shelfParam = strconv.Itoa(int(activeSmart.ShelfSlot))
+		}
+		if activeSmart.Format != 0 {
+			formatParam = strings.ToLower(formatLabel(activeSmart.Format))
+		}
+		if activeSmart.YearFinished > 0 {
+			yearParam = strconv.Itoa(int(activeSmart.YearFinished))
+		}
+		if names := activeSmart.Mood.Strings(); len(names) > 0 {
+			moodParam = names[0]
+		}
+		if activeSmart.Pace != 0 {
+			paceParam = strings.ToLower(paceLabel(activeSmart.Pace))
+		}
+		if activeSmart.Focus != 0 {
+			focusParam = strings.ToLower(focusLabel(activeSmart.Focus))
+		}
+		if names := activeSmart.GenreTheme.Strings(); len(names) > 0 {
+			genreParam = names[0]
+		}
+		if activeSmart.MinRating > 0 {
+			minRatingParam = strconv.Itoa(int(activeSmart.MinRating))
+		}
+		if activeSmart.MaxRating > 0 {
+			maxRatingParam = strconv.Itoa(int(activeSmart.MaxRating))
+		}
+		if activeSmart.OwnedOnly {
+			ownedParam = "1"
+		}
+		if activeSmart.MinPages > 0 {
+			minPagesParam = strconv.FormatUint(uint64(activeSmart.MinPages), 10)
+		}
+		if activeSmart.MaxPages > 0 {
+			maxPagesParam = strconv.FormatUint(uint64(activeSmart.MaxPages), 10)
+		}
+		if activeSmart.MinPubYear != 0 {
+			minPubYearParam = strconv.Itoa(int(activeSmart.MinPubYear))
+		}
+		if activeSmart.MaxPubYear != 0 {
+			maxPubYearParam = strconv.Itoa(int(activeSmart.MaxPubYear))
+		}
+		authorParam = activeSmart.Author
+		seriesParam = activeSmart.Series
 	} else {
-		activeStatus = ""
-	}
-	if rawShelf := strings.TrimSpace(q.Get("shelf")); rawShelf != "" {
-		if slot, err := strconv.Atoi(rawShelf); err == nil && slot >= 0 && slot < 64 {
-			filter.ShelfSlot = slot
+		filter = service.BooksFilter{
+			ShelfSlot: -1,
+			Query:     strings.TrimSpace(q.Get("q")),
+			Sort:      strings.TrimSpace(q.Get("sort")),
 		}
-	}
-	formatParam := strings.TrimSpace(q.Get("format"))
-	if f, valid := parseFormat(formatParam); valid {
-		filter.Format = f
-	}
-	yearParam := strings.TrimSpace(q.Get("year"))
-	if y, err := strconv.Atoi(yearParam); err == nil && y > 0 && y <= 9999 {
-		filter.YearFinished = y
-	}
-	moodParam := strings.TrimSpace(q.Get("mood"))
-	if m, valid := model.ParseMood(moodParam); valid {
-		filter.Mood = m
-	}
-	paceParam := strings.TrimSpace(q.Get("pace"))
-	if p, valid := parsePace(paceParam); valid {
-		filter.Pace = p
-	}
-	focusParam := strings.TrimSpace(q.Get("focus"))
-	if f, valid := parseFocus(focusParam); valid {
-		filter.Focus = f
-	}
-	genreParam := strings.TrimSpace(q.Get("genre"))
-	if genreParam != "" {
-		if g, valid := model.ParseGenreTheme(genreParam); valid {
-			filter.GenreTheme = g
+		activeStatus = strings.ToLower(strings.TrimSpace(q.Get("status")))
+		if st, valid := parseStatus(activeStatus); valid {
+			filter.Status = &st
+		} else {
+			activeStatus = ""
 		}
-	}
-	minRatingParam := strings.TrimSpace(q.Get("min_rating"))
-	if minRatingParam != "" {
-		if rVal, err := parseRatingInput(minRatingParam); err == nil {
-			filter.MinRating = rVal
+		shelfParam = strings.TrimSpace(q.Get("shelf"))
+		if shelfParam != "" {
+			if slot, err := strconv.Atoi(shelfParam); err == nil && slot >= 0 && slot < 64 {
+				filter.ShelfSlot = slot
+			} else {
+				shelfParam = ""
+			}
 		}
-	}
-	maxRatingParam := strings.TrimSpace(q.Get("max_rating"))
-	if maxRatingParam != "" {
-		if rVal, err := parseRatingInput(maxRatingParam); err == nil {
-			filter.MaxRating = rVal
+		formatParam = strings.TrimSpace(q.Get("format"))
+		if f, valid := parseFormat(formatParam); valid {
+			filter.Format = f
+		} else {
+			formatParam = ""
 		}
+		yearParam = strings.TrimSpace(q.Get("year"))
+		if y, err := strconv.Atoi(yearParam); err == nil && y > 0 && y <= 9999 {
+			filter.YearFinished = y
+		} else {
+			yearParam = ""
+		}
+		moodParam = strings.TrimSpace(q.Get("mood"))
+		if m, valid := model.ParseMood(moodParam); valid {
+			filter.Mood = m
+		} else {
+			moodParam = ""
+		}
+		paceParam = strings.TrimSpace(q.Get("pace"))
+		if p, valid := parsePace(paceParam); valid {
+			filter.Pace = p
+		} else {
+			paceParam = ""
+		}
+		focusParam = strings.TrimSpace(q.Get("focus"))
+		if f, valid := parseFocus(focusParam); valid {
+			filter.Focus = f
+		} else {
+			focusParam = ""
+		}
+		genreParam = strings.TrimSpace(q.Get("genre"))
+		if genreParam != "" {
+			if g, valid := model.ParseGenreTheme(genreParam); valid {
+				filter.GenreTheme = g
+			} else {
+				genreParam = ""
+			}
+		}
+		minRatingParam = strings.TrimSpace(q.Get("min_rating"))
+		if minRatingParam != "" {
+			if rVal, err := parseRatingInput(minRatingParam); err == nil {
+				filter.MinRating = rVal
+			} else {
+				minRatingParam = ""
+			}
+		}
+		maxRatingParam = strings.TrimSpace(q.Get("max_rating"))
+		if maxRatingParam != "" {
+			if rVal, err := parseRatingInput(maxRatingParam); err == nil {
+				filter.MaxRating = rVal
+			} else {
+				maxRatingParam = ""
+			}
+		}
+		if owned := strings.TrimSpace(q.Get("owned")); owned == "1" || strings.EqualFold(owned, "true") {
+			filter.OwnedOnly = true
+			ownedParam = "1"
+		}
+		minPagesParam = strings.TrimSpace(q.Get("min_pages"))
+		if minPagesParam != "" {
+			if v, err := strconv.ParseUint(minPagesParam, 10, 32); err == nil && v > 0 {
+				filter.MinPages = uint32(v)
+			} else {
+				minPagesParam = ""
+			}
+		}
+		maxPagesParam = strings.TrimSpace(q.Get("max_pages"))
+		if maxPagesParam != "" {
+			if v, err := strconv.ParseUint(maxPagesParam, 10, 32); err == nil && v > 0 {
+				filter.MaxPages = uint32(v)
+			} else {
+				maxPagesParam = ""
+			}
+		}
+		minPubYearParam = strings.TrimSpace(q.Get("min_pub_year"))
+		if minPubYearParam != "" {
+			if v, err := strconv.Atoi(minPubYearParam); err == nil && v >= -3000 && v <= 9999 && v != 0 {
+				filter.MinPubYear = int16(v)
+			} else {
+				minPubYearParam = ""
+			}
+		}
+		maxPubYearParam = strings.TrimSpace(q.Get("max_pub_year"))
+		if maxPubYearParam != "" {
+			if v, err := strconv.Atoi(maxPubYearParam); err == nil && v >= -3000 && v <= 9999 && v != 0 {
+				filter.MaxPubYear = int16(v)
+			} else {
+				maxPubYearParam = ""
+			}
+		}
+		authorParam = strings.TrimSpace(q.Get("author"))
+		filter.Author = authorParam
+		seriesParam = strings.TrimSpace(q.Get("series"))
+		filter.Series = seriesParam
 	}
 
 	page, err := s.svc.ListBooks(user.ID, filter)
@@ -903,46 +1039,183 @@ func (s *Server) handleShelf(w http.ResponseWriter, r *http.Request) {
 	}
 
 	msg, errMsg := s.popFlash(w, r)
+	hasFilters := filter.Query != "" || filter.ShelfSlot != -1 || filter.Format != 0 || filter.YearFinished != 0 ||
+		filter.Mood != 0 || filter.Pace != 0 || filter.Focus != 0 || filter.GenreTheme != 0 ||
+		filter.MinRating != 0 || filter.MaxRating != 0 || filter.OwnedOnly ||
+		filter.MinPages > 0 || filter.MaxPages > 0 || filter.MinPubYear != 0 || filter.MaxPubYear != 0 ||
+		filter.Author != "" || filter.Series != ""
+	var smartIDStr string
+	if activeSmart.ID != 0 {
+		smartIDStr = strconv.FormatUint(uint64(activeSmart.ID), 10)
+	}
 	data := shelfPageData{
-		User:          user,
-		LogoutCSRF:    service.SignCSRF(sess.CSRFSecret, "logout"),
-		FlashMsg:      msg,
-		FlashErr:      errMsg,
-		Cards:         cards,
-		Total:         page.Total,
-		ShownCount:    len(cards),
-		Page:          curPage,
-		TotalPages:    totalPages,
-		PageSize:      pageSize,
-		ShowAll:       showAll,
-		ShowAllCapped: showAllCapped,
-		Tabs:          tabs,
-		Shelves:       shelves,
-		Years:         years,
-		Moods:         allMoodNames,
-		Genres:        allGenreNames,
-		Formats:       allFormatOptions,
-		Paces:         allPaceOptions,
-		Focuses:       allFocusOptions,
-		Sorts:         allSortOptions,
+		User:            user,
+		LogoutCSRF:      service.SignCSRF(sess.CSRFSecret, "logout"),
+		SmartCreateCSRF: service.SignCSRF(sess.CSRFSecret, "shelf:smart"),
+		SmartDeleteCSRF: service.SignCSRF(sess.CSRFSecret, "shelf:smart:delete"),
+		FlashMsg:        msg,
+		FlashErr:        errMsg,
+		Cards:           cards,
+		Total:           page.Total,
+		ShownCount:      len(cards),
+		Page:            curPage,
+		TotalPages:      totalPages,
+		PageSize:        pageSize,
+		ShowAll:         showAll,
+		ShowAllCapped:   showAllCapped,
+		Tabs:            tabs,
+		Shelves:         shelves,
+		SmartShelves:    smartShelves,
+		ActiveSmartID:   activeSmart.ID,
+		ActiveSmartName: activeSmart.Name,
+		Years:           years,
+		Moods:           allMoodNames,
+		Genres:          allGenreNames,
+		Formats:         allFormatOptions,
+		Paces:           allPaceOptions,
+		Focuses:         allFocusOptions,
+		Sorts:           allSortOptions,
 		Params: shelfQueryParams{
-			Q:         filter.Query,
-			Status:    activeStatus,
-			Shelf:     strings.TrimSpace(q.Get("shelf")),
-			Format:    formatParam,
-			Year:      yearParam,
-			Mood:      moodParam,
-			Pace:      paceParam,
-			Focus:     focusParam,
-			Genre:     genreParam,
-			MinRating: minRatingParam,
-			MaxRating: maxRatingParam,
-			Sort:      filter.Sort,
-			Show:      showParam,
+			Smart:      smartIDStr,
+			Q:          filter.Query,
+			Status:     activeStatus,
+			Shelf:      shelfParam,
+			Format:     formatParam,
+			Year:       yearParam,
+			Mood:       moodParam,
+			Pace:       paceParam,
+			Focus:      focusParam,
+			Genre:      genreParam,
+			MinRating:  minRatingParam,
+			MaxRating:  maxRatingParam,
+			Owned:      ownedParam,
+			MinPages:   minPagesParam,
+			MaxPages:   maxPagesParam,
+			MinPubYear: minPubYearParam,
+			MaxPubYear: maxPubYearParam,
+			Author:     authorParam,
+			Series:     seriesParam,
+			Sort:       filter.Sort,
+			Show:       showParam,
 		},
-		HasAnyFilters: filter.Query != "" || filter.ShelfSlot != -1 || filter.Format != 0 || filter.YearFinished != 0 || filter.Mood != 0 || filter.Pace != 0 || filter.Focus != 0 || filter.GenreTheme != 0 || filter.MinRating != 0 || filter.MaxRating != 0,
+		HasAnyFilters: hasFilters,
 	}
 	renderShelfFast(w, &data)
+}
+
+func (s *Server) handleSmartShelfCreate(w http.ResponseWriter, r *http.Request) {
+	sess, user, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	if !s.requireCSRF(w, r, sess, "shelf:smart") {
+		return
+	}
+	sh := model.SmartShelf{
+		Name:      strings.TrimSpace(r.FormValue("name")),
+		ShelfSlot: -1,
+		Query:     strings.TrimSpace(r.FormValue("q")),
+		Author:    strings.TrimSpace(r.FormValue("author")),
+		Series:    strings.TrimSpace(r.FormValue("series")),
+		Sort:      strings.TrimSpace(r.FormValue("sort")),
+	}
+	if st, valid := parseStatus(r.FormValue("status")); valid {
+		sh.HasStatus = true
+		sh.Status = st
+	}
+	if raw := strings.TrimSpace(r.FormValue("shelf")); raw != "" {
+		if slot, err := strconv.Atoi(raw); err == nil && slot >= 0 && slot < 64 {
+			sh.ShelfSlot = int8(slot)
+		}
+	}
+	if f, valid := parseFormat(r.FormValue("format")); valid {
+		sh.Format = f
+	}
+	if raw := strings.TrimSpace(r.FormValue("year")); raw != "" {
+		if y, err := strconv.Atoi(raw); err == nil && y > 0 && y <= 9999 {
+			sh.YearFinished = uint16(y)
+		}
+	}
+	if m, valid := model.ParseMood(r.FormValue("mood")); valid {
+		sh.Mood = m
+	}
+	if p, valid := parsePace(r.FormValue("pace")); valid {
+		sh.Pace = p
+	}
+	if f, valid := parseFocus(r.FormValue("focus")); valid {
+		sh.Focus = f
+	}
+	if g, valid := model.ParseGenreTheme(r.FormValue("genre")); valid {
+		sh.GenreTheme = g
+	}
+	if raw := strings.TrimSpace(r.FormValue("min_rating")); raw != "" {
+		if rv, err := parseRatingInput(raw); err == nil {
+			sh.MinRating = rv
+		}
+	}
+	if raw := strings.TrimSpace(r.FormValue("max_rating")); raw != "" {
+		if rv, err := parseRatingInput(raw); err == nil {
+			sh.MaxRating = rv
+		}
+	}
+	if owned := strings.TrimSpace(r.FormValue("owned")); owned == "1" || strings.EqualFold(owned, "true") {
+		sh.OwnedOnly = true
+	}
+	if raw := strings.TrimSpace(r.FormValue("min_pages")); raw != "" {
+		if v, err := strconv.ParseUint(raw, 10, 32); err == nil {
+			sh.MinPages = uint32(v)
+		}
+	}
+	if raw := strings.TrimSpace(r.FormValue("max_pages")); raw != "" {
+		if v, err := strconv.ParseUint(raw, 10, 32); err == nil {
+			sh.MaxPages = uint32(v)
+		}
+	}
+	if raw := strings.TrimSpace(r.FormValue("min_pub_year")); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v >= -3000 && v <= 9999 {
+			sh.MinPubYear = int16(v)
+		}
+	}
+	if raw := strings.TrimSpace(r.FormValue("max_pub_year")); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v >= -3000 && v <= 9999 {
+			sh.MaxPubYear = int16(v)
+		}
+	}
+	saved, err := s.svc.SaveSmartShelf(user.ID, sh)
+	if err != nil {
+		if errors.Is(err, service.ErrConflict) {
+			s.setFlash(w, "err", "A smart shelf with that name already exists, or you reached the limit of 32.")
+		} else {
+			s.setFlash(w, "err", "Could not save smart shelf. Check name and filter values.")
+		}
+		http.Redirect(w, r, "/shelf", http.StatusSeeOther)
+		return
+	}
+	s.setFlash(w, "msg", "Saved smart shelf.")
+	http.Redirect(w, r, fmt.Sprintf("/shelf?smart=%d", saved.ID), http.StatusSeeOther)
+}
+
+func (s *Server) handleSmartShelfDelete(w http.ResponseWriter, r *http.Request) {
+	sess, user, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	if !s.requireCSRF(w, r, sess, "shelf:smart:delete") {
+		return
+	}
+	id, ok := parseUint32Path(r, "id")
+	if !ok {
+		s.setFlash(w, "err", "Smart shelf not found.")
+		http.Redirect(w, r, "/shelf", http.StatusSeeOther)
+		return
+	}
+	if err := s.svc.DeleteSmartShelf(user.ID, id); err != nil {
+		s.setFlash(w, "err", "Could not delete smart shelf.")
+		http.Redirect(w, r, "/shelf", http.StatusSeeOther)
+		return
+	}
+	s.setFlash(w, "msg", "Deleted smart shelf.")
+	http.Redirect(w, r, "/shelf", http.StatusSeeOther)
 }
 
 func (s *Server) coverURL(ed model.Edition) string {
@@ -1216,16 +1489,21 @@ func (s *Server) handleBookProgress(w http.ResponseWriter, r *http.Request) {
 	if strings.EqualFold(r.FormValue("unit"), "audio_minutes") || strings.EqualFold(r.FormValue("unit"), "minutes") {
 		val *= 60
 	}
-	if _, err := s.svc.LogProgress(user.ID, workID, service.LogProgressInput{
+	res, err := s.svc.LogProgress(user.ID, workID, service.LogProgressInput{
 		Unit:  unit,
 		Value: val,
 		Note:  strings.TrimSpace(r.FormValue("note")),
-	}); err != nil {
+	})
+	if err != nil {
 		s.setFlash(w, "err", "Could not log progress. Check the value (percentages must be 0–100).")
 		http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
 		return
 	}
-	s.setFlash(w, "msg", "Progress logged.")
+	if res.AutoFinished {
+		s.setFlash(w, "msg", "Finished! Marked as read.")
+	} else {
+		s.setFlash(w, "msg", "Progress logged.")
+	}
 	http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
 }
 

@@ -32,6 +32,9 @@ const (
 	opDeleteUserShelf
 	opImportJob
 	opImportRow
+	opSmartShelf
+	opDeleteSmartShelf
+	opSmartShelfSeq
 
 	maxPayload = 16 << 20
 )
@@ -48,7 +51,7 @@ type codec struct {
 }
 
 func validOp(op byte) bool {
-	return op >= opWork && op <= opImportRow && op != recCounts
+	return op >= opWork && op <= opSmartShelfSeq && op != recCounts
 }
 
 func encode(dst []byte, record any) ([]byte, error) {
@@ -84,6 +87,16 @@ func (c *codec) record(record any) {
 		c.fields(&v.user, &v.id, &v.text)
 	case *shelfRecord:
 		c.fields(&v.user, &v.Slot, &v.Name)
+	case *smartShelfRecord:
+		s := &v.shelf
+		c.fields(&v.user, &s.ID, &s.Name, &s.HasStatus, (*uint8)(&s.Status), &s.ShelfSlot,
+			(*uint8)(&s.Format), &s.YearFinished, (*uint64)(&s.Mood), (*uint8)(&s.Pace), (*uint8)(&s.Focus),
+			(*uint64)(&s.GenreTheme), (*uint8)(&s.MinRating), (*uint8)(&s.MaxRating), &s.OwnedOnly,
+			&s.MinPages, &s.MaxPages, &s.MinPubYear, &s.MaxPubYear, &s.Author, &s.Series, &s.Query, &s.Sort)
+	case *smartShelfDelete:
+		c.fields(&v.user, &v.id)
+	case *smartShelfSeq:
+		c.fields(&v.user, &v.next)
 	case *model.ImportJob:
 		c.fields(&v.ID, &v.UserID, (*uint8)(&v.Source), (*uint8)(&v.Status), &v.TotalRows, &v.MatchedRows,
 			&v.NeedsReviewRows, &v.SkippedRows, &v.ErrorText, &v.CreatedAt, &v.CompletedAt)
@@ -292,6 +305,8 @@ func (c *codec) encodeField(tag byte, field any) {
 		n = binary.PutVarint(num[:], int64(*v))
 	case *int16:
 		n = binary.PutVarint(num[:], int64(*v))
+	case *int8:
+		n = binary.PutVarint(num[:], int64(*v))
 	case *uint64:
 		n = binary.PutUvarint(num[:], *v)
 	case *uint32:
@@ -348,6 +363,10 @@ func (c *codec) decodeField(field any, value []byte) {
 		num, n := binary.Varint(value)
 		c.bad = n <= 0 || n != len(value) || int64(int16(num)) != num
 		*v = int16(num)
+	case *int8:
+		num, n := binary.Varint(value)
+		c.bad = n <= 0 || n != len(value) || int64(int8(num)) != num
+		*v = int8(num)
 	case *int64:
 		num, n := binary.Varint(value)
 		c.bad = n <= 0 || n != len(value)
@@ -469,6 +488,12 @@ func (s *Store) applyColdPayload(op byte, c *codec, snapshot bool) error {
 		record = new(libraryNote)
 	case opUserShelf, opDeleteUserShelf:
 		record = new(shelfRecord)
+	case opSmartShelf:
+		record = new(smartShelfRecord)
+	case opDeleteSmartShelf:
+		record = new(smartShelfDelete)
+	case opSmartShelfSeq:
+		record = new(smartShelfSeq)
 	case opImportJob:
 		record = new(model.ImportJob)
 	case opImportRow:
@@ -506,6 +531,18 @@ func (s *Store) validColdSnapshotRecord(op byte, record any) bool {
 		return lib.notes[v.id] == ""
 	case *shelfRecord:
 		return op == opUserShelf && exists(v.user, len(s.libs)) && s.libs[v.user].shelves[v.Slot].Name == ""
+	case *smartShelfRecord:
+		if op != opSmartShelf || !exists(v.user, len(s.libs)) || v.shelf.ID == 0 {
+			return false
+		}
+		for _, existing := range s.libs[v.user].smartShelves {
+			if existing.ID == v.shelf.ID {
+				return false
+			}
+		}
+		return true
+	case *smartShelfSeq:
+		return op == opSmartShelfSeq && exists(v.user, len(s.libs)) && v.next >= s.libs[v.user].nextSmartShelf
 	case *model.ImportJob:
 		return uint64(v.ID) == uint64(len(s.jobs))
 	case *model.ImportRow:

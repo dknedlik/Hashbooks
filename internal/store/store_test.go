@@ -1097,3 +1097,141 @@ func TestGroupCommitCatalogConflicts(t *testing.T) {
 	equal(t, result.Subjects, []string{"subject"})
 	equal(t, result.Classification.Focus, model.FocusPlot)
 }
+
+func TestSmartShelvesWALAndCompaction(t *testing.T) {
+	dir := t.TempDir()
+	s := capture(Open(dir, Options{})).must(t)
+	alice := capture(s.CreateUser(model.User{Key: "alice", Handle: "alice"})).must(t)
+	bob := capture(s.CreateUser(model.User{Key: "bob", Handle: "bob"})).must(t)
+
+	sh1 := capture(s.PutSmartShelf(alice.ID, model.SmartShelf{
+		Name:       "  Cozy   Fantasy  ",
+		HasStatus:  true,
+		Status:     model.StatusFinished,
+		ShelfSlot:  -1,
+		Format:     model.FormatEbook,
+		Mood:       model.MoodLighthearted | model.MoodHopeful,
+		GenreTheme: model.GenreFantasy,
+		MinRating:  16,
+		OwnedOnly:  true,
+		MinPages:   200,
+		MaxPages:   500,
+		MinPubYear: 1990,
+		MaxPubYear: 2026,
+		Author:     "Le Guin",
+		Series:     "Earthsea",
+		Query:      "wizard",
+		Sort:       "rating_desc",
+	})).must(t)
+	equal(t, sh1.ID, uint32(1))
+	equal(t, sh1.Name, "Cozy Fantasy")
+
+	// Duplicate case-insensitive name returns ErrConflict.
+	_, err := s.PutSmartShelf(alice.ID, model.SmartShelf{Name: "cozy fantasy", ShelfSlot: -1})
+	expect(t, err, ErrConflict)
+
+	// Invalid shelf returns ErrInvalid.
+	_, err = s.PutSmartShelf(alice.ID, model.SmartShelf{Name: "", ShelfSlot: -1})
+	expect(t, err, ErrInvalid)
+
+	// Same name allowed for another user (isolation).
+	bobSh := capture(s.PutSmartShelf(bob.ID, model.SmartShelf{Name: "Cozy Fantasy", ShelfSlot: -1})).must(t)
+	equal(t, bobSh.ID, uint32(1))
+
+	// Update existing smart shelf.
+	sh1.MinRating = 18
+	sh1 = capture(s.PutSmartShelf(alice.ID, sh1)).must(t)
+	equal(t, sh1.MinRating, model.Rating(18))
+
+	// Create up to MaxSmartShelves and verify cap.
+	for i := 2; i <= model.MaxSmartShelves; i++ {
+		capture(s.PutSmartShelf(alice.ID, model.SmartShelf{Name: fmt.Sprintf("Shelf %d", i), ShelfSlot: -1})).must(t)
+	}
+	_, err = s.PutSmartShelf(alice.ID, model.SmartShelf{Name: "Overflow", ShelfSlot: -1})
+	expect(t, err, ErrConflict)
+
+	// Delete one shelf and verify missing delete fails.
+	check(t, s.DeleteSmartShelf(alice.ID, 2))
+	expect(t, s.DeleteSmartShelf(alice.ID, 2), ErrNotFound)
+	check(t, s.VerifyInvariants())
+
+	// Reopen via WAL replay.
+	check(t, s.Close())
+	s = capture(Open(dir, Options{})).must(t)
+	check(t, s.VerifyInvariants())
+	var gotAlice, gotBob []model.SmartShelf
+	check(t, s.ViewLibrary(alice.ID, func(v LibraryView) error { gotAlice = v.SmartShelves(); return nil }))
+	check(t, s.ViewLibrary(bob.ID, func(v LibraryView) error { gotBob = v.SmartShelves(); return nil }))
+	equal(t, len(gotAlice), model.MaxSmartShelves-1)
+	equal(t, gotAlice[0], sh1)
+	equal(t, gotBob, []model.SmartShelf{bobSh})
+
+	// Compact to snapshot and reopen.
+	check(t, s.Compact())
+	check(t, s.Close())
+	s = capture(Open(dir, Options{})).must(t)
+	t.Cleanup(func() { check(t, s.Close()) })
+	check(t, s.VerifyInvariants())
+	gotAlice = nil
+	check(t, s.ViewLibrary(alice.ID, func(v LibraryView) error { gotAlice = v.SmartShelves(); return nil }))
+	equal(t, len(gotAlice), model.MaxSmartShelves-1)
+	equal(t, gotAlice[0], sh1)
+}
+
+func TestSmartShelfSeqAndShelfDeletionReset(t *testing.T) {
+	dir := t.TempDir()
+	s := capture(Open(dir, Options{})).must(t)
+	alice := capture(s.CreateUser(model.User{Key: "alice", Handle: "alice"})).must(t)
+
+	// 1. Delete highest smart shelf ID, Compact(), reopen -> next ID must NOT be reused.
+	first := capture(s.PutSmartShelf(alice.ID, model.SmartShelf{Name: "Temp One", ShelfSlot: -1})).must(t)
+	equal(t, first.ID, uint32(1))
+	check(t, s.DeleteSmartShelf(alice.ID, first.ID))
+	check(t, s.Compact())
+	check(t, s.Close())
+
+	s = capture(Open(dir, Options{})).must(t)
+	check(t, s.VerifyInvariants())
+	second := capture(s.PutSmartShelf(alice.ID, model.SmartShelf{Name: "Fresh Two", ShelfSlot: -1})).must(t)
+	equal(t, second.ID, uint32(2))
+
+	// 2. Deleting manual shelf slot 0 resets ShelfSlot to -1 on any smart shelf referencing slot 0.
+	check(t, s.PutUserShelf(alice.ID, model.UserShelf{Slot: 0, Name: "Favorites"}))
+	pinned := capture(s.PutSmartShelf(alice.ID, model.SmartShelf{Name: "Pinned Favorites", ShelfSlot: 0})).must(t)
+	equal(t, pinned.ShelfSlot, int8(0))
+	check(t, s.DeleteUserShelf(alice.ID, 0))
+
+	checkSmart := func(label string) {
+		var list []model.SmartShelf
+		check(t, s.ViewLibrary(alice.ID, func(v LibraryView) error { list = v.SmartShelves(); return nil }))
+		var found bool
+		for _, sh := range list {
+			if sh.ID == pinned.ID {
+				found = true
+				if sh.ShelfSlot != -1 {
+					t.Fatalf("%s: ShelfSlot = %d, want -1", label, sh.ShelfSlot)
+				}
+			}
+		}
+		if !found {
+			t.Fatalf("%s: smart shelf %d missing", label, pinned.ID)
+		}
+	}
+
+	checkSmart("live")
+	check(t, s.VerifyInvariants())
+
+	// Reopen via WAL replay.
+	check(t, s.Close())
+	s = capture(Open(dir, Options{})).must(t)
+	checkSmart("wal replay")
+	check(t, s.VerifyInvariants())
+
+	// Compact and reopen via snapshot.
+	check(t, s.Compact())
+	check(t, s.Close())
+	s = capture(Open(dir, Options{})).must(t)
+	t.Cleanup(func() { check(t, s.Close()) })
+	checkSmart("snapshot")
+	check(t, s.VerifyInvariants())
+}

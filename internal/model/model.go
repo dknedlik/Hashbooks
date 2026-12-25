@@ -537,3 +537,62 @@ func (p ProgressLog) Validate() error {
 	}
 	return nil
 }
+
+const MaxSmartShelves = 32
+
+type SmartShelf struct {
+	ID           uint32
+	Name         string
+	HasStatus    bool
+	Status       Status
+	ShelfSlot    int8 // -1 = any, 0..63 = manual shelf slot
+	Format       Format
+	YearFinished uint16
+	Mood         MoodMask
+	Pace         Pace
+	Focus        Focus
+	GenreTheme   GenreThemeMask
+	MinRating    Rating
+	MaxRating    Rating
+	OwnedOnly    bool
+	MinPages     uint32
+	MaxPages     uint32
+	MinPubYear   int16
+	MaxPubYear   int16
+	Author       string
+	Series       string
+	Query        string
+	Sort         string
+}
+
+func (s SmartShelf) Validate() error {
+	name := NormalizeWhitespace(s.Name)
+	if name == "" || len([]rune(name)) > 64 {
+		return errors.New("smart shelf name must be 1–64 characters")
+	}
+	if s.ShelfSlot < -1 || s.ShelfSlot >= 64 {
+		return errors.New("invalid smart shelf slot")
+	}
+	if s.HasStatus && !s.Status.Valid() {
+		return errors.New("invalid smart shelf status")
+	}
+	if !s.Format.Valid() || !s.Mood.Valid() || !s.Pace.Valid() || !s.Focus.Valid() || !s.GenreTheme.Valid() {
+		return errors.New("invalid smart shelf facet filter")
+	}
+	if s.YearFinished > 9999 {
+		return errors.New("invalid smart shelf year")
+	}
+	if !s.MinRating.Valid() || !s.MaxRating.Valid() || (s.MinRating > 0 && s.MaxRating > 0 && s.MinRating > s.MaxRating) {
+		return errors.New("invalid smart shelf rating range")
+	}
+	if s.MinPages > 0 && s.MaxPages > 0 && s.MinPages > s.MaxPages {
+		return errors.New("invalid smart shelf page range")
+	}
+	if s.MinPubYear != 0 && s.MaxPubYear != 0 && s.MinPubYear > s.MaxPubYear {
+		return errors.New("invalid smart shelf publication year range")
+	}
+	if len(s.Author) > 128 || len(s.Series) > 128 || len(s.Query) > 128 || len(s.Sort) > 32 {
+		return errors.New("smart shelf text filter too long")
+	}
+	return nil
+}

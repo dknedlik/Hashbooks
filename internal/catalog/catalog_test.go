@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1749,6 +1750,46 @@ func TestBatchISBNPrefetchCachesAndFallback(t *testing.T) {
 		}
 	})
 
+	t.Run("incomplete /api/books batch entry falls back to /isbn/*.json", func(t *testing.T) {
+		var batchCalls, isbnFallbackCalls atomic.Int32
+		isbn1 := makeTestISBN13(51)
+		isbn2 := makeTestISBN13(52)
+		client := &http.Client{
+			Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
+				switch r.URL.Path {
+				case "/api/books":
+					batchCalls.Add(1)
+					// First entry has valid key in details but empty title & no works/authors (triggers Work.Validate() plain error).
+					body := fmt.Sprintf(`{"ISBN:%s":{"bib_key":"ISBN:%s","details":{"key":"/books/OL501M"}},"ISBN:%s":{"bib_key":"ISBN:%s","details":{"key":"/books/OL502M","title":"Good Two","works":[{"key":"/works/OL502W"}],"authors":[{"key":"/authors/OL502A","name":"Author Two"}],"isbn_13":["%s"]}}}`, isbn1, isbn1, isbn2, isbn2, isbn2)
+					return mockJSON(http.StatusOK, body), nil
+				case "/isbn/" + isbn1 + ".json":
+					isbnFallbackCalls.Add(1)
+					return mockJSON(http.StatusOK, `{"key":"/books/OL501M","title":"Recovered One","works":[{"key":"/works/OL501W"}]}`), nil
+				case "/works/OL501W.json":
+					return mockJSON(http.StatusOK, `{"title":"Recovered One","authors":[{"author":{"key":"/authors/OL501A"}}]}`), nil
+				case "/authors/OL501A.json":
+					return mockJSON(http.StatusOK, `{"name":"Author One"}`), nil
+				case "/works/OL502W.json":
+					return mockJSON(http.StatusOK, `{"title":"Good Two","authors":[{"author":{"key":"/authors/OL502A"}}]}`), nil
+				case "/authors/OL502A.json":
+					return mockJSON(http.StatusOK, `{"name":"Author Two"}`), nil
+				default:
+					return mockJSON(http.StatusNotFound, `{}`), nil
+				}
+			}),
+		}
+		c, _, _, alice, _ := setup(t, Options{HTTPClient: client, RemoteRatePerSec: 1000})
+		csvData := csvFixture(t,
+			[]string{"Book Id", "Title", "Author", "ISBN13", "Exclusive Shelf"},
+			[]string{"1", "Recovered One", "Author One", isbn1, "read"},
+			[]string{"2", "Good Two", "Author Two", isbn2, "read"},
+		)
+		job := checked(c.RunImport(t.Context(), alice, model.ImportGoodreadsCSV, strings.NewReader(csvData), nil))(t)
+		if job.MatchedRows != 2 || batchCalls.Load() != 1 || isbnFallbackCalls.Load() != 1 {
+			t.Fatalf("incomplete batch fallback: matched=%d batch=%d fallback=%d (want 2/1/1)", job.MatchedRows, batchCalls.Load(), isbnFallbackCalls.Load())
+		}
+	})
+
 	t.Run("single ISBN import fetches /isbn/*.json once not twice", func(t *testing.T) {
 		var batchCalls, isbnCalls atomic.Int32
 		isbn := makeTestISBN13(42)
@@ -1807,4 +1848,90 @@ func TestBatchISBNPrefetchCachesAndFallback(t *testing.T) {
 			t.Fatalf("workCalls = %d, want 1", workCalls.Load())
 		}
 	})
+}
+
+func TestGoodreadsNonExclusiveStatusShelves(t *testing.T) {
+	// Test end-to-end CSV parsing via RunImport (DisableRemote leaves rows unmatched with RawStatus + RawJSON preserved).
+	c, st, _, alice, _ := setup(t, Options{DisableRemote: true})
+	csvData := csvFixture(t,
+		[]string{"Book Id", "Title", "Author", "Exclusive Shelf", "Bookshelves"},
+		[]string{"101", "Dropped Book", "Author A", "to-read", "dnf, sci-fi"},
+		[]string{"102", "Abandoned Book", "Author B", "currently-reading", "abandoned, fantasy"},
+		[]string{"103", "Paused Book", "Author C", "to-read", "paused, classics"},
+		[]string{"104", "Paused Reading", "Author D", "currently-reading", "paused, history"},
+		[]string{"105", "Finished Book", "Author E", "read", "dnf, paused, favorites"},
+	)
+	job := checked(c.RunImport(t.Context(), alice, model.ImportGoodreadsCSV, strings.NewReader(csvData), nil))(t)
+	if job.TotalRows != 5 {
+		t.Fatalf("TotalRows = %d, want 5", job.TotalRows)
+	}
+	wantByTitle := map[string]struct {
+		rawStatus string
+		shelves   []string
+	}{
+		"Dropped Book":   {"dnf", []string{"sci-fi"}},
+		"Abandoned Book": {"dnf", []string{"fantasy"}},
+		"Paused Book":    {"paused", []string{"classics"}},
+		"Paused Reading": {"paused", []string{"history"}},
+		"Finished Book":  {"read", []string{"favorites"}},
+	}
+	seen := 0
+	if err := st.ViewLibrary(alice, func(v store.LibraryView) error {
+		v.ImportRows(job.ID, func(row model.ImportRow) bool {
+			exp, ok := wantByTitle[row.RawTitle]
+			if !ok {
+				t.Errorf("unexpected row title %q", row.RawTitle)
+				return true
+			}
+			seen++
+			if row.RawStatus != exp.rawStatus {
+				t.Errorf("%s: RawStatus = %q, want %q", row.RawTitle, row.RawStatus, exp.rawStatus)
+			}
+			var decoded importData
+			if err := json.Unmarshal([]byte(row.RawJSON), &decoded); err != nil {
+				t.Errorf("%s: unmarshal RawJSON: %v", row.RawTitle, err)
+				return true
+			}
+			if !slices.Equal(decoded.Reading.Shelves, exp.shelves) {
+				t.Errorf("%s: shelves = %v, want %v", row.RawTitle, decoded.Reading.Shelves, exp.shelves)
+			}
+			return true
+		})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if seen != len(wantByTitle) {
+		t.Fatalf("seen %d rows, want %d", seen, len(wantByTitle))
+	}
+
+	// Verify normalizeImport directly including "did-not-finish" and resulting Status values.
+	for _, tc := range []struct {
+		title     string
+		exclusive string
+		shelves   string
+		status    model.Status
+		custom    []string
+	}{
+		{"Dropped Book", "to-read", "dnf, sci-fi", model.StatusDNF, []string{"sci-fi"}},
+		{"Did Not Finish", "to-read", "did-not-finish, mystery", model.StatusDNF, []string{"mystery"}},
+		{"Abandoned Book", "currently-reading", "abandoned, fantasy", model.StatusDNF, []string{"fantasy"}},
+		{"Paused Book", "to-read", "paused, classics", model.StatusPaused, []string{"classics"}},
+		{"Paused Reading", "currently-reading", "paused, history", model.StatusPaused, []string{"history"}},
+		{"Finished Book", "read", "dnf, paused, favorites", model.StatusFinished, []string{"favorites"}},
+	} {
+		row := map[string]string{
+			"title":           tc.title,
+			"author":          "Test Author",
+			"exclusive shelf": tc.exclusive,
+			"bookshelves":     tc.shelves,
+		}
+		data := normalizeImport(model.ImportGoodreadsCSV, func(k string) string { return row[k] })
+		if data.Reading.Book.Status != tc.status {
+			t.Errorf("%s: status = %v, want %v", tc.title, data.Reading.Book.Status, tc.status)
+		}
+		if !slices.Equal(data.Reading.Shelves, tc.custom) {
+			t.Errorf("%s: shelves = %v, want %v", tc.title, data.Reading.Shelves, tc.custom)
+		}
+	}
 }

@@ -1639,3 +1639,127 @@ func TestMaskedCSRFPerRender(t *testing.T) {
 		t.Fatalf("both masked CSRF tokens must verify cleanly")
 	}
 }
+
+func TestSmartShelvesCollectionsAndAutoFinishWeb(t *testing.T) {
+	env := newTestEnv(t, Options{InsecureHTTP: true})
+	alice, err := env.svc.RegisterLocal(service.RegisterInput{Handle: "alice", Email: "alice@example.test", Password: "password123"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = env.svc.RegisterLocal(service.RegisterInput{Handle: "bob", Email: "bob@example.test", Password: "password123"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliceCookie := findCookie(env.postAnonForm(t, "/login", url.Values{"identifier": {"alice"}, "password": {"password123"}}), env.srv.sessionCookieName())
+	bobCookie := findCookie(env.postAnonForm(t, "/login", url.Values{"identifier": {"bob"}, "password": {"password123"}}), env.srv.sessionCookieName())
+
+	// Seed a series by Alexandre Dumas.
+	w1, _ := env.st.PutWork(model.Work{Key: "d1", Title: "The Three Musketeers", Authors: []string{"Alexandre Dumas"}, Year: 1844, MedianPages: 600})
+	e1, _ := env.st.PutEdition(model.Edition{WorkID: w1.ID, Title: w1.Title, Format: model.FormatHardcover, PageCount: 600, PublishYear: 1844})
+	_ = env.st.PutWorkMeta(model.WorkMeta{WorkID: w1.ID, SeriesName: "Musketeers Cycle", SeriesPosition: "1"})
+	_, _ = env.svc.AddBook(alice.ID, service.AddBookInput{WorkID: w1.ID, EditionID: e1.ID, Status: model.StatusReading, OwnedFormats: model.OwnHardcover})
+
+	w2, _ := env.st.PutWork(model.Work{Key: "d2", Title: "Twenty Years After", Authors: []string{"Alexandre Dumas"}, Year: 1845, MedianPages: 700})
+	e2, _ := env.st.PutEdition(model.Edition{WorkID: w2.ID, Title: w2.Title, Format: model.FormatPaperback, PageCount: 700, PublishYear: 1845})
+	_ = env.st.PutWorkMeta(model.WorkMeta{WorkID: w2.ID, SeriesName: "Musketeers Cycle", SeriesPosition: "2"})
+	_, _ = env.svc.AddBook(alice.ID, service.AddBookInput{WorkID: w2.ID, EditionID: e2.ID, Status: model.StatusTBR})
+
+	// Book detail renders clickable Author and Series links.
+	bookPath := fmt.Sprintf("/book/%d", w1.ID)
+	bookRec := env.get(bookPath, aliceCookie)
+	assertZeroJSAndCSP(t, bookPath, bookRec, true)
+	bookBody := bookRec.Body.String()
+	if !strings.Contains(bookBody, `/shelf?author=Alexandre&#43;Dumas`) {
+		t.Fatalf("missing clickable author link on book detail")
+	}
+	if !strings.Contains(bookBody, `/shelf?series=Musketeers&#43;Cycle`) {
+		t.Fatalf("missing clickable series link on book detail")
+	}
+
+	// Auto-finish on 100% progress via web POST flashes "Finished! Marked as read."
+	progCSRF := extractCSRFForAction(t, bookBody, fmt.Sprintf("/book/%d/progress", w1.ID))
+	progRec := env.postForm(fmt.Sprintf("/book/%d/progress", w1.ID), url.Values{
+		"csrf":  {progCSRF},
+		"unit":  {"percent"},
+		"value": {"100"},
+	}, aliceCookie)
+	if progRec.Code != http.StatusSeeOther {
+		t.Fatalf("progress POST = %d, want 303", progRec.Code)
+	}
+	flashCookie := findCookie(progRec, env.srv.flashCookieName("msg"))
+	if flashCookie == nil {
+		t.Fatalf("missing flash cookie on auto-finish")
+	}
+	flashVal, _ := url.QueryUnescape(flashCookie.Value)
+	if flashVal != "Finished! Marked as read." {
+		t.Fatalf("flash = %q, want %q", flashVal, "Finished! Marked as read.")
+	}
+
+	// Series view orders #1 before #2 and displays active chip.
+	seriesRec := env.get("/shelf?series=Musketeers+Cycle", aliceCookie)
+	assertZeroJSAndCSP(t, "/shelf?series=Musketeers+Cycle", seriesRec, true)
+	sBody := seriesRec.Body.String()
+	idx1 := strings.Index(sBody, "The Three Musketeers")
+	idx2 := strings.Index(sBody, "Twenty Years After")
+	if idx1 < 0 || idx2 < 0 || idx1 > idx2 {
+		t.Fatalf("series order wrong on /shelf: idx1=%d idx2=%d", idx1, idx2)
+	}
+	if !strings.Contains(sBody, "Series: Musketeers Cycle") {
+		t.Fatalf("missing active series filter chip")
+	}
+
+	// Missing CSRF on POST /shelf/smart -> 403.
+	badCSRF := env.postForm("/shelf/smart", url.Values{"name": {"Hack"}}, aliceCookie)
+	if badCSRF.Code != http.StatusForbidden {
+		t.Fatalf("missing CSRF on smart shelf create = %d, want 403", badCSRF.Code)
+	}
+
+	// Save smart shelf with XSS payload name; verify escaping and zero-JS/CSP.
+	saveCSRF := extractCSRFForAction(t, sBody, "/shelf/smart")
+	xssName := `<script>alert(1)</script> Owned`
+	createRec := env.postForm("/shelf/smart", url.Values{
+		"csrf":   {saveCSRF},
+		"name":   {xssName},
+		"author": {"Alexandre Dumas"},
+		"owned":  {"1"},
+	}, aliceCookie)
+	if createRec.Code != http.StatusSeeOther {
+		t.Fatalf("create smart shelf = %d, want 303", createRec.Code)
+	}
+	loc := createRec.Header().Get("Location")
+	if !strings.HasPrefix(loc, "/shelf?smart=") {
+		t.Fatalf("unexpected redirect location: %q", loc)
+	}
+
+	// Visit active smart shelf: matches only owned book (w1), escapes name, no <script>.
+	smartRec := env.get(loc, aliceCookie)
+	assertZeroJSAndCSP(t, loc, smartRec, true)
+	smartBody := smartRec.Body.String()
+	if !strings.Contains(smartBody, "The Three Musketeers") || strings.Contains(smartBody, "Twenty Years After") {
+		t.Fatalf("smart shelf filtering failed on %s", loc)
+	}
+	if !strings.Contains(smartBody, "&lt;script&gt;alert(1)&lt;/script&gt; Owned") {
+		t.Fatalf("smart shelf name not properly HTML-escaped")
+	}
+
+	// Cross-user isolation: Bob cannot view Alice's smart shelf.
+	bobRec := env.get(loc, bobCookie)
+	if bobRec.Code != http.StatusSeeOther || bobRec.Header().Get("Location") != "/shelf" {
+		t.Fatalf("cross-user smart shelf = %d loc=%q, want 303 /shelf", bobRec.Code, bobRec.Header().Get("Location"))
+	}
+
+	// Delete CSRF enforcement + clean delete.
+	delAction := strings.Replace(loc, "/shelf?smart=", "/shelf/smart/", 1) + "/delete"
+	badDel := env.postForm(delAction, url.Values{}, aliceCookie)
+	if badDel.Code != http.StatusForbidden {
+		t.Fatalf("missing CSRF on smart shelf delete = %d, want 403", badDel.Code)
+	}
+	delCSRF := extractCSRFForAction(t, smartBody, delAction)
+	delRec := env.postForm(delAction, url.Values{"csrf": {delCSRF}}, aliceCookie)
+	if delRec.Code != http.StatusSeeOther || delRec.Header().Get("Location") != "/shelf" {
+		t.Fatalf("delete smart shelf = %d loc=%q, want 303 /shelf", delRec.Code, delRec.Header().Get("Location"))
+	}
+	if remaining, _ := env.svc.ListSmartShelves(alice.ID); len(remaining) != 0 {
+		t.Fatalf("expected smart shelf deleted, got %+v", remaining)
+	}
+}

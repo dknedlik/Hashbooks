@@ -51,6 +51,7 @@ type ProgressResult struct {
 	Note             string  `json:"note"`
 	EstimatedPercent float64 `json:"estimated_percent"`
 	EstimatedPages   uint32  `json:"estimated_pages"`
+	AutoFinished     bool    `json:"auto_finished,omitempty"`
 }
 
 type RateReviewInput struct {
@@ -353,7 +354,7 @@ func progressAmounts(p model.ProgressLog, pages, seconds uint32) (percent, pageA
 func progressView(log model.ProgressLog, note string, work model.Work, edition model.Edition) ProgressResult {
 	pages, seconds := readingSize(work, edition)
 	percent, amount, _ := progressAmounts(log, pages, seconds)
-	return ProgressResult{log, note, percent, uint32(math.Round(amount))}
+	return ProgressResult{ProgressLog: log, Note: note, EstimatedPercent: percent, EstimatedPages: uint32(math.Round(amount))}
 }
 
 func (s *Service) LogProgress(userID, workID uint32, in LogProgressInput) (ProgressResult, error) {
@@ -373,7 +374,11 @@ func (s *Service) LogProgress(userID, workID uint32, in LogProgressInput) (Progr
 	if err != nil {
 		return ProgressResult{}, err
 	}
-	_, read, err := s.saveReading(state.book, state.active, model.StatusReading, in.EditionID, 0, 0)
+	started := model.Date(0)
+	if in.LoggedAt != 0 && state.active.ID == 0 {
+		started = dateOf(time.Unix(log.LoggedAt, 0).UTC())
+	}
+	b, read, err := s.saveReading(state.book, state.active, model.StatusReading, in.EditionID, started, 0)
 	if err != nil {
 		return ProgressResult{}, err
 	}
@@ -387,7 +392,27 @@ func (s *Service) LogProgress(userID, workID uint32, in LogProgressInput) (Progr
 			return ProgressResult{}, err
 		}
 	}
-	return progressView(log, in.Note, work, edition), nil
+	res := progressView(log, in.Note, work, edition)
+	completed := (in.Unit == model.UnitPercent && in.Value >= 100) ||
+		(in.Unit == model.UnitPages && edition.PageCount > 0 && in.Value >= edition.PageCount) ||
+		(in.Unit == model.UnitAudioSeconds && edition.AudioSeconds > 0 && in.Value >= edition.AudioSeconds)
+	if completed {
+		ended := dateOf(time.Unix(log.LoggedAt, 0).UTC())
+		if read.StartedDate != 0 && ended < read.StartedDate {
+			ended = read.StartedDate
+		}
+		read.Outcome = model.OutcomeFinished
+		read.EndedDate = ended
+		if _, err := s.st.PutReadThrough(userID, read); err != nil {
+			return ProgressResult{}, err
+		}
+		b.Status = model.StatusFinished
+		if _, err := s.saveBook(b); err != nil {
+			return ProgressResult{}, err
+		}
+		res.AutoFinished = true
+	}
+	return res, nil
 }
 
 func (s *Service) RateAndReview(userID, workID uint32, in RateReviewInput) (model.UserBook, error) {
@@ -615,6 +640,70 @@ func (s *Service) SetBookShelves(userID, workID uint32, shelves uint64) (model.U
 	return s.saveBook(state.book)
 }
 
+func (s *Service) ListSmartShelves(userID uint32) ([]model.SmartShelf, error) {
+	var shelves []model.SmartShelf
+	err := s.st.ViewLibrary(userID, func(v store.LibraryView) error {
+		shelves = v.SmartShelves()
+		return nil
+	})
+	return shelves, err
+}
+
+func (s *Service) SaveSmartShelf(userID uint32, shelf model.SmartShelf) (model.SmartShelf, error) {
+	defer s.lockUser(userID)()
+	shelf.Name = model.NormalizeWhitespace(shelf.Name)
+	shelf.Author = model.NormalizeWhitespace(shelf.Author)
+	shelf.Series = model.NormalizeWhitespace(shelf.Series)
+	shelf.Query = model.NormalizeWhitespace(shelf.Query)
+	shelf.Sort = strings.TrimSpace(shelf.Sort)
+	if err := shelf.Validate(); err != nil {
+		return model.SmartShelf{}, ErrInvalid
+	}
+	switch shelf.Sort {
+	case "", "added_desc", "updated_desc", "finished_desc", "rating_desc", "title_asc":
+	default:
+		return model.SmartShelf{}, ErrInvalid
+	}
+	return s.st.PutSmartShelf(userID, shelf)
+}
+
+func (s *Service) DeleteSmartShelf(userID, id uint32) error {
+	defer s.lockUser(userID)()
+	if id == 0 {
+		return ErrNotFound
+	}
+	return s.st.DeleteSmartShelf(userID, id)
+}
+
+// SmartShelfFilter converts a saved SmartShelf into a BooksFilter.
+func SmartShelfFilter(s model.SmartShelf) BooksFilter {
+	f := BooksFilter{
+		ShelfSlot:    int(s.ShelfSlot),
+		Format:       s.Format,
+		YearFinished: int(s.YearFinished),
+		Mood:         s.Mood,
+		Pace:         s.Pace,
+		Focus:        s.Focus,
+		GenreTheme:   s.GenreTheme,
+		MinRating:    s.MinRating,
+		MaxRating:    s.MaxRating,
+		OwnedOnly:    s.OwnedOnly,
+		MinPages:     s.MinPages,
+		MaxPages:     s.MaxPages,
+		MinPubYear:   s.MinPubYear,
+		MaxPubYear:   s.MaxPubYear,
+		Author:       s.Author,
+		Series:       s.Series,
+		Query:        s.Query,
+		Sort:         s.Sort,
+	}
+	if s.HasStatus {
+		st := s.Status
+		f.Status = &st
+	}
+	return f
+}
+
 type BooksFilter struct {
 	Status               *model.Status
 	ShelfSlot            int // -1 disables shelf filtering.
@@ -625,6 +714,12 @@ type BooksFilter struct {
 	Focus                model.Focus
 	GenreTheme           model.GenreThemeMask
 	MinRating, MaxRating model.Rating
+	OwnedOnly            bool
+	MinPages, MaxPages   uint32
+	MinPubYear           int16
+	MaxPubYear           int16
+	Author               string
+	Series               string
 	Query, Sort          string
 	Limit, Offset        int
 }
@@ -741,6 +836,8 @@ func (s *Service) ListBooks(userID uint32, f BooksFilter) (BooksPage, error) {
 	if !validFacets(f.ShelfSlot, f.Format, f.Mood, f.Pace, f.Focus, f.GenreTheme) ||
 		f.Offset < 0 || f.Limit < 0 || f.YearFinished < 0 || f.YearFinished > 9999 ||
 		!f.MinRating.Valid() || !f.MaxRating.Valid() || (f.MaxRating != 0 && f.MinRating > f.MaxRating) ||
+		(f.MinPages > 0 && f.MaxPages > 0 && f.MinPages > f.MaxPages) ||
+		(f.MinPubYear != 0 && f.MaxPubYear != 0 && f.MinPubYear > f.MaxPubYear) ||
 		(f.Status != nil && !f.Status.Valid()) {
 		return BooksPage{}, ErrInvalid
 	}
@@ -755,14 +852,55 @@ func (s *Service) ListBooks(userID uint32, f BooksFilter) (BooksPage, error) {
 	}
 	rows := make([]BookSummary, 0)
 	tokens := strings.Fields(strings.ToLower(f.Query))
+	authorFilter := strings.ToLower(strings.TrimSpace(f.Author))
+	seriesFilter := strings.ToLower(strings.TrimSpace(f.Series))
+	var seriesPos map[uint32]string
+	if seriesFilter != "" && f.Sort == "" {
+		seriesPos = make(map[uint32]string)
+	}
 	for _, entry := range books {
 		b := entry.book
 		if (f.Status != nil && b.Status != *f.Status) || b.Rating < f.MinRating || (f.MaxRating != 0 && b.Rating > f.MaxRating) {
 			continue
 		}
+		if f.OwnedOnly && b.OwnedFormats == 0 {
+			continue
+		}
 		row := s.summary(b)
 		if (f.Format != 0 && row.Edition.Format != f.Format) || !row.matchesFacets(f.ShelfSlot, f.Mood, f.Pace, f.Focus, f.GenreTheme) {
 			continue
+		}
+		if f.MinPages > 0 || f.MaxPages > 0 {
+			pages := firstID(row.Edition.PageCount, row.Work.MedianPages)
+			if f.MinPages > 0 && pages < f.MinPages {
+				continue
+			}
+			if f.MaxPages > 0 && (pages == 0 || pages > f.MaxPages) {
+				continue
+			}
+		}
+		if f.MinPubYear != 0 || f.MaxPubYear != 0 {
+			pubYear := row.Work.Year
+			if pubYear == 0 {
+				pubYear = row.Edition.PublishYear
+			}
+			if pubYear == 0 || (f.MinPubYear != 0 && pubYear < f.MinPubYear) || (f.MaxPubYear != 0 && pubYear > f.MaxPubYear) {
+				continue
+			}
+		}
+		if authorFilter != "" && !slices.ContainsFunc(row.Work.Authors, func(a string) bool {
+			return strings.Contains(strings.ToLower(a), authorFilter)
+		}) {
+			continue
+		}
+		if seriesFilter != "" {
+			meta, ok := s.st.GetWorkMeta(b.WorkID)
+			if !ok || !strings.Contains(strings.ToLower(meta.SeriesName), seriesFilter) {
+				continue
+			}
+			if seriesPos != nil {
+				seriesPos[b.WorkID] = meta.SeriesPosition
+			}
 		}
 		if len(tokens) != 0 && !matchesQuery(row, tokens) {
 			continue
@@ -780,17 +918,36 @@ func (s *Service) ListBooks(userID uint32, f BooksFilter) (BooksPage, error) {
 	}
 	slices.SortFunc(rows, func(a, b BookSummary) int {
 		var order int
-		switch f.Sort {
-		case "updated_desc":
-			order = cmp.Compare(b.UserBook.UpdatedAt, a.UserBook.UpdatedAt)
-		case "finished_desc":
-			order = cmp.Compare(b.LastFinished, a.LastFinished)
-		case "rating_desc":
-			order = cmp.Compare(b.UserBook.Rating, a.UserBook.Rating)
-		case "title_asc":
-			order = cmp.Compare(strings.ToLower(a.Work.Title), strings.ToLower(b.Work.Title))
-		default:
-			order = cmp.Compare(b.UserBook.AddedAt, a.UserBook.AddedAt)
+		if seriesPos != nil {
+			ap, aok := parseSeriesNumber(seriesPos[a.Work.ID])
+			bp, bok := parseSeriesNumber(seriesPos[b.Work.ID])
+			switch {
+			case aok && bok:
+				order = cmp.Compare(ap, bp)
+			case aok:
+				order = -1
+			case bok:
+				order = 1
+			}
+			if order == 0 {
+				order = cmp.Compare(a.Work.Year, b.Work.Year)
+			}
+			if order == 0 {
+				order = cmp.Compare(strings.ToLower(a.Work.Title), strings.ToLower(b.Work.Title))
+			}
+		} else {
+			switch f.Sort {
+			case "updated_desc":
+				order = cmp.Compare(b.UserBook.UpdatedAt, a.UserBook.UpdatedAt)
+			case "finished_desc":
+				order = cmp.Compare(b.LastFinished, a.LastFinished)
+			case "rating_desc":
+				order = cmp.Compare(b.UserBook.Rating, a.UserBook.Rating)
+			case "title_asc":
+				order = cmp.Compare(strings.ToLower(a.Work.Title), strings.ToLower(b.Work.Title))
+			default:
+				order = cmp.Compare(b.UserBook.AddedAt, a.UserBook.AddedAt)
+			}
 		}
 		if order == 0 {
 			order = cmp.Compare(a.UserBook.ID, b.UserBook.ID)
@@ -803,6 +960,49 @@ func (s *Service) ListBooks(userID uint32, f BooksFilter) (BooksPage, error) {
 		end = start + min(f.Limit, end-start)
 	}
 	return BooksPage{Books: rows[start:end:end], Total: len(rows), Limit: f.Limit, Offset: f.Offset}, nil
+}
+
+func parseSeriesNumber(pos string) (float64, bool) {
+	pos = strings.TrimSpace(pos)
+	if pos == "" {
+		return 0, false
+	}
+	// Strip leading '#' and stop at first non-numeric delimiter (e.g. "1; 3" or "1a").
+	pos = strings.TrimPrefix(pos, "#")
+	end := 0
+	seenDot := false
+	for end < len(pos) {
+		c := pos[end]
+		if c >= '0' && c <= '9' {
+			end++
+		} else if c == '.' && !seenDot && end > 0 {
+			seenDot = true
+			end++
+		} else {
+			break
+		}
+	}
+	if end == 0 {
+		return 0, false
+	}
+	var val float64
+	frac := 0.1
+	inFrac := false
+	for i := range end {
+		c := pos[i]
+		if c == '.' {
+			inFrac = true
+			continue
+		}
+		d := float64(c - '0')
+		if inFrac {
+			val += d * frac
+			frac *= 0.1
+		} else {
+			val = val*10 + d
+		}
+	}
+	return val, true
 }
 
 func matchesQuery(b BookSummary, tokens []string) bool {
@@ -1198,11 +1398,12 @@ func (s *Service) MergeImportedBook(ctx context.Context, userID uint32, in Impor
 		}
 	}
 
-	// If the import sets Finished or DNF, close any open in-progress read so
-	// subsequent StartReRead calls are not permanently blocked.
-	closing := in.Book.Status == model.StatusFinished || in.Book.Status == model.StatusDNF
+	// If the existing book or the import sets Finished or DNF, close any open
+	// in-progress read and skip incoming in-progress reads so StartReRead is not blocked.
+	closing := b.Status == model.StatusFinished || b.Status == model.StatusDNF ||
+		in.Book.Status == model.StatusFinished || in.Book.Status == model.StatusDNF
 	closeOutcome := model.OutcomeFinished
-	if in.Book.Status == model.StatusDNF {
+	if b.Status == model.StatusDNF || (b.Status != model.StatusFinished && in.Book.Status == model.StatusDNF) {
 		closeOutcome = model.OutcomeDNF
 	}
 	active := len(activeIdx) > 0
@@ -1216,10 +1417,9 @@ func (s *Service) MergeImportedBook(ctx context.Context, userID uint32, in Impor
 		if merged >= maxImportedReads {
 			continue
 		}
-		// Case C: upgrade an existing undated finish in place when total incoming finishes do not exceed existing finishes.
+		// Case C: always upgrade an unmatched existing undated finish in place before inserting a new dated finish.
 		if r.Outcome == model.OutcomeFinished && r.EndedDate != 0 &&
-			(r.StartedDate == 0 || r.StartedDate <= r.EndedDate) &&
-			totalIncomingFinishes <= totalExistingFinished {
+			(r.StartedDate == 0 || r.StartedDate <= r.EndedDate) {
 			upgraded := false
 			for i, ex := range existingReads {
 				if !matched[i] && ex.Outcome == model.OutcomeFinished && ex.StartedDate == 0 && ex.EndedDate == 0 {

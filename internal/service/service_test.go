@@ -750,3 +750,176 @@ func TestMergeImportedBookCrossImportHardening(t *testing.T) {
 		t.Fatalf("mixed enrichment did not preserve both enriched dates: %+v", dM.ReadThroughs)
 	}
 }
+
+func TestLogProgressAutoFinish(t *testing.T) {
+	f := newFixture(t)
+	uid := f.alice.ID
+
+	// 1. Auto-finish at 100% (and < 100% stays reading).
+	_ = check(f.s.AddBook(uid, service.AddBookInput{WorkID: f.work.ID, EditionID: f.print.ID, Status: model.StatusReading}))(t)
+	pMid := check(f.s.LogProgress(uid, f.work.ID, service.LogProgressInput{Unit: model.UnitPercent, Value: 99}))(t)
+	if pMid.AutoFinished {
+		t.Fatalf("expected AutoFinished=false at 99%%")
+	}
+	dMid := check(f.s.GetBookDetail(uid, f.work.ID))(t)
+	if dMid.UserBook.Status != model.StatusReading {
+		t.Fatalf("status at 99%% = %v, want reading", dMid.UserBook.Status)
+	}
+	pDone := check(f.s.LogProgress(uid, f.work.ID, service.LogProgressInput{Unit: model.UnitPercent, Value: 100}))(t)
+	if !pDone.AutoFinished {
+		t.Fatalf("expected AutoFinished=true at 100%%")
+	}
+	dDone := check(f.s.GetBookDetail(uid, f.work.ID))(t)
+	if dDone.UserBook.Status != model.StatusFinished || dDone.ReadThroughs[0].Outcome != model.OutcomeFinished || dDone.ReadThroughs[0].EndedDate != 20260302 {
+		t.Fatalf("auto-finish at 100%% failed: status=%v reads=%+v", dDone.UserBook.Status, dDone.ReadThroughs)
+	}
+
+	// 2. Auto-finish at pages >= PageCount, clamping EndedDate if StartedDate is in the future.
+	pagedEd := check(f.st.PutEdition(model.Edition{WorkID: f.work.ID, Title: "Paged", Format: model.FormatPaperback, PageCount: 200}))(t)
+	_ = check(f.s.StartReRead(uid, f.work.ID, pagedEd.ID, 20260310))(t)
+	pPages := check(f.s.LogProgress(uid, f.work.ID, service.LogProgressInput{Unit: model.UnitPages, Value: 200}))(t)
+	if !pPages.AutoFinished {
+		t.Fatalf("expected AutoFinished=true at PageCount")
+	}
+	dPages := check(f.s.GetBookDetail(uid, f.work.ID))(t)
+	if dPages.UserBook.Status != model.StatusFinished || dPages.ReadThroughs[1].Outcome != model.OutcomeFinished || dPages.ReadThroughs[1].EndedDate != 20260310 {
+		t.Fatalf("auto-finish at PageCount failed: status=%v reads=%+v", dPages.UserBook.Status, dPages.ReadThroughs)
+	}
+
+	// 3. Auto-finish at seconds >= AudioSeconds (audio edition has 3600 seconds).
+	_ = check(f.s.StartReRead(uid, f.work.ID, f.audio.ID, 20260301))(t)
+	pAudio := check(f.s.LogProgress(uid, f.work.ID, service.LogProgressInput{Unit: model.UnitAudioSeconds, Value: 3600}))(t)
+	if !pAudio.AutoFinished {
+		t.Fatalf("expected AutoFinished=true at AudioSeconds")
+	}
+	dAudio := check(f.s.GetBookDetail(uid, f.work.ID))(t)
+	if dAudio.UserBook.Status != model.StatusFinished || dAudio.ReadThroughs[2].Outcome != model.OutcomeFinished {
+		t.Fatalf("auto-finish at AudioSeconds failed: status=%v reads=%+v", dAudio.UserBook.Status, dAudio.ReadThroughs)
+	}
+}
+
+func TestSmartShelvesAndCollectionFilters(t *testing.T) {
+	f := newFixture(t)
+	uid := f.alice.ID
+
+	add := func(key, title, author, series, pos string, year int16, pages uint32, owned model.OwnedFormats, rating model.Rating) uint32 {
+		w := check(f.st.PutWork(model.Work{Key: key, Title: title, Authors: []string{author}, Year: year, MedianPages: pages}))(t)
+		ed := check(f.st.PutEdition(model.Edition{WorkID: w.ID, Title: title, Format: model.FormatPaperback, PageCount: pages, PublishYear: year}))(t)
+		if series != "" {
+			wantErr(t, f.st.PutWorkMeta(model.WorkMeta{WorkID: w.ID, SeriesName: series, SeriesPosition: pos}), nil)
+		}
+		_ = check(f.s.AddBook(uid, service.AddBookInput{WorkID: w.ID, EditionID: ed.ID, Status: model.StatusFinished, OwnedFormats: owned}))(t)
+		if rating > 0 {
+			_ = check(f.s.RateAndReview(uid, w.ID, service.RateReviewInput{Rating: rating}))(t)
+		}
+		return w.ID
+	}
+
+	b3 := add("s3", "Twenty Years After", "Alexandre Dumas", "Musketeers", "2", 1845, 700, model.OwnPaperback, 16)
+	b1 := add("s1", "The Three Musketeers", "Alexandre Dumas", "Musketeers", "1", 1844, 600, model.OwnHardcover, 20)
+	bUnnum := add("su", "Musketeers Companion", "Alexandre Dumas", "Musketeers", "", 1850, 220, 0, 12)
+	bOther := add("so", "Modern Short Story", "Jane Doe", "", "", 2020, 180, 0, 18)
+
+	// Series filter sorts #1, #2, then unnumbered by default when Sort == "".
+	res := check(f.s.ListBooks(uid, service.BooksFilter{ShelfSlot: -1, Series: "musketeers"}))(t)
+	if res.Total != 3 || res.Books[0].Work.ID != b1 || res.Books[1].Work.ID != b3 || res.Books[2].Work.ID != bUnnum {
+		t.Fatalf("series order mismatch: %+v", res.Books)
+	}
+
+	// Author + OwnedOnly + MinPages + MaxPubYear filters.
+	smart := check(f.s.SaveSmartShelf(uid, model.SmartShelf{
+		Name:       "Owned Dumas Classics",
+		ShelfSlot:  -1,
+		Author:     "dumas",
+		OwnedOnly:  true,
+		MinPages:   500,
+		MaxPubYear: 1900,
+	}))(t)
+	listed := check(f.s.ListSmartShelves(uid))(t)
+	if len(listed) != 1 || listed[0].ID != smart.ID {
+		t.Fatalf("ListSmartShelves = %+v", listed)
+	}
+	res = check(f.s.ListBooks(uid, service.SmartShelfFilter(smart)))(t)
+	if res.Total != 2 || res.Books[0].Work.ID != b1 && res.Books[1].Work.ID != b1 {
+		t.Fatalf("smart shelf filter mismatch: total=%d", res.Total)
+	}
+
+	// MaxPages excludes books over limit.
+	res = check(f.s.ListBooks(uid, service.BooksFilter{ShelfSlot: -1, MaxPages: 250}))(t)
+	if res.Total != 2 || (res.Books[0].Work.ID != bOther && res.Books[1].Work.ID != bOther) {
+		t.Fatalf("MaxPages mismatch: total=%d", res.Total)
+	}
+
+	wantErr(t, f.s.DeleteSmartShelf(uid, smart.ID), nil)
+	if len(check(f.s.ListSmartShelves(uid))(t)) != 0 {
+		t.Fatalf("expected smart shelf deleted")
+	}
+}
+
+func TestMergeAndProgressEdgeCases(t *testing.T) {
+	f := newFixture(t)
+	ctx := t.Context()
+	uid := f.alice.ID
+
+	// 1. Existing Finished book + incoming Reading row with in-progress read stays Finished and keeps StartReRead unblocked.
+	wFin := check(f.st.PutWork(model.Work{Key: "fin-guard", Title: "Already Finished", Authors: []string{"Author"}}))(t)
+	wantErr(t, f.s.MergeImportedBook(ctx, uid, service.ImportedBook{
+		Book:  model.UserBook{WorkID: wFin.ID, Status: model.StatusFinished},
+		Reads: []model.ReadThrough{{Outcome: model.OutcomeFinished, EndedDate: 20250110}},
+	}), nil)
+	wantErr(t, f.s.MergeImportedBook(ctx, uid, service.ImportedBook{
+		Book:  model.UserBook{WorkID: wFin.ID, Status: model.StatusReading},
+		Reads: []model.ReadThrough{{Outcome: model.OutcomeInProgress, StartedDate: 20250201}},
+	}), nil)
+	dFin := check(f.s.GetBookDetail(uid, wFin.ID))(t)
+	if dFin.UserBook.Status != model.StatusFinished {
+		t.Fatalf("status = %v, want Finished", dFin.UserBook.Status)
+	}
+	for _, rt := range dFin.ReadThroughs {
+		if rt.Outcome == model.OutcomeInProgress {
+			t.Fatalf("unexpected OutcomeInProgress read-through on Finished book: %+v", dFin.ReadThroughs)
+		}
+	}
+	_ = check(f.s.StartReRead(uid, wFin.ID, 0, 20260301))(t)
+
+	// 2. 1 existing undated finish + 2 incoming dated finishes -> exactly 2 dated finishes (not 3).
+	wUp := check(f.st.PutWork(model.Work{Key: "upgrade-undated", Title: "Upgrade Undated", Authors: []string{"Author"}}))(t)
+	wantErr(t, f.s.MergeImportedBook(ctx, uid, service.ImportedBook{
+		Book:            model.UserBook{WorkID: wUp.ID, Status: model.StatusFinished},
+		UndatedFinishes: 1,
+	}), nil)
+	wantErr(t, f.s.MergeImportedBook(ctx, uid, service.ImportedBook{
+		Book: model.UserBook{WorkID: wUp.ID, Status: model.StatusFinished},
+		Reads: []model.ReadThrough{
+			{Outcome: model.OutcomeFinished, StartedDate: 20240101, EndedDate: 20240115},
+			{Outcome: model.OutcomeFinished, StartedDate: 20250201, EndedDate: 20250214},
+		},
+	}), nil)
+	dUp := check(f.s.GetBookDetail(uid, wUp.ID))(t)
+	if len(dUp.ReadThroughs) != 2 {
+		t.Fatalf("got %d read-throughs, want 2: %+v", len(dUp.ReadThroughs), dUp.ReadThroughs)
+	}
+	for _, rt := range dUp.ReadThroughs {
+		if rt.Outcome != model.OutcomeFinished || rt.StartedDate == 0 || rt.EndedDate == 0 {
+			t.Fatalf("expected both read-throughs to be dated finishes, got %+v", dUp.ReadThroughs)
+		}
+	}
+
+	// 3. Backdated LogProgress with UnitPercent: 100 and no active read preserves historical StartedDate and EndedDate.
+	wBack := check(f.st.PutWork(model.Work{Key: "backdated", Title: "Backdated Read", Authors: []string{"Author"}}))(t)
+	_ = check(f.s.AddBook(uid, service.AddBookInput{WorkID: wBack.ID, Status: model.StatusTBR}))(t)
+	histTime := time.Date(2024, time.November, 5, 18, 30, 0, 0, time.UTC)
+	res := check(f.s.LogProgress(uid, wBack.ID, service.LogProgressInput{
+		Unit:     model.UnitPercent,
+		Value:    100,
+		LoggedAt: histTime.Unix(),
+	}))(t)
+	if !res.AutoFinished {
+		t.Fatalf("expected AutoFinished=true for backdated 100%% log")
+	}
+	dBack := check(f.s.GetBookDetail(uid, wBack.ID))(t)
+	if dBack.UserBook.Status != model.StatusFinished || len(dBack.ReadThroughs) != 1 ||
+		dBack.ReadThroughs[0].StartedDate != 20241105 || dBack.ReadThroughs[0].EndedDate != 20241105 {
+		t.Fatalf("backdated auto-finish mismatch: status=%v reads=%+v", dBack.UserBook.Status, dBack.ReadThroughs)
+	}
+}

@@ -15,12 +15,14 @@ type userLibrary struct {
 	logs   []model.ProgressLog
 	byWork map[uint32]uint32
 
-	bookText map[uint32]model.UserBookText
-	reasons  map[uint32]string
-	notes    map[uint32]string
-	shelves  map[uint8]model.UserShelf
-	jobs     []model.ImportJob
-	rows     map[uint32]map[uint32]model.ImportRow
+	bookText       map[uint32]model.UserBookText
+	reasons        map[uint32]string
+	notes          map[uint32]string
+	shelves        map[uint8]model.UserShelf
+	smartShelves   []model.SmartShelf
+	nextSmartShelf uint32
+	jobs           []model.ImportJob
+	rows           map[uint32]map[uint32]model.ImportRow
 
 	bookReads children
 	readLogs  children
@@ -67,6 +69,7 @@ type LibraryView struct {
 	DNFReason    func(readThroughID uint32) (string, bool)
 	ProgressNote func(progressLogID uint32) (string, bool)
 	Shelves      func() []model.UserShelf
+	SmartShelves func() []model.SmartShelf
 	ImportJobs   func(fn func(model.ImportJob) bool)
 	ImportRows   func(jobID uint32, fn func(model.ImportRow) bool)
 }
@@ -130,7 +133,8 @@ func (s *Store) ViewLibrary(userID uint32, fn func(LibraryView) error) error {
 			v, ok := lib.notes[id]
 			return v, ok
 		},
-		Shelves: lib.listShelves,
+		Shelves:      lib.listShelves,
+		SmartShelves: lib.listSmartShelves,
 		ImportJobs: func(fn func(model.ImportJob) bool) {
 			for _, job := range lib.jobs {
 				if !fn(job) {

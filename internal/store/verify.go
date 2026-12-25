@@ -299,6 +299,25 @@ func (s *Store) verifyLibrary(user uint32, lib *userLibrary) error {
 			}
 		}
 	}
+	if len(lib.smartShelves) > model.MaxSmartShelves {
+		return invariant("user %d has %d smart shelves (max %d)", user, len(lib.smartShelves), model.MaxSmartShelves)
+	}
+	seenSmartID := make(map[uint32]bool, len(lib.smartShelves))
+	seenSmartName := make(map[string]bool, len(lib.smartShelves))
+	for _, sh := range lib.smartShelves {
+		if sh.ID == 0 || sh.ID > lib.nextSmartShelf || seenSmartID[sh.ID] {
+			return invariant("user %d has invalid or duplicate smart shelf ID %d", user, sh.ID)
+		}
+		if err := sh.Validate(); err != nil {
+			return invariant("user %d smart shelf %d invalid: %v", user, sh.ID, err)
+		}
+		name := normalizeName(sh.Name)
+		if seenSmartName[name] {
+			return invariant("user %d has duplicate smart shelf name %q", user, sh.Name)
+		}
+		seenSmartID[sh.ID] = true
+		seenSmartName[name] = true
+	}
 	return nil
 }
 
