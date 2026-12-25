@@ -278,7 +278,7 @@ func runServeContext(ctx context.Context, args []string, stdout, stderr io.Write
 	}
 
 	adminSock := resolveAdminSock(*dataDir, *adminSockFlag)
-	adminSrv, err := startAdminServer(adminSock, st, logger)
+	adminSrv, err := startAdminServer(adminSock, *dataDir, st, logger)
 	if err != nil {
 		_ = httpLn.Close()
 		_, _ = fmt.Fprintf(stderr, "error starting admin socket: %v\n", err)
@@ -366,15 +366,26 @@ func runBackup(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
+	absData, err := filepath.Abs(*dataDir)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "error resolving -data %q: %v\n", *dataDir, err)
+		return 1
+	}
+
 	adminSock := resolveAdminSock(*dataDir, *adminSockFlag)
 	var liveResp adminBackupResponse
-	reached, err := tryAdminPost(adminSock, "/backup", adminBackupRequest{Out: absOut}, &liveResp)
+	reached, err := tryAdminPost(adminSock, "/backup", adminBackupRequest{DataDir: absData, Out: absOut}, &liveResp)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "error creating online backup: %v\n", err)
 		return 1
 	}
 	if reached {
-		_, _ = fmt.Fprintf(stdout, "Backup complete and verified (online): %s (LSN %d)\n", *outDir, liveResp.LSN)
+		lsn, err := store.VerifyBackup(absOut)
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "error verifying backup %q: %v\n", *outDir, err)
+			return 1
+		}
+		_, _ = fmt.Fprintf(stdout, "Backup complete and verified (online): %s (LSN %d)\n", *outDir, lsn)
 		return 0
 	}
 
@@ -411,9 +422,15 @@ func runCompact(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
+	absData, err := filepath.Abs(*dataDir)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "error resolving -data %q: %v\n", *dataDir, err)
+		return 1
+	}
+
 	adminSock := resolveAdminSock(*dataDir, *adminSockFlag)
 	var liveResp adminCompactResponse
-	reached, err := tryAdminPost(adminSock, "/compact", nil, &liveResp)
+	reached, err := tryAdminPost(adminSock, "/compact", adminCompactRequest{DataDir: absData}, &liveResp)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "error running online compaction: %v\n", err)
 		return 1

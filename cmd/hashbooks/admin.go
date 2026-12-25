@@ -28,12 +28,16 @@ const (
 )
 
 type adminBackupRequest struct {
-	Out string `json:"out"`
+	DataDir string `json:"data_dir"`
+	Out     string `json:"out"`
 }
 
 type adminBackupResponse struct {
 	Out string `json:"out"`
-	LSN uint64 `json:"lsn"`
+}
+
+type adminCompactRequest struct {
+	DataDir string `json:"data_dir"`
 }
 
 type adminCompactResponse struct {
@@ -47,7 +51,6 @@ type adminErrorResponse struct {
 }
 
 type adminServer struct {
-	path string
 	srv  *http.Server
 	done chan struct{}
 }
@@ -63,7 +66,7 @@ func resolveAdminSock(dataDir, raw string) string {
 	return filepath.Join(dataDir, "admin.sock")
 }
 
-func startAdminServer(sockPath string, st *store.Store, logger *slog.Logger) (*adminServer, error) {
+func startAdminServer(sockPath, dataDir string, st *store.Store, logger *slog.Logger) (*adminServer, error) {
 	if sockPath == "" {
 		return nil, nil
 	}
@@ -77,6 +80,8 @@ func startAdminServer(sockPath string, st *store.Store, logger *slog.Logger) (*a
 		if conn, dialErr := net.DialTimeout("unix", sockPath, 200*time.Millisecond); dialErr == nil {
 			_ = conn.Close()
 			return nil, fmt.Errorf("admin socket %q is already in use", sockPath)
+		} else if !errors.Is(dialErr, syscall.ECONNREFUSED) && !errors.Is(dialErr, syscall.ENOENT) {
+			return nil, fmt.Errorf("probe admin socket %q: %w", sockPath, dialErr)
 		}
 		if err := os.Remove(sockPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("remove stale admin socket %q: %w", sockPath, err)
@@ -108,6 +113,10 @@ func startAdminServer(sockPath string, st *store.Store, logger *slog.Logger) (*a
 			writeAdminJSON(w, http.StatusBadRequest, adminErrorResponse{Error: "invalid request body"})
 			return
 		}
+		if status, msg := validateAdminDataDir(req.DataDir, dataDir); status != 0 {
+			writeAdminJSON(w, status, adminErrorResponse{Error: msg})
+			return
+		}
 		outDir := strings.TrimSpace(req.Out)
 		if outDir == "" || !filepath.IsAbs(outDir) {
 			writeAdminJSON(w, http.StatusBadRequest, adminErrorResponse{Error: "out must be an absolute path"})
@@ -126,19 +135,24 @@ func startAdminServer(sockPath string, st *store.Store, logger *slog.Logger) (*a
 			writeAdminJSON(w, status, adminErrorResponse{Error: err.Error()})
 			return
 		}
-		lsn, err := store.VerifyBackup(outDir)
-		if err != nil {
-			logger.Error("online backup verification failed", "out", outDir, "err", err)
-			writeAdminJSON(w, http.StatusInternalServerError, adminErrorResponse{Error: fmt.Sprintf("verify backup: %v", err)})
-			return
-		}
-		logger.Info("online backup completed", "out", outDir, "lsn", lsn, "duration_ms", time.Since(start).Milliseconds())
-		writeAdminJSON(w, http.StatusOK, adminBackupResponse{Out: outDir, LSN: lsn})
+		logger.Info("online backup completed", "out", outDir, "duration_ms", time.Since(start).Milliseconds())
+		writeAdminJSON(w, http.StatusOK, adminBackupResponse{Out: outDir})
 	})
 
 	mux.HandleFunc("/compact", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			writeAdminJSON(w, http.StatusMethodNotAllowed, adminErrorResponse{Error: "method not allowed"})
+			return
+		}
+		var req adminCompactRequest
+		dec := json.NewDecoder(io.LimitReader(r.Body, maxAdminBodyBytes))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&req); err != nil {
+			writeAdminJSON(w, http.StatusBadRequest, adminErrorResponse{Error: "invalid request body"})
+			return
+		}
+		if status, msg := validateAdminDataDir(req.DataDir, dataDir); status != 0 {
+			writeAdminJSON(w, status, adminErrorResponse{Error: msg})
 			return
 		}
 		start := time.Now()
@@ -174,7 +188,23 @@ func startAdminServer(sockPath string, st *store.Store, logger *slog.Logger) (*a
 		}
 	}()
 
-	return &adminServer{path: sockPath, srv: srv, done: done}, nil
+	return &adminServer{srv: srv, done: done}, nil
+}
+
+func validateAdminDataDir(reqDataDir, serverDataDir string) (int, string) {
+	reqDir := strings.TrimSpace(reqDataDir)
+	if reqDir == "" || !filepath.IsAbs(reqDir) {
+		return http.StatusBadRequest, "data_dir must be an absolute path"
+	}
+	serverInfo, err := os.Stat(serverDataDir)
+	if err != nil {
+		return http.StatusConflict, "admin socket serves a different store directory"
+	}
+	reqInfo, err := os.Stat(reqDir)
+	if err != nil || !os.SameFile(serverInfo, reqInfo) {
+		return http.StatusConflict, "admin socket serves a different store directory"
+	}
+	return 0, ""
 }
 
 func (a *adminServer) Close(ctx context.Context) error {
@@ -183,9 +213,6 @@ func (a *adminServer) Close(ctx context.Context) error {
 	}
 	err := a.srv.Shutdown(ctx)
 	<-a.done
-	if rmErr := os.Remove(a.path); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-		err = errors.Join(err, rmErr)
-	}
 	return err
 }
 
@@ -271,47 +298,55 @@ func startCompactionLoop(ctx context.Context, st *store.Store, logger *slog.Logg
 	if pollEvery <= 0 {
 		pollEvery = defaultCompactPoll
 	}
-	if interval > 0 && interval < pollEvery {
-		pollEvery = interval
-	}
 
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		ticker := time.NewTicker(pollEvery)
-		defer ticker.Stop()
-		lastCompact := time.Now()
+		var sizeTicker, intervalTicker *time.Ticker
+		var sizeC, intervalC <-chan time.Time
+		if maxWALBytes > 0 {
+			sizeTicker = time.NewTicker(pollEvery)
+			defer sizeTicker.Stop()
+			sizeC = sizeTicker.C
+		}
+		if interval > 0 {
+			intervalTicker = time.NewTicker(interval)
+			defer intervalTicker.Stop()
+			intervalC = intervalTicker.C
+		}
+		compact := func(reason string, walBytes int64) bool {
+			start := time.Now()
+			if err := st.Compact(); err != nil {
+				logger.Error("periodic compaction failed", "reason", reason, "wal_bytes", walBytes, "err", err)
+				return false
+			}
+			logger.Info("periodic compaction completed",
+				"reason", reason,
+				"wal_bytes_before", walBytes,
+				"lsn", st.LSN(),
+				"duration_ms", time.Since(start).Milliseconds(),
+			)
+			return true
+		}
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case now := <-ticker.C:
+			case <-sizeC:
+				walBytes := st.WALBytes()
+				if walBytes < maxWALBytes {
+					continue
+				}
+				if compact("wal_size", walBytes) && intervalTicker != nil {
+					intervalTicker.Reset(interval)
+				}
+			case <-intervalC:
 				walBytes := st.WALBytes()
 				if walBytes <= 0 {
 					continue
 				}
-				var reason string
-				switch {
-				case maxWALBytes > 0 && walBytes >= maxWALBytes:
-					reason = "wal_size"
-				case interval > 0 && now.Sub(lastCompact) >= interval:
-					reason = "interval"
-				default:
-					continue
-				}
-				start := time.Now()
-				if err := st.Compact(); err != nil {
-					logger.Error("periodic compaction failed", "reason", reason, "wal_bytes", walBytes, "err", err)
-				} else {
-					logger.Info("periodic compaction completed",
-						"reason", reason,
-						"wal_bytes_before", walBytes,
-						"lsn", st.LSN(),
-						"duration_ms", time.Since(start).Milliseconds(),
-					)
-				}
-				lastCompact = time.Now()
+				compact("interval", walBytes)
 			}
 		}
 	}()

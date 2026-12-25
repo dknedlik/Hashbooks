@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -64,6 +65,7 @@ func TestParseMemLimit(t *testing.T) {
 }
 
 func TestCLIBackupVerifyInspectSalvage(t *testing.T) {
+	t.Setenv("HB_ADMIN_SOCK", "")
 	base := t.TempDir()
 	dataDir := filepath.Join(base, "data")
 	backupDir := filepath.Join(base, "backup")
@@ -191,6 +193,7 @@ func TestParseCompactFlags(t *testing.T) {
 }
 
 func TestCLIOfflineCompact(t *testing.T) {
+	t.Setenv("HB_ADMIN_SOCK", "")
 	dataDir := filepath.Join(t.TempDir(), "data")
 	seedStore(t, dataDir)
 
@@ -274,18 +277,67 @@ func TestLiveOnlineBackupAndCompact(t *testing.T) {
 		t.Fatalf("expected offline backup against live server to fail (exit 1), got %d stdout=%s stderr=%s", code, out.String(), errBuf.String())
 	}
 
-	// Online backup via admin socket succeeds and verifies.
+	// Online backup via admin socket succeeds, omits LSN from server response, and verifies in CLI.
+	rawBackupDir := filepath.Join(base, "raw-backup")
+	var rawResp map[string]any
+	reached, err := tryAdminPost(sockPath, "/backup", adminBackupRequest{DataDir: dataDir, Out: rawBackupDir}, &rawResp)
+	if err != nil || !reached {
+		t.Fatalf("direct /backup post: reached=%v err=%v", reached, err)
+	}
+	if _, hasLSN := rawResp["lsn"]; hasLSN {
+		t.Fatalf("expected /backup response to omit lsn (verification belongs in CLI), got %v", rawResp)
+	}
+
 	out.Reset()
 	errBuf.Reset()
 	if code := run([]string{"backup", "-data", dataDir, "-admin-sock", sockPath, "-out", backupDir}, &out, &errBuf); code != 0 {
 		t.Fatalf("online backup exit=%d stderr=%s", code, errBuf.String())
 	}
-	if !strings.Contains(out.String(), "Backup complete and verified (online):") {
-		t.Fatalf("unexpected online backup output:\n%s", out.String())
+	wantLine := fmt.Sprintf("Backup complete and verified (online): %s (LSN 1)", backupDir)
+	if !strings.Contains(out.String(), wantLine) {
+		t.Fatalf("expected online backup output to contain %q, got:\n%s", wantLine, out.String())
 	}
 	lsn, err := store.VerifyBackup(backupDir)
 	if err != nil || lsn != 1 {
 		t.Fatalf("VerifyBackup(%q) = (%d, %v), want (1, nil)", backupDir, lsn, err)
+	}
+
+	// Mismatched -data against the live admin socket must fail cleanly for both backup and compact.
+	otherDir := filepath.Join(base, "other-data")
+	seedStore(t, otherDir)
+	otherWALBefore, err := os.Stat(filepath.Join(otherDir, "wal.log"))
+	if err != nil {
+		t.Fatalf("stat other wal: %v", err)
+	}
+	liveWALBefore, err := os.Stat(filepath.Join(dataDir, "wal.log"))
+	if err != nil {
+		t.Fatalf("stat live wal: %v", err)
+	}
+	mismatchBackupDir := filepath.Join(base, "mismatch-backup")
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"backup", "-data", otherDir, "-admin-sock", sockPath, "-out", mismatchBackupDir}, &out, &errBuf); code != 1 {
+		t.Fatalf("expected mismatched backup to fail with exit 1, got %d stdout=%s stderr=%s", code, out.String(), errBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "different store directory") {
+		t.Fatalf("expected mismatched backup error to mention different store directory, got: %s", errBuf.String())
+	}
+	if _, err := os.Stat(mismatchBackupDir); !os.IsNotExist(err) {
+		t.Fatalf("expected mismatched backup dir not to be created, stat err=%v", err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"compact", "-data", otherDir, "-admin-sock", sockPath}, &out, &errBuf); code != 1 {
+		t.Fatalf("expected mismatched compact to fail with exit 1, got %d stdout=%s stderr=%s", code, out.String(), errBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "different store directory") {
+		t.Fatalf("expected mismatched compact error to mention different store directory, got: %s", errBuf.String())
+	}
+	if otherWALAfter, err := os.Stat(filepath.Join(otherDir, "wal.log")); err != nil || otherWALAfter.Size() != otherWALBefore.Size() {
+		t.Fatalf("expected other store WAL untouched (%d), got (%v, %v)", otherWALBefore.Size(), otherWALAfter, err)
+	}
+	if liveWALAfter, err := os.Stat(filepath.Join(dataDir, "wal.log")); err != nil || liveWALAfter.Size() != liveWALBefore.Size() {
+		t.Fatalf("expected live store WAL untouched (%d), got (%v, %v)", liveWALBefore.Size(), liveWALAfter, err)
 	}
 
 	// Second online backup to same directory must cleanly return conflict (exit 1) without harming server.
@@ -356,8 +408,28 @@ func TestStaleAdminSocketFallbackAndNonSocketGuard(t *testing.T) {
 	}
 	defer func() { _ = st.Close() }()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	if _, err := startAdminServer(regularFile, st, logger); err == nil {
+	if _, err := startAdminServer(regularFile, dataDir, st, logger); err == nil {
 		t.Fatal("expected startAdminServer to refuse overwriting non-socket file")
+	}
+
+	// A live socket that cannot be dialed due to permissions must not be unlinked.
+	if os.Geteuid() != 0 {
+		permSock := shortTempSock(t)
+		pln, err := net.Listen("unix", permSock)
+		if err != nil {
+			t.Fatalf("listen perm unix: %v", err)
+		}
+		defer func() { _ = pln.Close() }()
+		if err := os.Chmod(permSock, 0000); err != nil {
+			t.Fatalf("chmod perm sock: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(permSock, 0600) })
+		if _, err := startAdminServer(permSock, dataDir, st, logger); err == nil {
+			t.Fatal("expected startAdminServer to fail when dial returns permission denied")
+		}
+		if _, err := os.Lstat(permSock); err != nil {
+			t.Fatalf("expected unconfirmed socket not to be removed, stat err=%v", err)
+		}
 	}
 }
 
@@ -390,19 +462,24 @@ func TestPeriodicCompactionLoop(t *testing.T) {
 		t.Fatalf("expected size-triggered compaction to reset WALBytes to 0, got %d", st.WALBytes())
 	}
 
-	// 2. Interval trigger compacts non-empty WAL automatically.
-	if _, err := st.PutWork(model.Work{Key: "w:interval", Title: "Interval Trigger"}); err != nil {
-		t.Fatal(err)
-	}
+	// 2. Interval trigger compacts non-empty WAL automatically on consecutive short intervals (< pollEvery).
 	ctx2, cancel2 := context.WithCancel(context.Background())
-	wait2 := startCompactionLoop(ctx2, st, logger, 20*time.Millisecond, 5*time.Millisecond, 0)
-	deadline = time.Now().Add(2 * time.Second)
-	for st.WALBytes() != 0 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
+	wait2 := startCompactionLoop(ctx2, st, logger, 35*time.Millisecond, 500*time.Millisecond, 0)
+	for i := 1; i <= 2; i++ {
+		key := fmt.Sprintf("w:interval:%d", i)
+		if _, err := st.PutWork(model.Work{Key: key, Title: "Interval Trigger"}); err != nil {
+			t.Fatal(err)
+		}
+		deadline = time.Now().Add(250 * time.Millisecond)
+		for st.WALBytes() != 0 && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if st.WALBytes() != 0 {
+			cancel2()
+			wait2()
+			t.Fatalf("cycle %d: expected interval-triggered compaction to reset WALBytes to 0 before pollEvery, got %d", i, st.WALBytes())
+		}
 	}
 	cancel2()
 	wait2()
-	if st.WALBytes() != 0 {
-		t.Fatalf("expected interval-triggered compaction to reset WALBytes to 0, got %d", st.WALBytes())
-	}
 }
