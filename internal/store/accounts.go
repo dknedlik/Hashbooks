@@ -47,7 +47,7 @@ func (s *Store) totpKey() ([32]byte, error) {
 	if err != nil {
 		return key, err
 	}
-	defer os.Remove(f.Name())
+	defer func() { _ = os.Remove(f.Name()) }()
 	_, err = f.Write(key[:])
 	if err == nil {
 		err = f.Sync()

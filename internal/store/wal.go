@@ -428,7 +428,7 @@ func openWAL(dir string, syncExisting bool) (*os.File, error) {
 	}
 	if created || syncExisting {
 		if err := syncDir(dir); err != nil {
-			f.Close()
+			_ = f.Close()
 			return nil, err
 		}
 	}

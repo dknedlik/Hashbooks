@@ -112,7 +112,7 @@ func verifyFixture(t testing.TB, s *Store, f fixture) {
 
 func TestCRUDAndIsolation(t *testing.T) {
 	s := capture(Open(t.TempDir(), Options{DisableSync: true})).must(t)
-	defer s.Close()
+	t.Cleanup(func() { check(t, s.Close()) })
 	f := seedFixture(t, s)
 	verifyFixture(t, s, f)
 	equal(t, []uint32{f.work.ID, f.edition.ID, f.user.ID, f.book.ID, f.read.ID, f.log.ID}, []uint32{1, 1, 1, 1, 1, 1})
@@ -241,7 +241,7 @@ func TestImmutableChildren(t *testing.T) {
 	check(t, s.Compact())
 	check(t, s.Close())
 	s = capture(Open(dir, Options{})).must(t)
-	defer s.Close()
+	t.Cleanup(func() { check(t, s.Close()) })
 	verifyFixture(t, s, f)
 }
 
@@ -349,7 +349,7 @@ func TestTornWALTail(t *testing.T) {
 			equal(t, w.ID, uint32(5))
 			check(t, s.Close())
 			s = capture(Open(dir, Options{DisableSync: true})).must(t)
-			defer s.Close()
+			t.Cleanup(func() { check(t, s.Close()) })
 			got, _ := s.GetWork(5)
 			equal(t, got, w)
 			equal(t, s.LSN(), uint64(5))
@@ -452,7 +452,7 @@ func TestFailedCommitLeavesMemoryUntouched(t *testing.T) {
 	expect(t, capture(s.PutWork(model.Work{Title: "Closed"})).err, os.ErrClosed)
 	check(t, s.Close())
 	s = capture(Open(dir, Options{})).must(t)
-	defer s.Close()
+	t.Cleanup(func() { check(t, s.Close()) })
 	verifyFixture(t, s, f)
 	equal(t, capture(s.PutWork(model.Work{Title: "Fresh"})).must(t).ID, uint32(2))
 }
@@ -460,7 +460,7 @@ func TestFailedCommitLeavesMemoryUntouched(t *testing.T) {
 func TestConcurrentReadersWritersAndCompaction(t *testing.T) {
 	dir := t.TempDir()
 	s := capture(Open(dir, Options{DisableSync: true})).must(t)
-	defer func() { s.Close() }()
+	t.Cleanup(func() { check(t, s.Close()) })
 	const users, rounds = 5, 80
 	var fs []fixture
 	for i := range users {
@@ -576,7 +576,7 @@ func TestFailedCompactionKeepsWAL(t *testing.T) {
 	check(t, s.Close())
 	check(t, os.Remove(path))
 	s = capture(Open(dir, Options{DisableSync: true})).must(t)
-	defer s.Close()
+	t.Cleanup(func() { check(t, s.Close()) })
 	verifyFixture(t, s, f)
 	check(t, s.Compact())
 	equal(t, capture(os.Stat(wal)).must(t).Size(), int64(0))
@@ -600,7 +600,7 @@ func TestFailedWALRetirementPoisonsStore(t *testing.T) {
 
 func TestViewLocksOnlyItsLibrary(t *testing.T) {
 	s := capture(Open(t.TempDir(), Options{DisableSync: true})).must(t)
-	t.Cleanup(func() { s.Close() })
+	t.Cleanup(func() { check(t, s.Close()) })
 	f := seedFixture(t, s)
 	other := capture(s.CreateUser(model.User{Key: "other", Handle: "Other"})).must(t)
 	entered, release := make(chan struct{}), make(chan struct{})
@@ -631,7 +631,7 @@ func TestPackedWorkKeyProbeChainAndReclamation(t *testing.T) {
 	dir := t.TempDir()
 	opts := Options{DisableSync: true}
 	s := capture(Open(dir, opts)).must(t)
-	defer func() { s.Close() }()
+	t.Cleanup(func() { check(t, s.Close()) })
 	// Start a probe chain at the final slot, so deletion must repair
 	// lookups on both sides of the wraparound.
 	var keys []string
@@ -702,7 +702,7 @@ func (w *countedWAL) Sync() error {
 
 func TestGroupCommitPublication(t *testing.T) {
 	s := capture(Open(t.TempDir(), Options{})).must(t)
-	defer s.Close()
+	t.Cleanup(func() { check(t, s.Close()) })
 	f := seedFixture(t, s)
 	syncing := make(chan [2]int, 1)
 	release := make(chan error)
@@ -831,7 +831,7 @@ func TestGroupCommitRecovery(t *testing.T) {
 		t.Run(fmt.Sprintf("compact=%t", compact), func(t *testing.T) {
 			dir := t.TempDir()
 			s := capture(Open(dir, Options{})).must(t)
-			defer s.Close()
+			t.Cleanup(func() { check(t, s.Close()) })
 			const writers = 64
 			var records [writers]fixture
 			var wg sync.WaitGroup
@@ -868,7 +868,7 @@ func TestGroupCommitRecovery(t *testing.T) {
 			check(t, s.Close())
 
 			reopened := capture(Open(dir, Options{})).must(t)
-			defer reopened.Close()
+			t.Cleanup(func() { check(t, reopened.Close()) })
 			equal(t, reopened.LSN(), uint64(writers*6))
 			equal(t, reopened.recordCounts(), counts{writers, writers, writers, writers, writers, writers})
 			for _, f := range records {
@@ -939,7 +939,7 @@ func TestEditionIndexesAndIsolation(t *testing.T) {
 	equal(t, len(s.editionText), len(e.Title)+len(collision))
 	check(t, s.Close())
 	s = capture(Open(dir, opts)).must(t)
-	defer s.Close()
+	t.Cleanup(func() { check(t, s.Close()) })
 	equal(t, s.ListEditions(w.ID), []model.Edition{e, other})
 }
 
@@ -987,7 +987,7 @@ func TestWorkMetaClassificationRecovery(t *testing.T) {
 		_, ok = s.GetWorkMeta(clear.ID)
 		equal(t, ok, false)
 	}
-	defer s.Close()
+	t.Cleanup(func() { check(t, s.Close()) })
 	check(t, s.PutWorkMeta(model.WorkMeta{WorkID: w.ID}))
 	got, ok := s.GetWorkMeta(w.ID)
 	equal(t, ok, true)
@@ -999,7 +999,7 @@ func TestWorkMetaClassificationRecovery(t *testing.T) {
 
 func TestUserSliceIsolation(t *testing.T) {
 	s := capture(Open(t.TempDir(), Options{DisableSync: true})).must(t)
-	defer s.Close()
+	t.Cleanup(func() { check(t, s.Close()) })
 	input := model.User{Key: "key", Handle: "user", PasswordHash: []byte{1}, TOTPSecretEnc: []byte{2},
 		YearlyGoals: []model.YearlyGoal{{Year: 2026, Books: 3}}}
 	created := capture(s.CreateUser(input)).must(t)
@@ -1040,7 +1040,7 @@ func TestHotCatalogLayouts(t *testing.T) {
 
 func TestGroupCommitCatalogConflicts(t *testing.T) {
 	s := capture(Open(t.TempDir(), Options{})).must(t)
-	defer s.Close()
+	t.Cleanup(func() { check(t, s.Close()) })
 	w := capture(s.PutWork(model.Work{Title: "Work"})).must(t)
 	meta := &commitReq{op: opWorkMeta, record: &model.WorkMeta{WorkID: w.ID, Subtitle: "Catalog"}}
 	class := &commitReq{op: opClassification, record: &classificationRecord{w.ID, model.Classification{Moods: model.MoodDark}}}

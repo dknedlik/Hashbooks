@@ -38,7 +38,7 @@ func (s *Store) Compact() error {
 	if err != nil {
 		return err
 	}
-	defer os.Remove(tmp)
+	defer func() { _ = os.Remove(tmp) }()
 	if s.fault != nil {
 		err = s.fault("compact.write")
 	}
@@ -124,7 +124,7 @@ func preserveSnapshot(dir string) error {
 	if err := os.Remove(tmp); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	defer os.Remove(tmp)
+	defer func() { _ = os.Remove(tmp) }()
 	if err := os.Link(snap, tmp); err != nil {
 		if err := copySyncedFile(snap, tmp); err != nil {
 			return err
@@ -350,7 +350,7 @@ func readSnapshot(path string, s *Store) (uint64, error) {
 	if err != nil {
 		return 0, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	info, err := f.Stat()
 	if err != nil {

@@ -108,7 +108,7 @@ func regenGoldenV1(t *testing.T) {
 	t.Helper()
 	dir := t.TempDir()
 	s := capture(Open(dir, Options{})).must(t)
-	defer s.Close()
+	t.Cleanup(func() { check(t, s.Close()) })
 	g := goldenV1()
 	const user = 1
 	for _, w := range g.works {
@@ -184,12 +184,12 @@ func TestGoldenWireCompatibility(t *testing.T) {
 	check(t, os.WriteFile(filepath.Join(dir, "totp.key"), make([]byte, 32), 0600))
 	equal(t, capture(VerifyBackup(dir)).must(t), goldenLSN)
 	s := capture(Open(dir, Options{})).must(t)
-	defer s.Close()
+	t.Cleanup(func() { check(t, s.Close()) })
 	assertGoldenV1(t, s)
 	check(t, s.Compact())
 	check(t, s.Close())
 	s = capture(Open(dir, Options{})).must(t)
-	defer s.Close()
+	t.Cleanup(func() { check(t, s.Close()) })
 	assertGoldenV1(t, s)
 }
 

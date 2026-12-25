@@ -186,7 +186,7 @@ func readDirectoryWAL(dir string, base uint64, s *Store) (walScan, error) {
 	if err != nil {
 		return walScan{}, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	return scanWAL(f, base, s)
 }
 
@@ -284,9 +284,9 @@ func (s *Store) writeBackup(src, dest string) error {
 	defer func() {
 		if !published {
 			for _, path := range created {
-				os.Remove(path)
+				_ = os.Remove(path)
 			}
-			os.Remove(tmp)
+			_ = os.Remove(tmp)
 		}
 	}()
 
@@ -295,7 +295,7 @@ func (s *Store) writeBackup(src, dest string) error {
 	key := filepath.Join(dest, "totp.key")
 	for _, path := range []string{snap, wal, key, filepath.Join(dest, "snapshot.prev.bin")} {
 		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
-			f.Close()
+			_ = f.Close()
 			if err != nil {
 				return err
 			}
@@ -355,14 +355,14 @@ func copySyncedFile(src, dest string) error {
 	if err != nil {
 		return err
 	}
-	defer in.Close()
+	defer func() { _ = in.Close() }()
 	out, err := createBackupFile(dest)
 	if err != nil {
 		return err
 	}
 	_, err = io.Copy(out, in)
 	if err := finishFile(out, err); err != nil {
-		os.Remove(dest)
+		_ = os.Remove(dest)
 		return err
 	}
 	return nil

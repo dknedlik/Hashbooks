@@ -108,7 +108,7 @@ func Open(dir string, opts Options) (*Store, error) {
 	opened := false
 	defer func() {
 		if !opened {
-			lock.Close()
+			_ = lock.Close()
 		}
 	}()
 	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
@@ -133,7 +133,7 @@ func Open(dir string, opts Options) (*Store, error) {
 	}
 	s.wal = f
 	if err := s.replayWAL(); err != nil {
-		f.Close()
+		_ = f.Close()
 		return nil, err
 	}
 	if s.deadWorkText != 0 || s.deadWorkAuthors != 0 {

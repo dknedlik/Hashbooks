@@ -303,14 +303,14 @@ func (s *Store) verifyLibrary(user uint32, lib *userLibrary) error {
 }
 
 func (c children) verify(name string, parents, count int, belongs func(uint32, uint32) bool) error {
-	if len(c.ends) != parents && !(parents == 1 && len(c.ends) == 0) {
+	if len(c.ends) != parents && (parents != 1 || len(c.ends) != 0) {
 		return invariant("%s parent link count", name)
 	}
 	return verifyLinks(name, parents, count, c.next, func(i int) childEnds { return c.ends[i] }, belongs, true)
 }
 
 func verifyLinks(name string, parents, count int, next []uint32, ends func(int) childEnds, belongs func(uint32, uint32) bool, checkLast bool) error {
-	if len(next) != count && !(count == 1 && len(next) == 0) {
+	if len(next) != count && (count != 1 || len(next) != 0) {
 		return invariant("%s child link count", name)
 	}
 	seen := make([]bool, count)

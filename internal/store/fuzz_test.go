@@ -35,7 +35,7 @@ func FuzzWALRecovery(f *testing.F) {
 		check(t, s.Close())
 
 		s = capture(Open(dir, opts)).must(t)
-		defer s.Close()
+		t.Cleanup(func() { check(t, s.Close()) })
 		equal(t, s.LSN(), lsn)
 		equal(t, s.recordCounts(), totals)
 		equal(t, s.SearchWorks("", 0), works)
@@ -45,7 +45,7 @@ func FuzzWALRecovery(f *testing.F) {
 		check(t, s.Close())
 
 		s = capture(Open(dir, opts)).must(t)
-		defer s.Close()
+		t.Cleanup(func() { check(t, s.Close()) })
 		totals[0]++
 		equal(t, s.LSN(), lsn+1)
 		equal(t, s.recordCounts(), totals)

@@ -42,8 +42,12 @@ cmd/pagezero/        # 5. Binary entrypoint: config, store open, HTTP server, gr
 
 ---
 
-## 4. Verification Gate (Every Module)
+## 4. Verification Gate (Every Module — 100% Clean Required)
 
-1. `go vet ./...` and `go test -race ./...` pass cleanly.
-2. Zero external deps: `go.mod` contains zero `require` directives (enforced by test).
-3. Zero client JS (Module 6): every HTTP response enforces `Content-Security-Policy: ... script-src 'none'` and zero `<script` tags.
+Zero compiler warnings, formatting diffs, vet issues, or static-analysis findings are permitted before committing any module:
+
+1. `gofmt -l .` produces zero output.
+2. `go build ./...`, `go vet ./...`, `staticcheck ./...`, and `golangci-lint run ./...` pass with **0 warnings and 0 errors**.
+3. `go test -race ./...` passes cleanly.
+4. Zero external deps: `go.mod` contains zero `require` directives (enforced by test).
+5. Zero client JS (Module 6): every HTTP response enforces `Content-Security-Policy: ... script-src 'none'` and zero `<script` tags.

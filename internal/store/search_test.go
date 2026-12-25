@@ -43,7 +43,7 @@ func searchIDs(s *Store, query string, limit int) []uint32 {
 
 func TestSearchWorksMultilingual(t *testing.T) {
 	s := capture(Open(t.TempDir(), Options{DisableSync: true})).must(t)
-	defer s.Close()
+	t.Cleanup(func() { check(t, s.Close()) })
 	for _, tt := range []struct {
 		title, author string
 		queries       []string
@@ -91,7 +91,7 @@ func TestSearchWorksMultilingual(t *testing.T) {
 
 func TestSearchRankingAndPrefix(t *testing.T) {
 	s := capture(Open(t.TempDir(), Options{DisableSync: true})).must(t)
-	defer s.Close()
+	t.Cleanup(func() { check(t, s.Close()) })
 	put := func(title string, authors ...string) {
 		capture(s.PutWork(model.Work{Title: title, Authors: authors})).must(t)
 	}
@@ -133,7 +133,7 @@ func TestSearchRankingAndPrefix(t *testing.T) {
 
 func TestSearchPrefixCapAndOverriddenExact(t *testing.T) {
 	s := capture(Open(t.TempDir(), Options{DisableSync: true})).must(t)
-	defer s.Close()
+	t.Cleanup(func() { check(t, s.Close()) })
 	exact := capture(s.PutWork(model.Work{Title: "Sample book"})).must(t)
 	for i := 1; i < 140; i += 2 {
 		capture(s.PutWork(model.Work{Title: fmt.Sprintf("Sample%03d book", i)})).must(t)
@@ -157,7 +157,7 @@ func TestSearchPrefixCapAndOverriddenExact(t *testing.T) {
 
 func TestSearchStopwordKeepsExactTitle(t *testing.T) {
 	s := capture(Open(t.TempDir(), Options{DisableSync: true})).must(t)
-	defer s.Close()
+	t.Cleanup(func() { check(t, s.Close()) })
 	for range 10_000 {
 		capture(s.PutWork(model.Work{Title: "The Long Road"})).must(t)
 	}
@@ -183,7 +183,7 @@ func TestSearchStopwordKeepsExactTitle(t *testing.T) {
 
 func TestHighDFExactEquivalence(t *testing.T) {
 	s := capture(Open(t.TempDir(), Options{DisableSync: true})).must(t)
-	defer s.Close()
+	t.Cleanup(func() { check(t, s.Close()) })
 	put := func(w model.Work) uint32 { return capture(s.PutWork(w)).must(t).ID }
 	prefix := put(model.Work{Title: "Theater"})
 	put(model.Work{Title: "Their"})
@@ -305,7 +305,7 @@ func TestSearchUpdatesAndReopen(t *testing.T) {
 	dir := t.TempDir()
 	opts := Options{DisableSync: true}
 	s := capture(Open(dir, opts)).must(t)
-	defer func() { s.Close() }()
+	t.Cleanup(func() { check(t, s.Close()) })
 	w := capture(s.PutWork(model.Work{Title: "Original", Authors: []string{"First Writer"}})).must(t)
 	check(t, s.Compact())
 	other := capture(s.PutWork(model.Work{Title: "Second", Authors: []string{"New Writer"}})).must(t)
@@ -333,7 +333,7 @@ func TestSearchUpdatesAndReopen(t *testing.T) {
 
 func TestSearchAutomaticRepack(t *testing.T) {
 	s := capture(Open(t.TempDir(), Options{DisableSync: true})).must(t)
-	defer s.Close()
+	t.Cleanup(func() { check(t, s.Close()) })
 	w := capture(s.PutWork(model.Work{Title: "Original"})).must(t)
 	check(t, s.Compact())
 	w.Title = "Replacement"
@@ -354,7 +354,7 @@ func TestSearchAutomaticRepack(t *testing.T) {
 
 func TestConcurrentSearchUpdatesAndCompact(t *testing.T) {
 	s := capture(Open(t.TempDir(), Options{DisableSync: true})).must(t)
-	defer s.Close()
+	t.Cleanup(func() { check(t, s.Close()) })
 	w := capture(s.PutWork(model.Work{Title: "Shared Alpha", Authors: []string{"Writer A"}})).must(t)
 	var wg sync.WaitGroup
 	wg.Go(func() {
@@ -399,7 +399,7 @@ func TestConcurrentSearchUpdatesAndCompact(t *testing.T) {
 
 func TestSearchRebuildDeterministic(t *testing.T) {
 	s := capture(Open(t.TempDir(), Options{DisableSync: true})).must(t)
-	defer s.Close()
+	t.Cleanup(func() { check(t, s.Close()) })
 	seedScale(t, s, scale{works: searchDeltaLimit + 31, editions: 31})
 	capture(s.PutEdition(model.Edition{WorkID: 1, Title: "Alternate search title"})).must(t)
 	capture(s.PutEdition(model.Edition{WorkID: 1, Title: "Alternate Search Title"})).must(t)
@@ -455,7 +455,7 @@ func TestSearchEditionTitles(t *testing.T) {
 	verify()
 	check(t, s.Close())
 	s = capture(Open(dir, opts)).must(t)
-	defer s.Close()
+	t.Cleanup(func() { check(t, s.Close()) })
 	verify()
 
 	duplicate.Title = ""

@@ -13,7 +13,7 @@ import (
 func TestHotBackup(t *testing.T) {
 	src := t.TempDir()
 	s := capture(Open(src, Options{})).must(t)
-	defer s.Close()
+	t.Cleanup(func() { check(t, s.Close()) })
 	capture(s.PutWork(model.Work{Title: "Snapshot work"})).must(t)
 	check(t, s.Compact())
 	capture(s.PutWork(model.Work{Title: "WAL work"})).must(t)
@@ -54,7 +54,7 @@ func TestHotBackup(t *testing.T) {
 	check(t, <-done)
 	check(t, backupErr)
 	restored = capture(Open(concurrent, Options{})).must(t)
-	defer restored.Close()
+	t.Cleanup(func() { check(t, restored.Close()) })
 	check(t, restored.VerifyInvariants())
 	equal(t, uint64(len(restored.SearchWorks("", 0))), restored.LSN())
 	if restored.LSN() < 2 || restored.LSN() > 42 {
@@ -72,7 +72,7 @@ func TestHotBackup(t *testing.T) {
 func TestSnapshotPrev(t *testing.T) {
 	dir := t.TempDir()
 	s := capture(Open(dir, Options{})).must(t)
-	defer s.Close()
+	t.Cleanup(func() { check(t, s.Close()) })
 	capture(s.PutWork(model.Work{Title: "One"})).must(t)
 	check(t, s.Compact())
 	first := storeFiles(t, dir)["snapshot.bin"]
@@ -121,7 +121,7 @@ func TestVerifyBackupRequiredFiles(t *testing.T) {
 	dir := t.TempDir()
 	expect(t, capture(VerifyBackup(dir)).err, ErrCorrupt)
 	s := capture(Open(dir, Options{})).must(t)
-	defer s.Close()
+	t.Cleanup(func() { check(t, s.Close()) })
 	capture(s.CreateUser(model.User{Key: "alice", Handle: "alice", TOTPSecretEnc: []byte{1}})).must(t)
 	keyPath := filepath.Join(dir, "totp.key")
 	expect(t, capture(VerifyBackup(dir)).err, ErrCorrupt)
@@ -151,7 +151,7 @@ func TestBackupDestinationConflicts(t *testing.T) {
 	root := t.TempDir()
 	src := filepath.Join(root, "source")
 	s := capture(Open(src, Options{})).must(t)
-	defer s.Close()
+	t.Cleanup(func() { check(t, s.Close()) })
 	for _, name := range []string{"snapshot.prev.bin", "totp.key"} {
 		t.Run(name, func(t *testing.T) {
 			dest := t.TempDir()
@@ -186,7 +186,7 @@ func TestBackupDestinationConflicts(t *testing.T) {
 func TestInspectAndSalvage(t *testing.T) {
 	src := t.TempDir()
 	s := capture(Open(src, Options{})).must(t)
-	defer s.Close()
+	t.Cleanup(func() { check(t, s.Close()) })
 	first := capture(s.PutWork(model.Work{Title: "One"})).must(t)
 	fr1 := []byte(storeFiles(t, src)["wal.log"])
 	check(t, s.Compact())
@@ -224,7 +224,7 @@ func TestInspectAndSalvage(t *testing.T) {
 	equal(t, storeFiles(t, src), before)
 	equal(t, capture(VerifyBackup(dest)).must(t), uint64(3))
 	restored := capture(Open(dest, Options{})).must(t)
-	defer restored.Close()
+	t.Cleanup(func() { check(t, restored.Close()) })
 	equal(t, restored.SearchWorks("", 0), []model.Work{first, second, third})
 	equal(t, capture(restored.TOTPKey()).must(t), key)
 	expect(t, capture(SalvageDir(src, dest)).err, ErrConflict)

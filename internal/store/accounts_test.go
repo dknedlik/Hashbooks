@@ -15,7 +15,7 @@ import (
 
 func TestAccountUpdates(t *testing.T) {
 	s := capture(Open(t.TempDir(), Options{})).must(t)
-	defer s.Close()
+	t.Cleanup(func() { check(t, s.Close()) })
 	first := model.User{Key: "a", Handle: "Alice", Email: " Alice@Example.test ", CreatedAt: 17,
 		YearlyGoals: []model.YearlyGoal{{Year: 2027}, {Year: 2026}}}
 	alice := capture(s.CreateUser(first)).must(t)
@@ -67,7 +67,7 @@ func TestAccountUpdates(t *testing.T) {
 func TestTOTPKeyRetriesDirectorySync(t *testing.T) {
 	dir := t.TempDir()
 	s := capture(Open(dir, Options{})).must(t)
-	defer s.Close()
+	t.Cleanup(func() { check(t, s.Close()) })
 	defer func() { check(t, os.Chmod(dir, 0700)) }()
 	// Allow creation and lookup by name while preventing syncDir from opening the directory.
 	check(t, os.Chmod(dir, 0300))
@@ -91,7 +91,7 @@ func TestTOTPKeyRetriesDirectorySync(t *testing.T) {
 func TestAuthSessionsAndAccessTokens(t *testing.T) {
 	dir := t.TempDir()
 	s := capture(Open(dir, Options{})).must(t)
-	defer func() { s.Close() }()
+	t.Cleanup(func() { check(t, s.Close()) })
 	alice := capture(s.CreateUser(model.User{Key: "a", Handle: "A"})).must(t)
 	bob := capture(s.CreateUser(model.User{Key: "b", Handle: "B"})).must(t)
 	id := model.AuthIdentity{Provider: "oidc", SubjectID: "same", UserID: alice.ID, CreatedAt: 21}
@@ -201,7 +201,7 @@ func TestAuthSessionsAndAccessTokens(t *testing.T) {
 
 func TestLibrarySideTablesAndImports(t *testing.T) {
 	s := capture(Open(t.TempDir(), Options{DisableSync: true})).must(t)
-	defer s.Close()
+	t.Cleanup(func() { check(t, s.Close()) })
 	f := seedFixture(t, s)
 	a := f.user.ID
 	b := capture(s.CreateUser(model.User{Key: "b", Handle: "B"})).must(t).ID
@@ -436,7 +436,7 @@ func (f layer2Fixture) verify(t *testing.T, s *Store) {
 func TestLayer2WireRecovery(t *testing.T) {
 	dir := t.TempDir()
 	s := capture(Open(dir, Options{})).must(t)
-	defer func() { s.Close() }()
+	t.Cleanup(func() { check(t, s.Close()) })
 	f := seedLayer2(t, s)
 	lsn := s.LSN()
 	check(t, s.Close())
@@ -486,7 +486,7 @@ func TestLayer2WireRecovery(t *testing.T) {
 
 func TestGroupCommitByteLimit(t *testing.T) {
 	s := capture(Open(t.TempDir(), Options{})).must(t)
-	defer s.Close()
+	t.Cleanup(func() { check(t, s.Close()) })
 	f := seedLayer2(t, s)
 	wal := &countedWAL{walFile: s.wal}
 	s.wal = wal
@@ -516,7 +516,7 @@ func TestGroupCommitByteLimit(t *testing.T) {
 
 func TestGroupCommitColdDependencies(t *testing.T) {
 	s := capture(Open(t.TempDir(), Options{})).must(t)
-	defer s.Close()
+	t.Cleanup(func() { check(t, s.Close()) })
 	f := seedLayer2(t, s)
 	// Each second write depends on the staged first write. Validate it again
 	// after the prefix has reached disk and been published.
@@ -568,7 +568,7 @@ func TestGroupCommitColdDependencies(t *testing.T) {
 func TestConcurrentColdGroupCommitAndCompaction(t *testing.T) {
 	dir := t.TempDir()
 	s := capture(Open(dir, Options{})).must(t)
-	defer func() { s.Close() }()
+	t.Cleanup(func() { check(t, s.Close()) })
 	f := seedLayer2(t, s)
 	b := capture(s.CreateUser(model.User{Key: "bob", Handle: "Bob"})).must(t).ID
 	const writers = 16

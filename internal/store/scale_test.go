@@ -242,7 +242,7 @@ func benchmarkProgress(b *testing.B, opts Options) {
 
 func TestGroupCommitThroughput(t *testing.T) {
 	s := capture(Open(t.TempDir(), Options{})).must(t)
-	defer s.Close()
+	t.Cleanup(func() { check(t, s.Close()) })
 	f := seedFixture(t, s)
 	wal := &countedWAL{walFile: s.wal}
 	s.wal = wal

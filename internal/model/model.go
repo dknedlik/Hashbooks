@@ -450,7 +450,9 @@ func isbnDigits(s string, n int) bool {
 		return false
 	}
 	for i := range len(s) {
-		if (s[i] < '0' || s[i] > '9') && !(n == 10 && i == 9 && s[i] == 'X') {
+		digit := s[i] >= '0' && s[i] <= '9'
+		checkDigit := n == 10 && i == 9 && s[i] == 'X'
+		if !digit && !checkDigit {
 			return false
 		}
 	}
