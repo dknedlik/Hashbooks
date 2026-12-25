@@ -1,42 +1,70 @@
-# PageZero
+# PageZero (HashBooks)
 
-> **Later update · 1** — [Compare with the original](docs/planning-update-1.md#pagezero)
-
-**A fast, quiet, zero-JavaScript, zero-dependency Goodreads / StoryGraph alternative.**
+**A fast, quiet, zero-JavaScript, zero-dependency Goodreads / StoryGraph alternative written in pure Go.**
 
 > *"I hate code, and I want as little of it as possible in my applications."*
 
-PageZero is an open-source reading tracker in the planning stage. One codebase should serve an individual reader, a self-hosted group, and a public service. Readers can track editions and formats without uploading ebooks or audiobooks or maintaining a physical inventory.
-
-The engineering experiment is central. How little code and infrastructure can deliver the shelf management readers like in Goodreads, the analytics they like in StoryGraph, and a first-class interface for their own AI agents? We count both code we write and code we take on through dependencies.
+PageZero (upcoming brand/domain: **HashBooks** / `hashbooks.org`) is a single-binary reading tracker designed to serve an individual reader, a self-hosted group, or a multi-tenant service on a \$5/month VPS. Track physical books, ebooks, and audiobooks with first-class re-reads, StoryGraph-style analytics, smart shelves, Goodreads/StoryGraph CSV imports, and a native MCP server for your own AI agents.
 
 ---
 
 ## Non-Negotiable Constraints
 
-> **Later update · 1** — [Compare with the original](docs/planning-update-1.md#non-negotiable-constraints)
-
-1. **0 bytes of JavaScript** — Every HTTP response enforces strict `Content-Security-Policy: script-src 'none'`. No bundlers, no `node_modules`, no hydration.
-2. **0 external Go dependencies** — `go.mod` contains zero `require` lines. Pure Go standard library only (no SQLite driver, no web framework, no OAuth SDK, no MCP SDK).
-3. **No social media bloat** — No algorithmic feeds, likes, follower counts, or performative review spam. Optional read-only public shelf links or RSS/Atom feeds may be added later, never a social network.
-4. **Minimal code, maximum speed** — Sub-millisecond SSR page renders, server-rendered SVG analytics, single static binary, and low hosting costs. We aim to serve 10,000 registered readers on a $5/month VM. This is an untested compute target.
+1. **0 bytes of JavaScript** — Every HTTP response enforces strict `Content-Security-Policy: ... script-src 'none'`. Zero `<script>` tags, zero `on*=` attributes, zero `javascript:` URLs (enforced by automated tests).
+2. **0 external Go dependencies** — `go.mod` contains zero `require` lines (enforced by `internal/model/zerodeps_test.go`). Pure Go standard library only.
+3. **100% clean build & static analysis** — Zero `gofmt` diffs, zero compiler warnings, zero `go vet`, `staticcheck`, or `golangci-lint` issues, full `-race` test pass.
+4. **No social media bloat** — No algorithmic feeds, likes, follower counts, or engagement traps.
 
 ---
 
-## Core Capabilities (Target)
+## What Is Built & Verified
 
-> **Later update · 1** — [Compare with the original](docs/planning-update-1.md#core-capabilities)
+* **Custom Pure-Go Storage Engine (`internal/store`)** — Pointer-free dense slices, arena-backed text, delta-varint postings, 2-level Eytzinger vocabulary router, selectively materialized Top-64 high-DF cache, leader-follower group-commit TLV+CRC32 WAL, atomic compacted snapshots, online `backup` / `verify` / `inspect` / `salvage`, 50k-step shadow-model oracle, `SIGKILL` crash loop, fault injection, golden v1 wire-compatibility tests, and fuzzers.
+* **Domain & Reading Service (`internal/model`, `internal/service`)** — Canonical `Work` vs `Edition` separation, quarter-star ratings (`0.25–5.0`), signed `int16` BCE publication years, `Status` (`TBR`, `Reading`, `Paused`, `Finished`, `DNF`), multiple `ReadThrough`s, `ProgressLog`s (auto-moving `TBR` → `Reading` and auto-finishing at `100%` / `PageCount` / `AudioSeconds`), private facet overrides, **Smart Shelves**, clickable Author & Series collections, single-pass analytics, streaming JSON/CSV export, PBKDF2 + RFC 6238 TOTP MFA + per-render XOR-masked CSRF tokens.
+* **Catalog, Covers & Smart Importers (`internal/catalog`)** — L1-first local search with Open Library L2 cache-on-miss, batch ISBN prefetch (`/api/books?jscmd=details`), bounded author/work caches, 8-worker deterministic Goodreads & StoryGraph CSV importers with cross-import merge deduplication (enriching start dates, upgrading quarter-star ratings, preserving non-downgrading status), zero-JS live streaming progress, Open Library candidate & remote edition pickers, and content-addressed local cover cache (`covers/<sha256>.jpg`) with pixel-bomb guards and SVG fallbacks.
+* **MCP Server (`internal/mcp`)** — Stdlib JSON-RPC 2.0 MCP server with scoped `pz_...` Bearer tokens and 9 read/write tools.
+* **Zero-JS Web App & CLI (`internal/web`, `cmd/pagezero`)** — Sub-millisecond zero-reflection `/shelf` renderer with 48/page pagination, auto-apply `<details>` filter menus, pooled `gzip` middleware, 6 clickable server-rendered SVG charts + 365-day heatmap, OAuth2 (Google, GitHub, Apple), pure-Go Reed-Solomon QR SVG for TOTP setup, PGO profile (`cmd/pagezero/default.pgo`), and CLI subcommands (`serve`, `backup`, `verify`, `inspect`, `salvage`).
 
-* **Library & Shelves** — Want to Read (`tbr`), Currently Reading, Finished, DNF, and custom shelves/tags.
-* **First-Class Re-Reads & Multi-Format Tracking** — Separate canonical `Work` from physical/ebook/audiobook `Edition`s and track multiple `ReadThrough`s with timestamped `ProgressLog`s (pages, `%`, or `hh:mm`).
-* **StoryGraph-Style Analytics** — Pure server-rendered SVG charts (monthly books & pages/hours, reading streak heatmap, rating histogram, mood/pace/format breakdowns, yearly reading goals) filtered via bookmarkable URL query parameters.
-* **Zero-Friction Catalog Discovery** — Local cache-on-miss backed by Open Library search/ISBN APIs, local cover caching, and Goodreads/StoryGraph CSV imports with live zero-JS streaming progress.
-* **Optional Global Mood/Pace Enrichment** — One-time async classification per unique cached `Work` (e.g., Gemini Flash/Batch via raw `net/http`) to supply StoryGraph-style moods, pacing, and themes using a versioned, shared vocabulary. Readers and their agents can override classifications privately.
-* **Dual Interface (Humans + Agents)** — Crisp Zero-JS HTML/CSS/SVG UI for humans alongside a lightweight stdlib JSON-RPC 2.0 MCP server so your own AI agents (Claude, Gemini, Codex, OpenClaw, etc.) can log progress, write reviews, and generate tailored recommendations with zero inference cost on the PageZero server.
+---
+
+## Measured Performance (Apple M1 Max, Pure Go Stdlib)
+
+| Workload | Measured Result |
+|---|---|
+| **2M works / 17M postings index** | `383–455 MiB` heap · `1.98–2.73 s` cold open · `GetWork` **83 ns** |
+| **2M-work full-text search** | Exact title **6.67 µs** · Title+author **7.83 µs** · Stopword `"the"` (provably exact) **15.42 µs** |
+| **10k users / 5M books / 20M logs** | `1.60 GiB` heap (`~150 KB/user`) · `ViewLibrary` **459 ns–1.83 µs** · `Compact()` **2.19 s** |
+| **Durable group-commit WAL (`fsync`)** | **4,933 writes/s** (p99 `11.1 ms`) |
+| **500-book SSR `/shelf?show=all`** | **`0.82 ms`** (`~0.9 µs/book`) · **`16.2 KiB`** gzipped (`1.07 ms`) |
+| **Default 48-book SSR `/shelf`** | **`0.54 ms`** (`537 µs`) |
+| **Book detail & `/stats` (6 SVGs)** | `/book/{id}` **`0.46 ms`** · `/stats` **`1.58 ms`** |
+
+---
+
+## Quick Start
+
+```bash
+# Run locally (HTTP loopback dev mode)
+go run ./cmd/pagezero serve -addr :8080 -data ./data -insecure-http
+
+# Build PGO-optimized static binary
+go build -pgo=auto ./cmd/pagezero
+
+# Backup, verify, inspect, or salvage a data directory
+go run ./cmd/pagezero backup  -data ./data -out ./backup-dir
+go run ./cmd/pagezero verify  -dir ./backup-dir
+go run ./cmd/pagezero inspect -dir ./data
+go run ./cmd/pagezero salvage -in ./data -out ./salvaged-dir
+
+# Full verification gate
+gofmt -l . && go build ./... && go vet ./... && staticcheck ./... && golangci-lint run ./... && go test -race ./...
+```
 
 ---
 
 ## Documentation
 
+* [docs/plan.md](docs/plan.md) — Implementation plan, completed module status, and mandatory 100%-clean verification gate.
+* [docs/product-roadmap.md](docs/product-roadmap.md) — HashBooks positioning and post-MVP roadmap (Reading Journal & Monthly/Annual Wraps, Opt-In Public Share Cards, Longitudinal Book Records, Reading Goals).
 * [docs/architecture.md](docs/architecture.md) — System design, zero-JS UI toolkit, pure-Go WAL/snapshot storage engine, zero-JS multi-tenant OAuth, MCP surface, and hosting profile.
-* [docs/domain-model.md](docs/domain-model.md) — Canonical data model (`Work`, `Edition`, `UserBook`, `ReadThrough`, `ProgressLog`, `ImportJob`, auth/tokens) and GC-friendly in-memory representation.
+* [docs/domain-model.md](docs/domain-model.md) — Canonical data model (`Work`, `Edition`, `UserBook`, `ReadThrough`, `ProgressLog`, `ImportJob`, `SmartShelf`, auth/tokens) and GC-friendly in-memory representation.

@@ -29,16 +29,16 @@ cmd/pagezero/        # 5. Binary entrypoint: config, store open, HTTP server, gr
 
 ---
 
-## 3. Bottom-Up Module Build Order
+## 3. Bottom-Up Module Build Order (Status: All 6 Core Modules Complete)
 
-| # | Module | Complete Scope | Done When |
+| # | Module | Status | Complete Scope |
 |---|---|---|---|
-| **1** | `internal/model` (minimal) + `internal/store` | 6 hot entities (`Work`, `Edition`, `User`, `UserBook`, `ReadThrough`, `ProgressLog`), full Tier 1 WAL/snapshot/compaction engine, torn-tail & corruption recovery, tenant isolation, zero-dep `go.mod` guard, and configurable scale/memory/latency harness. | All integrity, torn-tail, compaction, tenant-isolation, and `-race` tests pass; scale harness measures heap/RSS, cold load, compaction, and p50/p95/p99 latencies. |
-| **2** | Full `internal/model` + `internal/store` extensions | Add remaining schema (`AuthIdentity`, `Session`, `AccessToken`, `ImportJob`/`ImportRow`, `Classification`, `User.YearlyGoals`, reviews/notes/shelves) as new versioned TLV ops/fields on the proven engine. | Non-breaking WAL/snapshot compatibility verified; full auth/import/override store tests pass. |
-| **3** | `internal/service` | Shared business operations (library CRUD, re-reads, progress normalization, ratings/reviews, shelves, facet overrides, yearly goals, full analytics projections, JSON/CSV export) + strict ownership checks. | All domain workflows, re-read stats, override inheritance, isolation, and export tests pass. |
-| **4** | `internal/catalog` | Cache-on-miss Open Library search/ISBN client (strict timeouts, bounded reads), content-addressed cover thumbnailer (`covers/<sha256>.jpg`), Goodreads & StoryGraph CSV importers + match worker, optional Work classifier. | Mocked HTTP + real CSV fixture tests, cover size/pixel guards, and classification vocabulary validation pass. |
-| **5** | `internal/mcp` | Stdlib JSON-RPC 2.0 MCP server over `net/http`, scoped `Bearer pz_...` token auth, all 9 read/write tools calling `internal/service`. | Protocol, scope, and cross-user isolation tests pass; mutations match `service` state identically. |
-| **6** | `internal/web` + `cmd/pagezero` | Complete Zero-JS SSR app (strict CSP `script-src 'none'`, PBKDF2/TOTP/OAuth2 redirects, CSRF, Shelf/Book/Add/Import/Settings views, full clickable SVG analytics suite, chunked import streaming) + CLI binary. | Zero `<script>` & CSP guard tests pass on all routes; end-to-end flows + fuzz suites pass. |
+| **1** | `internal/model` + `internal/store` | **Done** | Pointer-free dense slices, arena text, delta-varint postings, 2-level Eytzinger router, Top-64 high-DF exact cache, group-commit TLV+CRC32 WAL, compacted snapshots, online backup/verify/inspect/salvage, 50k shadow oracle, `SIGKILL` crash loop, fault injection, golden v1 fixture, and 4 fuzzers. |
+| **2** | Full `internal/model` + `internal/store` extensions | **Done** | Full canonical schema (`AuthIdentity`, `Session`, `AccessToken`, `ImportJob`/`ImportRow`, `Classification`, `WorkMeta`, `UserShelf`, `SmartShelf`, `User.YearlyGoals`, quarter-star `Rating`, BCE years, `Format`/`Mood`/`Pace`/`Focus`/`GenreTheme` masks, 5 external-ID hash tables) with 100% backwards-compatible TLV evolution. |
+| **3** | `internal/service` | **Done** | Reading/shelf/re-read/progress ops (including 100% auto-finish and edition switching), Smart Shelves, Author/Series collection filtering, cross-import Goodreads ↔ StoryGraph merge hardening, single-pass analytics, chunked CSV/JSON export, PBKDF2 + TOTP MFA + per-render XOR-masked CSRF. |
+| **4** | `internal/catalog` | **Done** | L1-first search + Open Library L2 client (batch ISBN prefetch via `/api/books?jscmd=details`, author/work caches, `archive.org` cover redirect allowlist, 12-slot cover pool, multi-path + lazy work-cover recovery, in-memory preview thumbnails), 8-worker deterministic Goodreads & StoryGraph CSV importers with review/rematch/picker queue, and classifier hook. |
+| **5** | `internal/mcp` | **Done** | Stdlib JSON-RPC 2.0 MCP server over `net/http`, scoped `Bearer pz_...` token auth, batching, and all 9 read/write tools backed by `internal/service`. |
+| **6** | `internal/web` + `cmd/pagezero` | **Done** | Complete Zero-JS SSR app (strict CSP `script-src 'none'`, OAuth2 Google/GitHub/Apple, pure-Go QR SVG, zero-reflection sub-ms `/shelf` renderer with 48/page pagination, auto-apply `<details>` filters, Smart Shelves UI, remote edition browser, pooled `gzip` middleware, clickable SVG analytics suite, live chunked import/rematch streaming) + CLI binary & `default.pgo`. |
 
 ---
 

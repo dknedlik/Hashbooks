@@ -352,7 +352,6 @@ func (s *Server) parseTemplates() error {
 	pageFiles := []string{
 		"landing.html",
 		"auth.html",
-		"shelf.html",
 		"book.html",
 		"add.html",
 		"import.html",
