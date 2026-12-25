@@ -67,5 +67,6 @@ gofmt -l . && go build ./... && go vet ./... && staticcheck ./... && golangci-li
 
 * [docs/plan.md](docs/plan.md) — Implementation plan, completed module status, and mandatory 100%-clean verification gate.
 * [docs/product-roadmap.md](docs/product-roadmap.md) — HashBooks positioning and post-MVP roadmap (Reading Journal & Monthly/Annual Wraps, Opt-In Public Share Cards, Longitudinal Book Records, Reading Goals).
+* [docs/catalog-scaling-plan.md](docs/catalog-scaling-plan.md) — Reconciled 8-phase plan for scaling the global catalog (500k–1.5M launch seed → 2M–5M+ works), search ranking & popularity priors, offline bulk seeding, and operational capacity gates.
 * [docs/architecture.md](docs/architecture.md) — System design, zero-JS UI toolkit, pure-Go WAL/snapshot storage engine, zero-JS multi-tenant OAuth, MCP surface, and hosting profile.
 * [docs/domain-model.md](docs/domain-model.md) — Canonical data model (`Work`, `Edition`, `UserBook`, `ReadThrough`, `ProgressLog`, `ImportJob`, `SmartShelf`, auth/tokens) and GC-friendly in-memory representation.
