@@ -1,0 +1,72 @@
+{{define "content"}}
+<div class="stack">
+  <div class="row-between">
+    <div>
+      <h1>Import #{{.Job.ID}}</h1>
+      <p class="muted small">{{.Job.SourceLabel}} &middot; {{.Job.StatusLabel}} &middot; {{.Job.TotalRows}} rows ({{.Job.MatchedRows}} matched, {{.Job.NeedsReviewRows}} need review, {{.Job.SkippedRows}} skipped)</p>
+    </div>
+    <a class="btn btn-sm" href="/import">Back to imports</a>
+  </div>
+
+  {{if .Job.ErrorText}}
+    <div class="flash flash-err">{{.Job.ErrorText}}</div>
+  {{end}}
+
+  {{if .ReviewRows}}
+    <section class="card stack">
+      <h2>Needs Review ({{len .ReviewRows}})</h2>
+      {{range .ReviewRows}}
+        {{$rowIndex := .RowIndex}}
+        <article class="card">
+          <div class="row-between">
+            <div>
+              <strong>{{.RawTitle}}</strong>
+              <div class="small muted">
+                Row {{.RowIndex}}{{if .RawAuthor}} &middot; {{.RawAuthor}}{{end}}{{if .RawISBN}} &middot; ISBN {{.RawISBN}}{{end}}{{if .RawFormat}} &middot; {{.RawFormat}}{{end}}
+              </div>
+            </div>
+            <span class="badge badge-dnf">{{.StatusLabel}}</span>
+          </div>
+
+          {{if .Candidates}}
+            <div class="stack">
+              <p class="tiny muted">Possible catalog matches:</p>
+              {{range .Candidates}}
+                <form method="post" action="/import/{{$.Job.ID}}/resolve" class="row">
+                  <input type="hidden" name="csrf" value="{{$.ResolveCSRF}}">
+                  <input type="hidden" name="row_index" value="{{$rowIndex}}">
+                  <input type="hidden" name="action" value="pick_work">
+                  <input type="hidden" name="work_id" value="{{.ID}}">
+                  <span class="small">{{.Title}}{{if .Authors}} — {{join .Authors ", "}}{{end}}</span>
+                  <button class="btn btn-primary btn-sm" type="submit">Match</button>
+                </form>
+              {{end}}
+            </div>
+          {{end}}
+
+          <div class="row">
+            <form method="post" action="/import/{{$.Job.ID}}/resolve">
+              <input type="hidden" name="csrf" value="{{$.ResolveCSRF}}">
+              <input type="hidden" name="row_index" value="{{.RowIndex}}">
+              <input type="hidden" name="action" value="create_local">
+              <button class="btn btn-sm" type="submit">Create local book</button>
+            </form>
+            <form method="post" action="/import/{{$.Job.ID}}/resolve">
+              <input type="hidden" name="csrf" value="{{$.ResolveCSRF}}">
+              <input type="hidden" name="row_index" value="{{.RowIndex}}">
+              <input type="hidden" name="action" value="skip">
+              <button class="btn btn-danger btn-sm" type="submit">Skip</button>
+            </form>
+          </div>
+        </article>
+      {{end}}
+    </section>
+  {{else}}
+    <section class="card empty-state">
+      <h2>All rows resolved</h2>
+      <p class="muted">There are no pending review items in this import.</p>
+      <a class="btn btn-primary" href="/shelf">Go to Shelf</a>
+    </section>
+  {{end}}
+</div>
+{{end}}

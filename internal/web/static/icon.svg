@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192" role="img" aria-label="PageZero">
+  <rect width="192" height="192" rx="36" fill="#2C5530"/>
+  <rect x="44" y="34" width="104" height="124" rx="8" fill="none" stroke="#FAF8F4" stroke-width="10"/>
+  <line x1="68" y1="34" x2="68" y2="158" stroke="#FAF8F4" stroke-width="8"/>
+  <line x1="88" y1="74" x2="128" y2="74" stroke="#FAF8F4" stroke-width="8" stroke-linecap="round"/>
+  <line x1="88" y1="100" x2="120" y2="100" stroke="#FAF8F4" stroke-width="8" stroke-linecap="round"/>
+</svg>

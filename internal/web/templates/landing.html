@@ -1,0 +1,38 @@
+{{define "content"}}
+<section class="hero">
+  <p class="hero-eyebrow">Quiet Reading Tracker</p>
+  <h1>A calm, fast place to keep your reading life.</h1>
+  <p class="hero-lead">
+    Track what you read, re-read, and set aside. Rate in quarter-stars, write spoiler-safe notes, import from Goodreads or StoryGraph, and export everything in open JSON or CSV.
+  </p>
+  <div class="row">
+    <a class="btn btn-primary" href="/register">Start your shelf</a>
+    <a class="btn" href="/login">Sign in</a>
+  </div>
+  {{if .Providers}}
+  <div class="row">
+    {{range .Providers}}
+      <form method="post" action="/auth/{{.ID}}">
+        <input type="hidden" name="csrf" value="{{$.AnonCSRF}}">
+        <button class="btn btn-sm" type="submit">Continue with {{.Label}}</button>
+      </form>
+    {{end}}
+  </div>
+  {{end}}
+</section>
+
+<section class="pillars">
+  <article class="card pillar">
+    <h3>Zero JavaScript</h3>
+    <p class="muted small">Pure HTML and CSS rendered straight from memory, protected by a strict <code>script-src 'none'</code> policy.</p>
+  </article>
+  <article class="card pillar">
+    <h3>True Reading History</h3>
+    <p class="muted small">Every re-read, progress checkpoint, DNF reason, and private note lives together on a single quiet page.</p>
+  </article>
+  <article class="card pillar">
+    <h3>Yours Forever</h3>
+    <p class="muted small">Import your Goodreads or StoryGraph CSVs in minutes and take a full JSON or CSV backup whenever you like.</p>
+  </article>
+</section>
+{{end}}

@@ -1,0 +1,106 @@
+{{define "content"}}
+<h1>Add Books</h1>
+<p class="muted small">Search your local catalog instantaneously, or include Open Library when you want to discover a new title.</p>
+
+<section class="card stack">
+  <form method="get" action="/add" class="row">
+    <input type="search" name="q" value="{{.Query}}" placeholder="Title, author, or ISBN..." aria-label="Search books">
+    <label class="check-row">
+      <input type="checkbox" name="remote" value="1"{{if .IncludeRemote}} checked{{end}}>
+      <span>Include Open Library</span>
+    </label>
+    <button class="btn btn-primary" type="submit">Search</button>
+  </form>
+
+  {{if .SearchErr}}<div class="flash flash-err">{{.SearchErr}}</div>{{end}}
+
+  {{if .Query}}
+    {{if .Hits}}
+      <div>
+        {{range .Hits}}
+          <div class="search-row">
+            <div class="search-thumb">
+              {{if .CoverURL}}<img src="{{.CoverURL}}" alt="" loading="lazy">{{else}}<span>No cover</span>{{end}}
+            </div>
+            <div>
+              <strong>{{if .Work.ID}}<a href="/book/{{.Work.ID}}">{{.Work.Title}}</a>{{else}}{{.Work.Title}}{{end}}</strong>
+              <div class="small muted">
+                {{if .Work.Authors}}{{join .Work.Authors ", "}}{{end}}{{if .Work.Year}} &middot; {{yearStr .Work.Year}}{{end}}{{if .IsRemote}} &middot; Open Library{{end}}
+              </div>
+              {{if .InLibrary}}<span class="badge badge-finished">On Shelf: {{.StatusLabel}}</span>{{end}}
+            </div>
+            <div>
+              {{if .InLibrary}}
+                <a class="btn btn-sm" href="/book/{{.Work.ID}}">View</a>
+              {{else}}
+                <form method="post" action="/add">
+                  <input type="hidden" name="csrf" value="{{index $.CSRF "add"}}">
+                  {{if .Work.ID}}
+                    <input type="hidden" name="work_id" value="{{.Work.ID}}">
+                    {{if .Edition.ID}}<input type="hidden" name="edition_id" value="{{.Edition.ID}}">{{end}}
+                  {{else}}
+                    <input type="hidden" name="work_key" value="{{.Work.Key}}">
+                    <input type="hidden" name="edition_key" value="{{.Edition.OpenLibraryKey}}">
+                    <input type="hidden" name="isbn" value="{{if .Edition.ISBN13}}{{.Edition.ISBN13}}{{else}}{{.Edition.ISBN10}}{{end}}">
+                  {{end}}
+                  <input type="hidden" name="status" value="tbr">
+                  <button class="btn btn-primary btn-sm" type="submit">+ Add</button>
+                </form>
+              {{end}}
+            </div>
+          </div>
+        {{end}}
+      </div>
+    {{else}}
+      <p class="muted small">No matches for &ldquo;{{.Query}}&rdquo;. Try enabling Open Library or add the book manually below.</p>
+    {{end}}
+  {{end}}
+</section>
+
+<section class="card">
+  <h2>Add manually</h2>
+  <form method="post" action="/add/manual">
+    <input type="hidden" name="csrf" value="{{index .CSRF "add_manual"}}">
+    <div class="grid-2">
+      <div class="field">
+        <label for="m-title">Title</label>
+        <input id="m-title" name="title" type="text" required>
+      </div>
+      <div class="field">
+        <label for="m-authors">Authors (comma-separated)</label>
+        <input id="m-authors" name="authors" type="text" placeholder="Ursula K. Le Guin">
+      </div>
+      <div class="field">
+        <label for="m-isbn">ISBN-10 or ISBN-13</label>
+        <input id="m-isbn" name="isbn" type="text">
+      </div>
+      <div class="field">
+        <label for="m-year">Year published</label>
+        <input id="m-year" name="year" type="number" min="1" max="9999">
+      </div>
+      <div class="field">
+        <label for="m-pages">Pages</label>
+        <input id="m-pages" name="pages" type="number" min="0">
+      </div>
+      <div class="field">
+        <label for="m-audio">Audio duration (minutes)</label>
+        <input id="m-audio" name="audio_minutes" type="number" min="0">
+      </div>
+      <div class="field">
+        <label for="m-format">Format</label>
+        <select id="m-format" name="format">
+          <option value="">Unspecified</option>
+          {{range .Formats}}<option value="{{.Value}}">{{.Label}}</option>{{end}}
+        </select>
+      </div>
+      <div class="field">
+        <label for="m-status">Shelf status</label>
+        <select id="m-status" name="status">
+          {{range .Statuses}}<option value="{{.Value}}">{{.Label}}</option>{{end}}
+        </select>
+      </div>
+    </div>
+    <button class="btn btn-primary" type="submit">Save book</button>
+  </form>
+</section>
+{{end}}

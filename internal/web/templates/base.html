@@ -1,0 +1,57 @@
+{{define "base"}}<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#2C5530">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <title>{{.Title}}</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" type="image/svg+xml" href="/static/icon.svg">
+  <link rel="apple-touch-icon" href="/static/icon.svg">
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body{{if .BodyClass}} class="{{.BodyClass}}"{{end}}>
+  <header class="site-header">
+    <div class="container nav-bar">
+      <a class="brand" href="{{if .User}}/shelf{{else}}/{{end}}">
+        <span class="brand-mark" aria-hidden="true">P</span>
+        <span>PageZero</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        {{if .User}}
+          <a href="/shelf"{{if eq .Nav "shelf"}} aria-current="page"{{end}}>Shelf</a>
+          <a href="/add"{{if eq .Nav "add"}} aria-current="page"{{end}}>Add</a>
+          <a href="/stats"{{if eq .Nav "stats"}} aria-current="page"{{end}}>Stats</a>
+          <a href="/import"{{if eq .Nav "import"}} aria-current="page"{{end}}>Import</a>
+          <a href="/settings"{{if eq .Nav "settings"}} aria-current="page"{{end}}>Settings</a>
+          <form class="nav-logout" method="post" action="/logout">
+            <input type="hidden" name="csrf" value="{{index .CSRF "logout"}}">
+            <button type="submit">Sign out</button>
+          </form>
+        {{else}}
+          <a href="/login"{{if eq .Nav "login"}} aria-current="page"{{end}}>Sign in</a>
+          <a class="btn btn-primary btn-sm" href="/register">Create account</a>
+        {{end}}
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <div class="container">
+      {{if .FlashMsg}}<div class="flash flash-ok" role="status">{{.FlashMsg}}</div>{{end}}
+      {{if .FlashErr}}<div class="flash flash-err" role="alert">{{.FlashErr}}</div>{{end}}
+      {{template "content" .}}
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <span>PageZero — quiet, private, zero-JS reading log.</span>
+      <span>Your library, exportable anytime.</span>
+    </div>
+  </footer>
+</body>
+</html>
+{{end}}

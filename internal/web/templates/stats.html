@@ -1,0 +1,276 @@
+{{define "content"}}
+<div class="stack">
+  <h1>Reading Stats</h1>
+
+  <form method="get" action="/stats" class="card filter-grid">
+    <div class="field">
+      <label for="s-year">Year</label>
+      <select id="s-year" name="year">
+        <option value="">All time</option>
+        {{range .Stats.AvailableYears}}
+          <option value="{{.}}"{{if eq $.YearParam (printf "%d" .)}} selected{{end}}>{{.}}</option>
+        {{end}}
+      </select>
+    </div>
+    <div class="field">
+      <label for="s-format">Format</label>
+      <select id="s-format" name="format">
+        <option value="">All formats</option>
+        {{range .Formats}}
+          <option value="{{.Value}}"{{if eq $.FormatParam .Value}} selected{{end}}>{{.Label}}</option>
+        {{end}}
+      </select>
+    </div>
+    <div class="field">
+      <label for="s-mood">Mood</label>
+      <select id="s-mood" name="mood">
+        <option value="">All moods</option>
+        {{range .Moods}}
+          <option value="{{.}}"{{if eq $.MoodParam .}} selected{{end}}>{{.}}</option>
+        {{end}}
+      </select>
+    </div>
+    <div class="field">
+      <label for="s-pace">Pace</label>
+      <select id="s-pace" name="pace">
+        <option value="">All paces</option>
+        {{range .Paces}}
+          <option value="{{.Value}}"{{if eq $.PaceParam .Value}} selected{{end}}>{{.Label}}</option>
+        {{end}}
+      </select>
+    </div>
+    <div class="field">
+      <label for="s-focus">Focus</label>
+      <select id="s-focus" name="focus">
+        <option value="">All focus</option>
+        {{range .Focuses}}
+          <option value="{{.Value}}"{{if eq $.FocusParam .Value}} selected{{end}}>{{.Label}}</option>
+        {{end}}
+      </select>
+    </div>
+    <div class="field">
+      <label for="s-shelf">Shelf</label>
+      <select id="s-shelf" name="shelf">
+        <option value="">All shelves</option>
+        {{range .Shelves}}
+          <option value="{{.Slot}}"{{if eq $.ShelfParam (printf "%d" .Slot)}} selected{{end}}>{{.Name}}</option>
+        {{end}}
+      </select>
+    </div>
+    <div class="row">
+      <button class="btn btn-primary btn-sm" type="submit">Filter</button>
+      <a class="btn btn-sm" href="/stats">Reset</a>
+    </div>
+  </form>
+
+  <section class="grid-3">
+    <div class="card">
+      <div class="kpi-value">{{.Stats.BooksFinished}}</div>
+      <div class="kpi-label">Books finished</div>
+    </div>
+    <div class="card">
+      <div class="kpi-value">{{.Stats.Pages}}</div>
+      <div class="kpi-label">Pages read</div>
+    </div>
+    <div class="card">
+      <div class="kpi-value">{{.Stats.AudioMinutes}}</div>
+      <div class="kpi-label">Audio minutes</div>
+    </div>
+    <div class="card">
+      <div class="kpi-value">{{if .Stats.RatedCount}}{{float2 .Stats.AverageRating}}{{else}}&mdash;{{end}}</div>
+      <div class="kpi-label">Average rating ({{.Stats.RatedCount}} rated)</div>
+    </div>
+    <div class="card">
+      <div class="kpi-value">{{.Stats.CurrentStreakDays}}d</div>
+      <div class="kpi-label">Current streak</div>
+    </div>
+    <div class="card">
+      <div class="kpi-value">{{.Stats.LongestStreakDays}}d</div>
+      <div class="kpi-label">Longest streak</div>
+    </div>
+  </section>
+
+  <section id="stats-charts" class="stats-charts-slot" aria-label="Reading charts">
+    {{if .Stats.GoalProgress}}
+      <div class="card">
+        <h2>{{.Stats.GoalProgress.Target.Year}} Goal Progress</h2>
+        {{.GoalSVG}}
+      </div>
+    {{end}}
+
+    <div class="card">
+      <h2>Monthly Books &amp; Activity</h2>
+      {{.MonthlySVG}}
+    </div>
+
+    <div class="card">
+      <h2>Reading Streak Heatmap</h2>
+      <div class="heatmap-wrap">{{.HeatmapSVG}}</div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <h2>Quarter-Star Ratings</h2>
+        {{.RatingSVG}}
+      </div>
+      <div class="card">
+        <h2>Formats</h2>
+        {{.FormatSVG}}
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <h2>Moods</h2>
+        {{.MoodSVG}}
+      </div>
+      <div class="card">
+        <h2>Genres &amp; Themes</h2>
+        {{.GenreSVG}}
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <h2>Pace</h2>
+        {{.PaceSVG}}
+      </div>
+      <div class="card">
+        <h2>Focus</h2>
+        {{.FocusSVG}}
+      </div>
+    </div>
+  </section>
+
+  <details class="card stats-details">
+    <summary>Accessible Data Tables &amp; Facet Lists</summary>
+    <div class="stack">
+      {{if .Stats.GoalProgress}}
+        <section class="stack">
+          <h2>{{.Stats.GoalProgress.Target.Year}} Goal Progress</h2>
+          {{if .Stats.GoalProgress.Target.Books}}
+            <div>
+              <div class="row-between small">
+                <span>Books</span>
+                <span>{{.Stats.GoalProgress.BooksFinished}} / {{.Stats.GoalProgress.Target.Books}}</span>
+              </div>
+              <progress class="progress" value="{{.Stats.GoalProgress.BooksFinished}}" max="{{.Stats.GoalProgress.Target.Books}}"></progress>
+            </div>
+          {{end}}
+          {{if .Stats.GoalProgress.Target.Pages}}
+            <div>
+              <div class="row-between small">
+                <span>Pages</span>
+                <span>{{.Stats.GoalProgress.Pages}} / {{.Stats.GoalProgress.Target.Pages}}</span>
+              </div>
+              <progress class="progress" value="{{.Stats.GoalProgress.Pages}}" max="{{.Stats.GoalProgress.Target.Pages}}"></progress>
+            </div>
+          {{end}}
+          {{if .Stats.GoalProgress.Target.AudioMinutes}}
+            <div>
+              <div class="row-between small">
+                <span>Audio minutes</span>
+                <span>{{.Stats.GoalProgress.AudioMinutes}} / {{.Stats.GoalProgress.Target.AudioMinutes}}</span>
+              </div>
+              <progress class="progress" value="{{.Stats.GoalProgress.AudioMinutes}}" max="{{.Stats.GoalProgress.Target.AudioMinutes}}"></progress>
+            </div>
+          {{end}}
+        </section>
+      {{end}}
+      <section>
+        <h2>Monthly Summary</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Month</th>
+                <th>Books finished</th>
+                <th>Pages</th>
+                <th>Audio minutes</th>
+              </tr>
+            </thead>
+            <tbody>
+              {{range .Stats.Monthly}}
+                <tr>
+                  <td>{{.Month}}</td>
+                  <td>{{.BooksFinished}}</td>
+                  <td>{{.Pages}}</td>
+                  <td>{{.AudioMinutes}}</td>
+                </tr>
+              {{end}}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <div class="grid-2">
+        <section>
+          <h2>Rating Distribution</h2>
+          {{if .Ratings}}
+            <table>
+              <thead>
+                <tr><th>Stars</th><th>Distribution</th><th>Count</th></tr>
+              </thead>
+              <tbody>
+                {{range .Ratings}}
+                  <tr>
+                    <td>{{.Label}}</td>
+                    <td><progress class="progress" value="{{.Pct}}" max="100"></progress></td>
+                    <td>{{.Count}}</td>
+                  </tr>
+                {{end}}
+              </tbody>
+            </table>
+          {{else}}
+            <p class="small muted">No rated books match this filter.</p>
+          {{end}}
+        </section>
+
+        <section class="stack">
+          <h2>Moods, Genres, Pace, Focus &amp; Formats</h2>
+          {{if .MoodRows}}
+            <div>
+              <h3>Moods</h3>
+              <div class="tag-list">
+                {{range .MoodRows}}<a class="tag" href="/shelf?mood={{.Key}}">{{.Label}} ({{.Count}})</a>{{end}}
+              </div>
+            </div>
+          {{end}}
+          {{if .GenreRows}}
+            <div>
+              <h3>Genres &amp; Themes</h3>
+              <div class="tag-list">
+                {{range .GenreRows}}<a class="tag" href="/shelf?genre={{.Key}}">{{.Label}} ({{.Count}})</a>{{end}}
+              </div>
+            </div>
+          {{end}}
+          {{if .PaceRows}}
+            <div>
+              <h3>Pace</h3>
+              <div class="tag-list">
+                {{range .PaceRows}}<a class="tag" href="/shelf?pace={{.Key}}">{{.Label}} ({{.Count}})</a>{{end}}
+              </div>
+            </div>
+          {{end}}
+          {{if .FocusRows}}
+            <div>
+              <h3>Focus</h3>
+              <div class="tag-list">
+                {{range .FocusRows}}<a class="tag" href="/shelf?focus={{.Key}}">{{.Label}} ({{.Count}})</a>{{end}}
+              </div>
+            </div>
+          {{end}}
+          {{if .FormatRows}}
+            <div>
+              <h3>Formats</h3>
+              <div class="tag-list">
+                {{range .FormatRows}}<a class="tag" href="/shelf?format={{.Key}}">{{.Label}} ({{.Count}})</a>{{end}}
+              </div>
+            </div>
+          {{end}}
+        </section>
+      </div>
+    </div>
+  </details>
+</div>
+{{end}}

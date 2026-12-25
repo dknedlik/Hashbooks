@@ -227,16 +227,9 @@ func (s *Service) LoginLocal(emailOrHandle, password, totpCode string) (AuthResu
 		if totpCode == "" {
 			return AuthResult{}, ErrTOTPRequired
 		}
-		secret := current.TOTPSecretEnc
-		if len(secret) != 20 {
-			aead, err := s.totpCipher()
-			if err != nil {
-				return AuthResult{}, err
-			}
-			secret, err = aead.Open(nil, nil, secret, []byte(current.Key))
-			if err != nil {
-				return AuthResult{}, ErrUnauthorized
-			}
+		secret, err := s.decryptTOTPSecret(current)
+		if err != nil {
+			return AuthResult{}, err
 		}
 		if !s.acceptTOTP(current.ID, secret, totpCode) {
 			return AuthResult{}, ErrUnauthorized
@@ -269,6 +262,41 @@ func (s *Service) EnableTOTP(userID uint32, secret []byte, verifyCode string) er
 	return err
 }
 
+func (s *Service) decryptTOTPSecret(u model.User) ([]byte, error) {
+	if len(u.TOTPSecretEnc) == 0 {
+		return nil, ErrUnauthorized
+	}
+	if len(u.TOTPSecretEnc) == 20 {
+		return u.TOTPSecretEnc, nil
+	}
+	aead, err := s.totpCipher()
+	if err != nil {
+		return nil, err
+	}
+	secret, err := aead.Open(nil, nil, u.TOTPSecretEnc, []byte(u.Key))
+	if err != nil {
+		return nil, ErrUnauthorized
+	}
+	return secret, nil
+}
+
+// VerifyUserTOTP validates a 6-digit RFC 6238 code against the user's enrolled TOTP secret.
+func (s *Service) VerifyUserTOTP(userID uint32, totpCode string) error {
+	defer s.lockUser(userID)()
+	u, err := s.user(userID)
+	if err != nil {
+		return err
+	}
+	secret, err := s.decryptTOTPSecret(u)
+	if err != nil {
+		return err
+	}
+	if !s.acceptTOTP(u.ID, secret, totpCode) {
+		return ErrUnauthorized
+	}
+	return nil
+}
+
 func (s *Service) DisableTOTP(userID uint32, password string) error {
 	defer s.lockUser(userID)()
 	u, err := s.user(userID)
@@ -276,6 +304,26 @@ func (s *Service) DisableTOTP(userID uint32, password string) error {
 		return err
 	}
 	if !VerifyPassword(u.PasswordHash, password) {
+		return ErrUnauthorized
+	}
+	u.TOTPSecretEnc = nil
+	_, err = s.st.UpdateUser(u)
+	return err
+}
+
+// DisableTOTPWithCode disables TOTP for a user (such as an OAuth-only account
+// without a local password) after verifying a valid current authenticator code.
+func (s *Service) DisableTOTPWithCode(userID uint32, totpCode string) error {
+	defer s.lockUser(userID)()
+	u, err := s.user(userID)
+	if err != nil {
+		return err
+	}
+	secret, err := s.decryptTOTPSecret(u)
+	if err != nil {
+		return err
+	}
+	if !s.acceptTOTP(u.ID, secret, totpCode) {
 		return ErrUnauthorized
 	}
 	u.TOTPSecretEnc = nil

@@ -1,0 +1,2520 @@
+package web
+
+import (
+	"crypto/rand"
+	"encoding/base32"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"html/template"
+	"io/fs"
+	"net/http"
+	"path"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"pagezero/internal/catalog"
+	"pagezero/internal/model"
+	"pagezero/internal/service"
+	"pagezero/internal/store"
+)
+
+// Static labels and option lists for templates.
+type optionItem struct {
+	Value string
+	Label string
+}
+
+var (
+	allMoodNames = []string{
+		"adventurous", "atmospheric", "challenging", "dark", "emotional", "funny",
+		"hopeful", "informative", "inspiring", "lighthearted", "mysterious",
+		"reflective", "relaxing", "sad", "suspenseful", "tense",
+	}
+	allGenreNames = []string{
+		"fiction", "nonfiction", "classics", "fantasy", "sci-fi", "mystery",
+		"thriller", "horror", "historical", "romance", "biography", "history",
+		"philosophy", "religion", "science", "poetry", "drama", "essays",
+		"adventure", "literary", "dystopian", "crime", "humor", "war",
+	}
+	allFormatOptions = []optionItem{
+		{"print", "Print"},
+		{"hardcover", "Hardcover"},
+		{"paperback", "Paperback"},
+		{"ebook", "Ebook"},
+		{"audiobook", "Audiobook"},
+	}
+	allStatusOptions = []optionItem{
+		{"tbr", "To Read"},
+		{"reading", "Reading"},
+		{"finished", "Finished"},
+		{"paused", "Paused"},
+		{"dnf", "DNF"},
+	}
+	allPaceOptions = []optionItem{
+		{"slow", "Slow"},
+		{"medium", "Medium"},
+		{"fast", "Fast"},
+	}
+	allFocusOptions = []optionItem{
+		{"character", "Character"},
+		{"plot", "Plot"},
+		{"balanced", "Balanced"},
+	}
+	allSortOptions = []optionItem{
+		{"added_desc", "Recently Added"},
+		{"updated_desc", "Recently Updated"},
+		{"finished_desc", "Recently Finished"},
+		{"rating_desc", "Highest Rated"},
+		{"title_asc", "Title A–Z"},
+	}
+)
+
+type ratingStep struct {
+	Value    int
+	Label    string
+	IsWhole  bool
+	HalfOnly bool
+}
+
+func quarterRatingSteps() []ratingStep {
+	// Reverse order (20 down to 1) works naturally with CSS flex-direction: row-reverse for :has() star hover/fill.
+	steps := make([]ratingStep, 0, 20)
+	for v := 20; v >= 1; v-- {
+		r := model.Rating(v)
+		steps = append(steps, ratingStep{
+			Value:    v,
+			Label:    r.String() + " stars",
+			IsWhole:  v%4 == 0,
+			HalfOnly: v%2 == 0,
+		})
+	}
+	return steps
+}
+
+func formatLabel(f model.Format) string {
+	switch f {
+	case model.FormatPrint:
+		return "Print"
+	case model.FormatEbook:
+		return "Ebook"
+	case model.FormatAudiobook:
+		return "Audiobook"
+	case model.FormatHardcover:
+		return "Hardcover"
+	case model.FormatPaperback:
+		return "Paperback"
+	default:
+		return "Unknown"
+	}
+}
+
+func statusLabel(s model.Status) string {
+	switch s {
+	case model.StatusTBR:
+		return "To Read"
+	case model.StatusReading:
+		return "Reading"
+	case model.StatusFinished:
+		return "Finished"
+	case model.StatusDNF:
+		return "DNF"
+	case model.StatusPaused:
+		return "Paused"
+	default:
+		return ""
+	}
+}
+
+func statusKey(s model.Status) string {
+	switch s {
+	case model.StatusTBR:
+		return "tbr"
+	case model.StatusReading:
+		return "reading"
+	case model.StatusFinished:
+		return "finished"
+	case model.StatusDNF:
+		return "dnf"
+	case model.StatusPaused:
+		return "paused"
+	default:
+		return ""
+	}
+}
+
+func parseStatus(s string) (model.Status, bool) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "tbr", "to-read", "to_read":
+		return model.StatusTBR, true
+	case "reading", "currently-reading":
+		return model.StatusReading, true
+	case "finished", "read":
+		return model.StatusFinished, true
+	case "dnf", "did-not-finish":
+		return model.StatusDNF, true
+	case "paused":
+		return model.StatusPaused, true
+	default:
+		return 0, false
+	}
+}
+
+func parseFormat(s string) (model.Format, bool) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "print":
+		return model.FormatPrint, true
+	case "ebook":
+		return model.FormatEbook, true
+	case "audiobook":
+		return model.FormatAudiobook, true
+	case "hardcover":
+		return model.FormatHardcover, true
+	case "paperback":
+		return model.FormatPaperback, true
+	default:
+		return model.FormatUnknown, false
+	}
+}
+
+func paceLabel(p model.Pace) string {
+	switch p {
+	case model.PaceSlow:
+		return "Slow"
+	case model.PaceMedium:
+		return "Medium"
+	case model.PaceFast:
+		return "Fast"
+	default:
+		return "Unset"
+	}
+}
+
+func parsePace(s string) (model.Pace, bool) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "slow":
+		return model.PaceSlow, true
+	case "medium":
+		return model.PaceMedium, true
+	case "fast":
+		return model.PaceFast, true
+	default:
+		return model.PaceUnknown, false
+	}
+}
+
+func focusLabel(f model.Focus) string {
+	switch f {
+	case model.FocusCharacter:
+		return "Character"
+	case model.FocusPlot:
+		return "Plot"
+	case model.FocusBalanced:
+		return "Balanced"
+	default:
+		return "Unset"
+	}
+}
+
+func parseFocus(s string) (model.Focus, bool) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "character":
+		return model.FocusCharacter, true
+	case "plot":
+		return model.FocusPlot, true
+	case "balanced":
+		return model.FocusBalanced, true
+	default:
+		return model.FocusUnknown, false
+	}
+}
+
+func outcomeLabel(o model.Outcome) string {
+	switch o {
+	case model.OutcomeInProgress:
+		return "Reading"
+	case model.OutcomeFinished:
+		return "Finished"
+	case model.OutcomeDNF:
+		return "DNF"
+	default:
+		return ""
+	}
+}
+
+func ratingLabel(r model.Rating) string {
+	if r == 0 {
+		return ""
+	}
+	return r.String()
+}
+
+func scopeLabel(sc model.TokenScope) string {
+	var parts []string
+	if sc&model.ScopeRead != 0 {
+		parts = append(parts, "read")
+	}
+	if sc&model.ScopeWrite != 0 {
+		parts = append(parts, "write")
+	}
+	return strings.Join(parts, ", ")
+}
+
+func formatAudioDuration(seconds uint32) string {
+	if seconds == 0 {
+		return ""
+	}
+	h := seconds / 3600
+	m := (seconds % 3600) / 60
+	if h > 0 {
+		return fmt.Sprintf("%dh %dm", h, m)
+	}
+	return fmt.Sprintf("%dm", m)
+}
+
+func parseDateInput(s string) (model.Date, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0, nil
+	}
+	t, err := time.Parse("2006-01-02", s)
+	if err != nil {
+		return 0, err
+	}
+	y, m, d := t.Date()
+	date := model.Date(y*10000 + int(m)*100 + d)
+	if !date.Valid() {
+		return 0, errors.New("invalid date")
+	}
+	return date, nil
+}
+
+func parseUint32Path(r *http.Request, name string) (uint32, bool) {
+	raw := r.PathValue(name)
+	v, err := strconv.ParseUint(raw, 10, 32)
+	if err != nil || v == 0 {
+		return 0, false
+	}
+	return uint32(v), true
+}
+
+func parseRatingInput(s string) (model.Rating, error) {
+	s = strings.TrimSpace(s)
+	if s == "" || s == "0" || strings.EqualFold(s, "unrated") {
+		return 0, nil
+	}
+	if v, err := strconv.Atoi(s); err == nil && !strings.Contains(s, ".") && v >= 0 && v <= 20 {
+		return model.Rating(v), nil
+	}
+	return model.ParseRating(s)
+}
+
+// ---------- Static & Covers ----------
+
+func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
+	name := strings.TrimPrefix(r.URL.Path, "/static/")
+	clean := path.Clean("/" + name)
+	clean = strings.TrimPrefix(clean, "/")
+	if clean == "" || strings.Contains(clean, "..") {
+		s.renderError(w, r, http.StatusNotFound, "Asset not found.")
+		return
+	}
+	data, err := fs.ReadFile(s.staticSub, clean)
+	if err != nil {
+		s.renderError(w, r, http.StatusNotFound, "Asset not found.")
+		return
+	}
+	switch path.Ext(clean) {
+	case ".css":
+		w.Header().Set("Content-Type", "text/css; charset=utf-8")
+	case ".svg":
+		w.Header().Set("Content-Type", "image/svg+xml")
+	case ".webmanifest":
+		w.Header().Set("Content-Type", "application/manifest+json; charset=utf-8")
+	case ".png":
+		w.Header().Set("Content-Type", "image/png")
+	case ".jpg", ".jpeg":
+		w.Header().Set("Content-Type", "image/jpeg")
+	default:
+		w.Header().Set("Content-Type", "application/octet-stream")
+	}
+	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+}
+
+func (s *Server) handleManifest(w http.ResponseWriter, r *http.Request) {
+	data, err := fs.ReadFile(s.staticSub, "manifest.webmanifest")
+	if err != nil {
+		s.renderError(w, r, http.StatusNotFound, "Manifest not found.")
+		return
+	}
+	w.Header().Set("Content-Type", "application/manifest+json; charset=utf-8")
+	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+}
+
+func (s *Server) handleCoverFile(w http.ResponseWriter, r *http.Request) {
+	file := r.PathValue("file")
+	digest, ok := strings.CutSuffix(file, ".jpg")
+	if !ok || len(digest) != 64 {
+		s.renderError(w, r, http.StatusNotFound, "Cover not found.")
+		return
+	}
+	fullPath, found := s.cat.CoverFilePath(digest)
+	if !found {
+		s.renderError(w, r, http.StatusNotFound, "Cover not found.")
+		return
+	}
+	w.Header().Set("Content-Type", "image/jpeg")
+	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	http.ServeFile(w, r, fullPath)
+}
+
+func (s *Server) handleEditionCover(w http.ResponseWriter, r *http.Request) {
+	editionID, ok := parseUint32Path(r, "id")
+	if !ok {
+		s.renderError(w, r, http.StatusNotFound, "Cover not found.")
+		return
+	}
+	res, err := s.cat.ResolveCover(r.Context(), editionID)
+	if err != nil {
+		s.renderError(w, r, http.StatusNotFound, "Cover not found.")
+		return
+	}
+	if res.FilePath != "" {
+		w.Header().Set("Content-Type", "image/jpeg")
+		w.Header().Set("Cache-Control", "public, max-age=86400")
+		http.ServeFile(w, r, res.FilePath)
+		return
+	}
+	w.Header().Set("Content-Type", "image/svg+xml; charset=utf-8")
+	w.Header().Set("Cache-Control", "public, max-age=3600")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(res.SVGFallback)
+}
+
+// ---------- Landing & Auth ----------
+
+func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != "/" {
+		s.renderError(w, r, http.StatusNotFound, "We could not find that page.")
+		return
+	}
+	if _, _, ok := s.currentSession(r); ok {
+		http.Redirect(w, r, "/shelf", http.StatusSeeOther)
+		return
+	}
+	data := struct {
+		pageBase
+		Providers []oauthProviderButton
+		AnonCSRF  string
+	}{
+		pageBase:  s.baseData(w, r, "PageZero — Quiet Reading Tracker", "", nil, nil),
+		Providers: s.enabledProviders(),
+		AnonCSRF:  s.ensureAnonCSRF(w, r),
+	}
+	s.render(w, "landing.html", http.StatusOK, data)
+}
+
+type authViewData struct {
+	pageBase
+	Mode          string // "login" or "register"
+	NeedTOTP      bool
+	TOTPChallenge string
+	AnonCSRF      string
+	Identifier    string
+	Handle        string
+	Name          string
+	Email         string
+	FormError     string
+	Providers     []oauthProviderButton
+}
+
+func (s *Server) handleLoginGet(w http.ResponseWriter, r *http.Request) {
+	if _, _, ok := s.currentSession(r); ok {
+		http.Redirect(w, r, "/shelf", http.StatusSeeOther)
+		return
+	}
+	view := authViewData{
+		pageBase:  s.baseData(w, r, "Sign in — PageZero", "login", nil, nil),
+		Mode:      "login",
+		AnonCSRF:  s.ensureAnonCSRF(w, r),
+		Providers: s.enabledProviders(),
+	}
+	if nonce := strings.TrimSpace(r.URL.Query().Get("totp_challenge")); nonce != "" {
+		now := s.now()
+		s.oauth2FAMu.Lock()
+		pending, exists := s.oauth2FAPending[nonce]
+		if exists && now.After(pending.expires) {
+			delete(s.oauth2FAPending, nonce)
+			exists = false
+		}
+		s.oauth2FAMu.Unlock()
+		if !exists {
+			view.FormError = "Two-factor verification expired. Please sign in again."
+		} else {
+			view.NeedTOTP = true
+			view.TOTPChallenge = nonce
+		}
+	}
+	s.render(w, "auth.html", http.StatusOK, view)
+}
+
+func (s *Server) handleAuthTOTPPost(w http.ResponseWriter, r *http.Request) {
+	if !s.allowRate(r, true) {
+		s.renderError(w, r, http.StatusTooManyRequests, "Too many verification attempts. Please wait a minute and try again.")
+		return
+	}
+	if !s.requireAnonCSRF(w, r) {
+		return
+	}
+	nonce := strings.TrimSpace(r.FormValue("totp_challenge"))
+	code := strings.TrimSpace(r.FormValue("totp"))
+	now := s.now()
+	s.oauth2FAMu.Lock()
+	pending, exists := s.oauth2FAPending[nonce]
+	if exists && now.After(pending.expires) {
+		delete(s.oauth2FAPending, nonce)
+		exists = false
+	}
+	s.oauth2FAMu.Unlock()
+	if !exists {
+		s.render(w, "auth.html", http.StatusUnauthorized, authViewData{
+			pageBase:  s.baseData(w, r, "Sign in — PageZero", "login", nil, nil),
+			Mode:      "login",
+			AnonCSRF:  s.ensureAnonCSRF(w, r),
+			FormError: "Two-factor verification expired. Please sign in again.",
+			Providers: s.enabledProviders(),
+		})
+		return
+	}
+	if err := s.svc.VerifyUserTOTP(pending.userID, code); err != nil {
+		s.render(w, "auth.html", http.StatusUnauthorized, authViewData{
+			pageBase:      s.baseData(w, r, "Two-Factor Verification — PageZero", "login", nil, nil),
+			Mode:          "login",
+			NeedTOTP:      true,
+			TOTPChallenge: nonce,
+			AnonCSRF:      s.ensureAnonCSRF(w, r),
+			FormError:     "Invalid 6-digit authenticator code.",
+			Providers:     s.enabledProviders(),
+		})
+		return
+	}
+	s.oauth2FAMu.Lock()
+	delete(s.oauth2FAPending, nonce)
+	s.oauth2FAMu.Unlock()
+	tok, _, err := s.svc.CreateSession(pending.userID)
+	if err != nil {
+		s.renderError(w, r, http.StatusInternalServerError, "Could not create session.")
+		return
+	}
+	s.setSessionCookie(w, tok)
+	http.Redirect(w, r, "/shelf", http.StatusSeeOther)
+}
+
+func (s *Server) handleLoginPost(w http.ResponseWriter, r *http.Request) {
+	if !s.allowRate(r, true) {
+		s.renderError(w, r, http.StatusTooManyRequests, "Too many sign-in attempts. Please wait a minute and try again.")
+		return
+	}
+	if !s.requireAnonCSRF(w, r) {
+		return
+	}
+	identifier := strings.TrimSpace(r.FormValue("identifier"))
+	password := r.FormValue("password")
+	totp := strings.TrimSpace(r.FormValue("totp"))
+	res, err := s.svc.LoginLocal(identifier, password, totp)
+	if err != nil {
+		view := authViewData{
+			pageBase:   s.baseData(w, r, "Sign in — PageZero", "login", nil, nil),
+			Mode:       "login",
+			AnonCSRF:   s.ensureAnonCSRF(w, r),
+			Identifier: identifier,
+			Providers:  s.enabledProviders(),
+		}
+		if errors.Is(err, service.ErrTOTPRequired) {
+			view.NeedTOTP = true
+			view.FormError = "Enter your password and 6-digit authenticator code to finish signing in."
+			s.render(w, "auth.html", http.StatusOK, view)
+			return
+		}
+		view.NeedTOTP = totp != ""
+		view.FormError = "Invalid credentials or authenticator code."
+		s.render(w, "auth.html", http.StatusUnauthorized, view)
+		return
+	}
+	s.setSessionCookie(w, res.SessionToken)
+	http.Redirect(w, r, "/shelf", http.StatusSeeOther)
+}
+
+func (s *Server) handleRegisterGet(w http.ResponseWriter, r *http.Request) {
+	if _, _, ok := s.currentSession(r); ok {
+		http.Redirect(w, r, "/shelf", http.StatusSeeOther)
+		return
+	}
+	s.render(w, "auth.html", http.StatusOK, authViewData{
+		pageBase:  s.baseData(w, r, "Create account — PageZero", "register", nil, nil),
+		Mode:      "register",
+		AnonCSRF:  s.ensureAnonCSRF(w, r),
+		Providers: s.enabledProviders(),
+	})
+}
+
+func (s *Server) handleRegisterPost(w http.ResponseWriter, r *http.Request) {
+	if !s.allowRate(r, true) {
+		s.renderError(w, r, http.StatusTooManyRequests, "Too many registration attempts. Please wait a minute and try again.")
+		return
+	}
+	if !s.requireAnonCSRF(w, r) {
+		return
+	}
+	handle := strings.TrimSpace(r.FormValue("handle"))
+	name := strings.TrimSpace(r.FormValue("display_name"))
+	email := strings.TrimSpace(r.FormValue("email"))
+	password := r.FormValue("password")
+
+	_, err := s.svc.RegisterLocal(service.RegisterInput{
+		Handle:      handle,
+		DisplayName: name,
+		Email:       email,
+		Password:    password,
+	})
+	if err != nil {
+		msg := "Could not create account. Use a lowercase handle (a-z, 0-9, -, _), valid email, and password of at least 8 characters."
+		status := http.StatusBadRequest
+		if errors.Is(err, service.ErrConflict) {
+			msg = "That handle or email address is already registered."
+			status = http.StatusConflict
+		}
+		s.render(w, "auth.html", status, authViewData{
+			pageBase:  s.baseData(w, r, "Create account — PageZero", "register", nil, nil),
+			Mode:      "register",
+			AnonCSRF:  s.ensureAnonCSRF(w, r),
+			Handle:    handle,
+			Name:      name,
+			Email:     email,
+			FormError: msg,
+			Providers: s.enabledProviders(),
+		})
+		return
+	}
+	res, err := s.svc.LoginLocal(handle, password, "")
+	if err != nil {
+		http.Redirect(w, r, "/login", http.StatusSeeOther)
+		return
+	}
+	s.setSessionCookie(w, res.SessionToken)
+	http.Redirect(w, r, "/shelf", http.StatusSeeOther)
+}
+
+func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	sess, _, ok := s.currentSession(r)
+	if !ok {
+		s.clearSessionCookie(w)
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+		return
+	}
+	if !s.requireCSRF(w, r, sess, "logout") {
+		return
+	}
+	if c, err := r.Cookie(s.sessionCookieName()); err == nil && c.Value != "" {
+		_ = s.svc.Logout(c.Value)
+	}
+	s.clearSessionCookie(w)
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+// ---------- Shelf ----------
+
+type shelfCard struct {
+	service.BookSummary
+	ProgressPct  int
+	HasProgress  bool
+	ProgressText string
+	CoverURL     string
+	StatusKey    string
+}
+
+type statusTab struct {
+	Key    string
+	Label  string
+	Count  int
+	Active bool
+}
+
+func (s *Server) handleShelf(w http.ResponseWriter, r *http.Request) {
+	sess, user, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	q := r.URL.Query()
+	filter := service.BooksFilter{
+		ShelfSlot: -1,
+		Query:     strings.TrimSpace(q.Get("q")),
+		Sort:      strings.TrimSpace(q.Get("sort")),
+	}
+	activeStatus := strings.ToLower(strings.TrimSpace(q.Get("status")))
+	if st, valid := parseStatus(activeStatus); valid {
+		filter.Status = &st
+	} else {
+		activeStatus = ""
+	}
+	if rawShelf := strings.TrimSpace(q.Get("shelf")); rawShelf != "" {
+		if slot, err := strconv.Atoi(rawShelf); err == nil && slot >= 0 && slot < 64 {
+			filter.ShelfSlot = slot
+		}
+	}
+	formatParam := strings.TrimSpace(q.Get("format"))
+	if f, valid := parseFormat(formatParam); valid {
+		filter.Format = f
+	}
+	yearParam := strings.TrimSpace(q.Get("year"))
+	if y, err := strconv.Atoi(yearParam); err == nil && y > 0 && y <= 9999 {
+		filter.YearFinished = y
+	}
+	moodParam := strings.TrimSpace(q.Get("mood"))
+	if m, valid := model.ParseMood(moodParam); valid {
+		filter.Mood = m
+	}
+	paceParam := strings.TrimSpace(q.Get("pace"))
+	if p, valid := parsePace(paceParam); valid {
+		filter.Pace = p
+	}
+	focusParam := strings.TrimSpace(q.Get("focus"))
+	if f, valid := parseFocus(focusParam); valid {
+		filter.Focus = f
+	}
+	if genreParam := strings.TrimSpace(q.Get("genre")); genreParam != "" {
+		if g, valid := model.ParseGenreTheme(genreParam); valid {
+			filter.GenreTheme = g
+		}
+	}
+	if rawMin := strings.TrimSpace(q.Get("min_rating")); rawMin != "" {
+		if rVal, err := parseRatingInput(rawMin); err == nil {
+			filter.MinRating = rVal
+		}
+	}
+	if rawMax := strings.TrimSpace(q.Get("max_rating")); rawMax != "" {
+		if rVal, err := parseRatingInput(rawMax); err == nil {
+			filter.MaxRating = rVal
+		}
+	}
+
+	page, err := s.svc.ListBooks(user.ID, filter)
+	if err != nil {
+		s.renderError(w, r, http.StatusBadRequest, "Invalid shelf filter.")
+		return
+	}
+	shelves, _ := s.svc.ListShelves(user.ID)
+
+	// Gather status counts & progress snapshots in a single read lock.
+	var statusCounts [5]int
+	progressMap := make(map[uint32]struct {
+		pct  int
+		text string
+	})
+	_ = s.st.ViewLibrary(user.ID, func(v store.LibraryView) error {
+		v.Books(func(b model.UserBook) bool {
+			if b.Status.Valid() {
+				statusCounts[b.Status]++
+			}
+			if b.Status == model.StatusReading || b.Status == model.StatusPaused || b.Status == model.StatusDNF {
+				var latestRead model.ReadThrough
+				v.ReadThroughs(b.ID, func(rt model.ReadThrough) bool {
+					latestRead = rt
+					return true
+				})
+				if latestRead.ID != 0 {
+					var latestLog model.ProgressLog
+					v.ProgressLogs(latestRead.ID, func(pl model.ProgressLog) bool {
+						if pl.LoggedAt >= latestLog.LoggedAt {
+							latestLog = pl
+						}
+						return true
+					})
+					if latestLog.ID != 0 {
+						work, _ := s.st.GetWork(b.WorkID)
+						ed, _ := s.st.GetEdition(firstUint32(latestRead.EditionID, b.EditionID))
+						pages := firstUint32(ed.PageCount, work.MedianPages)
+						pct := 0
+						text := ""
+						switch latestLog.Unit {
+						case model.UnitPercent:
+							pct = min(100, int(latestLog.Value))
+							text = fmt.Sprintf("%d%%", pct)
+						case model.UnitPages:
+							if pages > 0 {
+								pct = min(100, int(latestLog.Value*100/pages))
+								text = fmt.Sprintf("p. %d / %d (%d%%)", latestLog.Value, pages, pct)
+							} else {
+								text = fmt.Sprintf("p. %d", latestLog.Value)
+							}
+						case model.UnitAudioSeconds:
+							if ed.AudioSeconds > 0 {
+								pct = min(100, int(latestLog.Value*100/ed.AudioSeconds))
+								text = fmt.Sprintf("%s (%d%%)", formatAudioDuration(latestLog.Value), pct)
+							} else {
+								text = formatAudioDuration(latestLog.Value)
+							}
+						}
+						progressMap[b.WorkID] = struct {
+							pct  int
+							text string
+						}{pct: pct, text: text}
+					} else if latestRead.DNFPercent > 0 {
+						progressMap[b.WorkID] = struct {
+							pct  int
+							text string
+						}{pct: int(latestRead.DNFPercent), text: fmt.Sprintf("Stopped at %d%%", latestRead.DNFPercent)}
+					}
+				}
+			}
+			return true
+		})
+		return nil
+	})
+
+	totalAll := 0
+	for _, c := range statusCounts {
+		totalAll += c
+	}
+	tabs := []statusTab{
+		{Key: "", Label: "All", Count: totalAll, Active: activeStatus == ""},
+		{Key: "reading", Label: "Reading", Count: statusCounts[model.StatusReading], Active: activeStatus == "reading"},
+		{Key: "tbr", Label: "To Read", Count: statusCounts[model.StatusTBR], Active: activeStatus == "tbr"},
+		{Key: "finished", Label: "Finished", Count: statusCounts[model.StatusFinished], Active: activeStatus == "finished"},
+		{Key: "paused", Label: "Paused", Count: statusCounts[model.StatusPaused], Active: activeStatus == "paused"},
+		{Key: "dnf", Label: "DNF", Count: statusCounts[model.StatusDNF], Active: activeStatus == "dnf"},
+	}
+
+	cards := make([]shelfCard, 0, len(page.Books))
+	for _, bs := range page.Books {
+		card := shelfCard{
+			BookSummary: bs,
+			CoverURL:    s.coverURL(bs.Edition),
+			StatusKey:   statusKey(bs.UserBook.Status),
+		}
+		if p, found := progressMap[bs.Work.ID]; found {
+			card.HasProgress = true
+			card.ProgressPct = p.pct
+			card.ProgressText = p.text
+		}
+		cards = append(cards, card)
+	}
+
+	stats, _ := s.svc.GetStats(user.ID, service.StatsFilter{ShelfSlot: -1})
+	data := struct {
+		pageBase
+		Cards         []shelfCard
+		Total         int
+		Tabs          []statusTab
+		Shelves       []model.UserShelf
+		Years         []int
+		Moods         []string
+		Formats       []optionItem
+		Paces         []optionItem
+		Focuses       []optionItem
+		Sorts         []optionItem
+		Status        string
+		ShelfParam    string
+		FormatParam   string
+		YearParam     string
+		MoodParam     string
+		PaceParam     string
+		FocusParam    string
+		GenreParam    string
+		Query         string
+		Sort          string
+		HasAnyFilters bool
+	}{
+		pageBase:      s.baseData(w, r, "Shelf — PageZero", "shelf", &user, &sess, "logout"),
+		Cards:         cards,
+		Total:         page.Total,
+		Tabs:          tabs,
+		Shelves:       shelves,
+		Years:         stats.AvailableYears,
+		Moods:         allMoodNames,
+		Formats:       allFormatOptions,
+		Paces:         allPaceOptions,
+		Focuses:       allFocusOptions,
+		Sorts:         allSortOptions,
+		Status:        activeStatus,
+		ShelfParam:    q.Get("shelf"),
+		FormatParam:   formatParam,
+		YearParam:     yearParam,
+		MoodParam:     moodParam,
+		PaceParam:     paceParam,
+		FocusParam:    focusParam,
+		GenreParam:    strings.TrimSpace(q.Get("genre")),
+		Query:         filter.Query,
+		Sort:          filter.Sort,
+		HasAnyFilters: filter.Query != "" || filter.ShelfSlot != -1 || filter.Format != 0 || filter.YearFinished != 0 || filter.Mood != 0 || filter.Pace != 0 || filter.Focus != 0 || filter.GenreTheme != 0 || filter.MinRating != 0 || filter.MaxRating != 0,
+	}
+	s.render(w, "shelf.html", http.StatusOK, data)
+}
+
+func (s *Server) coverURL(ed model.Edition) string {
+	if ed.CoverSHA256 != [32]byte{} {
+		h := hex.EncodeToString(ed.CoverSHA256[:])
+		if _, ok := s.cat.CoverFilePath(h); ok {
+			return "/covers/" + h + ".jpg"
+		}
+	}
+	if ed.ID != 0 {
+		return fmt.Sprintf("/covers/edition/%d", ed.ID)
+	}
+	return ""
+}
+
+func firstUint32(vals ...uint32) uint32 {
+	for _, v := range vals {
+		if v != 0 {
+			return v
+		}
+	}
+	return 0
+}
+
+// ---------- Book Detail & Mutations ----------
+
+type similarCard struct {
+	Work     model.Work
+	CoverURL string
+	Score    int
+}
+
+func (s *Server) handleBookGet(w http.ResponseWriter, r *http.Request) {
+	sess, user, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	workID, ok := parseUint32Path(r, "id")
+	if !ok {
+		s.renderError(w, r, http.StatusNotFound, "Book not found.")
+		return
+	}
+	detail, err := s.svc.GetBookDetail(user.ID, workID)
+	if err != nil {
+		s.renderError(w, r, http.StatusNotFound, "Book not found.")
+		return
+	}
+	allShelves, _ := s.svc.ListShelves(user.ID)
+
+	var currentEd model.Edition
+	for _, ed := range detail.Editions {
+		if ed.ID == detail.UserBook.EditionID {
+			currentEd = ed
+			break
+		}
+	}
+	if currentEd.ID == 0 && len(detail.Editions) > 0 {
+		currentEd = detail.Editions[0]
+	}
+
+	hasActiveRead := false
+	for _, rt := range detail.ReadThroughs {
+		if rt.Outcome == model.OutcomeInProgress {
+			hasActiveRead = true
+		}
+	}
+
+	simCards := make([]similarCard, 0, len(detail.SimilarWorks))
+	for _, sw := range detail.SimilarWorks {
+		eds := s.st.ListEditions(sw.Work.ID)
+		var ed model.Edition
+		if len(eds) > 0 {
+			ed = eds[0]
+		}
+		simCards = append(simCards, similarCard{
+			Work:     sw.Work,
+			CoverURL: s.coverURL(ed),
+			Score:    sw.Score,
+		})
+	}
+
+	actions := []string{
+		"logout",
+		fmt.Sprintf("add:%d", workID),
+		fmt.Sprintf("book:%d:status", workID),
+		fmt.Sprintf("book:%d:progress", workID),
+		fmt.Sprintf("book:%d:reread", workID),
+		fmt.Sprintf("book:%d:finish", workID),
+		fmt.Sprintf("book:%d:dnf", workID),
+		fmt.Sprintf("book:%d:review", workID),
+		fmt.Sprintf("book:%d:overrides", workID),
+		fmt.Sprintf("book:%d:shelves", workID),
+		fmt.Sprintf("book:%d:edition", workID),
+	}
+
+	data := struct {
+		pageBase
+		Detail          service.BookDetail
+		CurrentEdition  model.Edition
+		CoverURL        string
+		StatusKey       string
+		HasActiveRead   bool
+		AllShelves      []model.UserShelf
+		Statuses        []optionItem
+		Moods           []string
+		Paces           []optionItem
+		Focuses         []optionItem
+		RatingSteps     []ratingStep
+		Today           string
+		Similar         []similarCard
+		EffectivePaceK  string
+		EffectiveFocusK string
+		OwnedOptions    []struct {
+			Bit   model.OwnedFormats
+			Name  string
+			Label string
+		}
+	}{
+		pageBase:        s.baseData(w, r, detail.Work.Title+" — PageZero", "shelf", &user, &sess, actions...),
+		Detail:          detail,
+		CurrentEdition:  currentEd,
+		CoverURL:        s.coverURL(currentEd),
+		StatusKey:       statusKey(detail.UserBook.Status),
+		HasActiveRead:   hasActiveRead,
+		AllShelves:      allShelves,
+		Statuses:        allStatusOptions,
+		Moods:           allMoodNames,
+		Paces:           allPaceOptions,
+		Focuses:         allFocusOptions,
+		RatingSteps:     quarterRatingSteps(),
+		Today:           s.now().Format("2006-01-02"),
+		Similar:         simCards,
+		EffectivePaceK:  strings.ToLower(paceLabel(detail.EffectivePace)),
+		EffectiveFocusK: strings.ToLower(focusLabel(detail.EffectiveFocus)),
+		OwnedOptions: []struct {
+			Bit   model.OwnedFormats
+			Name  string
+			Label string
+		}{
+			{model.OwnPrint, "print", "Print"},
+			{model.OwnHardcover, "hardcover", "Hardcover"},
+			{model.OwnPaperback, "paperback", "Paperback"},
+			{model.OwnEbook, "ebook", "Ebook"},
+			{model.OwnAudiobook, "audiobook", "Audiobook"},
+		},
+	}
+	s.render(w, "book.html", http.StatusOK, data)
+}
+
+func (s *Server) handleBookStatus(w http.ResponseWriter, r *http.Request) {
+	sess, user, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	workID, ok := parseUint32Path(r, "id")
+	if !ok {
+		s.renderError(w, r, http.StatusNotFound, "Book not found.")
+		return
+	}
+	if !s.requireCSRF(w, r, sess, fmt.Sprintf("book:%d:status", workID)) {
+		return
+	}
+	status, valid := parseStatus(r.FormValue("status"))
+	if !valid {
+		s.setFlash(w, "err", "Invalid reading status.")
+		http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+		return
+	}
+	date, err := parseDateInput(r.FormValue("date"))
+	if err != nil {
+		s.setFlash(w, "err", "Invalid date format. Use YYYY-MM-DD.")
+		http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+		return
+	}
+	var edID uint32
+	if rawEd := strings.TrimSpace(r.FormValue("edition_id")); rawEd != "" {
+		if v, err := strconv.ParseUint(rawEd, 10, 32); err == nil {
+			edID = uint32(v)
+		}
+	}
+	if _, err := s.svc.UpdateStatus(user.ID, workID, status, edID, date); err != nil {
+		if errors.Is(err, service.ErrNotFound) {
+			_, err = s.svc.AddBook(user.ID, service.AddBookInput{
+				WorkID:      workID,
+				EditionID:   edID,
+				Status:      status,
+				StartedDate: date,
+			})
+		}
+		if err != nil {
+			s.setFlash(w, "err", "Could not update reading status.")
+			http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+			return
+		}
+	}
+	s.setFlash(w, "msg", "Status updated to "+statusLabel(status)+".")
+	http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+}
+
+func (s *Server) handleBookProgress(w http.ResponseWriter, r *http.Request) {
+	sess, user, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	workID, ok := parseUint32Path(r, "id")
+	if !ok {
+		s.renderError(w, r, http.StatusNotFound, "Book not found.")
+		return
+	}
+	if !s.requireCSRF(w, r, sess, fmt.Sprintf("book:%d:progress", workID)) {
+		return
+	}
+	var unit model.ProgressUnit
+	switch strings.ToLower(strings.TrimSpace(r.FormValue("unit"))) {
+	case "pages", "":
+		unit = model.UnitPages
+	case "percent":
+		unit = model.UnitPercent
+	case "audio_minutes", "minutes":
+		unit = model.UnitAudioSeconds
+	default:
+		s.setFlash(w, "err", "Invalid progress unit.")
+		http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+		return
+	}
+	rawVal := strings.TrimSpace(r.FormValue("value"))
+	val64, err := strconv.ParseUint(rawVal, 10, 32)
+	if err != nil {
+		s.setFlash(w, "err", "Enter a valid non-negative progress number.")
+		http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+		return
+	}
+	val := uint32(val64)
+	if strings.EqualFold(r.FormValue("unit"), "audio_minutes") || strings.EqualFold(r.FormValue("unit"), "minutes") {
+		val *= 60
+	}
+	if _, err := s.svc.LogProgress(user.ID, workID, service.LogProgressInput{
+		Unit:  unit,
+		Value: val,
+		Note:  strings.TrimSpace(r.FormValue("note")),
+	}); err != nil {
+		s.setFlash(w, "err", "Could not log progress. Check the value (percentages must be 0–100).")
+		http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+		return
+	}
+	s.setFlash(w, "msg", "Progress logged.")
+	http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+}
+
+func (s *Server) handleBookReRead(w http.ResponseWriter, r *http.Request) {
+	sess, user, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	workID, ok := parseUint32Path(r, "id")
+	if !ok {
+		s.renderError(w, r, http.StatusNotFound, "Book not found.")
+		return
+	}
+	if !s.requireCSRF(w, r, sess, fmt.Sprintf("book:%d:reread", workID)) {
+		return
+	}
+	started, err := parseDateInput(r.FormValue("started_date"))
+	if err != nil {
+		s.setFlash(w, "err", "Invalid start date.")
+		http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+		return
+	}
+	var edID uint32
+	if rawEd := strings.TrimSpace(r.FormValue("edition_id")); rawEd != "" {
+		if v, err := strconv.ParseUint(rawEd, 10, 32); err == nil {
+			edID = uint32(v)
+		}
+	}
+	if _, err := s.svc.StartReRead(user.ID, workID, edID, started); err != nil {
+		if errors.Is(err, service.ErrConflict) {
+			s.setFlash(w, "err", "Finish or mark DNF on the current read before starting a re-read.")
+		} else {
+			s.setFlash(w, "err", "Could not start re-read.")
+		}
+		http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+		return
+	}
+	s.setFlash(w, "msg", "Started a new read-through.")
+	http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+}
+
+func (s *Server) handleBookFinish(w http.ResponseWriter, r *http.Request) {
+	sess, user, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	workID, ok := parseUint32Path(r, "id")
+	if !ok {
+		s.renderError(w, r, http.StatusNotFound, "Book not found.")
+		return
+	}
+	if !s.requireCSRF(w, r, sess, fmt.Sprintf("book:%d:finish", workID)) {
+		return
+	}
+	ended, err := parseDateInput(r.FormValue("ended_date"))
+	if err != nil {
+		s.setFlash(w, "err", "Invalid finish date.")
+		http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+		return
+	}
+	started, err := parseDateInput(r.FormValue("started_date"))
+	if err != nil {
+		s.setFlash(w, "err", "Invalid start date.")
+		http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+		return
+	}
+	in := service.FinishBookInput{StartedDate: started, EndedDate: ended}
+	if rawRating := strings.TrimSpace(r.FormValue("rating")); rawRating != "" {
+		rating, err := parseRatingInput(rawRating)
+		if err != nil {
+			s.setFlash(w, "err", "Invalid rating.")
+			http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+			return
+		}
+		in.Rating = &rating
+	}
+	if _, _, err := s.svc.FinishBook(user.ID, workID, in); err != nil {
+		s.setFlash(w, "err", "Could not mark book as finished.")
+		http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+		return
+	}
+	s.setFlash(w, "msg", "Marked as finished.")
+	http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+}
+
+func (s *Server) handleBookDNF(w http.ResponseWriter, r *http.Request) {
+	sess, user, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	workID, ok := parseUint32Path(r, "id")
+	if !ok {
+		s.renderError(w, r, http.StatusNotFound, "Book not found.")
+		return
+	}
+	if !s.requireCSRF(w, r, sess, fmt.Sprintf("book:%d:dnf", workID)) {
+		return
+	}
+	ended, err := parseDateInput(r.FormValue("ended_date"))
+	if err != nil {
+		s.setFlash(w, "err", "Invalid DNF date.")
+		http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+		return
+	}
+	var dnfPct uint8
+	if rawPct := strings.TrimSpace(r.FormValue("dnf_percent")); rawPct != "" {
+		v, err := strconv.ParseUint(rawPct, 10, 8)
+		if err != nil || v > 100 {
+			s.setFlash(w, "err", "DNF percentage must be between 0 and 100.")
+			http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+			return
+		}
+		dnfPct = uint8(v)
+	}
+	var dnfPages uint32
+	if rawPages := strings.TrimSpace(r.FormValue("dnf_pages")); rawPages != "" {
+		v, err := strconv.ParseUint(rawPages, 10, 32)
+		if err != nil {
+			s.setFlash(w, "err", "Invalid DNF page count.")
+			http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+			return
+		}
+		dnfPages = uint32(v)
+	}
+	if _, _, err := s.svc.MarkDNF(user.ID, workID, service.MarkDNFInput{
+		EndedDate:  ended,
+		DNFPercent: dnfPct,
+		DNFPages:   dnfPages,
+		DNFReason:  strings.TrimSpace(r.FormValue("dnf_reason")),
+	}); err != nil {
+		s.setFlash(w, "err", "Could not mark book as DNF.")
+		http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+		return
+	}
+	s.setFlash(w, "msg", "Marked as did not finish.")
+	http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+}
+
+func (s *Server) handleBookReview(w http.ResponseWriter, r *http.Request) {
+	sess, user, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	workID, ok := parseUint32Path(r, "id")
+	if !ok {
+		s.renderError(w, r, http.StatusNotFound, "Book not found.")
+		return
+	}
+	if !s.requireCSRF(w, r, sess, fmt.Sprintf("book:%d:review", workID)) {
+		return
+	}
+	rating, err := parseRatingInput(r.FormValue("rating"))
+	if err != nil {
+		s.setFlash(w, "err", "Invalid rating value.")
+		http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+		return
+	}
+	reviewText := strings.TrimSpace(r.FormValue("review_text"))
+	privateNotes := strings.TrimSpace(r.FormValue("private_notes"))
+	cwNote := strings.TrimSpace(r.FormValue("content_warning_note"))
+	spoilers := r.FormValue("spoilers") == "1" || r.FormValue("spoilers") == "on"
+
+	if _, err := s.svc.PatchRateReviewAndOverrides(user.ID, workID, service.PatchBookInput{
+		Rating:             &rating,
+		ReviewHasSpoilers:  &spoilers,
+		ReviewText:         &reviewText,
+		PrivateNotes:       &privateNotes,
+		ContentWarningNote: &cwNote,
+	}); err != nil {
+		s.setFlash(w, "err", "Could not save review.")
+		http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+		return
+	}
+	s.setFlash(w, "msg", "Rating and review saved.")
+	http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+}
+
+func (s *Server) handleBookOverrides(w http.ResponseWriter, r *http.Request) {
+	sess, user, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	workID, ok := parseUint32Path(r, "id")
+	if !ok {
+		s.renderError(w, r, http.StatusNotFound, "Book not found.")
+		return
+	}
+	if !s.requireCSRF(w, r, sess, fmt.Sprintf("book:%d:overrides", workID)) {
+		return
+	}
+	var moodMask model.MoodMask
+	for _, mName := range r.Form["moods"] {
+		if m, valid := model.ParseMood(mName); valid {
+			moodMask |= m
+		}
+	}
+	moodsOverridden := r.FormValue("moods_overridden") == "1" || r.FormValue("moods_overridden") == "on"
+
+	var paceOverride model.Pace
+	paceOverridden := false
+	if p, valid := parsePace(r.FormValue("pace")); valid {
+		paceOverride = p
+		paceOverridden = true
+	}
+
+	var focusOverride model.Focus
+	focusOverridden := false
+	if f, valid := parseFocus(r.FormValue("focus")); valid {
+		focusOverride = f
+		focusOverridden = true
+	}
+
+	if _, err := s.svc.SetOverrides(user.ID, workID, service.OverridesInput{
+		MoodsOverridden: moodsOverridden,
+		MoodOverrides:   moodMask,
+		PaceOverridden:  paceOverridden,
+		PaceOverride:    paceOverride,
+		FocusOverridden: focusOverridden,
+		FocusOverride:   focusOverride,
+	}); err != nil {
+		s.setFlash(w, "err", "Could not save personal facet overrides.")
+		http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+		return
+	}
+	s.setFlash(w, "msg", "Personal facets updated.")
+	http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+}
+
+func (s *Server) handleBookShelves(w http.ResponseWriter, r *http.Request) {
+	sess, user, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	workID, ok := parseUint32Path(r, "id")
+	if !ok {
+		s.renderError(w, r, http.StatusNotFound, "Book not found.")
+		return
+	}
+	if !s.requireCSRF(w, r, sess, fmt.Sprintf("book:%d:shelves", workID)) {
+		return
+	}
+	var mask uint64
+	for _, rawSlot := range r.Form["shelf"] {
+		if slot, err := strconv.Atoi(rawSlot); err == nil && slot >= 0 && slot < 64 {
+			mask |= uint64(1) << slot
+		}
+	}
+	if _, err := s.svc.SetBookShelves(user.ID, workID, mask); err != nil {
+		s.setFlash(w, "err", "Could not update shelves.")
+		http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+		return
+	}
+
+	var owned model.OwnedFormats
+	for _, name := range r.Form["owned"] {
+		switch name {
+		case "print":
+			owned |= model.OwnPrint
+		case "hardcover":
+			owned |= model.OwnHardcover
+		case "paperback":
+			owned |= model.OwnPaperback
+		case "ebook":
+			owned |= model.OwnEbook
+		case "audiobook":
+			owned |= model.OwnAudiobook
+		}
+	}
+	_, _ = s.svc.SetOwnedFormats(user.ID, workID, owned)
+
+	s.setFlash(w, "msg", "Shelves and owned formats updated.")
+	http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+}
+
+func (s *Server) handleBookEdition(w http.ResponseWriter, r *http.Request) {
+	sess, user, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	workID, ok := parseUint32Path(r, "id")
+	if !ok {
+		s.renderError(w, r, http.StatusNotFound, "Book not found.")
+		return
+	}
+	if !s.requireCSRF(w, r, sess, fmt.Sprintf("book:%d:edition", workID)) {
+		return
+	}
+	edID64, err := strconv.ParseUint(strings.TrimSpace(r.FormValue("edition_id")), 10, 32)
+	if err != nil || edID64 == 0 {
+		s.setFlash(w, "err", "Select a valid edition.")
+		http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+		return
+	}
+	edID := uint32(edID64)
+	ed, found := s.st.GetEdition(edID)
+	if !found || ed.WorkID != workID {
+		s.setFlash(w, "err", "Edition does not belong to this book.")
+		http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+		return
+	}
+	detail, err := s.svc.GetBookDetail(user.ID, workID)
+	if err != nil || !detail.HasUserBook {
+		s.setFlash(w, "err", "Add this book to your shelf first.")
+		http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+		return
+	}
+	if detail.UserBook.Status == model.StatusReading {
+		_, err = s.svc.UpdateStatus(user.ID, workID, model.StatusReading, edID, 0)
+	} else {
+		_, err = s.svc.AddBook(user.ID, service.AddBookInput{
+			WorkID:       workID,
+			EditionID:    edID,
+			Status:       detail.UserBook.Status,
+			Shelves:      detail.UserBook.Shelves,
+			OwnedFormats: detail.UserBook.OwnedFormats,
+		})
+	}
+	if err != nil {
+		s.setFlash(w, "err", "Could not switch edition.")
+		http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+		return
+	}
+	s.setFlash(w, "msg", "Edition updated.")
+	http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+}
+
+// ---------- Add / Search ----------
+
+type addHitView struct {
+	catalog.SearchHit
+	StatusLabel string
+	CoverURL    string
+	IsRemote    bool
+}
+
+func (s *Server) handleAddGet(w http.ResponseWriter, r *http.Request) {
+	sess, user, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	query := strings.TrimSpace(r.URL.Query().Get("q"))
+	includeRemote := r.URL.Query().Get("remote") == "1"
+
+	var hits []addHitView
+	var searchErr string
+	if query != "" {
+		if includeRemote {
+			res, err := s.cat.SearchCombined(r.Context(), user.ID, query, catalog.SearchOptions{
+				Limit:         24,
+				IncludeRemote: true,
+			})
+			if err != nil {
+				searchErr = "Remote Open Library search had an error; showing available matches."
+			}
+			hits = s.toAddHitViews(res.Hits)
+		} else {
+			// L1-first local search (<10 µs, never touches network).
+			works := s.st.SearchWorks(query, 24)
+			raw := make([]catalog.SearchHit, 0, len(works))
+			_ = s.st.ViewLibrary(user.ID, func(v store.LibraryView) error {
+				for _, work := range works {
+					eds := s.st.ListEditions(work.ID)
+					var ed model.Edition
+					if len(eds) > 0 {
+						ed = eds[0]
+					}
+					hit := catalog.SearchHit{Work: work, Edition: ed}
+					if ub, found := v.GetBook(work.ID); found {
+						hit.InLibrary = true
+						hit.UserStatus = ub.Status
+					}
+					raw = append(raw, hit)
+				}
+				return nil
+			})
+			hits = s.toAddHitViews(raw)
+		}
+	}
+
+	data := struct {
+		pageBase
+		Query         string
+		IncludeRemote bool
+		Hits          []addHitView
+		SearchErr     string
+		Formats       []optionItem
+		Statuses      []optionItem
+	}{
+		pageBase:      s.baseData(w, r, "Add Books — PageZero", "add", &user, &sess, "logout", "add", "add_manual"),
+		Query:         query,
+		IncludeRemote: includeRemote,
+		Hits:          hits,
+		SearchErr:     searchErr,
+		Formats:       allFormatOptions,
+		Statuses:      allStatusOptions,
+	}
+	s.render(w, "add.html", http.StatusOK, data)
+}
+
+func (s *Server) toAddHitViews(raw []catalog.SearchHit) []addHitView {
+	out := make([]addHitView, 0, len(raw))
+	for _, h := range raw {
+		v := addHitView{
+			SearchHit:   h,
+			StatusLabel: statusLabel(h.UserStatus),
+			IsRemote:    h.Work.ID == 0,
+		}
+		if h.Work.ID != 0 {
+			ed := h.Edition
+			if ed.ID == 0 {
+				if eds := s.st.ListEditions(h.Work.ID); len(eds) > 0 {
+					ed = eds[0]
+				}
+			}
+			v.CoverURL = s.coverURL(ed)
+			v.Edition = ed
+		}
+		out = append(out, v)
+	}
+	return out
+}
+
+func (s *Server) handleAddPost(w http.ResponseWriter, r *http.Request) {
+	sess, user, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	if !s.requireCSRF(w, r, sess, "add") {
+		return
+	}
+	status := model.StatusTBR
+	if parsed, valid := parseStatus(r.FormValue("status")); valid {
+		status = parsed
+	}
+	var workID, editionID uint32
+	if raw := strings.TrimSpace(r.FormValue("work_id")); raw != "" {
+		v, err := strconv.ParseUint(raw, 10, 32)
+		if err != nil {
+			s.setFlash(w, "err", "Invalid work identifier.")
+			http.Redirect(w, r, "/add", http.StatusSeeOther)
+			return
+		}
+		workID = uint32(v)
+	}
+	if raw := strings.TrimSpace(r.FormValue("edition_id")); raw != "" {
+		v, err := strconv.ParseUint(raw, 10, 32)
+		if err == nil {
+			editionID = uint32(v)
+		}
+	}
+	workKey := strings.TrimSpace(r.FormValue("work_key"))
+	editionKey := strings.TrimSpace(r.FormValue("edition_key"))
+	isbn := strings.TrimSpace(r.FormValue("isbn"))
+
+	if workID == 0 && (workKey != "" || editionKey != "" || isbn != "") {
+		work, ed, err := s.cat.MaterializeOpenLibrary(r.Context(), workKey, editionKey, isbn)
+		if err != nil {
+			s.setFlash(w, "err", "Could not fetch book details from Open Library.")
+			http.Redirect(w, r, "/add", http.StatusSeeOther)
+			return
+		}
+		workID = work.ID
+		editionID = ed.ID
+	}
+	if workID == 0 {
+		s.setFlash(w, "err", "Missing book identifier.")
+		http.Redirect(w, r, "/add", http.StatusSeeOther)
+		return
+	}
+	if _, err := s.svc.AddBook(user.ID, service.AddBookInput{
+		WorkID:    workID,
+		EditionID: editionID,
+		Status:    status,
+	}); err != nil {
+		s.setFlash(w, "err", "Could not add book to your shelf.")
+		http.Redirect(w, r, "/add", http.StatusSeeOther)
+		return
+	}
+	s.setFlash(w, "msg", "Added to your shelf.")
+	http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+}
+
+func (s *Server) handleAddManual(w http.ResponseWriter, r *http.Request) {
+	sess, user, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	if !s.requireCSRF(w, r, sess, "add_manual") {
+		return
+	}
+	title := model.NormalizeWhitespace(r.FormValue("title"))
+	if title == "" {
+		s.setFlash(w, "err", "Book title is required.")
+		http.Redirect(w, r, "/add", http.StatusSeeOther)
+		return
+	}
+	var authors []string
+	for _, a := range strings.Split(r.FormValue("authors"), ",") {
+		if clean := model.NormalizeWhitespace(a); clean != "" {
+			authors = append(authors, clean)
+		}
+	}
+	var year int16
+	if rawY := strings.TrimSpace(r.FormValue("year")); rawY != "" {
+		if y, err := strconv.Atoi(rawY); err == nil && y > 0 && y <= 9999 {
+			year = int16(y)
+		}
+	}
+	var pages uint32
+	if rawP := strings.TrimSpace(r.FormValue("pages")); rawP != "" {
+		if p, err := strconv.ParseUint(rawP, 10, 32); err == nil {
+			pages = uint32(p)
+		}
+	}
+	var audioSecs uint32
+	if rawA := strings.TrimSpace(r.FormValue("audio_minutes")); rawA != "" {
+		if m, err := strconv.ParseUint(rawA, 10, 32); err == nil {
+			audioSecs = uint32(m) * 60
+		}
+	}
+	format, _ := parseFormat(r.FormValue("format"))
+	status := model.StatusTBR
+	if parsed, valid := parseStatus(r.FormValue("status")); valid {
+		status = parsed
+	}
+	isbn := model.CleanISBN(r.FormValue("isbn"))
+	var isbn13, isbn10 string
+	switch len(isbn) {
+	case 13:
+		isbn13 = isbn
+	case 10:
+		isbn10 = isbn
+		isbn13, _ = model.ISBN10To13(isbn)
+	}
+
+	var rnd [8]byte
+	_, _ = rand.Read(rnd[:])
+	work, err := s.st.PutWork(model.Work{
+		Key:         "manual:" + hex.EncodeToString(rnd[:]),
+		Title:       title,
+		Authors:     authors,
+		Year:        year,
+		MedianPages: pages,
+	})
+	if err != nil {
+		s.setFlash(w, "err", "Could not save manual book.")
+		http.Redirect(w, r, "/add", http.StatusSeeOther)
+		return
+	}
+	ed := model.Edition{
+		WorkID:       work.ID,
+		Title:        title,
+		Format:       format,
+		ISBN13:       isbn13,
+		ISBN10:       isbn10,
+		PageCount:    pages,
+		AudioSeconds: audioSecs,
+		PublishYear:  year,
+	}
+	if ed.Validate() != nil {
+		ed.ISBN13, ed.ISBN10 = "", ""
+	}
+	savedEd, err := s.st.PutEdition(ed)
+	if err != nil {
+		s.setFlash(w, "err", "Could not save edition details.")
+		http.Redirect(w, r, "/add", http.StatusSeeOther)
+		return
+	}
+	if _, err := s.svc.AddBook(user.ID, service.AddBookInput{
+		WorkID:    work.ID,
+		EditionID: savedEd.ID,
+		Status:    status,
+	}); err != nil {
+		s.setFlash(w, "err", "Could not add manual book to your shelf.")
+		http.Redirect(w, r, "/add", http.StatusSeeOther)
+		return
+	}
+	s.setFlash(w, "msg", "Book added to your shelf.")
+	http.Redirect(w, r, fmt.Sprintf("/book/%d", work.ID), http.StatusSeeOther)
+}
+
+// ---------- Import & Review Queue ----------
+
+type importJobView struct {
+	model.ImportJob
+	SourceLabel string
+	StatusLabel string
+}
+
+func importSourceLabel(src model.ImportSource) string {
+	switch src {
+	case model.ImportGoodreadsCSV:
+		return "Goodreads CSV"
+	case model.ImportStoryGraphCSV:
+		return "StoryGraph CSV"
+	default:
+		return "CSV"
+	}
+}
+
+func importJobStatusLabel(st model.ImportJobStatus) string {
+	switch st {
+	case model.ImportPending:
+		return "Pending"
+	case model.ImportRunning:
+		return "Running"
+	case model.ImportNeedsReview:
+		return "Needs Review"
+	case model.ImportCompleted:
+		return "Completed"
+	case model.ImportFailed:
+		return "Failed"
+	default:
+		return "Unknown"
+	}
+}
+
+func (s *Server) handleImportGet(w http.ResponseWriter, r *http.Request) {
+	sess, user, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	var jobs []importJobView
+	_ = s.st.ViewLibrary(user.ID, func(v store.LibraryView) error {
+		v.ImportJobs(func(j model.ImportJob) bool {
+			jobs = append(jobs, importJobView{
+				ImportJob:   j,
+				SourceLabel: importSourceLabel(j.Source),
+				StatusLabel: importJobStatusLabel(j.Status),
+			})
+			return true
+		})
+		return nil
+	})
+	slices.Reverse(jobs)
+	data := struct {
+		pageBase
+		Jobs []importJobView
+	}{
+		pageBase: s.baseData(w, r, "Import Library — PageZero", "import", &user, &sess, "logout", "import"),
+		Jobs:     jobs,
+	}
+	s.render(w, "import.html", http.StatusOK, data)
+}
+
+func (s *Server) handleImportPost(w http.ResponseWriter, r *http.Request) {
+	sess, user, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	if !s.allowRate(r, true) {
+		s.renderError(w, r, http.StatusTooManyRequests, "Too many import requests. Please wait a moment.")
+		return
+	}
+	if !s.requireCSRF(w, r, sess, "import") {
+		return
+	}
+	file, _, err := r.FormFile("file")
+	if err != nil {
+		s.setFlash(w, "err", "Choose a Goodreads or StoryGraph CSV file to import.")
+		http.Redirect(w, r, "/import", http.StatusSeeOther)
+		return
+	}
+	defer func() { _ = file.Close() }()
+
+	var source model.ImportSource
+	switch strings.ToLower(strings.TrimSpace(r.FormValue("source"))) {
+	case "goodreads":
+		source = model.ImportGoodreadsCSV
+	case "storygraph":
+		source = model.ImportStoryGraphCSV
+	}
+
+	// Prepare template data before WriteHeader so flash cookies clear properly.
+	headData := s.baseData(w, r, "Importing Library — PageZero", "import", &user, &sess, "logout")
+
+	// Stream live chunked HTML progress with zero JavaScript.
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+
+	flusher, canFlush := w.(http.Flusher)
+	_ = s.importHeadTmpl.Execute(w, headData)
+	if canFlush {
+		flusher.Flush()
+	}
+
+	job, runErr := s.cat.RunImport(r.Context(), user.ID, source, file, func(p catalog.ImportProgress) {
+		statusText := "matched"
+		switch p.RowStatus {
+		case model.ImportRowAmbiguous:
+			statusText = "ambiguous (needs review)"
+		case model.ImportRowUnmatched:
+			statusText = "unmatched (needs review)"
+		case model.ImportRowSkipped:
+			statusText = "skipped"
+		}
+		_, _ = fmt.Fprintf(w, "<li>Row %d — %s (matched: %d, review: %d)</li>\n",
+			p.RowIndex, statusText, p.MatchedRows, p.NeedsReviewRows)
+		if canFlush {
+			flusher.Flush()
+		}
+	})
+
+	footData := struct {
+		Job    model.ImportJob
+		ErrMsg string
+	}{
+		Job: job,
+	}
+	if runErr != nil {
+		footData.ErrMsg = runErr.Error()
+	}
+	_ = s.importFootTmpl.Execute(w, footData)
+	if canFlush {
+		flusher.Flush()
+	}
+}
+
+type importRowView struct {
+	model.ImportRow
+	StatusLabel string
+	Candidates  []model.Work
+}
+
+func (s *Server) handleImportDetail(w http.ResponseWriter, r *http.Request) {
+	sess, user, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	jobID, ok := parseUint32Path(r, "jobID")
+	if !ok {
+		s.renderError(w, r, http.StatusNotFound, "Import job not found.")
+		return
+	}
+	var job model.ImportJob
+	var reviewRows []importRowView
+	_ = s.st.ViewLibrary(user.ID, func(v store.LibraryView) error {
+		v.ImportJobs(func(j model.ImportJob) bool {
+			if j.ID == jobID {
+				job = j
+				return false
+			}
+			return true
+		})
+		if job.ID == 0 {
+			return nil
+		}
+		v.ImportRows(jobID, func(row model.ImportRow) bool {
+			if row.Status == model.ImportRowAmbiguous || row.Status == model.ImportRowUnmatched {
+				label := "Unmatched"
+				if row.Status == model.ImportRowAmbiguous {
+					label = "Ambiguous"
+				}
+				var candidates []model.Work
+				if row.RawTitle != "" {
+					candidates = s.st.SearchWorks(row.RawTitle, 5)
+				}
+				reviewRows = append(reviewRows, importRowView{
+					ImportRow:   row,
+					StatusLabel: label,
+					Candidates:  candidates,
+				})
+			}
+			return true
+		})
+		return nil
+	})
+	if job.ID == 0 {
+		s.renderError(w, r, http.StatusNotFound, "Import job not found.")
+		return
+	}
+	data := struct {
+		pageBase
+		Job         importJobView
+		ReviewRows  []importRowView
+		ResolveCSRF string
+	}{
+		pageBase: s.baseData(w, r, fmt.Sprintf("Import #%d — PageZero", job.ID), "import", &user, &sess, "logout", fmt.Sprintf("import:%d:resolve", job.ID)),
+		Job: importJobView{
+			ImportJob:   job,
+			SourceLabel: importSourceLabel(job.Source),
+			StatusLabel: importJobStatusLabel(job.Status),
+		},
+		ReviewRows:  reviewRows,
+		ResolveCSRF: "",
+	}
+	data.ResolveCSRF = data.CSRF[fmt.Sprintf("import:%d:resolve", job.ID)]
+	s.render(w, "import_detail.html", http.StatusOK, data)
+}
+
+func (s *Server) handleImportResolve(w http.ResponseWriter, r *http.Request) {
+	sess, user, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	jobID, ok := parseUint32Path(r, "jobID")
+	if !ok {
+		s.renderError(w, r, http.StatusNotFound, "Import job not found.")
+		return
+	}
+	if !s.requireCSRF(w, r, sess, fmt.Sprintf("import:%d:resolve", jobID)) {
+		return
+	}
+	rowIdx64, err := strconv.ParseUint(strings.TrimSpace(r.FormValue("row_index")), 10, 32)
+	if err != nil || rowIdx64 == 0 {
+		s.setFlash(w, "err", "Invalid import row.")
+		http.Redirect(w, r, fmt.Sprintf("/import/%d", jobID), http.StatusSeeOther)
+		return
+	}
+	var action catalog.ResolveAction
+	switch r.FormValue("action") {
+	case "pick_work":
+		wID, err := strconv.ParseUint(strings.TrimSpace(r.FormValue("work_id")), 10, 32)
+		if err != nil || wID == 0 {
+			s.setFlash(w, "err", "Select a valid work to match.")
+			http.Redirect(w, r, fmt.Sprintf("/import/%d", jobID), http.StatusSeeOther)
+			return
+		}
+		action = catalog.ResolveAction{Kind: catalog.ResolvePickWork, WorkID: uint32(wID)}
+	case "create_local":
+		action = catalog.ResolveAction{Kind: catalog.ResolveCreateLocal}
+	case "skip":
+		action = catalog.ResolveAction{Kind: catalog.ResolveSkip}
+	default:
+		s.setFlash(w, "err", "Unknown resolution action.")
+		http.Redirect(w, r, fmt.Sprintf("/import/%d", jobID), http.StatusSeeOther)
+		return
+	}
+	if err := s.cat.ResolveImportRow(r.Context(), user.ID, jobID, uint32(rowIdx64), action); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			s.renderError(w, r, http.StatusNotFound, "Import job or row not found.")
+			return
+		}
+		s.setFlash(w, "err", "Could not resolve import row.")
+		http.Redirect(w, r, fmt.Sprintf("/import/%d", jobID), http.StatusSeeOther)
+		return
+	}
+	s.setFlash(w, "msg", "Import row resolved.")
+	http.Redirect(w, r, fmt.Sprintf("/import/%d", jobID), http.StatusSeeOther)
+}
+
+// ---------- Stats ----------
+
+type facetCount struct {
+	Key   string
+	Label string
+	Count uint32
+}
+
+type ratingBucket struct {
+	Label string
+	Count uint32
+	Pct   int
+}
+
+func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
+	sess, user, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	q := r.URL.Query()
+	filter := service.StatsFilter{ShelfSlot: -1}
+	yearParam := strings.TrimSpace(q.Get("year"))
+	if y, err := strconv.Atoi(yearParam); err == nil && y > 0 && y <= 9999 {
+		filter.Year = y
+	}
+	formatParam := strings.TrimSpace(q.Get("format"))
+	if f, valid := parseFormat(formatParam); valid {
+		filter.Format = f
+	}
+	moodParam := strings.TrimSpace(q.Get("mood"))
+	if m, valid := model.ParseMood(moodParam); valid {
+		filter.Mood = m
+	}
+	paceParam := strings.TrimSpace(q.Get("pace"))
+	if p, valid := parsePace(paceParam); valid {
+		filter.Pace = p
+	}
+	focusParam := strings.TrimSpace(q.Get("focus"))
+	if f, valid := parseFocus(focusParam); valid {
+		filter.Focus = f
+	}
+	shelfParam := strings.TrimSpace(q.Get("shelf"))
+	if slot, err := strconv.Atoi(shelfParam); err == nil && slot >= 0 && slot < 64 {
+		filter.ShelfSlot = slot
+	}
+
+	stats, err := s.svc.GetStats(user.ID, filter)
+	if err != nil {
+		s.renderError(w, r, http.StatusBadRequest, "Invalid stats filter.")
+		return
+	}
+	shelves, _ := s.svc.ListShelves(user.ID)
+
+	var maxRatingCount uint32
+	var ratings []ratingBucket
+	for i := 20; i >= 1; i-- {
+		c := stats.RatingHistogram[i]
+		if c == 0 {
+			continue
+		}
+		if c > maxRatingCount {
+			maxRatingCount = c
+		}
+		ratings = append(ratings, ratingBucket{Label: model.Rating(i).String(), Count: c})
+	}
+	if maxRatingCount > 0 {
+		for i := range ratings {
+			ratings[i].Pct = int(ratings[i].Count * 100 / maxRatingCount)
+		}
+	}
+
+	var moodRows []facetCount
+	var moodBars []FacetBar
+	for i, name := range allMoodNames {
+		if stats.MoodCounts[i] > 0 {
+			moodRows = append(moodRows, facetCount{Key: name, Label: name, Count: stats.MoodCounts[i]})
+			moodBars = append(moodBars, FacetBar{Key: name, Label: name, Count: stats.MoodCounts[i]})
+		}
+	}
+	var paceRows []facetCount
+	var paceBars []FacetBar
+	for _, opt := range allPaceOptions {
+		if p, valid := parsePace(opt.Value); valid && stats.PaceCounts[p] > 0 {
+			paceRows = append(paceRows, facetCount{Key: opt.Value, Label: opt.Label, Count: stats.PaceCounts[p]})
+			paceBars = append(paceBars, FacetBar{Key: opt.Value, Label: opt.Label, Count: stats.PaceCounts[p]})
+		}
+	}
+	var focusRows []facetCount
+	var focusBars []FacetBar
+	for _, opt := range allFocusOptions {
+		if f, valid := parseFocus(opt.Value); valid && stats.FocusCounts[f] > 0 {
+			focusRows = append(focusRows, facetCount{Key: opt.Value, Label: opt.Label, Count: stats.FocusCounts[f]})
+			focusBars = append(focusBars, FacetBar{Key: opt.Value, Label: opt.Label, Count: stats.FocusCounts[f]})
+		}
+	}
+	var genreRows []facetCount
+	var genreBars []FacetBar
+	for i, name := range allGenreNames {
+		if stats.GenreCounts[i] > 0 {
+			genreRows = append(genreRows, facetCount{Key: name, Label: name, Count: stats.GenreCounts[i]})
+			genreBars = append(genreBars, FacetBar{Key: name, Label: name, Count: stats.GenreCounts[i]})
+		}
+	}
+	var formatRows []facetCount
+	for _, opt := range allFormatOptions {
+		if f, valid := parseFormat(opt.Value); valid && stats.FormatCounts[f] > 0 {
+			formatRows = append(formatRows, facetCount{Key: opt.Value, Label: opt.Label, Count: stats.FormatCounts[f]})
+		}
+	}
+
+	data := struct {
+		pageBase
+		Stats       service.StatsView
+		Shelves     []model.UserShelf
+		Moods       []string
+		Formats     []optionItem
+		Paces       []optionItem
+		Focuses     []optionItem
+		YearParam   string
+		FormatParam string
+		MoodParam   string
+		PaceParam   string
+		FocusParam  string
+		ShelfParam  string
+		Ratings     []ratingBucket
+		MoodRows    []facetCount
+		PaceRows    []facetCount
+		FocusRows   []facetCount
+		GenreRows   []facetCount
+		FormatRows  []facetCount
+		GoalSVG     template.HTML
+		MonthlySVG  template.HTML
+		HeatmapSVG  template.HTML
+		RatingSVG   template.HTML
+		MoodSVG     template.HTML
+		PaceSVG     template.HTML
+		FocusSVG    template.HTML
+		GenreSVG    template.HTML
+		FormatSVG   template.HTML
+	}{
+		pageBase:    s.baseData(w, r, "Stats — PageZero", "stats", &user, &sess, "logout"),
+		Stats:       stats,
+		Shelves:     shelves,
+		Moods:       allMoodNames,
+		Formats:     allFormatOptions,
+		Paces:       allPaceOptions,
+		Focuses:     allFocusOptions,
+		YearParam:   yearParam,
+		FormatParam: formatParam,
+		MoodParam:   moodParam,
+		PaceParam:   paceParam,
+		FocusParam:  focusParam,
+		ShelfParam:  shelfParam,
+		Ratings:     ratings,
+		MoodRows:    moodRows,
+		PaceRows:    paceRows,
+		FocusRows:   focusRows,
+		GenreRows:   genreRows,
+		FormatRows:  formatRows,
+		GoalSVG:     RenderGoalSVG(stats.GoalProgress),
+		MonthlySVG:  RenderMonthlySVG(stats.Monthly, filter.Year),
+		HeatmapSVG:  RenderHeatmapSVG(stats.Heatmap, stats.CurrentStreakDays, stats.LongestStreakDays),
+		RatingSVG:   RenderRatingHistogramSVG(stats.RatingHistogram, stats.AverageRating, stats.RatedCount),
+		MoodSVG:     RenderFacetBarsSVG("Mood Breakdown", "mood", moodBars),
+		PaceSVG:     RenderFacetBarsSVG("Pace Breakdown", "pace", paceBars),
+		FocusSVG:    RenderFacetBarsSVG("Focus Breakdown", "focus", focusBars),
+		GenreSVG:    RenderFacetBarsSVG("Genre and Theme Breakdown", "genre", genreBars),
+		FormatSVG:   RenderFormatSVG(stats.FormatCounts),
+	}
+	s.render(w, "stats.html", http.StatusOK, data)
+}
+
+// ---------- Settings & Export ----------
+
+func (s *Server) handleSettingsGet(w http.ResponseWriter, r *http.Request) {
+	sess, user, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	fullUser, _ := s.st.GetUser(user.ID)
+	hasPassword := len(fullUser.PasswordHash) != 0
+	totpEnabled := len(fullUser.TOTPSecretEnc) != 0
+
+	var totpQR template.HTML
+	var totpSecretB32 string
+	s.totpMu.Lock()
+	if pending, exists := s.totpPending[sess.TokenHash]; exists && s.now().Before(pending.expires) {
+		totpSecretB32 = pending.base32
+		if svg, err := RenderQRSVG(pending.uri); err == nil {
+			totpQR = svg
+		}
+	} else if exists {
+		delete(s.totpPending, sess.TokenHash)
+	}
+	s.totpMu.Unlock()
+
+	shelves, _ := s.svc.ListShelves(user.ID)
+	tokens, _ := s.svc.ListAccessTokens(user.ID)
+	identities := s.st.ListAuthIdentities(user.ID)
+	newTokLabel, newTokRaw := s.popOneTimeToken(w, r, user.ID)
+
+	currentYear := uint16(s.now().Year())
+	var currentGoal model.YearlyGoal
+	currentGoal.Year = currentYear
+	for _, g := range user.YearlyGoals {
+		if g.Year == currentYear {
+			currentGoal = g
+			break
+		}
+	}
+
+	actions := []string{
+		"logout",
+		"settings:profile",
+		"settings:password",
+		"settings:totp:setup",
+		"settings:totp:enable",
+		"settings:totp:disable",
+		"settings:shelves:create",
+		"settings:shelves:rename",
+		"settings:shelves:delete",
+		"settings:tokens:create",
+		"settings:tokens:revoke",
+		"link:google",
+		"link:github",
+		"link:apple",
+	}
+
+	data := struct {
+		pageBase
+		HasPassword   bool
+		TOTPEnabled   bool
+		TOTPPending   bool
+		TOTPQRSVG     template.HTML
+		TOTPSecretB32 string
+		Shelves       []model.UserShelf
+		Tokens        []model.AccessToken
+		NewTokenLabel string
+		NewTokenRaw   string
+		Identities    []model.AuthIdentity
+		Providers     []oauthProviderButton
+		Goal          model.YearlyGoal
+	}{
+		pageBase:      s.baseData(w, r, "Settings — PageZero", "settings", &user, &sess, actions...),
+		HasPassword:   hasPassword,
+		TOTPEnabled:   totpEnabled,
+		TOTPPending:   totpSecretB32 != "",
+		TOTPQRSVG:     totpQR,
+		TOTPSecretB32: totpSecretB32,
+		Shelves:       shelves,
+		Tokens:        tokens,
+		NewTokenLabel: newTokLabel,
+		NewTokenRaw:   newTokRaw,
+		Identities:    identities,
+		Providers:     s.enabledProviders(),
+		Goal:          currentGoal,
+	}
+	s.render(w, "settings.html", http.StatusOK, data)
+}
+
+func (s *Server) handleSettingsProfile(w http.ResponseWriter, r *http.Request) {
+	sess, user, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	if !s.requireCSRF(w, r, sess, "settings:profile") {
+		return
+	}
+	goals := slices.Clone(user.YearlyGoals)
+	if rawYear := strings.TrimSpace(r.FormValue("goal_year")); rawYear != "" {
+		yr, err := strconv.ParseUint(rawYear, 10, 16)
+		if err == nil && yr > 0 && yr <= 9999 {
+			books, _ := strconv.ParseUint(strings.TrimSpace(r.FormValue("goal_books")), 10, 16)
+			pages, _ := strconv.ParseUint(strings.TrimSpace(r.FormValue("goal_pages")), 10, 32)
+			audio, _ := strconv.ParseUint(strings.TrimSpace(r.FormValue("goal_audio_minutes")), 10, 32)
+			g := model.YearlyGoal{
+				Year:         uint16(yr),
+				Books:        uint16(books),
+				Pages:        uint32(pages),
+				AudioMinutes: uint32(audio),
+			}
+			replaced := false
+			for i := range goals {
+				if goals[i].Year == g.Year {
+					goals[i] = g
+					replaced = true
+					break
+				}
+			}
+			if !replaced && (g.Books > 0 || g.Pages > 0 || g.AudioMinutes > 0) {
+				goals = append(goals, g)
+			}
+		}
+	}
+	_, err := s.svc.UpdateProfile(user.ID, service.UpdateProfileInput{
+		Handle:      r.FormValue("handle"),
+		DisplayName: r.FormValue("display_name"),
+		Email:       r.FormValue("email"),
+		YearlyGoals: goals,
+	})
+	if err != nil {
+		s.setFlash(w, "err", "Could not update profile. Check handle and email format.")
+		http.Redirect(w, r, "/settings", http.StatusSeeOther)
+		return
+	}
+	s.setFlash(w, "msg", "Profile updated.")
+	http.Redirect(w, r, "/settings", http.StatusSeeOther)
+}
+
+func (s *Server) handleSettingsPassword(w http.ResponseWriter, r *http.Request) {
+	sess, user, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	if !s.requireCSRF(w, r, sess, "settings:password") {
+		return
+	}
+	if err := s.svc.ChangePassword(user.ID, r.FormValue("old_password"), r.FormValue("new_password")); err != nil {
+		s.setFlash(w, "err", "Could not change password. Check your current password and ensure the new one is at least 8 characters.")
+		http.Redirect(w, r, "/settings", http.StatusSeeOther)
+		return
+	}
+	s.clearSessionCookie(w)
+	s.setFlash(w, "msg", "Password changed. Please sign in again.")
+	http.Redirect(w, r, "/login", http.StatusSeeOther)
+}
+
+func (s *Server) handleTOTPSetup(w http.ResponseWriter, r *http.Request) {
+	sess, user, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	if !s.requireCSRF(w, r, sess, "settings:totp:setup") {
+		return
+	}
+	secret, err := service.GenerateTOTPSecret()
+	if err != nil {
+		s.setFlash(w, "err", "Could not generate TOTP secret.")
+		http.Redirect(w, r, "/settings", http.StatusSeeOther)
+		return
+	}
+	account := firstNonEmpty(user.Email, user.Handle)
+	uri := service.TOTPProvisioningURI(s.opts.Issuer, account, secret)
+	b32 := base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(secret)
+	now := s.now()
+	s.totpMu.Lock()
+	if len(s.totpPending) >= maxPendingTOTP {
+		for k, v := range s.totpPending {
+			if now.After(v.expires) {
+				delete(s.totpPending, k)
+			}
+		}
+		if len(s.totpPending) >= maxPendingTOTP {
+			var oldestKey [32]byte
+			var oldestExp time.Time
+			first := true
+			for k, v := range s.totpPending {
+				if first || v.expires.Before(oldestExp) {
+					oldestKey, oldestExp, first = k, v.expires, false
+				}
+			}
+			delete(s.totpPending, oldestKey)
+		}
+	}
+	s.totpPending[sess.TokenHash] = pendingTOTP{
+		secret:  secret,
+		uri:     uri,
+		base32:  b32,
+		expires: now.Add(totpPendingTTL),
+	}
+	s.totpMu.Unlock()
+	http.Redirect(w, r, "/settings", http.StatusSeeOther)
+}
+
+func (s *Server) handleTOTPEnable(w http.ResponseWriter, r *http.Request) {
+	sess, user, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	if !s.requireCSRF(w, r, sess, "settings:totp:enable") {
+		return
+	}
+	s.totpMu.Lock()
+	pending, exists := s.totpPending[sess.TokenHash]
+	s.totpMu.Unlock()
+	if !exists || s.now().After(pending.expires) {
+		s.totpMu.Lock()
+		delete(s.totpPending, sess.TokenHash)
+		s.totpMu.Unlock()
+		s.setFlash(w, "err", "TOTP setup expired. Start setup again.")
+		http.Redirect(w, r, "/settings", http.StatusSeeOther)
+		return
+	}
+	code := strings.TrimSpace(r.FormValue("code"))
+	if err := s.svc.EnableTOTP(user.ID, pending.secret, code); err != nil {
+		s.setFlash(w, "err", "Invalid 6-digit verification code. Try again.")
+		http.Redirect(w, r, "/settings", http.StatusSeeOther)
+		return
+	}
+	s.totpMu.Lock()
+	delete(s.totpPending, sess.TokenHash)
+	s.totpMu.Unlock()
+	s.setFlash(w, "msg", "Two-factor authentication enabled.")
+	http.Redirect(w, r, "/settings", http.StatusSeeOther)
+}
+
+func (s *Server) handleTOTPDisable(w http.ResponseWriter, r *http.Request) {
+	sess, user, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	if !s.requireCSRF(w, r, sess, "settings:totp:disable") {
+		return
+	}
+	fullUser, _ := s.st.GetUser(user.ID)
+	if len(fullUser.PasswordHash) == 0 {
+		if err := s.svc.DisableTOTPWithCode(user.ID, strings.TrimSpace(r.FormValue("totp_code"))); err != nil {
+			s.setFlash(w, "err", "Could not disable two-factor authentication. Verify your current authenticator code.")
+			http.Redirect(w, r, "/settings", http.StatusSeeOther)
+			return
+		}
+	} else {
+		if err := s.svc.DisableTOTP(user.ID, r.FormValue("password")); err != nil {
+			s.setFlash(w, "err", "Could not disable two-factor authentication. Verify your password.")
+			http.Redirect(w, r, "/settings", http.StatusSeeOther)
+			return
+		}
+	}
+	s.setFlash(w, "msg", "Two-factor authentication disabled.")
+	http.Redirect(w, r, "/settings", http.StatusSeeOther)
+}
+
+func (s *Server) handleShelfCreate(w http.ResponseWriter, r *http.Request) {
+	sess, user, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	if !s.requireCSRF(w, r, sess, "settings:shelves:create") {
+		return
+	}
+	if _, err := s.svc.CreateShelf(user.ID, r.FormValue("name")); err != nil {
+		s.setFlash(w, "err", "Could not create shelf.")
+		http.Redirect(w, r, "/settings", http.StatusSeeOther)
+		return
+	}
+	s.setFlash(w, "msg", "Shelf created.")
+	http.Redirect(w, r, "/settings", http.StatusSeeOther)
+}
+
+func (s *Server) handleShelfRename(w http.ResponseWriter, r *http.Request) {
+	sess, user, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	if !s.requireCSRF(w, r, sess, "settings:shelves:rename") {
+		return
+	}
+	slot, err := strconv.ParseUint(strings.TrimSpace(r.FormValue("slot")), 10, 8)
+	if err != nil {
+		s.setFlash(w, "err", "Invalid shelf slot.")
+		http.Redirect(w, r, "/settings", http.StatusSeeOther)
+		return
+	}
+	if _, err := s.svc.RenameShelf(user.ID, uint8(slot), r.FormValue("name")); err != nil {
+		s.setFlash(w, "err", "Could not rename shelf.")
+		http.Redirect(w, r, "/settings", http.StatusSeeOther)
+		return
+	}
+	s.setFlash(w, "msg", "Shelf renamed.")
+	http.Redirect(w, r, "/settings", http.StatusSeeOther)
+}
+
+func (s *Server) handleShelfDelete(w http.ResponseWriter, r *http.Request) {
+	sess, user, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	if !s.requireCSRF(w, r, sess, "settings:shelves:delete") {
+		return
+	}
+	slot, err := strconv.ParseUint(strings.TrimSpace(r.FormValue("slot")), 10, 8)
+	if err != nil {
+		s.setFlash(w, "err", "Invalid shelf slot.")
+		http.Redirect(w, r, "/settings", http.StatusSeeOther)
+		return
+	}
+	if err := s.svc.DeleteShelf(user.ID, uint8(slot)); err != nil {
+		s.setFlash(w, "err", "Could not delete shelf.")
+		http.Redirect(w, r, "/settings", http.StatusSeeOther)
+		return
+	}
+	s.setFlash(w, "msg", "Shelf deleted.")
+	http.Redirect(w, r, "/settings", http.StatusSeeOther)
+}
+
+func (s *Server) handleTokenCreate(w http.ResponseWriter, r *http.Request) {
+	sess, user, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	if !s.requireCSRF(w, r, sess, "settings:tokens:create") {
+		return
+	}
+	label := model.NormalizeWhitespace(r.FormValue("label"))
+	if label == "" {
+		label = "Agent token"
+	}
+	var scopes model.TokenScope
+	for _, sc := range r.Form["scopes"] {
+		switch sc {
+		case "read":
+			scopes |= model.ScopeRead
+		case "write":
+			scopes |= model.ScopeWrite
+		}
+	}
+	if scopes == 0 {
+		scopes = model.ScopeRead
+	}
+	raw, _, err := s.svc.CreateAccessToken(user.ID, label, scopes)
+	if err != nil {
+		s.setFlash(w, "err", "Could not create access token.")
+		http.Redirect(w, r, "/settings", http.StatusSeeOther)
+		return
+	}
+	s.storeOneTimeToken(w, user.ID, label, raw)
+	http.Redirect(w, r, "/settings", http.StatusSeeOther)
+}
+
+func (s *Server) handleTokenRevoke(w http.ResponseWriter, r *http.Request) {
+	sess, user, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	if !s.requireCSRF(w, r, sess, "settings:tokens:revoke") {
+		return
+	}
+	tokID, err := strconv.ParseUint(strings.TrimSpace(r.FormValue("token_id")), 10, 32)
+	if err != nil || tokID == 0 {
+		s.setFlash(w, "err", "Invalid token identifier.")
+		http.Redirect(w, r, "/settings", http.StatusSeeOther)
+		return
+	}
+	if err := s.svc.RevokeAccessToken(user.ID, uint32(tokID)); err != nil {
+		s.setFlash(w, "err", "Could not revoke access token.")
+		http.Redirect(w, r, "/settings", http.StatusSeeOther)
+		return
+	}
+	s.setFlash(w, "msg", "Access token revoked.")
+	http.Redirect(w, r, "/settings", http.StatusSeeOther)
+}
+
+func (s *Server) handleExportJSON(w http.ResponseWriter, r *http.Request) {
+	_, user, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="pagezero-export.json"`)
+	if err := s.svc.ExportJSON(user.ID, w); err != nil {
+		http.Error(w, "export failed", http.StatusInternalServerError)
+	}
+}
+
+func (s *Server) handleExportCSV(w http.ResponseWriter, r *http.Request) {
+	_, user, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="pagezero-export.csv"`)
+	if err := s.svc.ExportCSV(user.ID, w); err != nil {
+		http.Error(w, "export failed", http.StatusInternalServerError)
+	}
+}

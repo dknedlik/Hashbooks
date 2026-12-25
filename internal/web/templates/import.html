@@ -1,0 +1,66 @@
+{{define "content"}}
+<div class="stack">
+  <div>
+    <h1>Import Library</h1>
+    <p class="muted small">Upload a Goodreads or StoryGraph CSV export. Progress streams live over plain HTTP with zero JavaScript.</p>
+  </div>
+
+  <section class="card">
+    <h2>Upload CSV</h2>
+    <form method="post" action="/import" enctype="multipart/form-data">
+      <input type="hidden" name="csrf" value="{{index .CSRF "import"}}">
+      <div class="grid-2">
+        <div class="field">
+          <label for="imp-file">CSV file (up to 25 MB)</label>
+          <input id="imp-file" name="file" type="file" accept=".csv,text/csv" required>
+        </div>
+        <div class="field">
+          <label for="imp-source">Source format</label>
+          <select id="imp-source" name="source">
+            <option value="">Auto-detect</option>
+            <option value="goodreads">Goodreads CSV</option>
+            <option value="storygraph">StoryGraph CSV</option>
+          </select>
+        </div>
+      </div>
+      <button class="btn btn-primary" type="submit">Start import</button>
+    </form>
+  </section>
+
+  <section class="card">
+    <h2>Past Imports</h2>
+    {{if .Jobs}}
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Job</th>
+              <th>Source</th>
+              <th>Status</th>
+              <th>Rows</th>
+              <th>Matched</th>
+              <th>Review</th>
+              <th>Skipped</th>
+            </tr>
+          </thead>
+          <tbody>
+            {{range .Jobs}}
+              <tr>
+                <td><a href="/import/{{.ID}}">#{{.ID}}</a></td>
+                <td>{{.SourceLabel}}</td>
+                <td><span class="badge">{{.StatusLabel}}</span></td>
+                <td>{{.TotalRows}}</td>
+                <td>{{.MatchedRows}}</td>
+                <td>{{.NeedsReviewRows}}</td>
+                <td>{{.SkippedRows}}</td>
+              </tr>
+            {{end}}
+          </tbody>
+        </table>
+      </div>
+    {{else}}
+      <p class="small muted">No imports yet.</p>
+    {{end}}
+  </section>
+</div>
+{{end}}

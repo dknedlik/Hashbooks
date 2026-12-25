@@ -1,0 +1,208 @@
+{{define "content"}}
+<div class="stack">
+  <h1>Settings</h1>
+
+  <div class="grid-2">
+    <section class="card">
+      <h2>Profile &amp; Yearly Goal</h2>
+      <form method="post" action="/settings/profile">
+        <input type="hidden" name="csrf" value="{{index .CSRF "settings:profile"}}">
+        <div class="field">
+          <label for="p-handle">Handle</label>
+          <input id="p-handle" name="handle" type="text" required value="{{.User.Handle}}">
+        </div>
+        <div class="field">
+          <label for="p-name">Display name</label>
+          <input id="p-name" name="display_name" type="text" value="{{.User.DisplayName}}">
+        </div>
+        <div class="field">
+          <label for="p-email">Email</label>
+          <input id="p-email" name="email" type="email" value="{{.User.Email}}">
+        </div>
+        <div class="grid-2">
+          <div class="field">
+            <label for="g-year">Goal year</label>
+            <input id="g-year" name="goal_year" type="number" min="1" max="9999" value="{{.Goal.Year}}">
+          </div>
+          <div class="field">
+            <label for="g-books">Books goal</label>
+            <input id="g-books" name="goal_books" type="number" min="0" value="{{.Goal.Books}}">
+          </div>
+          <div class="field">
+            <label for="g-pages">Pages goal</label>
+            <input id="g-pages" name="goal_pages" type="number" min="0" value="{{.Goal.Pages}}">
+          </div>
+          <div class="field">
+            <label for="g-audio">Audio min goal</label>
+            <input id="g-audio" name="goal_audio_minutes" type="number" min="0" value="{{.Goal.AudioMinutes}}">
+          </div>
+        </div>
+        <button class="btn btn-primary btn-sm" type="submit">Save profile</button>
+      </form>
+    </section>
+
+    <section class="card stack">
+      <div>
+        <h2>Change Password</h2>
+        {{if .HasPassword}}
+        <form method="post" action="/settings/password">
+          <input type="hidden" name="csrf" value="{{index .CSRF "settings:password"}}">
+          <div class="field">
+            <label for="pw-old">Current password</label>
+            <input id="pw-old" name="old_password" type="password" required autocomplete="current-password">
+          </div>
+          <div class="field">
+            <label for="pw-new">New password (min 8 chars)</label>
+            <input id="pw-new" name="new_password" type="password" required minlength="8" autocomplete="new-password">
+          </div>
+          <button class="btn btn-sm" type="submit">Update password</button>
+        </form>
+        {{else}}
+        <p class="small muted">This account uses external sign-in and has no local password.</p>
+        {{end}}
+      </div>
+
+      <div>
+        <h2>Two-Factor Authentication (TOTP)</h2>
+        {{if .TOTPEnabled}}
+          <p class="small">Status: <span class="badge badge-reading">Enabled</span></p>
+          <form method="post" action="/settings/totp/disable">
+            <input type="hidden" name="csrf" value="{{index .CSRF "settings:totp:disable"}}">
+            {{if .HasPassword}}
+            <div class="field">
+              <label for="totp-dis-pw">Confirm password to disable</label>
+              <input id="totp-dis-pw" name="password" type="password" required>
+            </div>
+            {{else}}
+            <div class="field">
+              <label for="totp-dis-code">Confirm current authenticator code to disable</label>
+              <input id="totp-dis-code" name="totp_code" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" required placeholder="123456">
+            </div>
+            {{end}}
+            <button class="btn btn-danger btn-sm" type="submit">Disable TOTP</button>
+          </form>
+        {{else if .TOTPPending}}
+          <p class="small muted">Scan this QR code with your authenticator app or enter the secret manually, then confirm a 6-digit code.</p>
+          {{if .TOTPQRSVG}}
+            <div class="qr-frame">{{.TOTPQRSVG}}</div>
+          {{end}}
+          <p class="small">Secret: <code class="mono">{{.TOTPSecretB32}}</code></p>
+          <form method="post" action="/settings/totp/enable" class="row">
+            <input type="hidden" name="csrf" value="{{index .CSRF "settings:totp:enable"}}">
+            <input name="code" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" required placeholder="123456" aria-label="6-digit verification code">
+            <button class="btn btn-primary btn-sm" type="submit">Enable TOTP</button>
+          </form>
+        {{else}}
+          <p class="small muted">Protect your account with RFC 6238 time-based one-time codes.</p>
+          <form method="post" action="/settings/totp/setup">
+            <input type="hidden" name="csrf" value="{{index .CSRF "settings:totp:setup"}}">
+            <button class="btn btn-sm" type="submit">Set up authenticator app</button>
+          </form>
+        {{end}}
+      </div>
+    </section>
+  </div>
+
+  <section class="card stack">
+    <h2>Custom Shelves</h2>
+    <form method="post" action="/settings/shelves/create" class="row">
+      <input type="hidden" name="csrf" value="{{index .CSRF "settings:shelves:create"}}">
+      <input name="name" type="text" required placeholder="e.g. Favorites, Cozy Mysteries">
+      <button class="btn btn-primary btn-sm" type="submit">Create shelf</button>
+    </form>
+    {{if .Shelves}}
+      <div class="stack">
+        {{range .Shelves}}
+          <div class="row-between">
+            <form method="post" action="/settings/shelves/rename" class="row">
+              <input type="hidden" name="csrf" value="{{index $.CSRF "settings:shelves:rename"}}">
+              <input type="hidden" name="slot" value="{{.Slot}}">
+              <input name="name" type="text" value="{{.Name}}" required aria-label="Shelf name">
+              <button class="btn btn-sm" type="submit">Rename</button>
+            </form>
+            <form method="post" action="/settings/shelves/delete">
+              <input type="hidden" name="csrf" value="{{index $.CSRF "settings:shelves:delete"}}">
+              <input type="hidden" name="slot" value="{{.Slot}}">
+              <button class="btn btn-danger btn-sm" type="submit">Delete</button>
+            </form>
+          </div>
+        {{end}}
+      </div>
+    {{end}}
+  </section>
+
+  <section class="card stack">
+    <h2>Agent / MCP Access Tokens</h2>
+    <p class="small muted">Create scoped Personal Access Tokens (<code>Bearer pz_...</code>) for connecting MCP agents to your reading library.</p>
+    {{if .NewTokenRaw}}
+      <div class="token-reveal" role="alert">
+        <strong>Copy your new token now ({{.NewTokenLabel}}) — it will not be shown again:</strong>
+        <code>{{.NewTokenRaw}}</code>
+      </div>
+    {{end}}
+    <form method="post" action="/settings/tokens/create" class="row">
+      <input type="hidden" name="csrf" value="{{index .CSRF "settings:tokens:create"}}">
+      <input name="label" type="text" required placeholder="Claude Desktop">
+      <label class="check-row"><input type="checkbox" name="scopes" value="read" checked><span>Read</span></label>
+      <label class="check-row"><input type="checkbox" name="scopes" value="write"><span>Write</span></label>
+      <button class="btn btn-primary btn-sm" type="submit">Create token</button>
+    </form>
+    {{if .Tokens}}
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Label</th><th>Scopes</th><th>Created</th><th>Status</th><th></th></tr>
+          </thead>
+          <tbody>
+            {{range .Tokens}}
+              <tr>
+                <td>{{.Label}}</td>
+                <td>{{scopeLabel .Scopes}}</td>
+                <td>{{timeStr .CreatedAt}}</td>
+                <td>{{if .RevokedAt}}<span class="badge badge-dnf">Revoked</span>{{else}}<span class="badge badge-reading">Active</span>{{end}}</td>
+                <td>
+                  {{if not .RevokedAt}}
+                    <form method="post" action="/settings/tokens/revoke">
+                      <input type="hidden" name="csrf" value="{{index $.CSRF "settings:tokens:revoke"}}">
+                      <input type="hidden" name="token_id" value="{{.ID}}">
+                      <button class="btn btn-danger btn-sm" type="submit">Revoke</button>
+                    </form>
+                  {{end}}
+                </td>
+              </tr>
+            {{end}}
+          </tbody>
+        </table>
+      </div>
+    {{end}}
+  </section>
+
+  {{if .Providers}}
+  <section class="card stack">
+    <h2>Connected Accounts</h2>
+    {{if .Identities}}
+      <ul class="small">
+        {{range .Identities}}<li><strong>{{.Provider}}</strong>{{if .ProviderEmail}} ({{.ProviderEmail}}){{end}}</li>{{end}}
+      </ul>
+    {{end}}
+    <div class="row">
+      {{range .Providers}}
+        <form method="post" action="/settings/link/{{.ID}}">
+          <input type="hidden" name="csrf" value="{{index $.CSRF (printf "link:%s" .ID)}}">
+          <button class="btn btn-sm" type="submit">Link {{.Label}}</button>
+        </form>
+      {{end}}
+    </div>
+  </section>
+  {{end}}
+
+  <section class="card">
+    <h2>Export Your Library</h2>
+    <p class="small muted">Download your complete library, read-throughs, progress logs, reviews, and custom shelves anytime.</p>
+    <div class="row">
+      <a class="btn btn-sm" href="/settings/export.json">Download JSON</a>
+      <a class="btn btn-sm" href="/settings/export.csv">Download CSV</a>
+    </div>
+  </section>
+</div>
+{{end}}

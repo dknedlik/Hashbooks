@@ -1,0 +1,394 @@
+// Command pagezero runs the single-binary PageZero reading tracker server and
+// offline store maintenance subcommands (backup, verify, inspect, salvage).
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"runtime/debug"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"pagezero/internal/catalog"
+	"pagezero/internal/mcp"
+	"pagezero/internal/service"
+	"pagezero/internal/store"
+	"pagezero/internal/web"
+)
+
+func main() {
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+}
+
+func run(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+		return runServe(args, stdout, stderr)
+	}
+	sub := args[0]
+	rest := args[1:]
+	switch sub {
+	case "serve":
+		return runServe(rest, stdout, stderr)
+	case "backup":
+		return runBackup(rest, stdout, stderr)
+	case "verify":
+		return runVerify(rest, stdout, stderr)
+	case "inspect":
+		return runInspect(rest, stdout, stderr)
+	case "salvage":
+		return runSalvage(rest, stdout, stderr)
+	case "-h", "--help", "help":
+		printUsage(stdout)
+		return 0
+	default:
+		_, _ = fmt.Fprintf(stderr, "unknown subcommand %q\n\n", sub)
+		printUsage(stderr)
+		return 2
+	}
+}
+
+func printUsage(w io.Writer) {
+	_, _ = fmt.Fprintln(w, `Usage: pagezero <command> [flags]
+
+Commands:
+  serve    Start the HTTP server (default when omitted)
+  backup   Create and verify a point-in-time store backup
+  verify   Verify snapshot, WAL, invariants, and TOTP key in a store directory
+  inspect  Print a diagnostic report for a store directory
+  salvage  Recover a snapshot and valid WAL prefix into a clean directory`)
+}
+
+func envString(key, fallback string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func envBool(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(key))) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+func parseMemLimit(raw string) (int64, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, errors.New("empty memory limit")
+	}
+	split := 0
+	for split < len(s) && s[split] >= '0' && s[split] <= '9' {
+		split++
+	}
+	if split == 0 {
+		return 0, fmt.Errorf("invalid memory limit %q", raw)
+	}
+	num, err := strconv.ParseInt(s[:split], 10, 64)
+	if err != nil || num <= 0 {
+		return 0, fmt.Errorf("invalid memory limit %q", raw)
+	}
+	unit := strings.ToLower(strings.TrimSpace(s[split:]))
+	var mult int64
+	switch unit {
+	case "", "b":
+		mult = 1
+	case "k", "kb":
+		mult = 1000
+	case "ki", "kib":
+		mult = 1 << 10
+	case "m", "mb":
+		mult = 1_000_000
+	case "mi", "mib":
+		mult = 1 << 20
+	case "g", "gb":
+		mult = 1_000_000_000
+	case "gi", "gib":
+		mult = 1 << 30
+	case "t", "tb":
+		mult = 1_000_000_000_000
+	case "ti", "tib":
+		mult = 1 << 40
+	default:
+		return 0, fmt.Errorf("unknown memory unit %q in %q", unit, raw)
+	}
+	const maxInt64 = int64(^uint64(0) >> 1)
+	if num > maxInt64/mult {
+		return 0, fmt.Errorf("memory limit %q overflows int64", raw)
+	}
+	return num * mult, nil
+}
+
+func runServe(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	addr := fs.String("addr", envString("PZ_ADDR", ":8080"), "HTTP listen address")
+	dataDir := fs.String("data", envString("PZ_DATA", "./data"), "Store data directory")
+	coversDir := fs.String("covers", envString("PZ_COVERS", ""), "Cover cache directory (default <data>/covers)")
+	baseURL := fs.String("base-url", envString("PZ_BASE_URL", ""), "Public base URL for OAuth callbacks and Origin checks")
+	insecureHTTP := fs.Bool("insecure-http", envBool("PZ_INSECURE_HTTP"), "Allow plain HTTP cookies (local development only)")
+	disableRemote := fs.Bool("disable-remote", envBool("PZ_DISABLE_REMOTE"), "Disable remote Open Library lookups and cover fetches")
+	memLimitStr := fs.String("mem-limit", envString("PZ_MEM_LIMIT", ""), "Go runtime memory limit (e.g. 3200MiB, 4GiB)")
+
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	logger := slog.New(slog.NewTextHandler(stdout, nil))
+
+	var memLimitBytes int64
+	if strings.TrimSpace(*memLimitStr) != "" {
+		n, err := parseMemLimit(*memLimitStr)
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
+			return 2
+		}
+		memLimitBytes = n
+		debug.SetMemoryLimit(memLimitBytes)
+	}
+
+	resolvedCovers := strings.TrimSpace(*coversDir)
+	if resolvedCovers == "" {
+		resolvedCovers = filepath.Join(*dataDir, "covers")
+	}
+
+	appleKeyPath := strings.TrimSpace(os.Getenv("PZ_APPLE_PRIVATE_KEY_PATH"))
+	var applePEM string
+	if appleKeyPath != "" {
+		b, err := os.ReadFile(appleKeyPath)
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "error reading PZ_APPLE_PRIVATE_KEY_PATH %q: %v\n", appleKeyPath, err)
+			return 1
+		}
+		applePEM = string(b)
+	}
+
+	googleCfg := web.OAuthConfig{
+		ClientID:     strings.TrimSpace(os.Getenv("PZ_GOOGLE_CLIENT_ID")),
+		ClientSecret: strings.TrimSpace(os.Getenv("PZ_GOOGLE_CLIENT_SECRET")),
+	}
+	githubCfg := web.OAuthConfig{
+		ClientID:     strings.TrimSpace(os.Getenv("PZ_GITHUB_CLIENT_ID")),
+		ClientSecret: strings.TrimSpace(os.Getenv("PZ_GITHUB_CLIENT_SECRET")),
+	}
+	appleCfg := web.AppleOAuthConfig{
+		ClientID:      strings.TrimSpace(os.Getenv("PZ_APPLE_CLIENT_ID")),
+		TeamID:        strings.TrimSpace(os.Getenv("PZ_APPLE_TEAM_ID")),
+		KeyID:         strings.TrimSpace(os.Getenv("PZ_APPLE_KEY_ID")),
+		PrivateKeyPEM: applePEM,
+	}
+
+	var providers []string
+	if googleCfg.ClientID != "" && googleCfg.ClientSecret != "" {
+		providers = append(providers, "google")
+	}
+	if githubCfg.ClientID != "" && githubCfg.ClientSecret != "" {
+		providers = append(providers, "github")
+	}
+	if appleCfg.ClientID != "" && appleCfg.TeamID != "" && appleCfg.KeyID != "" && appleCfg.PrivateKeyPEM != "" {
+		providers = append(providers, "apple")
+	}
+
+	st, err := store.Open(*dataDir, store.Options{})
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "error opening store %q: %v\n", *dataDir, err)
+		return 1
+	}
+	defer func() {
+		if cerr := st.Close(); cerr != nil {
+			logger.Error("store close failed", "err", cerr)
+		}
+	}()
+
+	svc := service.New(st, service.Options{})
+	cat := catalog.New(st, svc, catalog.Options{
+		CoverDir:      resolvedCovers,
+		DisableRemote: *disableRemote,
+	})
+	mcpSrv := mcp.New(svc, cat)
+	webSrv, err := web.New(st, svc, cat, mcpSrv, web.Options{
+		InsecureHTTP: *insecureHTTP,
+		BaseURL:      strings.TrimSpace(*baseURL),
+		Google:       googleCfg,
+		GitHub:       githubCfg,
+		Apple:        appleCfg,
+	})
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "error initializing web server: %v\n", err)
+		return 1
+	}
+
+	srv := &http.Server{
+		Addr:              *addr,
+		Handler:           webSrv,
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	logger.Info("pagezero starting",
+		"addr", *addr,
+		"data", *dataDir,
+		"covers", resolvedCovers,
+		"lsn", st.LSN(),
+		"oauth_providers", strings.Join(providers, ","),
+		"mem_limit_bytes", memLimitBytes,
+		"insecure_http", *insecureHTTP,
+		"disable_remote", *disableRemote,
+	)
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	errCh := make(chan error, 1)
+	go func() {
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+		close(errCh)
+	}()
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "server error: %v\n", err)
+			return 1
+		}
+		return 0
+	case <-ctx.Done():
+		logger.Info("shutdown signal received")
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			logger.Error("graceful shutdown failed", "err", err)
+			return 1
+		}
+		logger.Info("pagezero stopped cleanly", "lsn", st.LSN())
+		return 0
+	}
+}
+
+func runBackup(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("backup", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	dataDir := fs.String("data", envString("PZ_DATA", "./data"), "Source store directory")
+	outDir := fs.String("out", "", "Destination backup directory")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if strings.TrimSpace(*outDir) == "" {
+		_, _ = fmt.Fprintln(stderr, "error: -out is required")
+		return 2
+	}
+	st, err := store.Open(*dataDir, store.Options{})
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "error opening store %q: %v\n", *dataDir, err)
+		return 1
+	}
+	backupErr := st.Backup(*outDir)
+	closeErr := st.Close()
+	if backupErr != nil {
+		_, _ = fmt.Fprintf(stderr, "error creating backup: %v\n", backupErr)
+		return 1
+	}
+	if closeErr != nil {
+		_, _ = fmt.Fprintf(stderr, "error closing store: %v\n", closeErr)
+		return 1
+	}
+	lsn, err := store.VerifyBackup(*outDir)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "error verifying backup %q: %v\n", *outDir, err)
+		return 1
+	}
+	_, _ = fmt.Fprintf(stdout, "Backup complete and verified: %s (LSN %d)\n", *outDir, lsn)
+	return 0
+}
+
+func runVerify(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	dataDir := fs.String("data", envString("PZ_DATA", "./data"), "Store directory to verify")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	lsn, err := store.VerifyBackup(*dataDir)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "verification failed: %v\n", err)
+		return 1
+	}
+	_, _ = fmt.Fprintf(stdout, "Verified OK: %s (LSN %d)\n", *dataDir, lsn)
+	return 0
+}
+
+func runInspect(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("inspect", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	dataDir := fs.String("data", envString("PZ_DATA", "./data"), "Store directory to inspect")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	rep, err := store.InspectDir(*dataDir)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "inspect failed: %v\n", err)
+		return 1
+	}
+	_, _ = fmt.Fprintf(stdout,
+		"Directory:         %s\n"+
+			"Snapshot:          exists=%t valid=%t lsn=%d\n"+
+			"Prev Snapshot:     exists=%t valid=%t lsn=%d\n"+
+			"WAL:               bytes=%d valid_frames=%d valid_lsn=%d corrupt_offset=%d trailing_bytes=%d\n"+
+			"TOTP Key Present:  %t\n",
+		*dataDir,
+		rep.SnapshotExists, rep.SnapshotValid, rep.SnapshotLSN,
+		rep.PrevSnapshotExists, rep.PrevSnapshotValid, rep.PrevSnapshotLSN,
+		rep.WALBytes, rep.WALValidFrames, rep.WALValidLSN, rep.WALCorruptOffset, rep.WALTrailingBytes,
+		rep.HasTOTPKey,
+	)
+	return 0
+}
+
+func runSalvage(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("salvage", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	dataDir := fs.String("data", "", "Source store directory")
+	outDir := fs.String("out", "", "Destination empty directory for salvaged store")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if strings.TrimSpace(*dataDir) == "" || strings.TrimSpace(*outDir) == "" {
+		_, _ = fmt.Fprintln(stderr, "error: -data and -out are required")
+		return 2
+	}
+	rep, err := store.SalvageDir(*dataDir, *outDir)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "salvage failed: %v\n", err)
+		return 1
+	}
+	_, _ = fmt.Fprintf(stdout,
+		"Salvage complete:  %s -> %s\n"+
+			"Used Prev Snap:    %t\n"+
+			"Recovered Frames:  %d\n"+
+			"Recovered LSN:     %d\n"+
+			"Stopped At Offset: %d\n"+
+			"Dropped Bytes:     %d\n",
+		*dataDir, *outDir,
+		rep.UsedPrevSnapshot,
+		rep.RecoveredFrames,
+		rep.RecoveredLSN,
+		rep.StoppedAtOffset,
+		rep.DroppedBytes,
+	)
+	return 0
+}

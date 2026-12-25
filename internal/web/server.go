@@ -1,0 +1,870 @@
+// Package web implements PageZero's Zero-JS server-rendered HTTP interface
+// using only the Go standard library.
+package web
+
+import (
+	"bytes"
+	"container/list"
+	"crypto/rand"
+	"crypto/subtle"
+	"embed"
+	"errors"
+	"fmt"
+	"html/template"
+	"io/fs"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"pagezero/internal/catalog"
+	"pagezero/internal/mcp"
+	"pagezero/internal/model"
+	"pagezero/internal/service"
+	"pagezero/internal/store"
+)
+
+//go:embed templates/*.html
+var templateFS embed.FS
+
+//go:embed static/*
+var staticFS embed.FS
+
+const (
+	baseCSPPrefix = "default-src 'self'; script-src 'none'; style-src 'self'; img-src 'self'; form-action "
+	baseCSPSuffix = "; frame-ancestors 'none'; base-uri 'none'"
+
+	defaultMaxBody = 1 << 20  // 1 MiB
+	maxImportBody  = 26 << 20 // 26 MiB (25 MiB CSV + multipart overhead)
+
+	totpPendingTTL      = 10 * time.Minute
+	maxPendingTOTP      = 2048
+	oauth2FAPendingTTL  = 5 * time.Minute
+	maxPendingOAuth2FA  = 2048
+	stagedLinkTTL       = 2 * time.Minute
+	maxStagedLinks      = 2048
+	oneTimeTokenTTL     = 5 * time.Minute
+	maxRateLimitEntries = 8192
+)
+
+// Options configures a Web Server instance.
+type Options struct {
+	InsecureHTTP bool
+	BaseURL      string
+	Issuer       string
+	Now          func() time.Time
+	HTTPClient   *http.Client
+
+	Google OAuthConfig
+	GitHub OAuthConfig
+	Apple  AppleOAuthConfig
+
+	// DisableRateLimit disables IP token-bucket limiting (useful for benchmarks/tests).
+	DisableRateLimit bool
+}
+
+// Server serves PageZero's Zero-JS HTML app, covers, static assets, and optional MCP endpoint.
+type Server struct {
+	st     *store.Store
+	svc    *service.Service
+	cat    *catalog.Catalog
+	mcpSrv *mcp.Server
+	opts   Options
+	mux    *http.ServeMux
+
+	pages          map[string]*template.Template
+	importHeadTmpl *template.Template
+	importFootTmpl *template.Template
+	staticSub      fs.FS
+	htmlCSP        string
+
+	oauthKey  [32]byte
+	appleJWKS appleJWKSCache
+
+	oauth2FAMu      sync.Mutex
+	oauth2FAPending map[string]pendingOAuth2FA
+
+	stagedLinksMu sync.Mutex
+	stagedLinks   map[string]stagedOAuthLink
+
+	totpMu      sync.Mutex
+	totpPending map[[32]byte]pendingTOTP
+
+	tokFlashMu sync.Mutex
+	tokFlash   map[string]oneTimeToken
+
+	genLimit  *ipLimiter
+	authLimit *ipLimiter
+}
+
+type pendingOAuth2FA struct {
+	userID  uint32
+	expires time.Time
+}
+
+type stagedOAuthLink struct {
+	provider       string
+	subjectID      string
+	email          string
+	displayName    string
+	emailVerified  bool
+	expectedUserID uint32
+	expires        time.Time
+}
+
+type pendingTOTP struct {
+	secret  []byte
+	uri     string
+	base32  string
+	expires time.Time
+}
+
+type oneTimeToken struct {
+	userID  uint32
+	label   string
+	raw     string
+	expires time.Time
+}
+
+type rateBucket struct {
+	key      string
+	tokens   float64
+	lastSeen time.Time
+}
+
+type ipLimiter struct {
+	mu      sync.Mutex
+	rate    float64
+	burst   float64
+	now     func() time.Time
+	buckets map[string]*list.Element
+	lru     *list.List
+}
+
+func newIPLimiter(rate, burst float64, now func() time.Time) *ipLimiter {
+	return &ipLimiter{
+		rate:    rate,
+		burst:   burst,
+		now:     now,
+		buckets: make(map[string]*list.Element),
+		lru:     list.New(),
+	}
+}
+
+func (l *ipLimiter) allow(ip string) bool {
+	if l == nil {
+		return true
+	}
+	now := l.now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if elem, ok := l.buckets[ip]; ok {
+		b := elem.Value.(*rateBucket)
+		elapsed := now.Sub(b.lastSeen).Seconds()
+		if elapsed > 0 {
+			b.tokens = min(l.burst, b.tokens+elapsed*l.rate)
+		}
+		b.lastSeen = now
+		l.lru.MoveToFront(elem)
+		if b.tokens < 1 {
+			return false
+		}
+		b.tokens--
+		return true
+	}
+	if len(l.buckets) >= maxRateLimitEntries {
+		if back := l.lru.Back(); back != nil {
+			oldest := back.Value.(*rateBucket)
+			delete(l.buckets, oldest.key)
+			l.lru.Remove(back)
+		}
+	}
+	b := &rateBucket{key: ip, tokens: l.burst - 1, lastSeen: now}
+	l.buckets[ip] = l.lru.PushFront(b)
+	return true
+}
+
+func cspOrigin(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "https" && scheme != "http" {
+		return ""
+	}
+	origin := scheme + "://" + u.Host
+	if strings.ContainsAny(origin, ";'\" \t\r\n") {
+		return ""
+	}
+	return origin
+}
+
+func buildCSP(opts Options) string {
+	origins := []string{"'self'"}
+	seen := map[string]bool{"'self'": true}
+	addOrigin := func(raw string) {
+		if o := cspOrigin(raw); o != "" && !seen[o] {
+			seen[o] = true
+			origins = append(origins, o)
+		}
+	}
+	if opts.Google.enabled() {
+		addOrigin(firstNonEmpty(opts.Google.AuthURL, "https://accounts.google.com/o/oauth2/v2/auth"))
+	}
+	if opts.GitHub.enabled() {
+		addOrigin(firstNonEmpty(opts.GitHub.AuthURL, "https://github.com/login/oauth/authorize"))
+	}
+	if opts.Apple.enabled() {
+		addOrigin(firstNonEmpty(opts.Apple.AuthURL, "https://appleid.apple.com/auth/authorize"))
+	}
+	return baseCSPPrefix + strings.Join(origins, " ") + baseCSPSuffix
+}
+
+// New constructs a Server ready to handle HTTP requests via ServeHTTP.
+func New(st *store.Store, svc *service.Service, cat *catalog.Catalog, mcpSrv *mcp.Server, opts Options) (*Server, error) {
+	if st == nil || svc == nil || cat == nil {
+		return nil, errors.New("store, service, and catalog are required")
+	}
+	if opts.Now == nil {
+		opts.Now = time.Now
+	}
+	if strings.TrimSpace(opts.Issuer) == "" {
+		opts.Issuer = "PageZero"
+	}
+	sub, err := fs.Sub(staticFS, "static")
+	if err != nil {
+		return nil, err
+	}
+	var oauthKey [32]byte
+	if _, err := rand.Read(oauthKey[:]); err != nil {
+		return nil, err
+	}
+	s := &Server{
+		st:              st,
+		svc:             svc,
+		cat:             cat,
+		mcpSrv:          mcpSrv,
+		opts:            opts,
+		mux:             http.NewServeMux(),
+		pages:           make(map[string]*template.Template),
+		staticSub:       sub,
+		htmlCSP:         buildCSP(opts),
+		oauthKey:        oauthKey,
+		oauth2FAPending: make(map[string]pendingOAuth2FA),
+		stagedLinks:     make(map[string]stagedOAuthLink),
+		totpPending:     make(map[[32]byte]pendingTOTP),
+		tokFlash:        make(map[string]oneTimeToken),
+	}
+	if !opts.DisableRateLimit {
+		s.genLimit = newIPLimiter(20, 60, opts.Now)
+		s.authLimit = newIPLimiter(2, 10, opts.Now)
+	}
+	if err := s.parseTemplates(); err != nil {
+		return nil, err
+	}
+	s.registerRoutes()
+	return s, nil
+}
+
+func (s *Server) now() time.Time { return s.opts.Now().UTC() }
+
+func (s *Server) parseTemplates() error {
+	funcs := template.FuncMap{
+		"join":       strings.Join,
+		"formatName": formatLabel,
+		"statusName": statusLabel,
+		"paceName":   paceLabel,
+		"focusName":  focusLabel,
+		"outcomeStr": outcomeLabel,
+		"ratingStr":  ratingLabel,
+		"ratingPct": func(r model.Rating) int {
+			return int(r) * 5
+		},
+		"dateStr": func(d model.Date) string {
+			return d.String()
+		},
+		"timeStr": func(ts int64) string {
+			if ts == 0 {
+				return ""
+			}
+			return time.Unix(ts, 0).UTC().Format("2006-01-02")
+		},
+		"yearStr": func(y int16) string {
+			if y == 0 {
+				return ""
+			}
+			return fmt.Sprintf("%d", y)
+		},
+		"audioStr": formatAudioDuration,
+		"hasMood": func(mask, bit model.MoodMask) bool {
+			return mask.Has(bit)
+		},
+		"hasShelf": func(mask uint64, slot uint8) bool {
+			return mask&(uint64(1)<<slot) != 0
+		},
+		"hasOwned": func(mask, bit model.OwnedFormats) bool {
+			return mask&bit != 0
+		},
+		"moodList": func(m model.MoodMask) []string {
+			return m.Strings()
+		},
+		"genreList": func(m model.GenreThemeMask) []string {
+			return m.Strings()
+		},
+		"scopeLabel": scopeLabel,
+		"add":        func(a, b int) int { return a + b },
+		"mul":        func(a, b int) int { return a * b },
+		"pct": func(cur, total uint64) int {
+			if total == 0 {
+				return 0
+			}
+			return min(100, int(cur*100/total))
+		},
+		"float1": func(v float64) string {
+			return fmt.Sprintf("%.1f", v)
+		},
+		"float2": func(v float64) string {
+			return fmt.Sprintf("%.2f", v)
+		},
+		"unitName": func(u model.ProgressUnit) string {
+			switch u {
+			case model.UnitPages:
+				return "pages"
+			case model.UnitPercent:
+				return "%"
+			case model.UnitAudioSeconds:
+				return "min"
+			default:
+				return ""
+			}
+		},
+		"unitVal": func(u model.ProgressUnit, v uint32) uint32 {
+			if u == model.UnitAudioSeconds {
+				return v / 60
+			}
+			return v
+		},
+	}
+
+	pageFiles := []string{
+		"landing.html",
+		"auth.html",
+		"shelf.html",
+		"book.html",
+		"add.html",
+		"import.html",
+		"import_detail.html",
+		"stats.html",
+		"settings.html",
+		"link_complete.html",
+		"error.html",
+	}
+	for _, name := range pageFiles {
+		t, err := template.New("base.html").Funcs(funcs).ParseFS(templateFS, "templates/base.html", "templates/"+name)
+		if err != nil {
+			return fmt.Errorf("parse template %s: %w", name, err)
+		}
+		s.pages[name] = t
+	}
+
+	var err error
+	s.importHeadTmpl, err = template.New("import_stream_head.html").Funcs(funcs).ParseFS(templateFS, "templates/import_stream_head.html")
+	if err != nil {
+		return err
+	}
+	s.importFootTmpl, err = template.New("import_stream_foot.html").Funcs(funcs).ParseFS(templateFS, "templates/import_stream_foot.html")
+	if err != nil {
+		return err
+	}
+	return nil
+}
+
+func (s *Server) registerRoutes() {
+	// Static & PWA
+	s.mux.HandleFunc("GET /static/", s.handleStatic)
+	s.mux.HandleFunc("GET /manifest.webmanifest", s.handleManifest)
+
+	// Covers
+	s.mux.HandleFunc("GET /covers/edition/{id}", s.handleEditionCover)
+	s.mux.HandleFunc("GET /covers/{file}", s.handleCoverFile)
+
+	// Auth & Landing
+	s.mux.HandleFunc("GET /", s.handleRoot)
+	s.mux.HandleFunc("GET /login", s.handleLoginGet)
+	s.mux.HandleFunc("POST /login", s.handleLoginPost)
+	s.mux.HandleFunc("GET /register", s.handleRegisterGet)
+	s.mux.HandleFunc("POST /register", s.handleRegisterPost)
+	s.mux.HandleFunc("POST /logout", s.handleLogout)
+	s.mux.HandleFunc("POST /auth/totp", s.handleAuthTOTPPost)
+	s.mux.HandleFunc("POST /auth/{provider}", s.handleOAuthStart)
+	s.mux.HandleFunc("GET /auth/{provider}/callback", s.handleOAuthCallback)
+	s.mux.HandleFunc("POST /auth/{provider}/callback", s.handleOAuthCallback)
+
+	// Reading App
+	s.mux.HandleFunc("GET /shelf", s.handleShelf)
+	s.mux.HandleFunc("GET /book/{id}", s.handleBookGet)
+	s.mux.HandleFunc("POST /book/{id}/status", s.handleBookStatus)
+	s.mux.HandleFunc("POST /book/{id}/progress", s.handleBookProgress)
+	s.mux.HandleFunc("POST /book/{id}/reread", s.handleBookReRead)
+	s.mux.HandleFunc("POST /book/{id}/finish", s.handleBookFinish)
+	s.mux.HandleFunc("POST /book/{id}/dnf", s.handleBookDNF)
+	s.mux.HandleFunc("POST /book/{id}/review", s.handleBookReview)
+	s.mux.HandleFunc("POST /book/{id}/overrides", s.handleBookOverrides)
+	s.mux.HandleFunc("POST /book/{id}/shelves", s.handleBookShelves)
+	s.mux.HandleFunc("POST /book/{id}/edition", s.handleBookEdition)
+
+	// Discovery & Add
+	s.mux.HandleFunc("GET /add", s.handleAddGet)
+	s.mux.HandleFunc("POST /add", s.handleAddPost)
+	s.mux.HandleFunc("POST /add/manual", s.handleAddManual)
+
+	// Imports
+	s.mux.HandleFunc("GET /import", s.handleImportGet)
+	s.mux.HandleFunc("POST /import", s.handleImportPost)
+	s.mux.HandleFunc("GET /import/{jobID}", s.handleImportDetail)
+	s.mux.HandleFunc("POST /import/{jobID}/resolve", s.handleImportResolve)
+
+	// Analytics
+	s.mux.HandleFunc("GET /stats", s.handleStats)
+
+	// Settings & Export
+	s.mux.HandleFunc("GET /settings", s.handleSettingsGet)
+	s.mux.HandleFunc("POST /settings/profile", s.handleSettingsProfile)
+	s.mux.HandleFunc("POST /settings/password", s.handleSettingsPassword)
+	s.mux.HandleFunc("POST /settings/totp/setup", s.handleTOTPSetup)
+	s.mux.HandleFunc("POST /settings/totp/enable", s.handleTOTPEnable)
+	s.mux.HandleFunc("POST /settings/totp/disable", s.handleTOTPDisable)
+	s.mux.HandleFunc("POST /settings/shelves/create", s.handleShelfCreate)
+	s.mux.HandleFunc("POST /settings/shelves/rename", s.handleShelfRename)
+	s.mux.HandleFunc("POST /settings/shelves/delete", s.handleShelfDelete)
+	s.mux.HandleFunc("POST /settings/tokens/create", s.handleTokenCreate)
+	s.mux.HandleFunc("POST /settings/tokens/revoke", s.handleTokenRevoke)
+	s.mux.HandleFunc("POST /settings/link/{provider}", s.handleOAuthLinkStart)
+	s.mux.HandleFunc("GET /settings/link/complete", s.handleOAuthLinkCompleteGet)
+	s.mux.HandleFunc("POST /settings/link/complete", s.handleOAuthLinkCompletePost)
+	s.mux.HandleFunc("GET /settings/export.json", s.handleExportJSON)
+	s.mux.HandleFunc("GET /settings/export.csv", s.handleExportCSV)
+}
+
+// ServeHTTP applies global security headers, body limits, and rate limiting before routing.
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// MCP sets its own strict API CSP and Bearer auth.
+	if r.URL.Path == "/mcp" {
+		if s.mcpSrv == nil {
+			w.Header().Set("Content-Security-Policy", s.htmlCSP)
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			w.Header().Set("Referrer-Policy", "same-origin")
+			w.Header().Set("Cache-Control", "no-store")
+			s.renderError(w, r, http.StatusNotFound, "MCP server is not enabled.")
+			return
+		}
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "same-origin")
+		s.mcpSrv.ServeHTTP(w, r)
+		return
+	}
+
+	w.Header().Set("Content-Security-Policy", s.htmlCSP)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Referrer-Policy", "same-origin")
+	w.Header().Set("Cache-Control", "no-store")
+
+	if !strings.HasPrefix(r.URL.Path, "/static/") && !strings.HasPrefix(r.URL.Path, "/covers/") {
+		if !s.allowRate(r, false) {
+			s.renderError(w, r, http.StatusTooManyRequests, "Too many requests. Please slow down.")
+			return
+		}
+	}
+
+	if r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch || r.Method == http.MethodDelete {
+		limit := int64(defaultMaxBody)
+		if r.URL.Path == "/import" {
+			limit = maxImportBody
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, limit)
+	}
+
+	s.mux.ServeHTTP(w, r)
+}
+
+func clientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
+}
+
+func (s *Server) allowRate(r *http.Request, strict bool) bool {
+	if s.opts.DisableRateLimit {
+		return true
+	}
+	ip := clientIP(r)
+	if strict {
+		return s.authLimit.allow(ip)
+	}
+	return s.genLimit.allow(ip)
+}
+
+func (s *Server) sessionCookieName() string {
+	if s.opts.InsecureHTTP {
+		return "sid"
+	}
+	return "__Host-sid"
+}
+
+func (s *Server) setSessionCookie(w http.ResponseWriter, token string) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     s.sessionCookieName(),
+		Value:    token,
+		Path:     "/",
+		MaxAge:   int((30 * 24 * time.Hour).Seconds()),
+		HttpOnly: true,
+		Secure:   !s.opts.InsecureHTTP,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+func (s *Server) clearSessionCookie(w http.ResponseWriter) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     s.sessionCookieName(),
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   !s.opts.InsecureHTTP,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+func (s *Server) currentSession(r *http.Request) (model.Session, model.User, bool) {
+	c, err := r.Cookie(s.sessionCookieName())
+	if err != nil || c.Value == "" {
+		return model.Session{}, model.User{}, false
+	}
+	sess, user, err := s.svc.AuthenticateSession(c.Value)
+	if err != nil {
+		return model.Session{}, model.User{}, false
+	}
+	return sess, user, true
+}
+
+func (s *Server) requireSession(w http.ResponseWriter, r *http.Request) (model.Session, model.User, bool) {
+	sess, user, ok := s.currentSession(r)
+	if !ok {
+		http.Redirect(w, r, "/login", http.StatusSeeOther)
+		return model.Session{}, model.User{}, false
+	}
+	return sess, user, true
+}
+
+func (s *Server) checkOrigin(r *http.Request) bool {
+	if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" {
+		if sfs != "same-origin" && sfs != "none" {
+			return false
+		}
+	}
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		u, err := url.Parse(origin)
+		if err != nil || u.Scheme == "" || u.Host == "" {
+			return false
+		}
+		scheme := strings.ToLower(u.Scheme)
+		if scheme != "http" && scheme != "https" {
+			return false
+		}
+		if s.opts.BaseURL != "" {
+			bu, err := url.Parse(strings.TrimSpace(s.opts.BaseURL))
+			if err != nil || bu.Scheme == "" || bu.Host == "" {
+				return false
+			}
+			if !strings.EqualFold(scheme, bu.Scheme) || !strings.EqualFold(u.Host, bu.Host) {
+				return false
+			}
+		} else {
+			expectedScheme := "https"
+			if s.opts.InsecureHTTP {
+				expectedScheme = "http"
+			}
+			if !strings.EqualFold(scheme, expectedScheme) || !strings.EqualFold(u.Host, r.Host) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (s *Server) anonCSRFCookieName() string {
+	if s.opts.InsecureHTTP {
+		return "csrf"
+	}
+	return "__Host-csrf"
+}
+
+func (s *Server) ensureAnonCSRF(w http.ResponseWriter, r *http.Request) string {
+	name := s.anonCSRFCookieName()
+	if c, err := r.Cookie(name); err == nil && len(c.Value) >= 32 {
+		return c.Value
+	}
+	tok, err := randomURLString(24)
+	if err != nil {
+		return ""
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     name,
+		Value:    tok,
+		Path:     "/",
+		MaxAge:   3600,
+		HttpOnly: true,
+		Secure:   !s.opts.InsecureHTTP,
+		SameSite: http.SameSiteLaxMode,
+	})
+	return tok
+}
+
+func (s *Server) verifyAnonCSRF(r *http.Request, formToken string) bool {
+	if formToken == "" {
+		return false
+	}
+	c, err := r.Cookie(s.anonCSRFCookieName())
+	if err != nil || c.Value == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(c.Value), []byte(formToken)) == 1
+}
+
+func (s *Server) requireAnonCSRF(w http.ResponseWriter, r *http.Request) bool {
+	if !s.checkOrigin(r) {
+		s.renderError(w, r, http.StatusForbidden, "Cross-site request blocked.")
+		return false
+	}
+	if err := r.ParseForm(); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			s.renderError(w, r, http.StatusRequestEntityTooLarge, "Request exceeds size limit.")
+			return false
+		}
+		s.renderError(w, r, http.StatusBadRequest, "Invalid form submission.")
+		return false
+	}
+	if !s.verifyAnonCSRF(r, r.FormValue("csrf")) {
+		s.renderError(w, r, http.StatusForbidden, "Invalid or missing CSRF token. Reload the page and try again.")
+		return false
+	}
+	return true
+}
+
+func (s *Server) requireCSRF(w http.ResponseWriter, r *http.Request, sess model.Session, action string) bool {
+	if !s.checkOrigin(r) {
+		s.renderError(w, r, http.StatusForbidden, "Cross-site request blocked.")
+		return false
+	}
+	if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") {
+		if err := r.ParseMultipartForm(4 << 20); err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				s.renderError(w, r, http.StatusRequestEntityTooLarge, "Upload exceeds size limit.")
+				return false
+			}
+			s.renderError(w, r, http.StatusBadRequest, "Invalid multipart form.")
+			return false
+		}
+	} else {
+		if err := r.ParseForm(); err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				s.renderError(w, r, http.StatusRequestEntityTooLarge, "Request exceeds size limit.")
+				return false
+			}
+			s.renderError(w, r, http.StatusBadRequest, "Invalid form submission.")
+			return false
+		}
+	}
+	token := r.FormValue("csrf")
+	if token == "" || !service.VerifyCSRF(sess.CSRFSecret, action, token) {
+		s.renderError(w, r, http.StatusForbidden, "Invalid or missing CSRF token.")
+		return false
+	}
+	return true
+}
+
+func (s *Server) flashCookieName(kind string) string {
+	prefix := "__Host-pz_"
+	if s.opts.InsecureHTTP {
+		prefix = "pz_"
+	}
+	return prefix + kind
+}
+
+func (s *Server) setFlash(w http.ResponseWriter, kind, msg string) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     s.flashCookieName(kind),
+		Value:    url.QueryEscape(msg),
+		Path:     "/",
+		MaxAge:   60,
+		HttpOnly: true,
+		Secure:   !s.opts.InsecureHTTP,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+func (s *Server) popFlash(w http.ResponseWriter, r *http.Request) (msg, errMsg string) {
+	for _, item := range []struct {
+		kind string
+		dst  *string
+	}{{"msg", &msg}, {"err", &errMsg}} {
+		name := s.flashCookieName(item.kind)
+		if c, err := r.Cookie(name); err == nil && c.Value != "" {
+			if decoded, err := url.QueryUnescape(c.Value); err == nil {
+				*item.dst = decoded
+			}
+			http.SetCookie(w, &http.Cookie{
+				Name:     name,
+				Value:    "",
+				Path:     "/",
+				MaxAge:   -1,
+				HttpOnly: true,
+				Secure:   !s.opts.InsecureHTTP,
+				SameSite: http.SameSiteLaxMode,
+			})
+		}
+	}
+	return msg, errMsg
+}
+
+func (s *Server) tokFlashCookieName() string {
+	if s.opts.InsecureHTTP {
+		return "pz_newtok"
+	}
+	return "__Host-pz_newtok"
+}
+
+func (s *Server) storeOneTimeToken(w http.ResponseWriter, userID uint32, label, raw string) {
+	id, err := randomURLString(16)
+	if err != nil {
+		return
+	}
+	now := s.now()
+	s.tokFlashMu.Lock()
+	for k, v := range s.tokFlash {
+		if now.After(v.expires) {
+			delete(s.tokFlash, k)
+		}
+	}
+	s.tokFlash[id] = oneTimeToken{userID: userID, label: label, raw: raw, expires: now.Add(oneTimeTokenTTL)}
+	s.tokFlashMu.Unlock()
+	http.SetCookie(w, &http.Cookie{
+		Name:     s.tokFlashCookieName(),
+		Value:    id,
+		Path:     "/",
+		MaxAge:   int(oneTimeTokenTTL.Seconds()),
+		HttpOnly: true,
+		Secure:   !s.opts.InsecureHTTP,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+func (s *Server) popOneTimeToken(w http.ResponseWriter, r *http.Request, userID uint32) (label, raw string) {
+	name := s.tokFlashCookieName()
+	c, err := r.Cookie(name)
+	if err != nil || c.Value == "" {
+		return "", ""
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     name,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   !s.opts.InsecureHTTP,
+		SameSite: http.SameSiteLaxMode,
+	})
+	s.tokFlashMu.Lock()
+	tok, ok := s.tokFlash[c.Value]
+	delete(s.tokFlash, c.Value)
+	s.tokFlashMu.Unlock()
+	if !ok || tok.userID != userID || s.now().After(tok.expires) {
+		return "", ""
+	}
+	return tok.label, tok.raw
+}
+
+type pageBase struct {
+	Title     string
+	Nav       string
+	User      *model.User
+	CSRF      map[string]string
+	FlashMsg  string
+	FlashErr  string
+	BodyClass string
+}
+
+func (s *Server) baseData(w http.ResponseWriter, r *http.Request, title, nav string, user *model.User, sess *model.Session, actions ...string) pageBase {
+	msg, errMsg := s.popFlash(w, r)
+	var csrf map[string]string
+	if sess != nil && len(actions) > 0 {
+		csrf = make(map[string]string, len(actions))
+		for _, a := range actions {
+			csrf[a] = service.SignCSRF(sess.CSRFSecret, a)
+		}
+	}
+	return pageBase{
+		Title:    title,
+		Nav:      nav,
+		User:     user,
+		CSRF:     csrf,
+		FlashMsg: msg,
+		FlashErr: errMsg,
+	}
+}
+
+func (s *Server) render(w http.ResponseWriter, tmplName string, status int, data any) {
+	t, ok := s.pages[tmplName]
+	if !ok {
+		http.Error(w, "template not found", http.StatusInternalServerError)
+		return
+	}
+	var buf bytes.Buffer
+	if err := t.ExecuteTemplate(&buf, "base", data); err != nil {
+		http.Error(w, "template render error", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(status)
+	_, _ = w.Write(buf.Bytes())
+}
+
+func (s *Server) renderError(w http.ResponseWriter, r *http.Request, status int, message string) {
+	var userPtr *model.User
+	var sessPtr *model.Session
+	var actions []string
+	if sess, user, ok := s.currentSession(r); ok {
+		userPtr = &user
+		sessPtr = &sess
+		actions = []string{"logout"}
+	}
+	data := struct {
+		pageBase
+		Status  int
+		Heading string
+		Message string
+	}{
+		pageBase: s.baseData(w, r, fmt.Sprintf("%d — PageZero", status), "", userPtr, sessPtr, actions...),
+		Status:   status,
+		Heading:  http.StatusText(status),
+		Message:  message,
+	}
+	s.render(w, "error.html", status, data)
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}

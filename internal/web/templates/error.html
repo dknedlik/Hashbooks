@@ -1,0 +1,9 @@
+{{define "content"}}
+<section class="card empty-state">
+  <h1>{{.Status}} — {{.Heading}}</h1>
+  <p class="muted">{{.Message}}</p>
+  <div class="row">
+    <a class="btn btn-primary" href="{{if .User}}/shelf{{else}}/{{end}}">Go home</a>
+  </div>
+</section>
+{{end}}

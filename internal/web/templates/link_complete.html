@@ -1,0 +1,14 @@
+{{define "content"}}
+<section class="auth-wrap card stack">
+  <h1>Confirm account link</h1>
+  <p class="small muted">
+    Finish linking your <strong>{{.Provider}}</strong> account{{if .Email}} ({{.Email}}){{end}} to <strong>{{.User.Handle}}</strong>.
+  </p>
+  <form method="post" action="/settings/link/complete" class="row">
+    <input type="hidden" name="csrf" value="{{index .CSRF "link:complete"}}">
+    <input type="hidden" name="nonce" value="{{.Nonce}}">
+    <button class="btn btn-primary" type="submit">Confirm link</button>
+    <a class="btn" href="/settings">Cancel</a>
+  </form>
+</section>
+{{end}}

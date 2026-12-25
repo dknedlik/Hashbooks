@@ -1,0 +1,20 @@
+      </ul>
+      {{if .ErrMsg}}
+        <div class="flash flash-err">Import finished with an error: {{.ErrMsg}}</div>
+      {{else}}
+        <div class="flash flash-ok">
+          Import complete: {{.Job.TotalRows}} rows processed ({{.Job.MatchedRows}} matched, {{.Job.NeedsReviewRows}} need review, {{.Job.SkippedRows}} skipped).
+        </div>
+      {{end}}
+      <div class="row">
+        {{if and .Job.ID .Job.NeedsReviewRows}}
+          <a class="btn btn-primary" href="/import/{{.Job.ID}}">Review unmatched rows ({{.Job.NeedsReviewRows}})</a>
+        {{else if .Job.ID}}
+          <a class="btn btn-primary" href="/import/{{.Job.ID}}">View import summary</a>
+        {{end}}
+        <a class="btn" href="/shelf">Go to Shelf</a>
+      </div>
+    </div>
+  </main>
+</body>
+</html>
