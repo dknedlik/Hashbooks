@@ -1,0 +1,459 @@
+package catalog
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"slices"
+	"strconv"
+	"strings"
+
+	"hashbooks/internal/model"
+	"hashbooks/internal/olarchive"
+	"hashbooks/internal/store"
+)
+
+func archiveWorkKey(olWorkNum uint32) string {
+	if olWorkNum == 0 {
+		return ""
+	}
+	return fmt.Sprintf("/works/OL%dW", olWorkNum)
+}
+
+func archiveEditionKey(olEditionNum uint32) string {
+	if olEditionNum == 0 {
+		return ""
+	}
+	return fmt.Sprintf("/books/OL%dM", olEditionNum)
+}
+
+func archiveFormat(f uint8) model.Format {
+	switch f {
+	case olarchive.FormatPrint:
+		return model.FormatPrint
+	case olarchive.FormatEbook:
+		return model.FormatEbook
+	case olarchive.FormatAudiobook:
+		return model.FormatAudiobook
+	default:
+		return model.FormatUnknown
+	}
+}
+
+func archiveEditionToModel(ed olarchive.EditionRecord, workCoverID uint32) model.Edition {
+	format := archiveFormat(ed.Format)
+	out := model.Edition{
+		Title:              model.NormalizeWhitespace(ed.Title),
+		Format:             format,
+		OpenLibraryKey:     archiveEditionKey(ed.OLEditionNum),
+		OpenLibraryCoverID: ed.CoverID,
+		PublishYear:        ed.PublishYear,
+		PageCount:          ed.Pages,
+		Publisher:          strings.TrimSpace(ed.Publisher),
+		Language:           strings.TrimPrefix(strings.TrimSpace(ed.Language), "/languages/"),
+	}
+	if out.Format == model.FormatAudiobook {
+		out.PageCount = 0
+	}
+	if out.OpenLibraryCoverID == 0 {
+		out.OpenLibraryCoverID = workCoverID
+	}
+	if ed.ISBN13 != 0 {
+		if s := model.ValidISBN(strconv.FormatUint(ed.ISBN13, 10)); len(s) == 13 {
+			out.ISBN13 = s
+		}
+	}
+	if s := model.ValidISBN(ed.ISBN10); len(s) == 10 {
+		out.ISBN10 = s
+	}
+	if out.ISBN13 == "" && out.ISBN10 != "" {
+		out.ISBN13, _ = model.ISBN10To13(out.ISBN10)
+	}
+	for _, c := range ed.Contributors {
+		person := model.Contributor{
+			Name: model.NormalizeWhitespace(c.Name),
+			Role: model.NormalizeWhitespace(c.Role),
+		}
+		if person.Validate() == nil {
+			out.Contributors = append(out.Contributors, person)
+		}
+	}
+	return out
+}
+
+func archiveMedianPages(editions []olarchive.EditionRecord) uint32 {
+	var pages []uint32
+	for _, ed := range editions {
+		if ed.Format != olarchive.FormatAudiobook && ed.Pages > 0 {
+			pages = append(pages, ed.Pages)
+		}
+	}
+	if len(pages) == 0 {
+		return 0
+	}
+	slices.Sort(pages)
+	mid := len(pages) / 2
+	if len(pages)%2 == 1 {
+		return pages[mid]
+	}
+	return pages[mid-1] + (pages[mid]-pages[mid-1])/2
+}
+
+func archiveEditionScore(ed olarchive.EditionRecord) int {
+	score := 0
+	if ed.CoverID != 0 {
+		score += 4
+	}
+	if ed.ISBN13 != 0 {
+		score += 2
+	}
+	if ed.Pages > 0 {
+		score += 1
+	}
+	if ed.OLEditionNum != 0 {
+		score += 1
+	}
+	return score
+}
+
+func pickArchiveEditionForFormat(rec olarchive.WorkRecord, format model.Format) (olarchive.EditionRecord, bool) {
+	if format == model.FormatUnknown {
+		return olarchive.EditionRecord{}, false
+	}
+	var best olarchive.EditionRecord
+	bestScore := -1
+	found := false
+	for _, ed := range rec.Editions {
+		if archiveFormat(ed.Format) != format {
+			continue
+		}
+		if s := archiveEditionScore(ed); !found || s > bestScore {
+			best = ed
+			bestScore = s
+			found = true
+		}
+	}
+	return best, found
+}
+
+func archiveEditionMatchesISBN(ed olarchive.EditionRecord, isbn string) bool {
+	if isbn == "" {
+		return true
+	}
+	isbnNum, hasNum := olarchive.ParseISBN13(isbn)
+	if hasNum && ed.ISBN13 != 0 && ed.ISBN13 == isbnNum {
+		return true
+	}
+	if ed.ISBN10 != "" {
+		ed10 := model.ValidISBN(ed.ISBN10)
+		if ed10 == isbn {
+			return true
+		}
+		if hasNum {
+			if derived, ok := olarchive.ParseISBN13(ed10); ok && derived == isbnNum {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func pickArchiveEdition(rec olarchive.WorkRecord, edNum uint32, isbn string) (olarchive.EditionRecord, bool) {
+	if len(rec.Editions) == 0 {
+		return olarchive.EditionRecord{}, false
+	}
+	if edNum != 0 {
+		for _, ed := range rec.Editions {
+			if ed.OLEditionNum == edNum {
+				return ed, true
+			}
+		}
+		return olarchive.EditionRecord{}, false
+	}
+	if isbn != "" {
+		for _, ed := range rec.Editions {
+			if archiveEditionMatchesISBN(ed, isbn) {
+				return ed, true
+			}
+		}
+		return olarchive.EditionRecord{}, false
+	}
+	best := rec.Editions[0]
+	bestScore := archiveEditionScore(best)
+	for _, ed := range rec.Editions[1:] {
+		if s := archiveEditionScore(ed); s > bestScore {
+			best = ed
+			bestScore = s
+		}
+	}
+	return best, true
+}
+
+func archiveMetaFromWork(rec olarchive.WorkRecord) model.WorkMeta {
+	return model.WorkMeta{
+		Subtitle:       model.NormalizeWhitespace(rec.Subtitle),
+		Description:    strings.TrimSpace(rec.Description),
+		SeriesName:     model.NormalizeWhitespace(rec.SeriesName),
+		SeriesPosition: model.NormalizeWhitespace(rec.SeriesPosition),
+		Subjects:       cleanStrings(rec.Subjects),
+	}
+}
+
+func (c *Catalog) archiveWorkToHit(rec olarchive.WorkRecord, edNum uint32, isbn string) (SearchHit, model.WorkMeta) {
+	workKey := archiveWorkKey(rec.OLWorkNum)
+	meta := archiveMetaFromWork(rec)
+	var edition model.Edition
+	if edRec, ok := pickArchiveEdition(rec, edNum, isbn); ok {
+		edition = archiveEditionToModel(edRec, rec.CoverID)
+	} else {
+		edition = model.Edition{
+			Title:              model.NormalizeWhitespace(rec.Title),
+			Format:             model.FormatUnknown,
+			OpenLibraryCoverID: rec.CoverID,
+		}
+	}
+	if workKey != "" {
+		if local, ok := c.st.FindWorkByKey(workKey); ok {
+			return SearchHit{Work: local, Edition: edition, EditionCount: len(rec.Editions)}, meta
+		}
+	}
+	w := model.Work{
+		Key:            workKey,
+		Title:          model.NormalizeWhitespace(rec.Title),
+		Authors:        cleanStrings(rec.Authors),
+		Year:           rec.FirstPublishYear,
+		MedianPages:    archiveMedianPages(rec.Editions),
+		GenreThemes:    MapSubjectsToGenres(meta.Subjects),
+		SeedPopularity: rec.SeedPopularity,
+	}
+	if w.Year == 0 {
+		w.Year = edition.PublishYear
+	}
+	return SearchHit{Work: w, Edition: edition, EditionCount: len(rec.Editions)}, meta
+}
+
+func (c *Catalog) archiveLookupISBN(isbn string) (SearchHit, model.WorkMeta, bool, error) {
+	if c.opts.OLArchive == nil || isbn == "" {
+		return SearchHit{}, model.WorkMeta{}, false, nil
+	}
+	isbnNum, ok := olarchive.ParseISBN13(isbn)
+	if !ok {
+		return SearchHit{}, model.WorkMeta{}, false, nil
+	}
+	rec, edNum, found, err := c.opts.OLArchive.LookupISBN13(isbnNum)
+	if err != nil || !found {
+		return SearchHit{}, model.WorkMeta{}, false, err
+	}
+	hit, meta := c.archiveWorkToHit(rec, edNum, isbn)
+	if hit.Work.ID == 0 {
+		if err := hit.Work.Validate(); err != nil {
+			return SearchHit{}, model.WorkMeta{}, false, nil
+		}
+	}
+	return hit, meta, true, nil
+}
+
+func (c *Catalog) archiveLookupBook(workKey, editionKey, isbn string) (SearchHit, model.WorkMeta, bool, error) {
+	if c.opts.OLArchive == nil {
+		return SearchHit{}, model.WorkMeta{}, false, nil
+	}
+	var rec olarchive.WorkRecord
+	var edNum uint32
+	var found bool
+	var err error
+	switch {
+	case editionKey != "":
+		var ok bool
+		edNum, ok = olarchive.ParseOLEditionNum(editionKey)
+		if !ok {
+			return SearchHit{}, model.WorkMeta{}, false, nil
+		}
+		rec, found, err = c.opts.OLArchive.LookupEdition(edNum)
+	case isbn != "":
+		isbnNum, ok := olarchive.ParseISBN13(isbn)
+		if !ok {
+			return SearchHit{}, model.WorkMeta{}, false, nil
+		}
+		rec, edNum, found, err = c.opts.OLArchive.LookupISBN13(isbnNum)
+	case workKey != "":
+		workNum, ok := olarchive.ParseOLWorkNum(workKey)
+		if !ok {
+			return SearchHit{}, model.WorkMeta{}, false, nil
+		}
+		rec, found, err = c.opts.OLArchive.LookupWork(workNum)
+	default:
+		return SearchHit{}, model.WorkMeta{}, false, nil
+	}
+	if err != nil || !found {
+		return SearchHit{}, model.WorkMeta{}, false, err
+	}
+	resolvedWorkKey := archiveWorkKey(rec.OLWorkNum)
+	if workKey != "" && resolvedWorkKey != "" && workKey != resolvedWorkKey {
+		return SearchHit{}, model.WorkMeta{}, false, store.ErrConflict
+	}
+	if edNum != 0 {
+		edRec, ok := pickArchiveEdition(rec, edNum, "")
+		if !ok {
+			return SearchHit{}, model.WorkMeta{}, false, nil
+		}
+		// Never attach an unverified or conflicting caller-supplied ISBN to an archive edition.
+		if isbn != "" && !archiveEditionMatchesISBN(edRec, isbn) {
+			return SearchHit{}, model.WorkMeta{}, false, store.ErrConflict
+		}
+	}
+	hit, meta := c.archiveWorkToHit(rec, edNum, isbn)
+	if hit.Work.ID == 0 {
+		if err := hit.Work.Validate(); err != nil {
+			return SearchHit{}, model.WorkMeta{}, false, nil
+		}
+	}
+	return hit, meta, true, nil
+}
+
+func (c *Catalog) archiveColdSearch(query string, limit int) ([]SearchHit, error) {
+	if c.opts.OLArchive == nil || query == "" || !c.opts.OLArchive.Header().HasColdIndex() {
+		return nil, nil
+	}
+	recs, err := c.opts.OLArchive.SearchCold(query, limit)
+	if err != nil || len(recs) == 0 {
+		return nil, err
+	}
+	hits := make([]SearchHit, 0, len(recs))
+	for _, rec := range recs {
+		hit, _ := c.archiveWorkToHit(rec, 0, "")
+		if hit.Work.ID == 0 && hit.Work.Validate() != nil {
+			continue
+		}
+		hits = append(hits, hit)
+	}
+	return hits, nil
+}
+
+func (c *Catalog) mergeWorkMeta(workID uint32, meta model.WorkMeta) (model.WorkMeta, error) {
+	old, ok := c.st.GetWorkMeta(workID)
+	needsUpdate := !ok ||
+		(old.Subtitle == "" && meta.Subtitle != "") ||
+		(old.Description == "" && meta.Description != "") ||
+		(len(old.Subjects) == 0 && len(meta.Subjects) > 0) ||
+		(old.SeriesName == "" && meta.SeriesName != "") ||
+		(old.SeriesPosition == "" && meta.SeriesPosition != "")
+	if !needsUpdate {
+		return old, nil
+	}
+	merged := old
+	merged.WorkID = workID
+	if merged.Subtitle == "" {
+		merged.Subtitle = meta.Subtitle
+	}
+	if merged.Description == "" {
+		merged.Description = meta.Description
+	}
+	if len(merged.Subjects) == 0 && len(meta.Subjects) > 0 {
+		merged.Subjects = meta.Subjects
+	}
+	if merged.SeriesName == "" {
+		merged.SeriesName = meta.SeriesName
+	}
+	if merged.SeriesPosition == "" {
+		merged.SeriesPosition = meta.SeriesPosition
+	}
+	if err := c.st.PutWorkMeta(merged); err != nil {
+		return old, err
+	}
+	return merged, nil
+}
+
+// OverlayWorkMeta returns existing filled with any missing display metadata
+// (subtitle, description, subjects, series) read from the local L2 archive
+// without mutating L1 store state or writing to the WAL.
+func (c *Catalog) OverlayWorkMeta(work model.Work, existing model.WorkMeta) model.WorkMeta {
+	if c == nil || c.opts.OLArchive == nil {
+		return existing
+	}
+	if existing.Subtitle != "" && existing.Description != "" &&
+		len(existing.Subjects) > 0 && existing.SeriesName != "" && existing.SeriesPosition != "" {
+		return existing
+	}
+	workKey := model.NormalizeOLWorkKey(work.Key)
+	if workKey == "" {
+		return existing
+	}
+	workNum, ok := olarchive.ParseOLWorkNum(workKey)
+	if !ok {
+		return existing
+	}
+	rec, found, err := c.opts.OLArchive.LookupWork(workNum)
+	if err != nil || !found {
+		return existing
+	}
+	out := existing
+	if out.WorkID == 0 {
+		out.WorkID = work.ID
+	}
+	if out.Subtitle == "" {
+		out.Subtitle = model.NormalizeWhitespace(rec.Subtitle)
+	}
+	if out.Description == "" {
+		out.Description = strings.TrimSpace(rec.Description)
+	}
+	if len(out.Subjects) == 0 && len(rec.Subjects) > 0 {
+		out.Subjects = cleanStrings(rec.Subjects)
+	}
+	if out.SeriesName == "" {
+		out.SeriesName = model.NormalizeWhitespace(rec.SeriesName)
+	}
+	if out.SeriesPosition == "" {
+		out.SeriesPosition = model.NormalizeWhitespace(rec.SeriesPosition)
+	}
+	return out
+}
+
+// EnsureWorkMeta lazily hydrates missing description/subjects/series metadata for
+// a work from L2 olarchive first, falling back to L3 Open Library HTTP only on L2 miss.
+func (c *Catalog) EnsureWorkMeta(ctx context.Context, workID uint32) (model.WorkMeta, error) {
+	work, ok := c.st.GetWork(workID)
+	if !ok {
+		return model.WorkMeta{}, store.ErrNotFound
+	}
+	meta, haveMeta := c.st.GetWorkMeta(workID)
+	if haveMeta && meta.Description != "" && len(meta.Subjects) > 0 {
+		return meta, nil
+	}
+	workKey := model.NormalizeOLWorkKey(work.Key)
+	if workKey == "" {
+		return meta, nil
+	}
+	if c.opts.OLArchive != nil {
+		if workNum, ok := olarchive.ParseOLWorkNum(workKey); ok {
+			rec, found, err := c.opts.OLArchive.LookupWork(workNum)
+			if err != nil {
+				return meta, err
+			}
+			if found {
+				l2Meta := archiveMetaFromWork(rec)
+				c.writeMu.Lock()
+				defer c.writeMu.Unlock()
+				return c.mergeWorkMeta(workID, l2Meta)
+			}
+		}
+	}
+	if c.opts.DisableRemote {
+		return meta, nil
+	}
+	ol, err := c.getWorkJSON(ctx, workKey)
+	if err != nil {
+		if errors.Is(err, remoteStatus(http.StatusNotFound)) {
+			return meta, nil
+		}
+		return meta, err
+	}
+	l3Meta := model.WorkMeta{
+		Subtitle:    model.NormalizeWhitespace(ol.Subtitle),
+		Description: description(ol.Description),
+		Subjects:    cleanStrings(ol.Subjects),
+	}
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	return c.mergeWorkMeta(workID, l3Meta)
+}

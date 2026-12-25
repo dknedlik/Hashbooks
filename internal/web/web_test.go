@@ -39,6 +39,7 @@ import (
 	"hashbooks/internal/catalog"
 	"hashbooks/internal/mcp"
 	"hashbooks/internal/model"
+	"hashbooks/internal/olarchive"
 	"hashbooks/internal/service"
 	"hashbooks/internal/store"
 )
@@ -2772,5 +2773,83 @@ func TestAddLiveISBNAndRemoteEditionForLocalWork(t *testing.T) {
 	}
 	if !materialized {
 		t.Fatalf("remote edition /books/OL999M was not materialized: %+v", eds)
+	}
+}
+
+func TestBookDetailOverlaysL2WorkMetaWithoutWALWrites(t *testing.T) {
+	dir := t.TempDir()
+	archPath := filepath.Join(dir, "ol-archive.bin")
+	if _, err := olarchive.Build(archPath, []olarchive.WorkRecord{
+		{
+			OLWorkNum:      777,
+			Title:          "Hyperion",
+			Subtitle:       "The Shrike's Song",
+			Authors:        []string{"Dan Simmons"},
+			Description:    "Seven pilgrims journey to the Time Tombs.",
+			SeriesName:     "Hyperion Cantos",
+			SeriesPosition: "1",
+			Subjects:       []string{"Science fiction", "Pilgrims"},
+		},
+	}, olarchive.WriterOptions{}); err != nil {
+		t.Fatalf("olarchive.Build: %v", err)
+	}
+	arch, err := olarchive.Open(archPath)
+	if err != nil {
+		t.Fatalf("olarchive.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = arch.Close() })
+
+	st, err := store.Open(filepath.Join(dir, "db"), store.Options{})
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	svc := service.New(st, service.Options{Now: func() time.Time { return now }, PBKDF2Iterations: 1000})
+	cat := catalog.New(st, svc, catalog.Options{
+		CoverDir:      filepath.Join(dir, "covers"),
+		DisableRemote: true,
+		OLArchive:     arch,
+		Now:           func() time.Time { return now },
+	})
+	mcpSrv := mcp.New(svc, cat)
+	srv, err := New(st, svc, cat, mcpSrv, Options{
+		InsecureHTTP:     true,
+		Now:              func() time.Time { return now },
+		ImportDir:        filepath.Join(dir, "imports"),
+		DisableRateLimit: true,
+	})
+	if err != nil {
+		t.Fatalf("new web server: %v", err)
+	}
+	t.Cleanup(srv.Close)
+	env := &testEnv{t: t, dir: dir, now: now, st: st, svc: svc, cat: cat, mcpSrv: mcpSrv, srv: srv}
+
+	if _, err := svc.RegisterLocal(service.RegisterInput{Handle: "alice", Email: "alice@example.com", Password: "strong password 123"}); err != nil {
+		t.Fatalf("register local: %v", err)
+	}
+	sid := findCookie(env.postAnonForm(t, "/login", url.Values{"identifier": {"alice"}, "password": {"strong password 123"}}), srv.sessionCookieName())
+	work, err := st.PutWork(model.Work{Key: "/works/OL777W", Title: "Hyperion", Authors: []string{"Dan Simmons"}})
+	if err != nil {
+		t.Fatalf("put work: %v", err)
+	}
+	lsnBefore := st.LSN()
+
+	rec := env.get(fmt.Sprintf("/book/%d", work.ID), sid)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /book/%d = %d", work.ID, rec.Code)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{"The Shrike&#39;s Song", "Seven pilgrims journey to the Time Tombs.", "Hyperion Cantos #1"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("expected /book/%d to contain %q from L2 overlay, got:\n%s", work.ID, want, body)
+		}
+	}
+	if st.LSN() != lsnBefore {
+		t.Fatalf("GET /book/%d advanced WAL LSN from %d to %d", work.ID, lsnBefore, st.LSN())
+	}
+	if meta, ok := st.GetWorkMeta(work.ID); ok && (meta.Description != "" || meta.Subtitle != "" || meta.SeriesName != "") {
+		t.Fatalf("GET /book/%d mutated L1 WorkMeta: %+v", work.ID, meta)
 	}
 }

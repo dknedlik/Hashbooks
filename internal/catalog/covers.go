@@ -21,6 +21,7 @@ import (
 	"unicode"
 
 	"hashbooks/internal/model"
+	"hashbooks/internal/olarchive"
 	"hashbooks/internal/store"
 )
 
@@ -260,6 +261,20 @@ func (c *Catalog) lazyWorkCoverID(ctx context.Context, work model.Work) (uint32,
 		return 0, nil
 	}
 	return c.workCovers.do(ctx, workKey, func(flightCtx context.Context) (uint32, error) {
+		if c.opts.OLArchive != nil {
+			if workNum, ok := olarchive.ParseOLWorkNum(workKey); ok {
+				if rec, found, err := c.opts.OLArchive.LookupWork(workNum); err == nil && found {
+					if rec.CoverID != 0 {
+						return rec.CoverID, nil
+					}
+					for _, ed := range rec.Editions {
+						if ed.CoverID != 0 {
+							return ed.CoverID, nil
+						}
+					}
+				}
+			}
+		}
 		var ol olBook
 		err := c.getJSON(flightCtx, workKey+".json", &ol)
 		if err != nil {

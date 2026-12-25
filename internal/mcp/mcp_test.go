@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -14,6 +15,7 @@ import (
 	"hashbooks/internal/catalog"
 	"hashbooks/internal/mcp"
 	"hashbooks/internal/model"
+	"hashbooks/internal/olarchive"
 	"hashbooks/internal/service"
 	"hashbooks/internal/store"
 )
@@ -843,5 +845,71 @@ func TestCrossUserIsolationAndConcurrency(t *testing.T) {
 	close(errs)
 	for err := range errs {
 		t.Fatal(err)
+	}
+}
+
+func TestGetBookOverlaysL2WorkMetaWithoutWALWrites(t *testing.T) {
+	dir := t.TempDir()
+	archPath := filepath.Join(dir, "ol-archive.bin")
+	if _, err := olarchive.Build(archPath, []olarchive.WorkRecord{
+		{
+			OLWorkNum:      888,
+			Title:          "Snow Crash",
+			Subtitle:       "A Cyberpunk Classic",
+			Authors:        []string{"Neal Stephenson"},
+			Description:    "Hiro Protagonist delivers pizza and hacks the Metaverse.",
+			SeriesName:     "Metaverse",
+			SeriesPosition: "1",
+			Subjects:       []string{"Cyberpunk", "Science fiction"},
+		},
+	}, olarchive.WriterOptions{}); err != nil {
+		t.Fatalf("olarchive.Build: %v", err)
+	}
+	arch, err := olarchive.Open(archPath)
+	if err != nil {
+		t.Fatalf("olarchive.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = arch.Close() })
+
+	st := check(store.Open(filepath.Join(dir, "db"), store.Options{}))(t)
+	t.Cleanup(func() { _ = st.Close() })
+	now := time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC)
+	svc := service.New(st, service.Options{Now: func() time.Time { return now }, PBKDF2Iterations: 2, SessionTTL: time.Hour})
+	cat := catalog.New(st, svc, catalog.Options{CoverDir: filepath.Join(dir, "covers"), DisableRemote: true, OLArchive: arch, Now: func() time.Time { return now }})
+	srv := mcp.New(svc, cat)
+
+	alice := check(svc.RegisterLocal(service.RegisterInput{Handle: "alice", DisplayName: "Alice", Email: "alice@example.com", Password: testPW}))(t)
+	tok, _ := check2(svc.CreateAccessToken(alice.ID, "ro", model.ScopeRead))(t)
+	work := check(st.PutWork(model.Work{Key: "/works/OL888W", Title: "Snow Crash", Authors: []string{"Neal Stephenson"}}))(t)
+	lsnBefore := st.LSN()
+
+	e := &env{st: st, svc: svc, cat: cat, srv: srv, now: now, alice: alice, aliceRO: tok}
+	res := e.callTool(t, e.aliceRO, "get_book", map[string]any{"work_id": work.ID})
+	if res.IsError {
+		t.Fatalf("get_book error: %s", res.Content[0].Text)
+	}
+	var payload struct {
+		Work struct {
+			Subtitle       string   `json:"subtitle"`
+			Description    string   `json:"description"`
+			SeriesName     string   `json:"series_name"`
+			SeriesPosition string   `json:"series_position"`
+			Subjects       []string `json:"subjects"`
+		} `json:"work"`
+	}
+	if err := json.Unmarshal(res.StructuredContent, &payload); err != nil {
+		t.Fatalf("unmarshal get_book: %v", err)
+	}
+	if payload.Work.Subtitle != "A Cyberpunk Classic" ||
+		payload.Work.Description != "Hiro Protagonist delivers pizza and hacks the Metaverse." ||
+		payload.Work.SeriesName != "Metaverse" || payload.Work.SeriesPosition != "1" ||
+		len(payload.Work.Subjects) != 2 {
+		t.Fatalf("get_book L2 overlay = %+v", payload.Work)
+	}
+	if st.LSN() != lsnBefore {
+		t.Fatalf("get_book advanced WAL LSN from %d to %d", lsnBefore, st.LSN())
+	}
+	if meta, ok := st.GetWorkMeta(work.ID); ok && (meta.Description != "" || meta.Subtitle != "" || len(meta.Subjects) != 0) {
+		t.Fatalf("get_book mutated L1 WorkMeta: %+v", meta)
 	}
 }

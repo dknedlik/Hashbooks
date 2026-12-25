@@ -32,6 +32,7 @@ import (
 	"time"
 
 	"hashbooks/internal/model"
+	"hashbooks/internal/olarchive"
 	"hashbooks/internal/service"
 	"hashbooks/internal/store"
 )
@@ -2047,6 +2048,535 @@ func TestUnknownIdentifierDoesNotAttachConflictingEdition(t *testing.T) {
 		}
 		if rows[2].Status != model.ImportRowMatched || rows[2].ResolvedWorkID != mc.ID {
 			t.Fatalf("The Count of Monte Cristo = %+v, want matched to %d", rows[2], mc.ID)
+		}
+	})
+}
+
+func buildTestArchive(t *testing.T, works []olarchive.WorkRecord, opts olarchive.WriterOptions) *olarchive.Reader {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "ol-archive.bin")
+	if _, err := olarchive.Build(path, works, opts); err != nil {
+		t.Fatalf("olarchive.Build: %v", err)
+	}
+	r, err := olarchive.Open(path)
+	if err != nil {
+		t.Fatalf("olarchive.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = r.Close() })
+	return r
+}
+
+func TestOLArchiveOfflineCatalogOperations(t *testing.T) {
+	duneISBN13, ok13 := olarchive.ParseISBN13("9780441172719")
+	if !ok13 {
+		t.Fatal("failed to parse dune ISBN-13")
+	}
+	duneISBN10 := "0441172717"
+	audioISBN13, okAudio := olarchive.ParseISBN13("9781427201447")
+	if !okAudio {
+		t.Fatal("failed to parse audio ISBN-13")
+	}
+	works := []olarchive.WorkRecord{
+		{
+			OLWorkNum:        101,
+			Title:            "Dune",
+			Subtitle:         "Desert Planet",
+			Authors:          []string{"Frank Herbert"},
+			FirstPublishYear: 1965,
+			SeedPopularity:   950,
+			CoverID:          777,
+			SeriesName:       "Dune Saga",
+			SeriesPosition:   "1",
+			Description:      "Arrakis, the desert planet.",
+			Subjects:         []string{"Science fiction", "Politics", "Ecology"},
+			Editions: []olarchive.EditionRecord{
+				{
+					OLEditionNum: 201,
+					Title:        "Dune",
+					ISBN13:       duneISBN13,
+					ISBN10:       duneISBN10,
+					Format:       olarchive.FormatPrint,
+					Pages:        658,
+					PublishYear:  1990,
+					Publisher:    "Ace Books",
+					Language:     "/languages/eng",
+					CoverID:      888,
+					Contributors: []olarchive.Contributor{{Name: "John Schoenherr", Role: "Illustrator"}},
+				},
+				{
+					OLEditionNum: 202,
+					Title:        "Dune (Unabridged)",
+					ISBN13:       audioISBN13,
+					Format:       olarchive.FormatAudiobook,
+					Pages:        999, // audiobooks must normalize PageCount to 0
+					PublishYear:  2007,
+					Publisher:    "Macmillan Audio",
+					Language:     "eng",
+					Contributors: []olarchive.Contributor{{Name: "Scott Brick", Role: "Narrator"}},
+				},
+			},
+		},
+		{
+			OLWorkNum:        305,
+			Title:            "A Wizard of Earthsea",
+			Authors:          []string{"Ursula K. Le Guin"},
+			FirstPublishYear: 1968,
+			SeedPopularity:   820,
+			CoverID:          555,
+			SeriesName:       "Earthsea Cycle",
+			SeriesPosition:   "1",
+			Description:      "Ged learns the art of magic.",
+			Subjects:         []string{"Fantasy fiction", "Classic literature"},
+			Editions: []olarchive.EditionRecord{
+				{
+					OLEditionNum: 405,
+					Title:        "A Wizard of Earthsea",
+					Format:       olarchive.FormatEbook,
+					PublishYear:  2012,
+					Language:     "eng",
+				},
+			},
+		},
+	}
+
+	arch := buildTestArchive(t, works, olarchive.WriterOptions{})
+	c, st, _, alice, _ := setup(t, Options{
+		DisableRemote: true,
+		OLArchive:     arch,
+	})
+	ctx := t.Context()
+
+	// 1. Live search (IncludeRemote=false) MUST stay strictly L1-only (not touching L2 cold index).
+	liveRes := checked(c.SearchCombined(ctx, alice, "Earthsea", SearchOptions{IncludeRemote: false}))(t)
+	if len(liveRes.Hits) != 0 {
+		t.Fatalf("live search touched L2 archive: %+v", liveRes.Hits)
+	}
+
+	// 2. Enter-key cold search (IncludeRemote=true) finds L2 works cleanly with materializable keys.
+	coldRes := checked(c.SearchCombined(ctx, alice, "Earthsea", SearchOptions{IncludeRemote: true}))(t)
+	if len(coldRes.Hits) != 1 || coldRes.Hits[0].Work.Key != "/works/OL305W" ||
+		coldRes.Hits[0].Edition.OpenLibraryKey != "/books/OL405M" ||
+		coldRes.Hits[0].Work.SeedPopularity != 820 || coldRes.Hits[0].Work.ID != 0 {
+		t.Fatalf("cold search hit = %+v", coldRes.Hits)
+	}
+
+	// 3. ISBN-13 and ISBN-10 lookup resolve directly via L2 with zero HTTP calls.
+	isbn13Res := checked(c.SearchCombined(ctx, alice, "978-0-441-17271-9", SearchOptions{}))(t)
+	if len(isbn13Res.Hits) != 1 || isbn13Res.Hits[0].Work.Key != "/works/OL101W" ||
+		isbn13Res.Hits[0].Edition.OpenLibraryKey != "/books/OL201M" ||
+		isbn13Res.Hits[0].Edition.PageCount != 658 || isbn13Res.Hits[0].Edition.ISBN13 != "9780441172719" {
+		t.Fatalf("ISBN-13 lookup = %+v", isbn13Res.Hits)
+	}
+	isbn10Res := checked(c.SearchCombined(ctx, alice, "0441172717", SearchOptions{}))(t)
+	if len(isbn10Res.Hits) != 1 || isbn10Res.Hits[0].Work.Key != "/works/OL101W" ||
+		isbn10Res.Hits[0].Edition.OpenLibraryKey != "/books/OL201M" {
+		t.Fatalf("ISBN-10 lookup = %+v", isbn10Res.Hits)
+	}
+
+	// 4. Edition picker returns L2 editions with zero HTTP calls.
+	eds := checked(c.ListRemoteEditions(ctx, "/works/OL101W", 10))(t)
+	if len(eds) != 2 || eds[0].OpenLibraryKey != "/books/OL201M" ||
+		eds[1].OpenLibraryKey != "/books/OL202M" || eds[1].Format != model.FormatAudiobook ||
+		eds[1].PageCount != 0 || eds[1].OpenLibraryCoverID != 777 {
+		t.Fatalf("ListRemoteEditions = %+v", eds)
+	}
+
+	// 5. MaterializeOpenLibrary persists Work, Edition, and WorkMeta (description/subjects/series) into L1.
+	w, ed, err := c.MaterializeOpenLibrary(ctx, "/works/OL101W", "/books/OL201M", "")
+	ok(t, err)
+	if w.ID == 0 || w.Key != "/works/OL101W" || w.SeedPopularity != 950 || w.Year != 1965 ||
+		w.MedianPages != 658 || w.GenreThemes&model.GenreSciFi == 0 {
+		t.Fatalf("materialized work = %+v", w)
+	}
+	if ed.ID == 0 || ed.WorkID != w.ID || ed.OpenLibraryKey != "/books/OL201M" ||
+		ed.ISBN13 != "9780441172719" || ed.ISBN10 != "0441172717" || ed.OpenLibraryCoverID != 888 ||
+		ed.Language != "eng" || ed.Publisher != "Ace Books" {
+		t.Fatalf("materialized edition = %+v", ed)
+	}
+	meta, hasMeta := st.GetWorkMeta(w.ID)
+	if !hasMeta || meta.Description != "Arrakis, the desert planet." || meta.Subtitle != "Desert Planet" ||
+		meta.SeriesName != "Dune Saga" || meta.SeriesPosition != "1" || len(meta.Subjects) != 3 {
+		t.Fatalf("materialized WorkMeta = %+v (ok=%v)", meta, hasMeta)
+	}
+
+	// Materializing mismatched work/edition keys must fail with ErrConflict.
+	if _, _, err := c.MaterializeOpenLibrary(ctx, "/works/OL305W", "/books/OL201M", ""); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("mismatched archive keys err = %v, want ErrConflict", err)
+	}
+
+	// 6. EnsureWorkMeta hydrates an L1 work that lacks description/subjects from L2 without HTTP.
+	bareWork := checked(st.PutWork(model.Work{Key: "/works/OL305W", Title: "A Wizard of Earthsea", Authors: []string{"Ursula K. Le Guin"}}))(t)
+	hydrated := checked(c.EnsureWorkMeta(ctx, bareWork.ID))(t)
+	if hydrated.Description != "Ged learns the art of magic." || hydrated.SeriesName != "Earthsea Cycle" ||
+		hydrated.SeriesPosition != "1" || len(hydrated.Subjects) != 2 {
+		t.Fatalf("EnsureWorkMeta = %+v", hydrated)
+	}
+}
+
+func TestOLArchiveImporterOffline(t *testing.T) {
+	duneISBN13, _ := olarchive.ParseISBN13("9780441172719")
+	hobbitISBN13, _ := olarchive.ParseISBN13("9780547928227")
+	works := []olarchive.WorkRecord{
+		{
+			OLWorkNum:        101,
+			Title:            "Dune",
+			Authors:          []string{"Frank Herbert"},
+			FirstPublishYear: 1965,
+			SeedPopularity:   950,
+			SeriesName:       "Dune",
+			SeriesPosition:   "1",
+			Description:      "Desert saga.",
+			Subjects:         []string{"Science fiction"},
+			Editions: []olarchive.EditionRecord{
+				{
+					OLEditionNum: 201,
+					Title:        "Dune",
+					ISBN13:       duneISBN13,
+					ISBN10:       "0441172717",
+					Format:       olarchive.FormatPrint,
+					Pages:        658,
+					PublishYear:  1990,
+				},
+			},
+		},
+		{
+			OLWorkNum:        102,
+			Title:            "The Hobbit",
+			Authors:          []string{"J.R.R. Tolkien"},
+			FirstPublishYear: 1937,
+			SeedPopularity:   980,
+			Description:      "There and back again.",
+			Subjects:         []string{"Fantasy"},
+			Editions: []olarchive.EditionRecord{
+				{
+					OLEditionNum: 202,
+					Title:        "The Hobbit",
+					ISBN13:       hobbitISBN13,
+					Format:       olarchive.FormatPrint,
+					Pages:        300,
+					PublishYear:  2012,
+				},
+			},
+		},
+		{
+			OLWorkNum:        103,
+			Title:            "Left Hand of Darkness",
+			Authors:          []string{"Ursula K. Le Guin"},
+			FirstPublishYear: 1969,
+			SeedPopularity:   900,
+			Editions: []olarchive.EditionRecord{
+				{
+					OLEditionNum: 203,
+					Title:        "Left Hand of Darkness",
+					Format:       olarchive.FormatPrint,
+					Pages:        304,
+				},
+			},
+		},
+	}
+
+	arch := buildTestArchive(t, works, olarchive.WriterOptions{})
+	c, st, _, alice, _ := setup(t, Options{
+		DisableRemote: true,
+		OLArchive:     arch,
+	})
+	ctx := t.Context()
+
+	// Goodreads CSV: known ISBN-13, known ISBN-10, unknown ISBN-13 (must stay unmatched with RawJSON!).
+	grCSV := csvFixture(t,
+		[]string{"Book Id", "Title", "Author", "ISBN", "ISBN13", "Exclusive Shelf", "My Rating"},
+		[]string{"1", "Dune", "Frank Herbert", "", "9780441172719", "read", "5"},
+		[]string{"2", "Dune", "Frank Herbert", "0441172717", "", "read", "4"},
+		[]string{"3", "Mystery Novel", "Unknown Author", "", "9780306406157", "to-read", "0"},
+	)
+	grJob := checked(c.RunImport(ctx, alice, model.ImportGoodreadsCSV, strings.NewReader(grCSV), nil))(t)
+	if grJob.MatchedRows != 2 || grJob.NeedsReviewRows != 1 {
+		t.Fatalf("Goodreads job = %+v, want 2 matched / 1 needs review", grJob)
+	}
+	_, grRows := jobRows(t, st, alice, grJob.ID)
+	if grRows[0].Status != model.ImportRowMatched || grRows[0].ResolvedWorkID == 0 || grRows[0].ResolvedEditionID == 0 {
+		t.Fatalf("gr row 0 = %+v", grRows[0])
+	}
+	if grRows[1].Status != model.ImportRowMatched || grRows[1].ResolvedWorkID != grRows[0].ResolvedWorkID || grRows[1].ResolvedEditionID != grRows[0].ResolvedEditionID {
+		t.Fatalf("gr row 1 did not deduplicate to same L2 work/ed: %+v vs %+v", grRows[1], grRows[0])
+	}
+	if grRows[2].Status != model.ImportRowUnmatched || grRows[2].RawJSON == "" || !strings.Contains(grRows[2].RawJSON, "9780306406157") {
+		t.Fatalf("unknown ISBN row lost RawJSON evidence: %+v", grRows[2])
+	}
+
+	// StoryGraph CSV: known ISBN, no-identifier title+author resolved via cold index, unknown ASIN (must NOT attach conflicting edition!).
+	sgCSV := csvFixture(t,
+		[]string{"Title", "Authors", "ISBN/UID", "Format", "Read Status", "Dates Read"},
+		[]string{"The Hobbit", "J.R.R. Tolkien", "9780547928227", "print", "read", "2024/01/10"},
+		[]string{"Left Hand of Darkness", "Ursula K. Le Guin", "", "print", "to-read", ""},
+		[]string{"The Hobbit", "J.R.R. Tolkien", "B08G9PRS1K", "audio", "read", "2024/02/01"},
+	)
+	sgJob := checked(c.RunImport(ctx, alice, model.ImportStoryGraphCSV, strings.NewReader(sgCSV), nil))(t)
+	if sgJob.MatchedRows != 2 || sgJob.NeedsReviewRows != 1 {
+		t.Fatalf("StoryGraph job = %+v, want 2 matched / 1 needs review", sgJob)
+	}
+	_, sgRows := jobRows(t, st, alice, sgJob.ID)
+	if sgRows[0].Status != model.ImportRowMatched || sgRows[0].ResolvedEditionID == 0 {
+		t.Fatalf("sg row 0 (Hobbit ISBN) = %+v", sgRows[0])
+	}
+	if sgRows[1].Status != model.ImportRowMatched || sgRows[1].ResolvedWorkID == 0 {
+		t.Fatalf("sg row 1 (cold title+author) = %+v", sgRows[1])
+	}
+	if sgRows[2].Status != model.ImportRowUnmatched || sgRows[2].ResolvedEditionID != 0 || !strings.Contains(sgRows[2].RawJSON, "B08G9PRS1K") {
+		t.Fatalf("sg row 2 (unknown ASIN) must remain unmatched with RawJSON preserved: %+v", sgRows[2])
+	}
+}
+
+func TestOLArchiveFallbackToL3(t *testing.T) {
+	l2ISBN, _ := olarchive.ParseISBN13("9780441172719")
+	arch := buildTestArchive(t, []olarchive.WorkRecord{
+		{
+			OLWorkNum: 101,
+			Title:     "Dune",
+			Authors:   []string{"Frank Herbert"},
+			Editions: []olarchive.EditionRecord{
+				{OLEditionNum: 201, Title: "Dune", ISBN13: l2ISBN, Format: olarchive.FormatPrint},
+			},
+		},
+	}, olarchive.WriterOptions{DisableColdIndex: true})
+
+	var httpCalls atomic.Int32
+	client := &http.Client{
+		Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
+			httpCalls.Add(1)
+			switch r.URL.Path {
+			case "/isbn/9780306406157.json":
+				return mockJSON(http.StatusOK, `{"key":"/books/OL999M","title":"New Release","isbn_13":["9780306406157"],"works":[{"key":"/works/OL999W"}]}`), nil
+			case "/works/OL999W.json":
+				return mockJSON(http.StatusOK, `{"key":"/works/OL999W","title":"New Release","description":"Fresh off the press.","authors":[{"author":{"key":"/authors/OL9A"}}]}`), nil
+			case "/authors/OL9A.json":
+				return mockJSON(http.StatusOK, `{"name":"Fresh Author"}`), nil
+			case "/search.json":
+				return mockJSON(http.StatusOK, `{"docs":[{"key":"/works/OL999W","title":"New Release","author_name":["Fresh Author"],"edition_key":["OL999M"],"edition_count":1}]}`), nil
+			case "/works/OL999W/editions.json":
+				return mockJSON(http.StatusOK, `{"entries":[{"key":"/books/OL999M","title":"New Release","isbn_13":["9780306406157"]}]}`), nil
+			default:
+				return mockJSON(http.StatusNotFound, `{}`), nil
+			}
+		}),
+	}
+
+	c, st, _, alice, _ := setup(t, Options{
+		HTTPClient: client,
+		OLArchive:  arch,
+	})
+	ctx := t.Context()
+
+	// L2 hit MUST make zero HTTP calls.
+	hit := checked(c.SearchCombined(ctx, alice, "9780441172719", SearchOptions{}))(t)
+	if len(hit.Hits) != 1 || hit.Hits[0].Work.Key != "/works/OL101W" || httpCalls.Load() != 0 {
+		t.Fatalf("L2 hit triggered HTTP (%d calls) or wrong hit: %+v", httpCalls.Load(), hit.Hits)
+	}
+	_ = checked(c.ListRemoteEditions(ctx, "/works/OL101W", 5))(t)
+	if httpCalls.Load() != 0 {
+		t.Fatalf("L2 ListRemoteEditions triggered HTTP (%d calls)", httpCalls.Load())
+	}
+
+	// L2 miss falls back cleanly to L3 HTTP for search, editions, and materialize.
+	missSearch := checked(c.SearchCombined(ctx, alice, "New Release", SearchOptions{IncludeRemote: true}))(t)
+	if len(missSearch.Hits) != 1 || missSearch.Hits[0].Work.Key != "/works/OL999W" || httpCalls.Load() == 0 {
+		t.Fatalf("L2 miss cold search did not fall back to L3: %+v (calls=%d)", missSearch.Hits, httpCalls.Load())
+	}
+	w, ed, err := c.MaterializeOpenLibrary(ctx, "", "", "9780306406157")
+	ok(t, err)
+	if w.Key != "/works/OL999W" || ed.OpenLibraryKey != "/books/OL999M" {
+		t.Fatalf("L3 fallback materialize = %+v / %+v", w, ed)
+	}
+	if meta, ok := st.GetWorkMeta(w.ID); !ok || meta.Description != "Fresh off the press." {
+		t.Fatalf("L3 fallback WorkMeta = %+v", meta)
+	}
+	remoteEds := checked(c.ListRemoteEditions(ctx, "/works/OL999W", 5))(t)
+	if len(remoteEds) != 1 || remoteEds[0].OpenLibraryKey != "/books/OL999M" {
+		t.Fatalf("L3 fallback ListRemoteEditions = %+v", remoteEds)
+	}
+
+	// Cold index with >= 5 L2 hits satisfies Enter-key search without touching L3 HTTP.
+	var many []olarchive.WorkRecord
+	for i := 1; i <= 5; i++ {
+		many = append(many, olarchive.WorkRecord{
+			OLWorkNum: uint32(500 + i),
+			Title:     fmt.Sprintf("Starlight Volume %d", i),
+			Authors:   []string{"Author"},
+			Editions:  []olarchive.EditionRecord{{OLEditionNum: uint32(600 + i), Title: fmt.Sprintf("Starlight Volume %d", i)}},
+		})
+	}
+	richArch := buildTestArchive(t, many, olarchive.WriterOptions{})
+	var richCalls atomic.Int32
+	richClient := &http.Client{
+		Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
+			richCalls.Add(1)
+			return mockJSON(http.StatusOK, `{"docs":[]}`), nil
+		}),
+	}
+	cRich, _, _, aliceRich, _ := setup(t, Options{
+		HTTPClient: richClient,
+		OLArchive:  richArch,
+	})
+	richRes := checked(cRich.SearchCombined(ctx, aliceRich, "Starlight", SearchOptions{IncludeRemote: true}))(t)
+	if len(richRes.Hits) != 5 || richCalls.Load() != 0 {
+		t.Fatalf("expected 5 L2 hits with 0 L3 calls, got %d hits and %d calls", len(richRes.Hits), richCalls.Load())
+	}
+}
+
+func TestOLArchiveReviewRegressions(t *testing.T) {
+	t.Run("rejects unverified caller ISBN on ISBN-less archive edition", func(t *testing.T) {
+		arch := buildTestArchive(t, []olarchive.WorkRecord{
+			{
+				OLWorkNum: 305,
+				Title:     "A Wizard of Earthsea",
+				Authors:   []string{"Ursula K. Le Guin"},
+				Editions: []olarchive.EditionRecord{
+					{OLEditionNum: 405, Title: "A Wizard of Earthsea", Format: olarchive.FormatEbook},
+				},
+			},
+		}, olarchive.WriterOptions{})
+		c, st, _, _, _ := setup(t, Options{DisableRemote: true, OLArchive: arch})
+
+		// Caller supplies an unrelated ISBN alongside an ISBN-less archive edition key.
+		if _, _, err := c.MaterializeOpenLibrary(t.Context(), "/works/OL305W", "/books/OL405M", "9780306406157"); !errors.Is(err, store.ErrConflict) {
+			t.Fatalf("expected ErrConflict for unverified caller ISBN on archive edition, got %v", err)
+		}
+		if _, found := st.FindEditionByISBN("9780306406157"); found {
+			t.Fatal("unrelated ISBN must not be persisted or indexed")
+		}
+		if _, found := st.FindEditionByOpenLibraryKey("/books/OL405M"); found {
+			t.Fatal("edition must not be materialized on ISBN conflict")
+		}
+
+		// Materializing without the unverified ISBN succeeds cleanly with empty ISBN fields.
+		_, ed, err := c.MaterializeOpenLibrary(t.Context(), "/works/OL305W", "/books/OL405M", "")
+		ok(t, err)
+		if ed.ISBN13 != "" || ed.ISBN10 != "" {
+			t.Fatalf("expected empty ISBNs, got %+v", ed)
+		}
+	})
+
+	t.Run("cold-index import requires title match and never falls back to author-only", func(t *testing.T) {
+		// Archive has ONLY "Dune Messiah" with 5 editions — no "Dune".
+		var messiahEds []olarchive.EditionRecord
+		for i := range 5 {
+			messiahEds = append(messiahEds, olarchive.EditionRecord{
+				OLEditionNum: uint32(700 + i),
+				Title:        "Dune Messiah",
+				Format:       olarchive.FormatPrint,
+			})
+		}
+		arch := buildTestArchive(t, []olarchive.WorkRecord{
+			{
+				OLWorkNum:      102,
+				Title:          "Dune Messiah",
+				Authors:        []string{"Frank Herbert"},
+				SeedPopularity: 900,
+				Editions:       messiahEds,
+			},
+		}, olarchive.WriterOptions{})
+		c, st, _, alice, _ := setup(t, Options{DisableRemote: true, OLArchive: arch})
+
+		sgCSV := csvFixture(t,
+			[]string{"Title", "Authors", "ISBN/UID", "Format", "Read Status", "Dates Read"},
+			[]string{"Dune", "Frank Herbert", "", "print", "read", "2024/01/05"},
+		)
+		job := checked(c.RunImport(t.Context(), alice, model.ImportStoryGraphCSV, strings.NewReader(sgCSV), nil))(t)
+		_, rows := jobRows(t, st, alice, job.ID)
+		if rows[0].Status != model.ImportRowUnmatched || rows[0].ResolvedWorkID != 0 || rows[0].RawJSON == "" {
+			t.Fatalf("Dune must not auto-match Dune Messiah: %+v", rows[0])
+		}
+	})
+
+	t.Run("cold-index import respects format and avoids attaching wrong edition", func(t *testing.T) {
+		printISBN, _ := olarchive.ParseISBN13("9780441172719")
+		arch := buildTestArchive(t, []olarchive.WorkRecord{
+			{
+				OLWorkNum: 101,
+				Title:     "Dune",
+				Authors:   []string{"Frank Herbert"},
+				Editions: []olarchive.EditionRecord{
+					{
+						OLEditionNum: 201,
+						Title:        "Dune",
+						ISBN13:       printISBN,
+						Format:       olarchive.FormatPrint,
+						Pages:        658,
+						CoverID:      888,
+					},
+				},
+			},
+			{
+				OLWorkNum: 102,
+				Title:     "The Martian",
+				Authors:   []string{"Andy Weir"},
+				Editions: []olarchive.EditionRecord{
+					{
+						OLEditionNum: 202,
+						Title:        "The Martian",
+						Format:       olarchive.FormatPrint,
+						Pages:        369,
+						CoverID:      555,
+					},
+					{
+						OLEditionNum: 203,
+						Title:        "The Martian",
+						Format:       olarchive.FormatAudiobook,
+					},
+				},
+			},
+		}, olarchive.WriterOptions{})
+		c, st, _, alice, _ := setup(t, Options{DisableRemote: true, OLArchive: arch})
+
+		sgCSV := csvFixture(t,
+			[]string{"Title", "Authors", "ISBN/UID", "Format", "Read Status", "Dates Read"},
+			[]string{"Dune", "Frank Herbert", "", "audio", "read", "2024/01/10"},
+			[]string{"The Martian", "Andy Weir", "", "audio", "read", "2024/02/10"},
+		)
+		job := checked(c.RunImport(t.Context(), alice, model.ImportStoryGraphCSV, strings.NewReader(sgCSV), nil))(t)
+		_, rows := jobRows(t, st, alice, job.ID)
+		if rows[0].Status != model.ImportRowMatched || rows[0].ResolvedWorkID == 0 || rows[0].ResolvedEditionID != 0 {
+			t.Fatalf("Dune audiobook row attached wrong edition: %+v", rows[0])
+		}
+		if duneEds := st.ListEditions(rows[0].ResolvedWorkID); len(duneEds) != 0 {
+			t.Fatalf("expected 0 editions materialized for mismatched format work, got %+v", duneEds)
+		}
+		if rows[1].Status != model.ImportRowMatched || rows[1].ResolvedEditionID == 0 {
+			t.Fatalf("The Martian audiobook row did not attach audiobook edition: %+v", rows[1])
+		}
+		ed, ok := st.GetEdition(rows[1].ResolvedEditionID)
+		if !ok || ed.Format != model.FormatAudiobook || ed.OpenLibraryKey != "/books/OL203M" {
+			t.Fatalf("The Martian resolved edition = %+v (ok=%v), want audiobook /books/OL203M", ed, ok)
+		}
+	})
+
+	t.Run("OverlayWorkMeta fills missing fields without WAL writes or L1 mutation", func(t *testing.T) {
+		arch := buildTestArchive(t, []olarchive.WorkRecord{
+			{
+				OLWorkNum:      901,
+				Title:          "Foundation",
+				Subtitle:       "Galactic Empire",
+				Authors:        []string{"Isaac Asimov"},
+				Description:    "Psychohistory predicts the fall.",
+				SeriesName:     "Foundation",
+				SeriesPosition: "1",
+				Subjects:       []string{"Science fiction", "Empire"},
+			},
+		}, olarchive.WriterOptions{})
+		c, st, _, _, _ := setup(t, Options{DisableRemote: true, OLArchive: arch})
+		w := checked(st.PutWork(model.Work{Key: "/works/OL901W", Title: "Foundation", Authors: []string{"Isaac Asimov"}}))(t)
+		lsnBefore := st.LSN()
+
+		meta := c.OverlayWorkMeta(w, model.WorkMeta{WorkID: w.ID})
+		if meta.Subtitle != "Galactic Empire" || meta.Description != "Psychohistory predicts the fall." ||
+			meta.SeriesName != "Foundation" || meta.SeriesPosition != "1" || len(meta.Subjects) != 2 {
+			t.Fatalf("OverlayWorkMeta = %+v", meta)
+		}
+		if st.LSN() != lsnBefore {
+			t.Fatalf("OverlayWorkMeta wrote to WAL: LSN %d -> %d", lsnBefore, st.LSN())
+		}
+		if stored, ok := st.GetWorkMeta(w.ID); ok && (stored.Description != "" || stored.Subtitle != "" || len(stored.Subjects) != 0) {
+			t.Fatalf("OverlayWorkMeta mutated L1 WorkMeta: %+v", stored)
 		}
 	})
 }

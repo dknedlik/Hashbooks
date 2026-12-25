@@ -22,6 +22,7 @@ import (
 
 	"hashbooks/internal/catalog"
 	"hashbooks/internal/mcp"
+	"hashbooks/internal/olarchive"
 	"hashbooks/internal/service"
 	"hashbooks/internal/store"
 	"hashbooks/internal/web"
@@ -160,6 +161,7 @@ func runServeContext(ctx context.Context, args []string, stdout, stderr io.Write
 	baseURL := fs.String("base-url", envString("HB_BASE_URL", "PZ_BASE_URL", ""), "Public base URL for OAuth callbacks and Origin checks")
 	insecureHTTP := fs.Bool("insecure-http", envBool("HB_INSECURE_HTTP", "PZ_INSECURE_HTTP"), "Allow plain HTTP cookies (local development only)")
 	disableRemote := fs.Bool("disable-remote", envBool("HB_DISABLE_REMOTE", "PZ_DISABLE_REMOTE"), "Disable remote Open Library lookups and cover fetches")
+	olArchiveFlag := fs.String("ol-archive", envString("HB_OL_ARCHIVE", "", ""), "Path to read-only Open Library L2 archive (default auto-detect <data>/ol-archive.bin)")
 	trustProxy := fs.Bool("trust-proxy", envBool("HB_TRUST_PROXY", ""), "Trust CF-Connecting-IP / X-Forwarded-For from loopback or private proxy peers")
 	disableLocalAuth := fs.Bool("disable-local-auth", envBool("HB_DISABLE_LOCAL_AUTH", "PZ_DISABLE_LOCAL_AUTH"), "Disable local registration, password sign-in, and password changes")
 	memLimitStr := fs.String("mem-limit", envString("HB_MEM_LIMIT", "PZ_MEM_LIMIT", ""), "Go runtime memory limit (e.g. 3200MiB, 4GiB)")
@@ -253,10 +255,50 @@ func runServeContext(ctx context.Context, args []string, stdout, stderr io.Write
 		}
 	}()
 
+	var arch *olarchive.Reader
+	resolvedArchive := strings.TrimSpace(*olArchiveFlag)
+	if resolvedArchive != "" {
+		arch, err = olarchive.Open(resolvedArchive)
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "error opening ol-archive %q: %v\n", resolvedArchive, err)
+			return 1
+		}
+	} else {
+		candidate := filepath.Join(*dataDir, "ol-archive.bin")
+		if _, statErr := os.Stat(candidate); statErr == nil {
+			resolvedArchive = candidate
+			arch, err = olarchive.Open(candidate)
+			if err != nil {
+				_, _ = fmt.Fprintf(stderr, "error opening ol-archive %q: %v\n", candidate, err)
+				return 1
+			}
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			_, _ = fmt.Fprintf(stderr, "error checking ol-archive %q: %v\n", candidate, statErr)
+			return 1
+		}
+	}
+	if arch != nil {
+		defer func() {
+			if cerr := arch.Close(); cerr != nil {
+				logger.Error("ol-archive close failed", "err", cerr)
+			}
+		}()
+		ast := arch.Stats()
+		logger.Info("ol-archive opened",
+			"path", resolvedArchive,
+			"works", ast.WorkCount,
+			"editions", ast.EditionCount,
+			"isbns", ast.ISBNCount,
+			"cold_index", ast.HasColdIndex(),
+			"terms", ast.TermCount,
+		)
+	}
+
 	svc := service.New(st, service.Options{})
 	cat := catalog.New(st, svc, catalog.Options{
 		CoverDir:      resolvedCovers,
 		DisableRemote: *disableRemote,
+		OLArchive:     arch,
 	})
 	mcpSrv := mcp.New(svc, cat)
 	webSrv, err := web.New(st, svc, cat, mcpSrv, web.Options{

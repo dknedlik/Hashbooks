@@ -326,6 +326,9 @@ func (s *Server) handleGetBook(_ context.Context, user model.User, raw json.RawM
 	if err != nil {
 		return nil, err
 	}
+	if s.cat != nil {
+		d.WorkMeta = s.cat.OverlayWorkMeta(d.Work, d.WorkMeta)
+	}
 	editions := make([]map[string]any, 0, len(d.Editions))
 	for _, e := range d.Editions {
 		editions = append(editions, editionOut(e))

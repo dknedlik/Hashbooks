@@ -20,6 +20,7 @@ import (
 	"unicode/utf8"
 
 	"hashbooks/internal/model"
+	"hashbooks/internal/olarchive"
 	"hashbooks/internal/service"
 	"hashbooks/internal/store"
 )
@@ -391,9 +392,7 @@ func (c *Catalog) processImportItems(ctx context.Context, job *model.ImportJob, 
 	}
 
 	// Step A: Fast L1 local pass (zero network calls).
-	var unresolved []indexedItem
-	var primaryISBNs []string
-	seenPrimary := make(map[string]bool)
+	var l2Pending []indexedItem
 	for i, item := range items {
 		if err := workerCtx.Err(); err != nil {
 			return err
@@ -402,12 +401,33 @@ func (c *Catalog) processImportItems(ctx context.Context, job *model.ImportJob, 
 			results[i] = matchResult{work: w, ed: ed, status: status, done: true}
 			continue
 		}
+		l2Pending = append(l2Pending, indexedItem{idx: i, item: item})
+	}
+
+	// Step A2: Fast L2 olarchive pass (local NVMe, runs even when DisableRemote is true).
+	var unresolved []indexedItem
+	var primaryISBNs []string
+	seenPrimary := make(map[string]bool)
+	for _, entry := range l2Pending {
+		if err := workerCtx.Err(); err != nil {
+			return err
+		}
+		if c.opts.OLArchive != nil {
+			w, ed, status, ok, err := c.matchArchiveImport(workerCtx, entry.item.data)
+			if err != nil {
+				return err
+			}
+			if ok {
+				results[entry.idx] = matchResult{work: w, ed: ed, status: status, done: true}
+				continue
+			}
+		}
 		if c.opts.DisableRemote {
-			results[i] = matchResult{status: model.ImportRowUnmatched, done: true}
+			results[entry.idx] = matchResult{status: model.ImportRowUnmatched, done: true}
 			continue
 		}
-		unresolved = append(unresolved, indexedItem{idx: i, item: item})
-		if isbn := first(item.data.Edition.ISBN13, item.data.Edition.ISBN10); isbn != "" && !seenPrimary[isbn] {
+		unresolved = append(unresolved, entry)
+		if isbn := first(entry.item.data.Edition.ISBN13, entry.item.data.Edition.ISBN10); isbn != "" && !seenPrimary[isbn] {
 			seenPrimary[isbn] = true
 			primaryISBNs = append(primaryISBNs, isbn)
 		}
@@ -802,6 +822,186 @@ func (c *Catalog) matchLocalImport(data importData) (model.Work, model.Edition, 
 		return local, c.pickMatchingFormatEdition(local.ID, data.Edition.Format), model.ImportRowMatched, true
 	}
 	return model.Work{}, model.Edition{}, 0, false
+}
+
+// pickArchiveColdHit selects a cold-index archive work ONLY when author identity
+// AND an exact or main-title match (on the work title or one of its edition titles)
+// are verified. Unlike remote pickCanonicalHit, it never falls back to author-only
+// matching so partial-series or sequel titles (e.g. "Dune" vs "Dune Messiah") cannot
+// silently auto-match.
+func pickArchiveColdHit(recs []olarchive.WorkRecord, targetTitle string, targetAuthors []string) (olarchive.WorkRecord, bool) {
+	foldedFull := foldMatch(targetTitle)
+	foldedMain := foldMatch(mainTitle(targetTitle))
+	if foldedFull == "" || len(targetAuthors) == 0 {
+		return olarchive.WorkRecord{}, false
+	}
+	matchTitle := func(t string) (exact, main bool) {
+		wf := foldMatch(t)
+		wm := foldMatch(mainTitle(t))
+		if wf == foldedFull {
+			return true, false
+		}
+		if foldedMain != "" && (wm == foldedMain || wf == foldedMain || wm == foldedFull) {
+			return false, true
+		}
+		return false, false
+	}
+	seen := make(map[uint32]bool, len(recs))
+	var exactHits, mainHits []olarchive.WorkRecord
+	for _, rec := range recs {
+		if rec.OLWorkNum == 0 || seen[rec.OLWorkNum] {
+			continue
+		}
+		seen[rec.OLWorkNum] = true
+		if !authorsMatch(rec.Authors, targetAuthors) {
+			continue
+		}
+		isExact, isMain := matchTitle(rec.Title)
+		if !isExact {
+			for _, ed := range rec.Editions {
+				if ed.Title == "" {
+					continue
+				}
+				edExact, edMain := matchTitle(ed.Title)
+				if edExact {
+					isExact = true
+					break
+				}
+				if edMain {
+					isMain = true
+				}
+			}
+		}
+		if isExact {
+			exactHits = append(exactHits, rec)
+		} else if isMain {
+			mainHits = append(mainHits, rec)
+		}
+	}
+	group := exactHits
+	if len(group) == 0 {
+		group = mainHits
+	}
+	if len(group) == 0 {
+		return olarchive.WorkRecord{}, false
+	}
+	if len(group) == 1 {
+		return group[0], false
+	}
+	slices.SortStableFunc(group, func(a, b olarchive.WorkRecord) int {
+		return cmp.Compare(len(b.Editions), len(a.Editions))
+	})
+	best, second := group[0], group[1]
+	if len(best.Editions) > 0 && len(best.Editions) >= 2*len(second.Editions) {
+		return best, false
+	}
+	return olarchive.WorkRecord{}, true
+}
+
+func (c *Catalog) matchArchiveImport(ctx context.Context, data importData) (model.Work, model.Edition, model.ImportRowStatus, bool, error) {
+	if c.opts.OLArchive == nil {
+		return model.Work{}, model.Edition{}, 0, false, nil
+	}
+	// Re-check L1 in case an earlier row in Step A2 already materialized this work/edition.
+	if w, ed, status, ok := c.matchLocalImport(data); ok {
+		return w, ed, status, true, nil
+	}
+	isbn := first(data.Edition.ISBN13, data.Edition.ISBN10)
+	if isbn != "" {
+		hit, meta, found, err := c.archiveLookupISBN(isbn)
+		if err != nil {
+			if errors.Is(err, store.ErrConflict) {
+				return model.Work{}, model.Edition{}, model.ImportRowAmbiguous, true, nil
+			}
+			return model.Work{}, model.Edition{}, model.ImportRowPending, false, err
+		}
+		if !found {
+			return model.Work{}, model.Edition{}, 0, false, nil
+		}
+		w, ed, err := c.persistResolvedBook(ctx, hit, meta, SearchHit{})
+		if err != nil {
+			if errors.Is(err, store.ErrConflict) {
+				return model.Work{}, model.Edition{}, model.ImportRowAmbiguous, true, nil
+			}
+			return model.Work{}, model.Edition{}, model.ImportRowPending, false, err
+		}
+		return w, ed, model.ImportRowMatched, true, nil
+	}
+	if data.Edition.OpenLibraryKey != "" || data.Work.Key != "" {
+		workKey := model.NormalizeOLWorkKey(data.Work.Key)
+		edKey := model.NormalizeOLEditionKey(data.Edition.OpenLibraryKey)
+		hit, meta, found, err := c.archiveLookupBook(workKey, edKey, "")
+		if err != nil {
+			if errors.Is(err, store.ErrConflict) {
+				return model.Work{}, model.Edition{}, model.ImportRowAmbiguous, true, nil
+			}
+			return model.Work{}, model.Edition{}, model.ImportRowPending, false, err
+		}
+		if found {
+			w, ed, err := c.persistResolvedBook(ctx, hit, meta, SearchHit{})
+			if err != nil {
+				if errors.Is(err, store.ErrConflict) {
+					return model.Work{}, model.Edition{}, model.ImportRowAmbiguous, true, nil
+				}
+				return model.Work{}, model.Edition{}, model.ImportRowPending, false, err
+			}
+			return w, ed, model.ImportRowMatched, true, nil
+		}
+	}
+	// Preserve Phase 1 identity invariant: never fall through to title/author
+	// matching when a row carries an unresolved ISBN or ASIN.
+	if hasEditionIdentifier(data.Edition) {
+		return model.Work{}, model.Edition{}, 0, false, nil
+	}
+	if !c.opts.OLArchive.Header().HasColdIndex() || foldMatch(data.Work.Title) == "" || len(data.Work.Authors) == 0 {
+		return model.Work{}, model.Edition{}, 0, false, nil
+	}
+	queryMain := mainTitle(data.Work.Title)
+	recs, err := c.opts.OLArchive.SearchCold(queryMain+" "+data.Work.Authors[0], 20)
+	if err != nil {
+		return model.Work{}, model.Edition{}, model.ImportRowPending, false, err
+	}
+	if len(recs) == 0 {
+		recs, err = c.opts.OLArchive.SearchCold(queryMain, 20)
+		if err != nil {
+			return model.Work{}, model.Edition{}, model.ImportRowPending, false, err
+		}
+	}
+	rec, ambiguous := pickArchiveColdHit(recs, data.Work.Title, data.Work.Authors)
+	if ambiguous {
+		return model.Work{}, model.Edition{}, model.ImportRowAmbiguous, true, nil
+	}
+	if rec.OLWorkNum == 0 {
+		return model.Work{}, model.Edition{}, 0, false, nil
+	}
+	// Respect imported format: only attach an archive edition whose format matches
+	// data.Edition.Format; otherwise materialize the work alone (EditionID=0).
+	if edRec, ok := pickArchiveEditionForFormat(rec, data.Edition.Format); ok {
+		hit, meta := c.archiveWorkToHit(rec, edRec.OLEditionNum, "")
+		if hit.Work.ID == 0 && hit.Work.Validate() != nil {
+			return model.Work{}, model.Edition{}, 0, false, nil
+		}
+		w, ed, err := c.persistResolvedBook(ctx, hit, meta, hit)
+		if err != nil {
+			if errors.Is(err, store.ErrConflict) {
+				return model.Work{}, model.Edition{}, model.ImportRowAmbiguous, true, nil
+			}
+			return model.Work{}, model.Edition{}, model.ImportRowPending, false, err
+		}
+		return w, ed, model.ImportRowMatched, true, nil
+	}
+	hit, meta := c.archiveWorkToHit(rec, 0, "")
+	if hit.Work.ID == 0 && hit.Work.Validate() != nil {
+		return model.Work{}, model.Edition{}, 0, false, nil
+	}
+	w, err := c.persistResolvedWorkOnly(ctx, hit, meta)
+	if err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			return model.Work{}, model.Edition{}, model.ImportRowAmbiguous, true, nil
+		}
+		return model.Work{}, model.Edition{}, model.ImportRowPending, false, err
+	}
+	return w, model.Edition{}, model.ImportRowMatched, true, nil
 }
 
 func (c *Catalog) matchRemoteImport(ctx context.Context, data importData, prefetched map[string]olBook) (model.Work, model.Edition, model.ImportRowStatus, error) {

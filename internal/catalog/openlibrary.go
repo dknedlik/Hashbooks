@@ -15,6 +15,7 @@ import (
 	"unicode"
 
 	"hashbooks/internal/model"
+	"hashbooks/internal/olarchive"
 	"hashbooks/internal/store"
 )
 
@@ -49,15 +50,34 @@ func (c *Catalog) SearchCombined(ctx context.Context, userID uint32, query strin
 			work, _ := c.st.GetWork(ed.WorkID)
 			return c.annotate(userID, []SearchHit{{Work: work, Edition: ed}})
 		}
+		if c.opts.OLArchive != nil {
+			hit, _, found, err := c.archiveLookupISBN(isbn)
+			if err != nil {
+				return SearchResults{}, err
+			}
+			if found {
+				return c.annotate(userID, []SearchHit{hit})
+			}
+		}
 	}
 	var local []model.Work
 	if isbn == "" {
 		local = c.st.SearchWorks(query, limit)
 	}
+	var l2Hits []SearchHit
+	var l2Err error
+	if isbn == "" && opts.IncludeRemote && query != "" && c.opts.OLArchive != nil {
+		l2Hits, l2Err = c.archiveColdSearch(query, limit)
+	}
 	var remote []SearchHit
 	var remoteErr error
-	if !c.opts.DisableRemote && query != "" && (isbn != "" || opts.IncludeRemote || len(local) < 5) {
-		remote, remoteErr = c.remoteSearch(ctx, query, isbn, limit)
+	if !c.opts.DisableRemote && query != "" {
+		needRemote := isbn != "" ||
+			(opts.IncludeRemote && (c.opts.OLArchive == nil || len(l2Hits) < min(limit, 5))) ||
+			(!opts.IncludeRemote && len(local) < 5)
+		if needRemote {
+			remote, remoteErr = c.remoteSearch(ctx, query, isbn, limit)
+		}
 	}
 	var hits []SearchHit
 	keys, names := make(map[string]bool), make(map[[2]string]bool)
@@ -72,6 +92,20 @@ func (c *Catalog) SearchCombined(ctx context.Context, userID uint32, query strin
 		add(SearchHit{Work: w})
 	}
 	// Prefer stored matches even when the search index ranked their canonical title lower.
+	for i, h := range l2Hits {
+		if h.Work.ID != 0 {
+			add(SearchHit{Work: h.Work})
+			l2Hits[i].Work.ID = h.Work.ID
+		} else if work, ok := c.st.FindWorkByKey(h.Work.Key); ok {
+			add(SearchHit{Work: work})
+			l2Hits[i].Work.ID = work.ID
+		}
+	}
+	for _, h := range l2Hits {
+		if h.Work.ID == 0 {
+			add(h)
+		}
+	}
 	for i, h := range remote {
 		if isbn == "" {
 			if work, ok := c.st.FindWorkByKey(h.Work.Key); ok {
@@ -89,7 +123,10 @@ func (c *Catalog) SearchCombined(ctx context.Context, userID uint32, query strin
 	if err != nil {
 		return result, err
 	}
-	return result, remoteErr
+	if remoteErr != nil {
+		return result, remoteErr
+	}
+	return result, l2Err
 }
 
 func (c *Catalog) annotate(userID uint32, hits []SearchHit) (SearchResults, error) {
@@ -870,10 +907,23 @@ func (c *Catalog) materializeWith(ctx context.Context, workKey, editionKey, isbn
 	if w, ed, ok, err := c.localRemoteBook(workKey, editionKey, isbn); ok || err != nil {
 		return w, ed, err
 	}
+	if c.opts.OLArchive != nil && prefetched == nil {
+		hit, meta, found, err := c.archiveLookupBook(workKey, editionKey, isbn)
+		if err != nil {
+			return model.Work{}, model.Edition{}, err
+		}
+		if found {
+			return c.persistResolvedBook(ctx, hit, meta, preview)
+		}
+	}
 	hit, meta, err := c.remoteBookWith(ctx, workKey, editionKey, isbn, preview.Work.Authors, prefetched)
 	if err != nil {
 		return model.Work{}, model.Edition{}, remoteBookError{err}
 	}
+	return c.persistResolvedBook(ctx, hit, meta, preview)
+}
+
+func (c *Catalog) persistResolvedBook(ctx context.Context, hit SearchHit, meta model.WorkMeta, preview SearchHit) (model.Work, model.Edition, error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -890,6 +940,7 @@ func (c *Catalog) materializeWith(ctx context.Context, workKey, editionKey, isbn
 		}
 		return model.Work{}, model.Edition{}, store.ErrConflict
 	}
+	var err error
 	if old, ok := c.st.FindWorkByKey(w.Key); w.Key != "" && ok {
 		w = old
 	} else if w.ID == 0 {
@@ -904,17 +955,38 @@ func (c *Catalog) materializeWith(ctx context.Context, workKey, editionKey, isbn
 			return w, model.Edition{}, err
 		}
 	}
-	if meta.Description != "" || len(meta.Subjects) != 0 || meta.Subtitle != "" {
-		if old, ok := c.st.GetWorkMeta(w.ID); !ok || (old.Description == "" && len(old.Subjects) == 0 && old.Subtitle == "") {
-			meta.WorkID, meta.SeriesName, meta.SeriesPosition = w.ID, old.SeriesName, old.SeriesPosition
-			if err := c.st.PutWorkMeta(meta); err != nil {
-				return w, model.Edition{}, err
-			}
+	if meta.Description != "" || len(meta.Subjects) != 0 || meta.Subtitle != "" || meta.SeriesName != "" || meta.SeriesPosition != "" {
+		if _, err := c.mergeWorkMeta(w.ID, meta); err != nil {
+			return w, model.Edition{}, err
 		}
 	}
 	ed.WorkID = w.ID
 	ed, err = c.st.PutEdition(ed)
 	return w, ed, err
+}
+
+func (c *Catalog) persistResolvedWorkOnly(ctx context.Context, hit SearchHit, meta model.WorkMeta) (model.Work, error) {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return model.Work{}, err
+	}
+	w := hit.Work
+	var err error
+	if old, ok := c.st.FindWorkByKey(w.Key); w.Key != "" && ok {
+		w = old
+	} else if w.ID == 0 {
+		w, err = c.st.PutWork(w)
+		if err != nil {
+			return w, err
+		}
+	}
+	if meta.Description != "" || len(meta.Subjects) != 0 || meta.Subtitle != "" || meta.SeriesName != "" || meta.SeriesPosition != "" {
+		if _, err := c.mergeWorkMeta(w.ID, meta); err != nil {
+			return w, err
+		}
+	}
+	return w, nil
 }
 
 func (c *Catalog) localRemoteBook(workKey, editionKey, isbn string) (model.Work, model.Edition, bool, error) {
@@ -949,6 +1021,29 @@ func (c *Catalog) ListRemoteEditions(ctx context.Context, workKey string, limit 
 		return nil, store.ErrInvalid
 	}
 	limit = searchLimit(limit, 25)
+	if c.opts.OLArchive != nil {
+		if workNum, ok := olarchive.ParseOLWorkNum(workKey); ok {
+			rec, found, err := c.opts.OLArchive.LookupWork(workNum)
+			if err != nil {
+				return nil, err
+			}
+			if found && len(rec.Editions) > 0 {
+				editions := make([]RemoteEdition, 0, min(limit, len(rec.Editions)))
+				for _, raw := range rec.Editions {
+					if len(editions) >= limit {
+						break
+					}
+					ed := archiveEditionToModel(raw, rec.CoverID)
+					if ed.OpenLibraryKey != "" {
+						editions = append(editions, RemoteEdition{Edition: ed, WorkKey: workKey})
+					}
+				}
+				if len(editions) > 0 {
+					return editions, nil
+				}
+			}
+		}
+	}
 	var result struct{ Entries []olBook }
 	if err := c.getJSON(ctx, fmt.Sprintf("%s/editions.json?limit=%d", workKey, limit), &result); err != nil {
 		return nil, err

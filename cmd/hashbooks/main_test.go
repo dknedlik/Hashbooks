@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"hashbooks/internal/model"
+	"hashbooks/internal/olarchive"
 	"hashbooks/internal/store"
 )
 
@@ -551,5 +552,130 @@ func TestServeTrustProxyAndDisableLocalAuthStartStop(t *testing.T) {
 		if !strings.Contains(logs, want) {
 			t.Errorf("expected startup log to contain %q, got:\n%s", want, logs)
 		}
+	}
+}
+
+func buildMiniOLArchive(t *testing.T, path string) {
+	t.Helper()
+	isbn13, ok := olarchive.ParseISBN13("9780441172719")
+	if !ok {
+		t.Fatal("failed to parse test ISBN-13")
+	}
+	_, err := olarchive.Build(path, []olarchive.WorkRecord{
+		{
+			OLWorkNum:      101,
+			Title:          "Dune",
+			Authors:        []string{"Frank Herbert"},
+			SeedPopularity: 900,
+			Editions: []olarchive.EditionRecord{
+				{OLEditionNum: 201, Title: "Dune", ISBN13: isbn13, Format: olarchive.FormatPrint},
+			},
+		},
+	}, olarchive.WriterOptions{})
+	if err != nil {
+		t.Fatalf("olarchive.Build(%q): %v", path, err)
+	}
+}
+
+func TestServeOLArchiveFlagAndAutoDetect(t *testing.T) {
+	t.Setenv("HB_OL_ARCHIVE", "")
+	base := t.TempDir()
+	dataDir := filepath.Join(base, "data")
+	seedStore(t, dataDir)
+
+	// 1. Explicit nonexistent -ol-archive fails fast with exit 1.
+	var out, errBuf bytes.Buffer
+	missing := filepath.Join(base, "does-not-exist.bin")
+	if code := runServeContext(context.Background(), []string{
+		"-addr", "127.0.0.1:0",
+		"-data", dataDir,
+		"-admin-sock", "none",
+		"-disable-remote",
+		"-ol-archive", missing,
+	}, &out, &errBuf, nil); code != 1 {
+		t.Fatalf("expected exit 1 for missing -ol-archive, got %d (stderr=%q)", code, errBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "ol-archive") {
+		t.Fatalf("expected clear ol-archive error message, got %q", errBuf.String())
+	}
+
+	// 2. Explicit corrupt -ol-archive fails fast with exit 1.
+	corrupt := filepath.Join(base, "corrupt.bin")
+	if err := os.WriteFile(corrupt, []byte("not an archive"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := runServeContext(context.Background(), []string{
+		"-addr", "127.0.0.1:0",
+		"-data", dataDir,
+		"-admin-sock", "none",
+		"-disable-remote",
+		"-ol-archive", corrupt,
+	}, &out, &errBuf, nil); code != 1 {
+		t.Fatalf("expected exit 1 for corrupt -ol-archive, got %d (stderr=%q)", code, errBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "ol-archive") {
+		t.Fatalf("expected clear ol-archive error message, got %q", errBuf.String())
+	}
+
+	// 3. Valid explicit -ol-archive starts cleanly, logs stats, and shuts down cleanly.
+	explicitArch := filepath.Join(base, "custom-archive.bin")
+	buildMiniOLArchive(t, explicitArch)
+	out.Reset()
+	errBuf.Reset()
+	ctx, cancel := context.WithCancel(context.Background())
+	code := runServeContext(ctx, []string{
+		"-addr", "127.0.0.1:0",
+		"-data", dataDir,
+		"-admin-sock", "none",
+		"-disable-remote",
+		"-ol-archive", explicitArch,
+	}, &out, &errBuf, func(string) {
+		cancel()
+	})
+	if code != 0 {
+		t.Fatalf("valid explicit -ol-archive exit=%d stderr=%s stdout=%s", code, errBuf.String(), out.String())
+	}
+	for _, want := range []string{"ol-archive opened", "works=1", "editions=1", "isbns=1", "cold_index=true"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("expected startup log to contain %q, got:\n%s", want, out.String())
+		}
+	}
+
+	// 4. Auto-detected <data>/ol-archive.bin opens cleanly when -ol-archive is empty.
+	autoArch := filepath.Join(dataDir, "ol-archive.bin")
+	buildMiniOLArchive(t, autoArch)
+	out.Reset()
+	errBuf.Reset()
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	code = runServeContext(ctx2, []string{
+		"-addr", "127.0.0.1:0",
+		"-data", dataDir,
+		"-admin-sock", "none",
+		"-disable-remote",
+	}, &out, &errBuf, func(string) {
+		cancel2()
+	})
+	if code != 0 {
+		t.Fatalf("auto-detected ol-archive exit=%d stderr=%s stdout=%s", code, errBuf.String(), out.String())
+	}
+	if !strings.Contains(out.String(), "ol-archive opened") || !strings.Contains(out.String(), autoArch) {
+		t.Errorf("expected auto-detected ol-archive log for %q, got:\n%s", autoArch, out.String())
+	}
+
+	// 5. Corrupt auto-detected <data>/ol-archive.bin fails fast with exit 1.
+	if err := os.WriteFile(autoArch, []byte("corrupt auto"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := runServeContext(context.Background(), []string{
+		"-addr", "127.0.0.1:0",
+		"-data", dataDir,
+		"-admin-sock", "none",
+		"-disable-remote",
+	}, &out, &errBuf, nil); code != 1 {
+		t.Fatalf("expected exit 1 for corrupt auto-detected ol-archive, got %d (stderr=%q)", code, errBuf.String())
 	}
 }

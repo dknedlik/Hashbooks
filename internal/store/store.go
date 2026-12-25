@@ -98,11 +98,26 @@ type location struct {
 	index uint32
 }
 
+func acquireDirLock(dir string) (*os.File, error) {
+	lock, err := os.OpenFile(filepath.Join(dir, "LOCK"), os.O_RDWR|os.O_CREATE, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = lock.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, fmt.Errorf("%w: store directory %q is locked", ErrConflict, dir)
+		}
+		return nil, err
+	}
+	return lock, nil
+}
+
 func Open(dir string, opts Options) (*Store, error) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
-	lock, err := os.OpenFile(filepath.Join(dir, "LOCK"), os.O_RDWR|os.O_CREATE, 0600)
+	lock, err := acquireDirLock(dir)
 	if err != nil {
 		return nil, err
 	}
@@ -112,12 +127,6 @@ func Open(dir string, opts Options) (*Store, error) {
 			_ = lock.Close()
 		}
 	}()
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		if errors.Is(err, syscall.EWOULDBLOCK) {
-			return nil, fmt.Errorf("%w: store directory %q is locked", ErrConflict, dir)
-		}
-		return nil, err
-	}
 	for _, name := range []string{"snapshot.tmp", "snapshot.prev.tmp"} {
 		if err := os.Remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return nil, err

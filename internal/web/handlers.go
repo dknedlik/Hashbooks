@@ -1348,6 +1348,9 @@ func (s *Server) handleBookGet(w http.ResponseWriter, r *http.Request) {
 		s.renderError(w, r, http.StatusNotFound, "Book not found.")
 		return
 	}
+	if s.cat != nil {
+		detail.WorkMeta = s.cat.OverlayWorkMeta(detail.Work, detail.WorkMeta)
+	}
 	allShelves, _ := s.svc.ListShelves(user.ID)
 
 	isOLWork := isOLWorkKey(detail.Work.Key)

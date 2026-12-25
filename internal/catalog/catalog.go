@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"hashbooks/internal/model"
+	"hashbooks/internal/olarchive"
 	"hashbooks/internal/service"
 	"hashbooks/internal/store"
 )
@@ -30,6 +31,7 @@ type Options struct {
 	CoverTimeout       time.Duration
 	RemoteRatePerSec   float64
 	DisableRemote      bool
+	OLArchive          *olarchive.Reader
 	Now                func() time.Time
 }
 
