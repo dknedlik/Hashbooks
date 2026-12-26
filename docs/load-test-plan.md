@@ -133,11 +133,15 @@ Push deliberately past the knee of each curve to derive exact production values 
        storage file_system /var/lib/caddy-stress
        auto_https disable_redirects
        http_port 18081
-       servers :18443 { protocols h1 h2 h3 }
+       servers :18443 {
+           protocols h1 h2 h3
+       }
    }
    https://bench.hashbooks.org:18443 {
        tls internal
-       log { output discard }
+       log {
+           output discard
+       }
        reverse_proxy 127.0.0.1:18080 {
            header_up X-Forwarded-For {http.request.header.X-Forwarded-For}
            transport http {
