@@ -595,3 +595,99 @@ func BenchmarkSSRShelfCovers(b *testing.B) {
 		})
 	}
 }
+
+func TestShelfPaginationClampingAndAltEditionProgress(t *testing.T) {
+	env := newTestEnv(t, Options{InsecureHTTP: true})
+	reg := env.postAnonForm(t, "/register", url.Values{
+		"handle":   {"pager"},
+		"email":    {"pager@example.com"},
+		"password": {"password1234"},
+	})
+	sid := findCookie(reg, env.srv.sessionCookieName())
+	if sid == nil {
+		t.Fatal("missing session cookie")
+	}
+
+	// Empty library + out-of-range page must not error or re-query invalidly.
+	emptyRec := env.get("/shelf?page=999", sid)
+	if emptyRec.Code != http.StatusOK {
+		t.Fatalf("empty /shelf?page=999 = %d, want 200", emptyRec.Code)
+	}
+
+	// Seed 55 books (> 48 default page size) and add an alternate-edition reading progress log.
+	var firstWorkID, altEdID uint32
+	for i := 1; i <= 55; i++ {
+		w, err := env.st.PutWork(model.Work{
+			Key:         fmt.Sprintf("page-w-%d", i),
+			Title:       fmt.Sprintf("Paged Book %03d", i),
+			Authors:     []string{"Author P"},
+			Year:        2020,
+			MedianPages: 300,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ed, err := env.st.PutEdition(model.Edition{
+			WorkID:    w.ID,
+			Title:     w.Title,
+			Format:    model.FormatPaperback,
+			PageCount: 200,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		status := model.StatusTBR
+		if i == 55 {
+			status = model.StatusReading
+			firstWorkID = w.ID
+			alt, err := env.st.PutEdition(model.Edition{
+				WorkID:    w.ID,
+				Title:     w.Title + " (Large Print)",
+				Format:    model.FormatHardcover,
+				PageCount: 400,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			altEdID = alt.ID
+		}
+		if _, err := env.svc.AddBook(1, service.AddBookInput{
+			WorkID:    w.ID,
+			EditionID: ed.ID,
+			Status:    status,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Log page 100 on the 400-page alternate edition -> 25% (not 50% of 200).
+	if _, err := env.svc.LogProgress(1, firstWorkID, service.LogProgressInput{
+		Unit:      model.UnitPages,
+		Value:     100,
+		EditionID: altEdID,
+		LoggedAt:  env.now.Unix(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Out-of-range ?page=999 must clamp cleanly to page 2 (7 books) and show alternate edition progress (25%).
+	clampRec := env.get("/shelf?page=999", sid)
+	if clampRec.Code != http.StatusOK {
+		t.Fatalf("/shelf?page=999 = %d, want 200", clampRec.Code)
+	}
+	clampBody := clampRec.Body.String()
+	if !strings.Contains(clampBody, "Page 2 of 2") {
+		t.Fatalf("expected clamped page 2 of 2 indicator, got snippet around pagination")
+	}
+	if !strings.Contains(clampBody, "p. 100 / 400 (25%)") {
+		t.Fatalf("expected alternate-edition progress p. 100 / 400 (25%%) on clamped page 2")
+	}
+
+	// ?show=all renders all 55 books cleanly.
+	allRec := env.get("/shelf?show=all", sid)
+	if allRec.Code != http.StatusOK {
+		t.Fatalf("/shelf?show=all = %d, want 200", allRec.Code)
+	}
+	if strings.Count(allRec.Body.String(), `class="book-card"`) != 55 {
+		t.Fatalf("expected 55 book cards on ?show=all, got %d", strings.Count(allRec.Body.String(), `class="book-card"`))
+	}
+}

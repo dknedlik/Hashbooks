@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"html/template"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -993,6 +994,31 @@ func (s *Server) handleShelf(w http.ResponseWriter, r *http.Request) {
 		filter.Series = seriesParam
 	}
 
+	showParam := strings.ToLower(strings.TrimSpace(q.Get("show")))
+	showAll := showParam == "all"
+	showAllCapped := false
+	pageSize := defaultShelfPageSize
+	curPage := 1
+	totalPages := 1
+	if showAll {
+		showParam = "all"
+		filter.Limit = maxShelfShowAll
+		filter.Offset = 0
+	} else {
+		showParam = ""
+		if rawPage := strings.TrimSpace(q.Get("page")); rawPage != "" {
+			if pv, err := strconv.Atoi(rawPage); err == nil && pv >= 1 {
+				curPage = pv
+			}
+		}
+		if curPage > 1 && curPage-1 > math.MaxInt/pageSize {
+			filter.Offset = math.MaxInt
+		} else {
+			filter.Offset = (curPage - 1) * pageSize
+		}
+		filter.Limit = pageSize
+	}
+
 	page, err := s.svc.ListBooks(user.ID, filter)
 	if err != nil {
 		if errors.Is(err, store.ErrInvalid) || errors.Is(err, service.ErrInvalid) {
@@ -1002,46 +1028,34 @@ func (s *Server) handleShelf(w http.ResponseWriter, r *http.Request) {
 		s.renderError(w, r, http.StatusInternalServerError, "Unable to load library.")
 		return
 	}
+	if showAll {
+		showAllCapped = page.Total > maxShelfShowAll
+	} else {
+		totalPages = max(1, (page.Total+pageSize-1)/pageSize)
+		if curPage > totalPages {
+			curPage = totalPages
+			if page.Total > 0 {
+				filter.Offset = (curPage - 1) * pageSize
+				page, err = s.svc.ListBooks(user.ID, filter)
+				if err != nil {
+					s.renderError(w, r, http.StatusInternalServerError, "Unable to load library.")
+					return
+				}
+			}
+		}
+	}
+	visibleBooks := page.Books
+
 	shelves, err := s.svc.ListShelves(user.ID)
 	if err != nil {
 		s.renderError(w, r, http.StatusInternalServerError, "Unable to load shelves.")
 		return
 	}
 
-	showParam := strings.ToLower(strings.TrimSpace(q.Get("show")))
-	showAll := showParam == "all"
-	showAllCapped := false
-	pageSize := defaultShelfPageSize
-	curPage := 1
-	totalPages := 1
-	var visibleBooks []service.BookSummary
-	if showAll {
-		showParam = "all"
-		if len(page.Books) > maxShelfShowAll {
-			visibleBooks = page.Books[:maxShelfShowAll]
-			showAllCapped = true
-		} else {
-			visibleBooks = page.Books
-		}
-	} else {
-		showParam = ""
-		totalPages = max(1, (page.Total+pageSize-1)/pageSize)
-		if rawPage := strings.TrimSpace(q.Get("page")); rawPage != "" {
-			if pv, err := strconv.Atoi(rawPage); err == nil && pv >= 1 {
-				curPage = min(pv, totalPages)
-			}
-		}
-		start := (curPage - 1) * pageSize
-		end := min(start+pageSize, len(page.Books))
-		if start < len(page.Books) {
-			visibleBooks = page.Books[start:end]
-		}
-	}
-
-	visibleNeedProgress := make(map[uint32]struct{}, len(visibleBooks))
-	for _, bs := range visibleBooks {
+	visibleNeedProgress := make(map[uint32]int, len(visibleBooks))
+	for i, bs := range visibleBooks {
 		if bs.UserBook.Status == model.StatusReading || bs.UserBook.Status == model.StatusPaused || bs.UserBook.Status == model.StatusDNF {
-			visibleNeedProgress[bs.Work.ID] = struct{}{}
+			visibleNeedProgress[bs.Work.ID] = i
 		}
 	}
 
@@ -1062,7 +1076,7 @@ func (s *Server) handleShelf(w http.ResponseWriter, r *http.Request) {
 			if b.Status.Valid() {
 				statusCounts[b.Status]++
 			}
-			_, wantProg := visibleNeedProgress[b.WorkID]
+			visIdx, wantProg := visibleNeedProgress[b.WorkID]
 			var latestRead model.ReadThrough
 			v.ReadThroughs(b.ID, func(rt model.ReadThrough) bool {
 				addYear(int(rt.StartedDate) / 10000)
@@ -1079,9 +1093,17 @@ func (s *Server) handleShelf(w http.ResponseWriter, r *http.Request) {
 					return true
 				})
 				if latestLog.ID != 0 {
-					work, _ := s.st.GetWork(b.WorkID)
-					ed, _ := s.st.GetEdition(firstUint32(latestRead.EditionID, b.EditionID))
-					pages := firstUint32(ed.PageCount, work.MedianPages)
+					vis := &visibleBooks[visIdx]
+					edPages := vis.Edition.PageCount
+					edAudio := vis.Edition.AudioSeconds
+					if latestRead.EditionID != 0 && latestRead.EditionID != vis.UserBook.EditionID {
+						edPages, edAudio = 0, 0
+						if ed, ok := s.st.GetEdition(latestRead.EditionID); ok {
+							edPages = ed.PageCount
+							edAudio = ed.AudioSeconds
+						}
+					}
+					pages := firstUint32(edPages, vis.Work.MedianPages)
 					pct := 0
 					text := ""
 					switch latestLog.Unit {
@@ -1096,8 +1118,8 @@ func (s *Server) handleShelf(w http.ResponseWriter, r *http.Request) {
 							text = "p. " + strconv.FormatUint(uint64(latestLog.Value), 10)
 						}
 					case model.UnitAudioSeconds:
-						if ed.AudioSeconds > 0 {
-							pct = min(100, int(latestLog.Value*100/ed.AudioSeconds))
+						if edAudio > 0 {
+							pct = min(100, int(latestLog.Value*100/edAudio))
 							text = formatAudioDuration(latestLog.Value) + " (" + strconv.Itoa(pct) + "%)"
 						} else {
 							text = formatAudioDuration(latestLog.Value)

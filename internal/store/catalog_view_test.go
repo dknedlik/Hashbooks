@@ -1,0 +1,526 @@
+package store
+
+import (
+	"cmp"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+
+	"hashbooks/internal/model"
+)
+
+func TestCatalogViewFoldParity(t *testing.T) {
+	samples := []string{
+		"",
+		"a",
+		"A",
+		"z",
+		"Z",
+		"Hello, World!",
+		"hello, world!",
+		"The Left Hand of Darkness",
+		"THE LEFT HAND OF DARKNESS",
+		"Dune: Messiah",
+		"dune messiah",
+		"123-456",
+		"Éclair",
+		"éclair",
+		"CAFÉ",
+		"café",
+		"Straße",
+		"straße",
+		"STRASSE",
+		"İstanbul",
+		"istanbul",
+		"İ",
+		"i\u0307",
+		"I",
+		"ı",
+		"ΣΟΦΙΑ",
+		"σοφία",
+		"ΟΣ",
+		"ος",
+		"ς",
+		"σ",
+		"Σ",
+		"Война и мир",
+		"война и мир",
+		"الكتب",
+		"三体",
+		"吾輩は猫である",
+		"Kelvin K",
+		"kelvin k",
+		"long ſ",
+		"long s",
+		"a\xffb",
+		"A\xffB",
+		"\xff",
+		"\xef\xbf\xbd",
+		"\xc3",
+		"foo\xc4\xb0bar",
+		"foo\xffbar",
+		"prefix",
+		"prefix-longer",
+		"PREFIX-LONGER",
+		"mix\x80\x81end",
+	}
+
+	needles := []string{
+		"",
+		"a",
+		"A", // intentionally uppercase to verify exact strings.Contains(strings.ToLower(...), needle) parity
+		"the",
+		"left",
+		"hand",
+		"darkness",
+		"hello",
+		"world!",
+		"dune",
+		"ix",
+		"i",
+		"i\u0307",
+		"istanbul",
+		"i\u0307stanbul",
+		"é",
+		"café",
+		"ß",
+		"ss",
+		"ς",
+		"σ",
+		"мир",
+		"الكتب",
+		"三体",
+		"猫",
+		"k",
+		"K",
+		"s",
+		"ſ",
+		"\ufffd",
+		"\xff",
+		"foo",
+		"bar",
+		"prefix",
+		"prefix-longer",
+		"nonexistent",
+		"Z",
+	}
+
+	// containsFoldBytes vs strings.Contains(strings.ToLower(h), needle)
+	for _, h := range samples {
+		hb := []byte(h)
+		lowerH := strings.ToLower(h)
+		for _, needle := range needles {
+			got := containsFoldBytes(hb, needle)
+			want := strings.Contains(lowerH, needle)
+			if got != want {
+				t.Errorf("containsFoldBytes(%q, %q) = %v, want %v (ToLower=%q)", h, needle, got, want, lowerH)
+			}
+		}
+	}
+
+	// compareFoldBytes vs cmp.Compare(strings.ToLower(a), strings.ToLower(b))
+	// equalFoldBytes vs strings.EqualFold(a, b)
+	for _, a := range samples {
+		ab := []byte(a)
+		lowerA := strings.ToLower(a)
+		for _, b := range samples {
+			bb := []byte(b)
+			lowerB := strings.ToLower(b)
+
+			gotCmp := compareFoldBytes(ab, bb)
+			wantCmp := cmp.Compare(lowerA, lowerB)
+			if gotCmp != wantCmp {
+				t.Errorf("compareFoldBytes(%q, %q) = %d, want %d", a, b, gotCmp, wantCmp)
+			}
+
+			gotEq := equalFoldBytes(ab, bb)
+			wantEq := strings.EqualFold(a, b)
+			if gotEq != wantEq {
+				t.Errorf("equalFoldBytes(%q, %q) = %v, want %v", a, b, gotEq, wantEq)
+			}
+		}
+	}
+}
+
+func TestCatalogViewMethods(t *testing.T) {
+	s, err := Open(t.TempDir(), Options{DisableSync: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	w1, err := s.PutWork(model.Work{
+		Key:            "w1",
+		Title:          "The Left Hand of Darkness",
+		Authors:        []string{"Ursula K. Le Guin"},
+		Year:           1969,
+		MedianPages:    304,
+		Moods:          model.MoodMysterious | model.MoodReflective,
+		GenreThemes:    model.GenreSciFi,
+		Pace:           model.PaceMedium,
+		Focus:          model.FocusCharacter,
+		SeedPopularity: 90,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w2, err := s.PutWork(model.Work{
+		Key:            "w2",
+		Title:          "the dispossessed",
+		Authors:        []string{"ursula k. le guin"},
+		Year:           1974,
+		MedianPages:    387,
+		SeedPopularity: 85,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w3, err := s.PutWork(model.Work{
+		Key:     "w3",
+		Title:   "İstanbul Nocturne",
+		Authors: []string{"Orhan Pamuk"},
+		Year:    2003,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w4, err := s.PutWork(model.Work{
+		Key:     "w4",
+		Title:   "Snow",
+		Authors: nil,
+		Year:    2002,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e1, err := s.PutEdition(model.Edition{
+		WorkID:      w1.ID,
+		Title:       "Left Hand 50th Anniversary Edition",
+		Format:      model.FormatHardcover,
+		PageCount:   336,
+		PublishYear: 2019,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutWorkMeta(model.WorkMeta{
+		WorkID:         w1.ID,
+		SeriesName:     "Hainish Cycle",
+		SeriesPosition: "4",
+		Subjects:       []string{"sci-fi", "gender"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	s.ViewCatalog(func(cv CatalogView) {
+		num, ok := cv.WorkNumeric(w1.ID)
+		if !ok || num.Year != 1969 || num.MedianPages != 304 || num.Pace != model.PaceMedium || num.Focus != model.FocusCharacter || num.GenreThemes != model.GenreSciFi {
+			t.Fatalf("unexpected WorkNumeric: %+v ok=%v", num, ok)
+		}
+		if _, ok := cv.WorkNumeric(999); ok {
+			t.Fatal("expected missing work to return ok=false")
+		}
+		edNum, ok := cv.EditionNumeric(e1.ID)
+		if !ok || edNum.Format != model.FormatHardcover || edNum.PageCount != 336 || edNum.PublishYear != 2019 {
+			t.Fatalf("unexpected EditionNumeric: %+v ok=%v", edNum, ok)
+		}
+		if _, ok := cv.EditionNumeric(999); ok {
+			t.Fatal("expected missing edition to return ok=false")
+		}
+		ser, pos, ok := cv.WorkMetaSeries(w1.ID)
+		if !ok || ser != "Hainish Cycle" || pos != "4" {
+			t.Fatalf("unexpected WorkMetaSeries: %q %q %v", ser, pos, ok)
+		}
+		if _, _, ok := cv.WorkMetaSeries(w4.ID); ok {
+			t.Fatal("expected missing meta to return ok=false")
+		}
+		if !cv.WorkTitleContainsFold(w1.ID, "left hand") || cv.WorkTitleContainsFold(w1.ID, "LEFT") || cv.WorkTitleContainsFold(999, "") {
+			t.Fatal("WorkTitleContainsFold mismatch")
+		}
+		for _, n := range []string{"istanbul", "i\u0307stanbul", "nocturne"} {
+			if got, want := cv.WorkTitleContainsFold(w3.ID, n), strings.Contains(strings.ToLower(w3.Title), n); got != want {
+				t.Fatalf("WorkTitleContainsFold(%q, %q) = %v, want %v", w3.Title, n, got, want)
+			}
+		}
+		if !cv.WorkAnyAuthorContainsFold(w1.ID, "le guin") || cv.WorkAnyAuthorContainsFold(w4.ID, "") {
+			t.Fatal("WorkAnyAuthorContainsFold mismatch")
+		}
+		if !cv.EditionTitleContainsFold(e1.ID, "anniversary") || cv.EditionTitleContainsFold(999, "") {
+			t.Fatal("EditionTitleContainsFold mismatch")
+		}
+		if got := cv.CompareWorkTitleFold(w2.ID, w1.ID); got != cmp.Compare(strings.ToLower(w2.Title), strings.ToLower(w1.Title)) {
+			t.Fatalf("CompareWorkTitleFold(w2, w1) = %d", got)
+		}
+		if got := cv.CompareWorkTitleFold(999, w1.ID); got >= 0 {
+			t.Fatalf("CompareWorkTitleFold(missing, w1) = %d, want < 0", got)
+		}
+		if !cv.WorksShareAuthorFold(w1.ID, w2.ID) || !cv.WorksShareAuthorFold(w1.ID, w1.ID) || cv.WorksShareAuthorFold(w1.ID, w3.ID) || cv.WorksShareAuthorFold(w4.ID, w4.ID) {
+			t.Fatal("WorksShareAuthorFold mismatch")
+		}
+		gw, ok := cv.GetWork(w1.ID)
+		if !ok || gw.Title != w1.Title {
+			t.Fatalf("GetWork mismatch: %+v ok=%v", gw, ok)
+		}
+		ge, ok := cv.GetEdition(e1.ID)
+		if !ok || ge.Title != e1.Title {
+			t.Fatalf("GetEdition mismatch: %+v ok=%v", ge, ok)
+		}
+	})
+}
+
+func TestSearchWorkIDsParity(t *testing.T) {
+	s, err := Open(t.TempDir(), Options{DisableSync: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	works := []model.Work{
+		{Key: "s1", Title: "Dune", Authors: []string{"Frank Herbert"}, SeedPopularity: 100},
+		{Key: "s2", Title: "Dune Messiah", Authors: []string{"Frank Herbert"}, SeedPopularity: 80},
+		{Key: "s3", Title: "Children of Dune", Authors: []string{"Frank Herbert"}, SeedPopularity: 75},
+		{Key: "s4", Title: "The Left Hand of Darkness", Authors: []string{"Ursula K. Le Guin"}, SeedPopularity: 90},
+		{Key: "s5", Title: "The Dispossessed", Authors: []string{"Ursula K. Le Guin"}, SeedPopularity: 85},
+		{Key: "s6", Title: "The Name of the Wind", Authors: []string{"Patrick Rothfuss"}, SeedPopularity: 95},
+		{Key: "s7", Title: "A Wizard of Earthsea", Authors: []string{"Ursula K. Le Guin"}, SeedPopularity: 88},
+		{Key: "s8", Title: "Heretics of Dune", Authors: []string{"Frank Herbert"}, SeedPopularity: 60},
+	}
+	for _, w := range works {
+		if _, err := s.PutWork(w); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	queries := []string{
+		"",
+		"   !!!   ",
+		"dune",
+		"the",
+		"left hand",
+		"frank herbert",
+		"ursula le guin",
+		"Dune",
+		"the name of the wind",
+		"nonexistentxyz",
+	}
+	limits := []int{0, 1, 32}
+
+	buf := make([]uint32, 0, 64)
+	for _, q := range queries {
+		for _, limit := range limits {
+			wantWorks := s.SearchWorks(q, limit)
+			wantIDs := make([]uint32, len(wantWorks))
+			for i, w := range wantWorks {
+				wantIDs[i] = w.ID
+			}
+			buf = s.SearchWorkIDs(q, limit, buf[:0])
+			if !slices.Equal(buf, wantIDs) {
+				t.Errorf("SearchWorkIDs(%q, %d) = %v, want %v", q, limit, buf, wantIDs)
+			}
+		}
+	}
+
+	// Verify SearchWorkIDs appends to non-empty dst.
+	prefixed := []uint32{777}
+	got := s.SearchWorkIDs("dune", 2, prefixed)
+	if len(got) != 3 || got[0] != 777 {
+		t.Fatalf("expected append semantics, got %v", got)
+	}
+}
+
+func TestCatalogViewZeroAllocs(t *testing.T) {
+	s, err := Open(t.TempDir(), Options{DisableSync: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	w1, err := s.PutWork(model.Work{
+		Key:            "z1",
+		Title:          "The Left Hand of Darkness",
+		Authors:        []string{"Ursula K. Le Guin"},
+		Year:           1969,
+		MedianPages:    304,
+		SeedPopularity: 90,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w2, err := s.PutWork(model.Work{
+		Key:            "z2",
+		Title:          "The Dispossessed",
+		Authors:        []string{"ursula k. le guin"},
+		Year:           1974,
+		MedianPages:    387,
+		SeedPopularity: 85,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e1, err := s.PutEdition(model.Edition{
+		WorkID:      w1.ID,
+		Title:       "Left Hand Paperback",
+		Format:      model.FormatPaperback,
+		PageCount:   304,
+		PublishYear: 1987,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutWorkMeta(model.WorkMeta{
+		WorkID:         w1.ID,
+		SeriesName:     "Hainish Cycle",
+		SeriesPosition: "4",
+		Subjects:       []string{"sci-fi"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var sinkBool bool
+	var sinkInt int
+	var sinkStr string
+	var sinkWN WorkNumericInfo
+	var sinkEN EditionNumericInfo
+
+	s.ViewCatalog(func(cv CatalogView) {
+		assertZero := func(name string, fn func()) {
+			t.Helper()
+			if allocs := testing.AllocsPerRun(100, fn); allocs != 0 {
+				t.Errorf("%s allocated %v times per run, want 0", name, allocs)
+			}
+		}
+		assertZero("WorkNumeric", func() {
+			sinkWN, sinkBool = cv.WorkNumeric(w1.ID)
+		})
+		assertZero("EditionNumeric", func() {
+			sinkEN, sinkBool = cv.EditionNumeric(e1.ID)
+		})
+		assertZero("WorkMetaSeries", func() {
+			sinkStr, sinkStr, sinkBool = cv.WorkMetaSeries(w1.ID)
+		})
+		assertZero("WorkTitleContainsFold(ASCII)", func() {
+			sinkBool = cv.WorkTitleContainsFold(w1.ID, "darkness")
+		})
+		assertZero("WorkAnyAuthorContainsFold(ASCII)", func() {
+			sinkBool = cv.WorkAnyAuthorContainsFold(w1.ID, "le guin")
+		})
+		assertZero("EditionTitleContainsFold(ASCII)", func() {
+			sinkBool = cv.EditionTitleContainsFold(e1.ID, "paperback")
+		})
+		assertZero("CompareWorkTitleFold(ASCII)", func() {
+			sinkInt = cv.CompareWorkTitleFold(w1.ID, w2.ID)
+		})
+		assertZero("WorksShareAuthorFold(same)", func() {
+			sinkBool = cv.WorksShareAuthorFold(w1.ID, w1.ID)
+		})
+		assertZero("WorksShareAuthorFold(diff-case ASCII)", func() {
+			sinkBool = cv.WorksShareAuthorFold(w1.ID, w2.ID)
+		})
+	})
+
+	idBuf := make([]uint32, 0, 16)
+	if allocs := testing.AllocsPerRun(100, func() {
+		idBuf = s.SearchWorkIDs("", 10, idBuf[:0])
+	}); allocs != 0 {
+		t.Errorf("SearchWorkIDs(empty) allocated %v times per run, want 0", allocs)
+	}
+	nonEmptyAllocs := testing.AllocsPerRun(100, func() {
+		idBuf = s.SearchWorkIDs("darkness", 10, idBuf[:0])
+	})
+	if len(idBuf) != 1 || idBuf[0] != w1.ID {
+		t.Fatalf("SearchWorkIDs(darkness) = %v, want [%d]", idBuf, w1.ID)
+	}
+	t.Logf("SearchWorkIDs(darkness) allocs/op = %.1f (no model.Work allocs)", nonEmptyAllocs)
+
+	_ = sinkBool
+	_ = sinkInt
+	_ = sinkStr
+	_ = sinkWN
+	_ = sinkEN
+}
+
+func TestCatalogViewAndSearchWorkIDsRace(t *testing.T) {
+	s, err := Open(t.TempDir(), Options{DisableSync: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	base, err := s.PutWork(model.Work{
+		Key:     "race-base",
+		Title:   "Base Work",
+		Authors: []string{"Alpha Author"},
+		Year:    2000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(3)
+
+	// Writer goroutine
+	go func() {
+		defer wg.Done()
+		for i := range 50 {
+			w, err := s.PutWork(model.Work{
+				Key:     fmt.Sprintf("race-w-%d", i),
+				Title:   fmt.Sprintf("Race Work %d", i),
+				Authors: []string{"Alpha Author", fmt.Sprintf("Author %d", i)},
+				Year:    int16(2000 + i),
+			})
+			if err != nil {
+				t.Errorf("PutWork: %v", err)
+				return
+			}
+			if _, err := s.PutEdition(model.Edition{
+				WorkID:    w.ID,
+				Title:     fmt.Sprintf("Edition %d", i),
+				Format:    model.FormatPaperback,
+				PageCount: uint32(100 + i),
+			}); err != nil {
+				t.Errorf("PutEdition: %v", err)
+				return
+			}
+			if err := s.PutWorkMeta(model.WorkMeta{
+				WorkID:         w.ID,
+				SeriesName:     "Race Series",
+				SeriesPosition: fmt.Sprintf("%d", i),
+			}); err != nil {
+				t.Errorf("PutWorkMeta: %v", err)
+				return
+			}
+		}
+	}()
+
+	// ViewCatalog reader goroutine
+	go func() {
+		defer wg.Done()
+		for range 100 {
+			s.ViewCatalog(func(cv CatalogView) {
+				_, _ = cv.WorkNumeric(base.ID)
+				_, _ = cv.EditionNumeric(1)
+				_, _, _ = cv.WorkMetaSeries(1)
+				_ = cv.WorkTitleContainsFold(base.ID, "base")
+				_ = cv.WorkAnyAuthorContainsFold(base.ID, "alpha")
+				_ = cv.EditionTitleContainsFold(1, "edition")
+				_ = cv.CompareWorkTitleFold(base.ID, 2)
+				_ = cv.WorksShareAuthorFold(base.ID, 2)
+			})
+		}
+	}()
+
+	// SearchWorkIDs reader goroutine
+	go func() {
+		defer wg.Done()
+		buf := make([]uint32, 0, 32)
+		for range 100 {
+			buf = s.SearchWorkIDs("race", 10, buf[:0])
+			buf = s.SearchWorkIDs("", 10, buf[:0])
+		}
+	}()
+
+	wg.Wait()
+}

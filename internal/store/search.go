@@ -1123,33 +1123,78 @@ func (s *Store) scoreTitle(id uint32, rawTitle, phrase []byte, terms []queryTerm
 	return hit, true
 }
 
+// SearchWorkIDs appends up to limit ranked work IDs matching query to dst in
+// the exact same order as SearchWorks, reusing dst capacity and avoiding
+// model.Work allocations. A query without tokens returns IDs 1..min(limit, len(works)-1)
+// (or all works when limit <= 0).
+func (s *Store) SearchWorkIDs(query string, limit int, dst []uint32) []uint32 {
+	return s.searchWorkIDs(query, limit, dst, nil)
+}
+
 // SearchWorks matches every query token across title and authors. With a positive
 // limit it scores exact titles and up to maxScoreCandidates posting candidates,
 // except that single high-frequency terms are ranked across all exact matches.
 // A query without tokens returns works in ID order.
 func (s *Store) SearchWorks(query string, limit int) []model.Work {
-	phrase := normalize(nil, query)
-	tokens := appendTokens(nil, string(phrase))
-	if len(tokens) == 0 {
-		s.catalogMu.RLock()
-		defer s.catalogMu.RUnlock()
-		works := s.works[1:]
-		if limit > 0 && limit < len(works) {
-			works = works[:limit]
+	var idBuf [32]uint32
+	var found []model.Work
+	s.searchWorkIDs(query, limit, idBuf[:0], func(ids []uint32) {
+		if len(ids) == 0 {
+			return
 		}
-		if len(works) == 0 {
-			return nil
+		found = make([]model.Work, len(ids))
+		for i, id := range ids {
+			found[i], _ = s.getWork(id)
 		}
-		found := make([]model.Work, len(works))
-		for i := range works {
-			found[i], _ = s.getWork(uint32(i + 1))
-		}
-		return found
+	})
+	return found
+}
+
+func (s *Store) listWorkIDs(limit int, dst []uint32, onLocked func([]uint32)) []uint32 {
+	s.catalogMu.RLock()
+	defer s.catalogMu.RUnlock()
+	works := s.works[1:]
+	if limit > 0 && limit < len(works) {
+		works = works[:limit]
 	}
-	terms := make([]queryTerm, len(tokens))
+	if len(works) == 0 {
+		return dst
+	}
+	base := len(dst)
+	dst = slices.Grow(dst, len(works))
+	for i := range works {
+		dst = append(dst, uint32(i+1))
+	}
+	if onLocked != nil {
+		onLocked(dst[base:])
+	}
+	return dst
+}
+
+func (s *Store) searchWorkIDs(query string, limit int, dst []uint32, onLocked func([]uint32)) []uint32 {
+	if query == "" {
+		return s.listWorkIDs(limit, dst, onLocked)
+	}
+	var phraseBuf [256]byte
+	phrase := normalize(phraseBuf[:], query)
+	if len(phrase) == 0 {
+		return s.listWorkIDs(limit, dst, onLocked)
+	}
+	var tokenBuf [8]string
+	tokens := appendTokens(tokenBuf[:0], string(phrase))
+	if len(tokens) == 0 {
+		return s.listWorkIDs(limit, dst, onLocked)
+	}
+	var termBuf [8]queryTerm
+	var terms []queryTerm
+	if len(tokens) <= len(termBuf) {
+		terms = termBuf[:len(tokens)]
+	} else {
+		terms = make([]queryTerm, len(tokens))
+	}
 	for i, term := range tokens {
 		if len(term) > math.MaxUint16 {
-			return nil
+			return dst
 		}
 		terms[i].term = term
 	}
@@ -1158,7 +1203,7 @@ func (s *Store) SearchWorks(query string, limit int) []model.Work {
 	ids, exact := s.searchCandidates(terms, phrase, limit)
 	count := len(ids) + len(exact)
 	if count == 0 {
-		return nil
+		return dst
 	}
 
 	s.catalogMu.RLock()
@@ -1167,7 +1212,13 @@ func (s *Store) SearchWorks(query string, limit int) []model.Work {
 		limit = count
 	}
 	hits := make([]searchHit, 0, limit)
-	matched := make([]byte, len(terms))
+	var matchedBuf [16]byte
+	var matched []byte
+	if len(terms) <= len(matchedBuf) {
+		matched = matchedBuf[:len(terms)]
+	} else {
+		matched = make([]byte, len(terms))
+	}
 	var title, author [256]byte
 	singleWord := plainWord(phrase, terms)
 	consider := func(id uint32, exactOnly bool) bool {
@@ -1193,14 +1244,17 @@ func (s *Store) SearchWorks(query string, limit int) []model.Work {
 		}
 	}
 	slices.SortFunc(hits, func(a, b searchHit) int { return compareHits(b, a) })
-	var found []model.Work
 	if len(hits) > 0 {
-		found = make([]model.Work, len(hits))
-		for i, hit := range hits {
-			found[i], _ = s.getWork(hit.id)
+		base := len(dst)
+		dst = slices.Grow(dst, len(hits))
+		for _, hit := range hits {
+			dst = append(dst, hit.id)
+		}
+		if onLocked != nil {
+			onLocked(dst[base:])
 		}
 	}
-	return found
+	return dst
 }
 
 func identityMainTitle(s string) string {

@@ -7,6 +7,7 @@ import (
 	"math/bits"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -832,6 +833,79 @@ func validFacets(shelf int, format model.Format, mood model.MoodMask, pace model
 	return shelf >= -1 && shelf < 64 && format.Valid() && mood.Valid() && pace.Valid() && focus.Valid() && genre.Valid()
 }
 
+const (
+	initPooledShelfCands = 512
+	maxPooledShelfCands  = 3584 // <= 256 KiB cap (~72 B/entry)
+	initPooledNumEntries = 512
+	maxPooledNumEntries  = 8192 // 128 KiB cap (16 B/entry)
+)
+
+var (
+	shelfCandPool = sync.Pool{
+		New: func() any {
+			s := make([]shelfCandidate, 0, initPooledShelfCands)
+			return &s
+		},
+	}
+	numSortPool = sync.Pool{
+		New: func() any {
+			s := make([]numSortEntry, 0, initPooledNumEntries)
+			return &s
+		},
+	}
+)
+
+type shelfCandidate struct {
+	book         model.UserBook
+	lastFinished model.Date
+}
+
+type numSortEntry struct {
+	candIdx uint32
+	bookID  uint32
+	primary int64
+}
+
+type titleSortEntry struct {
+	candIdx    uint32
+	workID     uint32
+	bookID     uint32
+	lowerTitle string // non-empty only when title contains non-ASCII bytes
+}
+
+type seriesSortEntry struct {
+	candIdx    uint32
+	workID     uint32
+	bookID     uint32
+	year       int16
+	hasNum     bool
+	num        float64
+	lowerTitle string // non-empty only when title contains non-ASCII bytes
+}
+
+func pageBounds(total, offset, limit int) (start, end int) {
+	start = min(offset, total)
+	end = total
+	if limit != 0 {
+		end = start + min(limit, end-start)
+	}
+	return start, end
+}
+
+func materializeSummary(cv store.CatalogView, cand shelfCandidate) BookSummary {
+	work, _ := cv.GetWork(cand.book.WorkID)
+	edition, _ := cv.GetEdition(cand.book.EditionID)
+	return BookSummary{
+		Work:           work,
+		Edition:        edition,
+		UserBook:       cand.book,
+		LastFinished:   cand.lastFinished,
+		EffectiveMoods: model.EffectiveMoods(work.Moods, cand.book),
+		EffectivePace:  model.EffectivePace(work.Pace, cand.book),
+		EffectiveFocus: model.EffectiveFocus(work.Focus, cand.book),
+	}
+}
+
 func (s *Service) ListBooks(userID uint32, f BooksFilter) (BooksPage, error) {
 	if !validFacets(f.ShelfSlot, f.Format, f.Mood, f.Pace, f.Focus, f.GenreTheme) ||
 		f.Offset < 0 || f.Limit < 0 || f.YearFinished < 0 || f.YearFinished > 9999 ||
@@ -846,120 +920,273 @@ func (s *Service) ListBooks(userID uint32, f BooksFilter) (BooksPage, error) {
 	default:
 		return BooksPage{}, ErrInvalid
 	}
-	books, _, err := s.librarySnapshot(userID, f.YearFinished != 0 || f.Sort == "finished_desc", false, false)
+
+	// Step 1: scan compact pointer-free user candidates inside ViewLibrary
+	// (no Shelves slice, no ReadThroughDetail slice allocations).
+	needReads := f.YearFinished != 0 || f.Sort == "finished_desc"
+	candsPtr := shelfCandPool.Get().(*[]shelfCandidate)
+	cands := (*candsPtr)[:0]
+	defer func() {
+		if cap(cands) <= maxPooledShelfCands {
+			*candsPtr = cands[:0]
+			shelfCandPool.Put(candsPtr)
+		}
+	}()
+	err := s.st.ViewLibrary(userID, func(v store.LibraryView) error {
+		v.Books(func(b model.UserBook) bool {
+			if (f.Status != nil && b.Status != *f.Status) ||
+				b.Rating < f.MinRating ||
+				(f.MaxRating != 0 && b.Rating > f.MaxRating) {
+				return true
+			}
+			if f.OwnedOnly && b.OwnedFormats == 0 {
+				return true
+			}
+			if f.ShelfSlot != -1 && b.Shelves&(uint64(1)<<f.ShelfSlot) == 0 {
+				return true
+			}
+			var lastFinished model.Date
+			if needReads {
+				yearMatch := f.YearFinished == 0
+				v.ReadThroughs(b.ID, func(r model.ReadThrough) bool {
+					if r.Outcome == model.OutcomeFinished {
+						if r.EndedDate > lastFinished {
+							lastFinished = r.EndedDate
+						}
+						if !yearMatch && int(r.EndedDate)/10000 == f.YearFinished {
+							yearMatch = true
+						}
+					}
+					return true
+				})
+				if !yearMatch {
+					return true
+				}
+			}
+			cands = append(cands, shelfCandidate{book: b, lastFinished: lastFinished})
+			return true
+		})
+		return nil
+	})
 	if err != nil {
 		return BooksPage{}, err
 	}
-	rows := make([]BookSummary, 0)
-	tokens := strings.Fields(strings.ToLower(f.Query))
-	authorFilter := strings.ToLower(strings.TrimSpace(f.Author))
-	seriesFilter := strings.ToLower(strings.TrimSpace(f.Series))
-	var seriesPos map[uint32]string
-	if seriesFilter != "" && f.Sort == "" {
-		seriesPos = make(map[uint32]string)
+	if len(cands) == 0 {
+		return BooksPage{Books: []BookSummary{}, Total: 0, Limit: f.Limit, Offset: f.Offset}, nil
 	}
-	for _, entry := range books {
-		b := entry.book
-		if (f.Status != nil && b.Status != *f.Status) || b.Rating < f.MinRating || (f.MaxRating != 0 && b.Rating > f.MaxRating) {
-			continue
-		}
-		if f.OwnedOnly && b.OwnedFormats == 0 {
-			continue
-		}
-		row := s.summary(b)
-		if (f.Format != 0 && row.Edition.Format != f.Format) || !row.matchesFacets(f.ShelfSlot, f.Mood, f.Pace, f.Focus, f.GenreTheme) {
-			continue
-		}
-		if f.MinPages > 0 || f.MaxPages > 0 {
-			pages := firstID(row.Edition.PageCount, row.Work.MedianPages)
-			if f.MinPages > 0 && pages < f.MinPages {
-				continue
-			}
-			if f.MaxPages > 0 && (pages == 0 || pages > f.MaxPages) {
-				continue
-			}
-		}
-		if f.MinPubYear != 0 || f.MaxPubYear != 0 {
-			pubYear := row.Work.Year
-			if pubYear == 0 {
-				pubYear = row.Edition.PublishYear
-			}
-			if pubYear == 0 || (f.MinPubYear != 0 && pubYear < f.MinPubYear) || (f.MaxPubYear != 0 && pubYear > f.MaxPubYear) {
-				continue
-			}
-		}
-		if authorFilter != "" && !slices.ContainsFunc(row.Work.Authors, func(a string) bool {
-			return strings.Contains(strings.ToLower(a), authorFilter)
-		}) {
-			continue
-		}
-		if seriesFilter != "" {
-			meta, ok := s.st.GetWorkMeta(b.WorkID)
-			if !ok || !strings.Contains(strings.ToLower(meta.SeriesName), seriesFilter) {
-				continue
-			}
-			if seriesPos != nil {
-				seriesPos[b.WorkID] = meta.SeriesPosition
-			}
-		}
-		if len(tokens) != 0 && !matchesQuery(row, tokens) {
-			continue
-		}
-		yearMatch := f.YearFinished == 0
-		for _, r := range entry.reads {
-			if r.Outcome == model.OutcomeFinished {
-				row.LastFinished = max(row.LastFinished, r.EndedDate)
-				yearMatch = yearMatch || int(r.EndedDate)/10000 == f.YearFinished
-			}
-		}
-		if yearMatch {
-			rows = append(rows, row)
-		}
+
+	var tokens []string
+	if f.Query != "" {
+		tokens = strings.Fields(strings.ToLower(f.Query))
 	}
-	slices.SortFunc(rows, func(a, b BookSummary) int {
-		var order int
-		if seriesPos != nil {
-			ap, aok := parseSeriesNumber(seriesPos[a.Work.ID])
-			bp, bok := parseSeriesNumber(seriesPos[b.Work.ID])
-			switch {
-			case aok && bok:
-				order = cmp.Compare(ap, bp)
-			case aok:
-				order = -1
-			case bok:
-				order = 1
+	var authorFilter string
+	if f.Author != "" {
+		authorFilter = strings.ToLower(strings.TrimSpace(f.Author))
+	}
+	var seriesFilter string
+	if f.Series != "" {
+		seriesFilter = strings.ToLower(strings.TrimSpace(f.Series))
+	}
+	seriesSort := seriesFilter != "" && f.Sort == ""
+	needWorkNum := f.Mood != 0 || f.Pace != 0 || f.Focus != 0 || f.GenreTheme != 0 ||
+		f.MinPages > 0 || f.MaxPages > 0 || f.MinPubYear != 0 || f.MaxPubYear != 0 || seriesSort
+	needEdNum := f.Format != 0 || f.MinPages > 0 || f.MaxPages > 0 || f.MinPubYear != 0 || f.MaxPubYear != 0
+
+	// Step 2: filter, sort compact pointer-free keys, slice [start:end], and
+	// materialize Work/Edition ONLY for visible rows inside one ViewCatalog call.
+	var rows []BookSummary
+	var total int
+	s.st.ViewCatalog(func(cv store.CatalogView) {
+		filterCand := func(b model.UserBook) (wn store.WorkNumericInfo, seriesPos string, ok bool) {
+			var en store.EditionNumericInfo
+			if needWorkNum {
+				wn, _ = cv.WorkNumeric(b.WorkID)
 			}
-			if order == 0 {
-				order = cmp.Compare(a.Work.Year, b.Work.Year)
+			if needEdNum {
+				en, _ = cv.EditionNumeric(b.EditionID)
 			}
-			if order == 0 {
-				order = cmp.Compare(strings.ToLower(a.Work.Title), strings.ToLower(b.Work.Title))
+			if f.Format != 0 && en.Format != f.Format {
+				return wn, "", false
 			}
-		} else {
-			switch f.Sort {
-			case "updated_desc":
-				order = cmp.Compare(b.UserBook.UpdatedAt, a.UserBook.UpdatedAt)
-			case "finished_desc":
-				order = cmp.Compare(b.LastFinished, a.LastFinished)
-			case "rating_desc":
-				order = cmp.Compare(b.UserBook.Rating, a.UserBook.Rating)
-			case "title_asc":
-				order = cmp.Compare(strings.ToLower(a.Work.Title), strings.ToLower(b.Work.Title))
-			default:
-				order = cmp.Compare(b.UserBook.AddedAt, a.UserBook.AddedAt)
+			if f.Mood != 0 && !model.EffectiveMoods(wn.Moods, b).Has(f.Mood) {
+				return wn, "", false
+			}
+			if f.Pace != 0 && model.EffectivePace(wn.Pace, b) != f.Pace {
+				return wn, "", false
+			}
+			if f.Focus != 0 && model.EffectiveFocus(wn.Focus, b) != f.Focus {
+				return wn, "", false
+			}
+			if f.GenreTheme != 0 && !wn.GenreThemes.Has(f.GenreTheme) {
+				return wn, "", false
+			}
+			if f.MinPages > 0 || f.MaxPages > 0 {
+				pages := firstID(en.PageCount, wn.MedianPages)
+				if f.MinPages > 0 && pages < f.MinPages {
+					return wn, "", false
+				}
+				if f.MaxPages > 0 && (pages == 0 || pages > f.MaxPages) {
+					return wn, "", false
+				}
+			}
+			if f.MinPubYear != 0 || f.MaxPubYear != 0 {
+				pubYear := wn.Year
+				if pubYear == 0 {
+					pubYear = en.PublishYear
+				}
+				if pubYear == 0 || (f.MinPubYear != 0 && pubYear < f.MinPubYear) || (f.MaxPubYear != 0 && pubYear > f.MaxPubYear) {
+					return wn, "", false
+				}
+			}
+			if authorFilter != "" && !cv.WorkAnyAuthorContainsFold(b.WorkID, authorFilter) {
+				return wn, "", false
+			}
+			if seriesFilter != "" {
+				var seriesName string
+				var metaOK bool
+				seriesName, seriesPos, metaOK = cv.WorkMetaSeries(b.WorkID)
+				if !metaOK || !strings.Contains(strings.ToLower(seriesName), seriesFilter) {
+					return wn, "", false
+				}
+			}
+			if len(tokens) != 0 && !matchesQueryCatalog(cv, b.WorkID, b.EditionID, tokens) {
+				return wn, "", false
+			}
+			return wn, seriesPos, true
+		}
+
+		switch {
+		case seriesSort:
+			entries := make([]seriesSortEntry, 0, len(cands))
+			for i := range cands {
+				b := cands[i].book
+				wn, seriesPos, ok := filterCand(b)
+				if !ok {
+					continue
+				}
+				num, hasNum := parseSeriesNumber(seriesPos)
+				entries = append(entries, seriesSortEntry{
+					candIdx:    uint32(i),
+					workID:     b.WorkID,
+					bookID:     b.ID,
+					year:       wn.Year,
+					hasNum:     hasNum,
+					num:        num,
+					lowerTitle: cv.WorkTitleLowerIfNonASCII(b.WorkID),
+				})
+			}
+			total = len(entries)
+			if total == 0 {
+				rows = []BookSummary{}
+				return
+			}
+			slices.SortFunc(entries, func(a, b seriesSortEntry) int {
+				var order int
+				switch {
+				case a.hasNum && b.hasNum:
+					order = cmp.Compare(a.num, b.num)
+				case a.hasNum:
+					order = -1
+				case b.hasNum:
+					order = 1
+				}
+				if order == 0 {
+					order = cmp.Compare(a.year, b.year)
+				}
+				if order == 0 {
+					order = cv.CompareWorkTitlePrelowered(a.workID, a.lowerTitle, b.workID, b.lowerTitle)
+				}
+				if order == 0 {
+					order = cmp.Compare(a.bookID, b.bookID)
+				}
+				return order
+			})
+			start, end := pageBounds(total, f.Offset, f.Limit)
+			rows = make([]BookSummary, end-start)
+			for i, e := range entries[start:end] {
+				rows[i] = materializeSummary(cv, cands[e.candIdx])
+			}
+		case f.Sort == "title_asc":
+			entries := make([]titleSortEntry, 0, len(cands))
+			for i := range cands {
+				b := cands[i].book
+				if _, _, ok := filterCand(b); !ok {
+					continue
+				}
+				entries = append(entries, titleSortEntry{
+					candIdx:    uint32(i),
+					workID:     b.WorkID,
+					bookID:     b.ID,
+					lowerTitle: cv.WorkTitleLowerIfNonASCII(b.WorkID),
+				})
+			}
+			total = len(entries)
+			if total == 0 {
+				rows = []BookSummary{}
+				return
+			}
+			slices.SortFunc(entries, func(a, b titleSortEntry) int {
+				if order := cv.CompareWorkTitlePrelowered(a.workID, a.lowerTitle, b.workID, b.lowerTitle); order != 0 {
+					return order
+				}
+				return cmp.Compare(a.bookID, b.bookID)
+			})
+			start, end := pageBounds(total, f.Offset, f.Limit)
+			rows = make([]BookSummary, end-start)
+			for i, e := range entries[start:end] {
+				rows[i] = materializeSummary(cv, cands[e.candIdx])
+			}
+		default:
+			entriesPtr := numSortPool.Get().(*[]numSortEntry)
+			entries := (*entriesPtr)[:0]
+			defer func() {
+				if cap(entries) <= maxPooledNumEntries {
+					*entriesPtr = entries[:0]
+					numSortPool.Put(entriesPtr)
+				}
+			}()
+			for i := range cands {
+				cand := cands[i]
+				b := cand.book
+				if _, _, ok := filterCand(b); !ok {
+					continue
+				}
+				var primary int64
+				switch f.Sort {
+				case "updated_desc":
+					primary = b.UpdatedAt
+				case "finished_desc":
+					primary = int64(cand.lastFinished)
+				case "rating_desc":
+					primary = int64(b.Rating)
+				default:
+					primary = b.AddedAt
+				}
+				entries = append(entries, numSortEntry{
+					candIdx: uint32(i),
+					bookID:  b.ID,
+					primary: primary,
+				})
+			}
+			total = len(entries)
+			if total == 0 {
+				rows = []BookSummary{}
+				return
+			}
+			slices.SortFunc(entries, func(a, b numSortEntry) int {
+				if order := cmp.Compare(b.primary, a.primary); order != 0 {
+					return order
+				}
+				return cmp.Compare(a.bookID, b.bookID)
+			})
+			start, end := pageBounds(total, f.Offset, f.Limit)
+			rows = make([]BookSummary, end-start)
+			for i, e := range entries[start:end] {
+				rows[i] = materializeSummary(cv, cands[e.candIdx])
 			}
 		}
-		if order == 0 {
-			order = cmp.Compare(a.UserBook.ID, b.UserBook.ID)
-		}
-		return order
 	})
-	start := min(f.Offset, len(rows))
-	end := len(rows)
-	if f.Limit != 0 {
-		end = start + min(f.Limit, end-start)
-	}
-	return BooksPage{Books: rows[start:end:end], Total: len(rows), Limit: f.Limit, Offset: f.Offset}, nil
+	return BooksPage{Books: rows, Total: total, Limit: f.Limit, Offset: f.Offset}, nil
 }
 
 func parseSeriesNumber(pos string) (float64, bool) {
@@ -1005,18 +1232,14 @@ func parseSeriesNumber(pos string) (float64, bool) {
 	return val, true
 }
 
-func matchesQuery(b BookSummary, tokens []string) bool {
-	title := strings.ToLower(b.Work.Title)
-	edition := strings.ToLower(b.Edition.Title)
+func matchesQueryCatalog(cv store.CatalogView, workID, editionID uint32, tokens []string) bool {
 	for _, token := range tokens {
-		if strings.Contains(title, token) || strings.Contains(edition, token) {
+		if cv.WorkTitleContainsFold(workID, token) ||
+			cv.EditionTitleContainsFold(editionID, token) ||
+			cv.WorkAnyAuthorContainsFold(workID, token) {
 			continue
 		}
-		if !slices.ContainsFunc(b.Work.Authors, func(author string) bool {
-			return strings.Contains(strings.ToLower(author), token)
-		}) {
-			return false
-		}
+		return false
 	}
 	return true
 }
@@ -1096,8 +1319,11 @@ func (s *Service) SimilarWorks(workID uint32, limit int) []SimilarWork {
 		return nil
 	}
 	meta, _ := s.st.GetWorkMeta(workID)
-	const perQuery = 32
-	queries := make([]string, 0, 12)
+	const (
+		perQuery   = 32
+		maxQueries = 12
+	)
+	queries := make([]string, 0, maxQueries)
 	add := func(q string) {
 		q = strings.ToLower(strings.TrimSpace(q))
 		if q != "" && strings.ContainsFunc(q, func(r rune) bool { return unicode.IsLetter(r) || unicode.IsNumber(r) }) &&
@@ -1129,37 +1355,123 @@ func (s *Service) SimilarWorks(workID uint32, limit int) []SimilarWork {
 		}
 		tokens(subject, 12)
 	}
-	seen := map[uint32]bool{workID: true}
-	var found []SimilarWork
+	type scoredWork struct {
+		id    uint32
+		score int32
+	}
+	// Open-addressed dedup table on the stack: <= maxQueries * perQuery + workID = 385 max.
+	const seenSize = 1024
+	const _ = uint(seenSize - 2*(maxQueries*perQuery+1)) // compile-time load-factor guard (< 50%)
+	var seen [seenSize]uint32
+	const seenMask = uint32(len(seen) - 1)
+	insertSeen := func(id uint32) bool {
+		idx := (id * 2654435761) >> 22
+		for range len(seen) {
+			cur := seen[idx&seenMask]
+			if cur == id {
+				return false
+			}
+			if cur == 0 {
+				seen[idx&seenMask] = id
+				return true
+			}
+			idx++
+		}
+		return false
+	}
+	insertSeen(workID)
+
+	var idBuf [perQuery]uint32
+	var candBuf [maxQueries * perQuery]uint32
+	candIDs := candBuf[:0]
 	for _, q := range queries {
-		for _, candidate := range s.st.SearchWorks(q, perQuery) {
-			if seen[candidate.ID] {
-				continue
+		ids := s.st.SearchWorkIDs(q, perQuery, idBuf[:0])
+		for _, id := range ids {
+			if id != 0 && insertSeen(id) {
+				candIDs = append(candIDs, id)
 			}
-			seen[candidate.ID] = true
-			score := 4*bits.OnesCount64(uint64(work.Moods&candidate.Moods)) +
-				3*bits.OnesCount64(uint64(work.GenreThemes&candidate.GenreThemes))
-			if work.Pace != model.PaceUnknown && work.Pace == candidate.Pace {
-				score += 2
-			}
-			if work.Focus != model.FocusUnknown && work.Focus == candidate.Focus {
-				score += 2
-			}
-			if slices.ContainsFunc(candidate.Authors, func(author string) bool {
-				return slices.ContainsFunc(work.Authors, func(original string) bool { return strings.EqualFold(author, original) })
-			}) {
-				score += 2
-			}
-			found = append(found, SimilarWork{candidate, score})
 		}
 	}
-	slices.SortFunc(found, func(a, b SimilarWork) int {
-		if a.Score != b.Score {
-			return cmp.Compare(b.Score, a.Score)
+	if len(candIDs) == 0 {
+		return nil
+	}
+
+	var result []SimilarWork
+	s.st.ViewCatalog(func(cv store.CatalogView) {
+		base, baseOK := cv.WorkNumeric(workID)
+		if !baseOK {
+			return
 		}
-		return cmp.Compare(a.Work.ID, b.Work.ID)
+		scoreCand := func(candID uint32) (int32, bool) {
+			cand, ok := cv.WorkNumeric(candID)
+			if !ok {
+				return 0, false
+			}
+			score := int32(4*bits.OnesCount64(uint64(base.Moods&cand.Moods)) +
+				3*bits.OnesCount64(uint64(base.GenreThemes&cand.GenreThemes)))
+			if base.Pace != model.PaceUnknown && base.Pace == cand.Pace {
+				score += 2
+			}
+			if base.Focus != model.FocusUnknown && base.Focus == cand.Focus {
+				score += 2
+			}
+			if cv.WorksShareAuthorFold(workID, candID) {
+				score += 2
+			}
+			return score, true
+		}
+		better := func(a, b scoredWork) bool {
+			return a.score > b.score || (a.score == b.score && a.id < b.id)
+		}
+		var top []scoredWork
+		if limit <= 32 {
+			var topBuf [32]scoredWork
+			top = topBuf[:0]
+			for _, candID := range candIDs {
+				score, ok := scoreCand(candID)
+				if !ok {
+					continue
+				}
+				sw := scoredWork{id: candID, score: score}
+				if len(top) < limit {
+					top = append(top, sw)
+					for i := len(top) - 1; i > 0 && better(top[i], top[i-1]); i-- {
+						top[i], top[i-1] = top[i-1], top[i]
+					}
+				} else if better(sw, top[len(top)-1]) {
+					top[len(top)-1] = sw
+					for i := len(top) - 1; i > 0 && better(top[i], top[i-1]); i-- {
+						top[i], top[i-1] = top[i-1], top[i]
+					}
+				}
+			}
+		} else {
+			top = make([]scoredWork, 0, len(candIDs))
+			for _, candID := range candIDs {
+				score, ok := scoreCand(candID)
+				if !ok {
+					continue
+				}
+				top = append(top, scoredWork{id: candID, score: score})
+			}
+			slices.SortFunc(top, func(a, b scoredWork) int {
+				if a.score != b.score {
+					return cmp.Compare(b.score, a.score)
+				}
+				return cmp.Compare(a.id, b.id)
+			})
+			top = top[:min(limit, len(top))]
+		}
+		if len(top) == 0 {
+			return
+		}
+		result = make([]SimilarWork, len(top))
+		for i, sw := range top {
+			w, _ := cv.GetWork(sw.id)
+			result[i] = SimilarWork{Work: w, Score: int(sw.score)}
+		}
 	})
-	return found[:min(limit, len(found))]
+	return result
 }
 
 const maxImportedReads = 100
