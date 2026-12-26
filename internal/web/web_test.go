@@ -2136,7 +2136,7 @@ func TestLiveSearchAndStrictZeroJSMode(t *testing.T) {
 		t.Errorf("shelf search form missing updated data-live-search attribute")
 	}
 
-	// 2. Live /add search with remote=1 strictly uses L1 RAM (0 OL calls).
+	// 2. Live /add search with remote=1 is local-only (L1-first with optional L2 archive fallback; 0 OL calls).
 	liveAdd := env.do(http.MethodGet, "/add?q=left&remote=1", nil, "", []*http.Cookie{sid}, map[string]string{"X-HB-Live": "1"})
 	if liveAdd.Code != http.StatusOK {
 		t.Fatalf("live add = %d, want 200", liveAdd.Code)
