@@ -27,6 +27,10 @@ const (
 )
 
 func (s *Store) Compact() error {
+	if !s.enterOp() {
+		return os.ErrClosed
+	}
+	defer s.leaveOp()
 	now := time.Now().Unix()
 	snapLSN, snapSize, snapCRC, snapWorks, snapEditions, deltaDocs, baseSearch, saveSidecar, err := s.compactLocked(now)
 	if err != nil {

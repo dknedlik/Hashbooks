@@ -2,6 +2,7 @@ package store
 
 import (
 	"cmp"
+	"os"
 	"slices"
 	"sync"
 
@@ -78,6 +79,10 @@ type LibraryView struct {
 // during fn. Callbacks may read catalog and accounts, and must not reenter
 // ViewLibrary or call methods acquiring walMu.
 func (s *Store) ViewLibrary(userID uint32, fn func(LibraryView) error) error {
+	if !s.enterOp() {
+		return os.ErrClosed
+	}
+	defer s.leaveOp()
 	s.libsMu.RLock()
 	if !exists(userID, len(s.libs)) {
 		s.libsMu.RUnlock()

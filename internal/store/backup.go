@@ -11,6 +11,10 @@ import (
 
 // Backup writes a point-in-time copy to a directory with no existing store data.
 func (s *Store) Backup(destDir string) error {
+	if !s.enterOp() {
+		return os.ErrClosed
+	}
+	defer s.leaveOp()
 	s.walMu.Lock()
 	defer s.walMu.Unlock()
 	if err := s.writable(); err != nil {

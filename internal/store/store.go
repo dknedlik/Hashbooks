@@ -98,6 +98,27 @@ type Store struct {
 	maxLogID  uint32
 	maxJobID  uint32
 
+	// Lifecycle gate: enterOp takes opMu.RLock to check closing + opWG.Add(1);
+	// Close takes opMu.Lock briefly to set closing before draining opWG.
+	opMu      sync.RWMutex
+	closing   atomic.Bool
+	opWG      sync.WaitGroup
+	closeDone chan struct{}
+
+	// Monotonic generation counter for immutable PZU1 per-user files (0 = none).
+	lastGen atomic.Uint64
+
+	// genMu is a pure leaf lock owning generation descriptors and retention pins.
+	// Never acquire any other lock or perform I/O while holding genMu.
+	genMu       sync.Mutex
+	currentGens map[uint32]userGenDesc
+	prevGens    map[uint32]userGenDesc
+	activeGens  map[uint32]userGenDesc
+	genPins     map[userGenKey]uint32
+
+	// gcMu serializes generation GC sweeps.
+	gcMu sync.Mutex
+
 	// Temporary dense readID->userID map used only during Open/VerifyBackup/SalvageDir
 	// to route legacy untagged opLog records from v1 snapshots or WAL-only stores.
 	// Always set to nil once recovery completes.
@@ -165,6 +186,7 @@ func Open(dir string, opts Options) (*Store, error) {
 		return nil, err
 	}
 	s.wal = f
+	s.closeDone = make(chan struct{})
 	if err := s.replayWAL(); err != nil {
 		s.replayDirty = nil
 		s.replayOverflow = false
@@ -213,10 +235,19 @@ func newStore(dir string) *Store {
 }
 
 func (s *Store) Close() error {
+	s.opMu.Lock()
+	s.closing.Store(true)
+	s.opMu.Unlock()
+
 	s.walMu.Lock()
 	if s.wal == nil {
+		done := s.closeDone
 		s.walMu.Unlock()
+		s.opWG.Wait()
 		s.sidecarWG.Wait()
+		if done != nil {
+			<-done
+		}
 		return nil
 	}
 	var err error
@@ -225,14 +256,20 @@ func (s *Store) Close() error {
 	}
 	wal := s.wal
 	lock := s.lock
+	done := s.closeDone
 	// Clearing s.wal under walMu prevents new Compact() calls from registering sidecarWG.Add(1).
 	s.wal = nil
 	s.lock = nil
 	s.walMu.Unlock()
 
-	// Wait for any in-flight sidecar write before releasing the exclusive directory lock.
+	// Wait for all admitted ops and any in-flight sidecar write before releasing LOCK.
+	s.opWG.Wait()
 	s.sidecarWG.Wait()
-	return errors.Join(err, wal.Close(), lock.Close())
+	closeErr := errors.Join(err, wal.Close(), lock.Close())
+	if done != nil {
+		close(done)
+	}
+	return closeErr
 }
 
 // LSN reports the last applied commit.
@@ -262,6 +299,10 @@ func (s *Store) put(op byte, record any) error {
 }
 
 func (s *Store) putForUser(op byte, record any, user uint32) error {
+	if !s.enterOp() {
+		return os.ErrClosed
+	}
+	defer s.leaveOp()
 	if u, isLib := recordUser(op, record, user); isLib {
 		if user != 0 && u == 0 {
 			return ErrNotFound
