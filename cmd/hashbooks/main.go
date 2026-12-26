@@ -366,6 +366,11 @@ func runServeContext(ctx context.Context, args []string, stdout, stderr io.Write
 		DisableRemote: *disableRemote,
 		OLArchive:     arch,
 	})
+	defer func() {
+		if cerr := cat.Close(); cerr != nil {
+			logger.Error("catalog close failed", "err", cerr)
+		}
+	}()
 	mcpSrv := mcp.New(svc, cat)
 	webSrv, err := web.New(st, svc, cat, mcpSrv, web.Options{
 		InsecureHTTP:     *insecureHTTP,
@@ -411,6 +416,9 @@ func runServeContext(ctx context.Context, args []string, stdout, stderr io.Write
 
 	cleanupBg := func() {
 		webSrv.Close()
+		if err := cat.Close(); err != nil {
+			logger.Error("catalog shutdown failed", "err", err)
+		}
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		if err := adminSrv.Close(shutdownCtx); err != nil {

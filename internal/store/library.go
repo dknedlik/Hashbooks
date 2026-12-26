@@ -72,8 +72,30 @@ func (c *children) append(parent, child uint32) {
 // holds the user's library read lock inside Store.ViewLibrary.
 // Methods replace escaping closure fields for zero-allocation hot views (P4).
 type LibraryView struct {
-	UserID uint32
-	lib    *userLibrary
+	UserID  uint32
+	lib     *userLibrary
+	version uint64
+}
+
+// Version returns the user's library version (last mutation LSN) captured when
+// the ViewLibrary read lock was acquired.
+func (v LibraryView) Version() uint64 {
+	return v.version
+}
+
+// UserLibraryVersion returns the last mutation LSN recorded for userID without
+// forcing cold hydration. It returns 0 if userID has no slot or no mutations.
+func (s *Store) UserLibraryVersion(userID uint32) uint64 {
+	s.libsMu.RLock()
+	var slot *userSlot
+	if exists(userID, len(s.libs)) {
+		slot = s.libs[userID]
+	}
+	s.libsMu.RUnlock()
+	if slot == nil {
+		return 0
+	}
+	return slot.lastMutLSN.Load()
 }
 
 func (v LibraryView) Books(fn func(model.UserBook) bool) {
@@ -161,7 +183,7 @@ func (s *Store) ViewLibrary(userID uint32, fn func(LibraryView) error) error {
 
 	slot.mu.RLock()
 	defer slot.mu.RUnlock()
-	return fn(LibraryView{UserID: userID, lib: slot.lib})
+	return fn(LibraryView{UserID: userID, lib: slot.lib, version: slot.lastMutLSN.Load()})
 }
 
 func (lib *userLibrary) bookIndex(id uint32) (uint32, bool) {

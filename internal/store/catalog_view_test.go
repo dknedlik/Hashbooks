@@ -781,3 +781,56 @@ func TestContainsFoldBytesLinearWorstCase(t *testing.T) {
 		t.Errorf("containsFoldBytes(aaabHay, aaabNeedle) allocated %v times per run, want 0", allocs)
 	}
 }
+
+func TestCatalogViewListEditionsAndContributorFold(t *testing.T) {
+	s := capture(Open(t.TempDir(), Options{DisableSync: true})).must(t)
+	t.Cleanup(func() { check(t, s.Close()) })
+
+	w := capture(s.PutWork(model.Work{Title: "Solaris", Authors: []string{"Stanisław Lem"}})).must(t)
+	e1 := capture(s.PutEdition(model.Edition{
+		WorkID:       w.ID,
+		Title:        "Solaris (Paperback)",
+		Format:       model.FormatPaperback,
+		Contributors: []model.Contributor{{Name: "Bill Johnston", Role: "translator"}, {Name: "Łukasz Nowak", Role: "editor"}},
+	})).must(t)
+	e2 := capture(s.PutEdition(model.Edition{
+		WorkID: w.ID,
+		Title:  "Solaris (Ebook)",
+		Format: model.FormatEbook,
+	})).must(t)
+
+	want := s.ListEditions(w.ID)
+	equal(t, len(want), 2)
+
+	var got []model.Edition
+	s.ViewCatalog(func(cv CatalogView) {
+		equal(t, cv.ListEditions(0), []model.Edition(nil))
+		equal(t, cv.ListEditions(999), []model.Edition(nil))
+		got = cv.ListEditions(w.ID)
+		equal(t, got, want)
+
+		// Mutating returned edition contributors must not mutate store state.
+		got[0].Contributors[0].Name = "mutated"
+		equal(t, cv.EditionHasContributorFold(e1.ID, "TRANSLATOR", "bill johnston"), true)
+		equal(t, cv.EditionHasContributorFold(e1.ID, "Editor", "łukasz nowak"), true)
+		equal(t, cv.EditionHasContributorFold(e1.ID, "narrator", "bill johnston"), false)
+		equal(t, cv.EditionHasContributorFold(e1.ID, "translator", "other"), false)
+		equal(t, cv.EditionHasContributorFold(e2.ID, "translator", "bill johnston"), false)
+		equal(t, cv.EditionHasContributorFold(0, "translator", "bill johnston"), false)
+		equal(t, cv.EditionHasContributorFold(999, "translator", "bill johnston"), false)
+	})
+
+	allocs := testing.AllocsPerRun(50, func() {
+		s.ViewCatalog(func(cv CatalogView) {
+			if !cv.EditionHasContributorFold(e1.ID, "TRANSLATOR", "bill johnston") {
+				t.Fatal("expected contributor match")
+			}
+			if cv.EditionHasContributorFold(e1.ID, "narrator", "missing") {
+				t.Fatal("unexpected contributor match")
+			}
+		})
+	})
+	if allocs != 0 {
+		t.Fatalf("EditionHasContributorFold allocated %.1f times/run, want 0", allocs)
+	}
+}

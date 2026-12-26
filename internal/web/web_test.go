@@ -96,6 +96,7 @@ func newTestEnv(t *testing.T, opts Options) *testEnv {
 		DisableRemote: true,
 		Now:           func() time.Time { return env.now },
 	})
+	t.Cleanup(func() { _ = env.cat.Close() })
 	env.mcpSrv = mcp.New(env.svc, env.cat)
 	if opts.Now == nil {
 		opts.Now = func() time.Time { return env.now }
@@ -368,6 +369,9 @@ func TestZeroJSAndStrictCSPAllRoutes(t *testing.T) {
 		"/import",
 		"/stats",
 		"/stats?year=2026&format=paperback",
+		"/journal",
+		"/journal/2026",
+		"/journal/2026/1",
 		"/settings",
 	}
 	for _, route := range authRoutes {
@@ -1477,7 +1481,7 @@ func TestRemoteEditionsAndCoverPreviewAndGzip(t *testing.T) {
 	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
 	svc := service.New(st, service.Options{Now: func() time.Time { return now }, PBKDF2Iterations: 1000})
 
-	var olCalls, previewCalls atomic.Int32
+	var editionsCalls, previewCalls atomic.Int32
 	client := &http.Client{
 		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			if strings.HasPrefix(r.URL.Path, "/b/id/") {
@@ -1491,9 +1495,9 @@ func TestRemoteEditionsAndCoverPreviewAndGzip(t *testing.T) {
 				}
 				return &http.Response{StatusCode: http.StatusNotFound, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(""))}, nil
 			}
-			olCalls.Add(1)
 			switch r.URL.Path {
 			case "/works/OL42W/editions.json":
+				editionsCalls.Add(1)
 				return jsonResponse(http.StatusOK, map[string]any{
 					"entries": []map[string]any{
 						{
@@ -1544,6 +1548,7 @@ func TestRemoteEditionsAndCoverPreviewAndGzip(t *testing.T) {
 		RemoteRatePerSec: 1000,
 		Now:              func() time.Time { return now },
 	})
+	t.Cleanup(func() { _ = cat.Close() })
 	srv, err := New(st, svc, cat, nil, Options{
 		InsecureHTTP:     true,
 		DisableRateLimit: true,
@@ -1574,12 +1579,13 @@ func TestRemoteEditionsAndCoverPreviewAndGzip(t *testing.T) {
 	review := "Classic desert sci-fi."
 	_, _ = svc.PatchRateReviewAndOverrides(alice.ID, work.ID, service.PatchBookInput{Rating: &rating, ReviewText: &review})
 
-	// Normal GET /book/{id} stays 100% L1 RAM (zero OL calls).
+	// Normal GET /book/{id} never fetches remote editions synchronously (only ?editions=1 does);
+	// missing WorkMeta description may enqueue async ScheduleEnsureWorkMeta.
 	bookURL := fmt.Sprintf("/book/%d", work.ID)
 	normalRec := env.get(bookURL, aliceCookie)
 	assertZeroJSAndCSP(t, bookURL, normalRec, true)
-	if olCalls.Load() != 0 {
-		t.Fatalf("normal GET /book made %d OL calls, want 0", olCalls.Load())
+	if editionsCalls.Load() != 0 {
+		t.Fatalf("normal GET /book made %d OL editions calls, want 0", editionsCalls.Load())
 	}
 	if !strings.Contains(normalRec.Body.String(), "Browse Open Library editions") {
 		t.Fatalf("missing browse editions link")
@@ -2069,6 +2075,7 @@ func TestLiveSearchAndStrictZeroJSMode(t *testing.T) {
 		RemoteRatePerSec: 1000,
 		Now:              func() time.Time { return now },
 	})
+	t.Cleanup(func() { _ = cat.Close() })
 	srv, err := New(st, svc, cat, nil, Options{
 		InsecureHTTP:     true,
 		DisableRateLimit: true,
@@ -2808,6 +2815,7 @@ func TestAddLiveISBNAndRemoteEditionForLocalWork(t *testing.T) {
 		RemoteRatePerSec: 1000,
 		Now:              func() time.Time { return now },
 	})
+	t.Cleanup(func() { _ = cat.Close() })
 	srv, err := New(st, svc, cat, nil, Options{
 		InsecureHTTP:     true,
 		DisableRateLimit: true,

@@ -360,6 +360,7 @@ func renderShelfFast(w http.ResponseWriter, data *shelfPageData) {
         <a href="/shelf" aria-current="page">Shelf</a>
         <a href="/add">Add</a>
         <a href="/stats">Stats</a>
+        <a href="/journal">Journal</a>
         <a href="/import">Import</a>
         <a href="/settings">Settings</a>
         <form class="nav-logout" method="post" action="/logout">
@@ -441,14 +442,16 @@ func renderShelfFast(w http.ResponseWriter, data *shelfPageData) {
 			writeFilterChip(buf, p, "Series", p.Series, "series", "")
 		}
 		if p.MinPubYear != "" || p.MaxPubYear != "" {
+			minLabel := formatYearParam(p.MinPubYear)
+			maxLabel := formatYearParam(p.MaxPubYear)
 			pubLabel := ""
 			switch {
 			case p.MinPubYear != "" && p.MaxPubYear != "":
-				pubLabel = p.MinPubYear + "–" + p.MaxPubYear
+				pubLabel = minLabel + "–" + maxLabel
 			case p.MinPubYear != "":
-				pubLabel = p.MinPubYear + "+"
+				pubLabel = minLabel + "+"
 			default:
-				pubLabel = "Pre-" + p.MaxPubYear
+				pubLabel = "Pre-" + maxLabel
 			}
 			writeFilterChip(buf, p, "Published", pubLabel, "min_pub_year", "max_pub_year")
 		}

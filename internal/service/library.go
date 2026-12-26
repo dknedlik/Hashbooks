@@ -474,9 +474,57 @@ func (s *Service) SetOverrides(userID, workID uint32, in OverridesInput) (model.
 	})
 }
 
+// CharTraitPatch specifies per-trait updates to a book's CharTraits bitfield.
+// Nil fields are left unchanged; non-nil fields (including TriUnset) overwrite
+// the corresponding trait.
+type CharTraitPatch struct {
+	StrongDev *model.TriState
+	Loveable  *model.TriState
+	Diverse   *model.TriState
+	Flawed    *model.TriState
+}
+
+func (p *CharTraitPatch) valid() bool {
+	if p == nil {
+		return true
+	}
+	for _, v := range []*model.TriState{p.StrongDev, p.Loveable, p.Diverse, p.Flawed} {
+		if v != nil && *v > model.TriComplicated {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *CharTraitPatch) isEmpty() bool {
+	return p == nil || (p.StrongDev == nil && p.Loveable == nil && p.Diverse == nil && p.Flawed == nil)
+}
+
+// Apply returns base with any non-nil trait fields from p applied.
+func (p *CharTraitPatch) Apply(base model.CharTraits) model.CharTraits {
+	if p == nil {
+		return base
+	}
+	if p.StrongDev != nil {
+		base = base.Set(model.TraitStrongDev, *p.StrongDev)
+	}
+	if p.Loveable != nil {
+		base = base.Set(model.TraitLoveable, *p.Loveable)
+	}
+	if p.Diverse != nil {
+		base = base.Set(model.TraitDiverse, *p.Diverse)
+	}
+	if p.Flawed != nil {
+		base = base.Set(model.TraitFlawed, *p.Flawed)
+	}
+	return base
+}
+
 type PatchBookInput struct {
 	Rating             *model.Rating
 	ReviewHasSpoilers  *bool
+	CharTraits         *model.CharTraits
+	CharTraitPatch     *CharTraitPatch
 	ReviewText         *string
 	PrivateNotes       *string
 	ContentWarningNote *string
@@ -490,6 +538,7 @@ type PatchBookInput struct {
 
 func (s *Service) PatchRateReviewAndOverrides(userID, workID uint32, in PatchBookInput) (model.UserBook, error) {
 	if (in.Rating != nil && !in.Rating.Valid()) ||
+		!in.CharTraitPatch.valid() ||
 		(in.MoodOverrides != nil && !in.MoodOverrides.Valid()) ||
 		(in.PaceOverride != nil && !in.PaceOverride.Valid()) ||
 		(in.FocusOverride != nil && !in.FocusOverride.Valid()) {
@@ -508,6 +557,12 @@ func (s *Service) PatchRateReviewAndOverrides(userID, workID uint32, in PatchBoo
 	}
 	if in.ReviewHasSpoilers != nil {
 		b.ReviewHasSpoilers, touchBook = *in.ReviewHasSpoilers, true
+	}
+	if in.CharTraits != nil {
+		b.CharTraits, touchBook = *in.CharTraits, true
+	}
+	if !in.CharTraitPatch.isEmpty() {
+		b.CharTraits, touchBook = in.CharTraitPatch.Apply(b.CharTraits), true
 	}
 	if in.ReviewText != nil {
 		text.ReviewText, touchText = *in.ReviewText, true
@@ -555,6 +610,225 @@ func (s *Service) PatchRateReviewAndOverrides(userID, workID uint32, in PatchBoo
 		if err = s.st.PutUserBookText(userID, text); err != nil {
 			return b, err
 		}
+	}
+	return b, nil
+}
+
+// UpdateBookInput specifies fields for a non-destructive atomic partial update
+// of an existing library book. Nil pointer fields are left unchanged.
+type UpdateBookInput struct {
+	Status             *model.Status
+	EditionID          *uint32
+	Shelves            *uint64
+	OwnedFormats       *model.OwnedFormats
+	StartedDate        *model.Date
+	EndedDate          *model.Date
+	DNFPercent         *uint8
+	DNFPages           *uint32
+	DNFReason          *string
+	Rating             *model.Rating
+	ReviewHasSpoilers  *bool
+	CharTraits         *model.CharTraits
+	CharTraitPatch     *CharTraitPatch
+	ReviewText         *string
+	PrivateNotes       *string
+	ContentWarningNote *string
+	MoodsOverridden    *bool
+	MoodOverrides      *model.MoodMask
+	PaceOverridden     *bool
+	PaceOverride       *model.Pace
+	FocusOverridden    *bool
+	FocusOverride      *model.Focus
+}
+
+// UpdateBook atomically updates only the explicitly supplied fields on an
+// existing UserBook (and optionally its active ReadThrough / text / DNF reason)
+// without AddBook's overwrite behavior. Returns ErrNotFound if the work is not
+// already in the user's library.
+func (s *Service) UpdateBook(userID, workID uint32, in UpdateBookInput) (model.UserBook, error) {
+	if (in.Status != nil && !in.Status.Valid()) ||
+		(in.OwnedFormats != nil && !in.OwnedFormats.Valid()) ||
+		(in.StartedDate != nil && !in.StartedDate.Valid()) ||
+		(in.EndedDate != nil && !in.EndedDate.Valid()) ||
+		(in.DNFPercent != nil && *in.DNFPercent > 100) ||
+		(in.Rating != nil && !in.Rating.Valid()) ||
+		!in.CharTraitPatch.valid() ||
+		(in.MoodOverrides != nil && !in.MoodOverrides.Valid()) ||
+		(in.PaceOverride != nil && !in.PaceOverride.Valid()) ||
+		(in.FocusOverride != nil && !in.FocusOverride.Valid()) {
+		return model.UserBook{}, ErrInvalid
+	}
+	var edID uint32
+	if in.EditionID != nil && *in.EditionID != 0 {
+		edID = *in.EditionID
+		if _, _, err := s.catalog(workID, edID); err != nil {
+			return model.UserBook{}, err
+		}
+	}
+	defer s.lockUser(userID)()
+	state, err := s.readingState(userID, workID)
+	if err != nil {
+		return model.UserBook{}, err
+	}
+	b, read, text := state.book, state.active, state.text
+	text.UserBookID = b.ID
+	touchBook, touchText, readChanged := false, false, false
+
+	if in.Shelves != nil {
+		if *in.Shelves&^state.shelves != 0 {
+			return model.UserBook{}, ErrInvalid
+		}
+		b.Shelves, touchBook = *in.Shelves, true
+	}
+	if in.OwnedFormats != nil {
+		b.OwnedFormats, touchBook = *in.OwnedFormats, true
+	}
+	if edID != 0 {
+		b.EditionID, touchBook = edID, true
+	}
+	if in.Rating != nil {
+		b.Rating, touchBook = *in.Rating, true
+	}
+	if in.ReviewHasSpoilers != nil {
+		b.ReviewHasSpoilers, touchBook = *in.ReviewHasSpoilers, true
+	}
+	if in.CharTraits != nil {
+		b.CharTraits, touchBook = *in.CharTraits, true
+	}
+	if !in.CharTraitPatch.isEmpty() {
+		b.CharTraits, touchBook = in.CharTraitPatch.Apply(b.CharTraits), true
+	}
+	if in.ReviewText != nil {
+		text.ReviewText, touchText = *in.ReviewText, true
+	}
+	if in.PrivateNotes != nil {
+		text.PrivateNotes, touchText = *in.PrivateNotes, true
+	}
+	if in.ContentWarningNote != nil {
+		text.ContentWarningNote, touchText = *in.ContentWarningNote, true
+	}
+	if in.MoodsOverridden != nil {
+		b.MoodsOverridden, touchBook = *in.MoodsOverridden, true
+	}
+	if in.MoodOverrides != nil {
+		b.MoodOverrides, touchBook = *in.MoodOverrides, true
+	}
+	if in.PaceOverridden != nil {
+		b.PaceOverridden, touchBook = *in.PaceOverridden, true
+	}
+	if in.PaceOverride != nil {
+		b.PaceOverride, touchBook = *in.PaceOverride, true
+	}
+	if in.FocusOverridden != nil {
+		b.FocusOverridden, touchBook = *in.FocusOverridden, true
+	}
+	if in.FocusOverride != nil {
+		b.FocusOverride, touchBook = *in.FocusOverride, true
+	}
+
+	if in.Status != nil {
+		var started, ended model.Date
+		if in.StartedDate != nil {
+			started = *in.StartedDate
+		}
+		if in.EndedDate != nil {
+			ended = *in.EndedDate
+		}
+		switch *in.Status {
+		case model.StatusReading, model.StatusFinished, model.StatusDNF:
+			isTerminal := *in.Status == model.StatusFinished || *in.Status == model.StatusDNF
+			if isTerminal && *in.Status == b.Status && state.active.ID == 0 && started == 0 && ended == 0 {
+				if in.DNFPercent != nil || in.DNFPages != nil || in.DNFReason != nil {
+					return model.UserBook{}, ErrInvalid
+				}
+				break
+			}
+			if *in.Status == model.StatusDNF {
+				if in.DNFPercent != nil {
+					read.DNFPercent = *in.DNFPercent
+				}
+				if in.DNFPages != nil {
+					read.DNFPages = *in.DNFPages
+				}
+			}
+			b, read, readChanged, err = s.prepareReading(b, read, *in.Status, edID, started, ended)
+			if err != nil {
+				return model.UserBook{}, err
+			}
+			if *in.Status == model.StatusReading && started != 0 && read.StartedDate != started {
+				read.StartedDate = started
+				readChanged = true
+			}
+			if read.StartedDate != 0 && read.EndedDate != 0 && read.EndedDate < read.StartedDate {
+				return model.UserBook{}, ErrInvalid
+			}
+			touchBook = true
+		case model.StatusPaused, model.StatusTBR:
+			b.Status, touchBook = *in.Status, true
+			if edID != 0 && state.active.ID != 0 && state.active.EditionID != edID {
+				read.EditionID = edID
+				readChanged = true
+			}
+		}
+	} else {
+		if edID != 0 && state.active.ID != 0 && state.active.EditionID != edID {
+			read.EditionID = edID
+			readChanged = true
+		}
+		if in.StartedDate != nil || in.EndedDate != nil || in.DNFPercent != nil || in.DNFPages != nil || in.DNFReason != nil {
+			if state.active.ID == 0 {
+				return model.UserBook{}, ErrInvalid
+			}
+			if in.StartedDate != nil {
+				read.StartedDate = *in.StartedDate
+			}
+			if in.EndedDate != nil {
+				read.EndedDate = *in.EndedDate
+			}
+			if in.DNFPercent != nil {
+				read.DNFPercent = *in.DNFPercent
+			}
+			if in.DNFPages != nil {
+				read.DNFPages = *in.DNFPages
+			}
+			if read.Validate() != nil {
+				return model.UserBook{}, ErrInvalid
+			}
+			readChanged = true
+		}
+	}
+	if in.DNFReason != nil && !readChanged {
+		return model.UserBook{}, ErrInvalid
+	}
+	if touchBook && b.Validate() != nil {
+		return model.UserBook{}, ErrInvalid
+	}
+	if !touchBook && !touchText && !readChanged {
+		return b, nil
+	}
+	if readChanged {
+		b.UpdatedAt = s.now().Unix()
+		var textPtr *model.UserBookText
+		if touchText {
+			textPtr = &text
+		}
+		committedBook, _, err := s.st.CommitUserBookReading(userID, store.UserBookReadingCommit{
+			Book:      b,
+			Read:      &read,
+			Text:      textPtr,
+			DNFReason: in.DNFReason,
+		})
+		return committedBook, err
+	}
+	if touchBook && touchText {
+		b.UpdatedAt = s.now().Unix()
+		return s.st.CommitUserBookAndText(userID, b, text)
+	}
+	if touchBook {
+		return s.saveBook(b)
+	}
+	if err = s.st.PutUserBookText(userID, text); err != nil {
+		return b, err
 	}
 	return b, nil
 }
@@ -787,19 +1061,36 @@ type ReadThroughDetail struct {
 	ProgressLogs []ProgressResult `json:"progress_logs"`
 }
 
+type OverlappingRead struct {
+	WorkID             uint32
+	EditionID          uint32
+	Title              string
+	Authors            []string
+	CoverSHA256        [32]byte
+	OpenLibraryCoverID uint32
+	OverlapStart       model.Date
+	OverlapEnd         model.Date
+	Ongoing            bool
+	Outcome            model.Outcome
+	StartedDate        model.Date
+	EndedDate          model.Date
+}
+
 type BookDetail struct {
-	Work           model.Work
-	WorkMeta       model.WorkMeta
-	Editions       []model.Edition
-	SimilarWorks   []SimilarWork
-	HasUserBook    bool
-	UserBook       model.UserBook
-	UserBookText   model.UserBookText
-	ReadThroughs   []ReadThroughDetail
-	EffectiveMoods model.MoodMask
-	EffectivePace  model.Pace
-	EffectiveFocus model.Focus
-	Shelves        []model.UserShelf
+	Work             model.Work
+	WorkMeta         model.WorkMeta
+	Editions         []model.Edition
+	CurrentEdition   model.Edition
+	SimilarWorks     []SimilarWork
+	OverlappingReads []OverlappingRead
+	HasUserBook      bool
+	UserBook         model.UserBook
+	UserBookText     model.UserBookText
+	ReadThroughs     []ReadThroughDetail
+	EffectiveMoods   model.MoodMask
+	EffectivePace    model.Pace
+	EffectiveFocus   model.Focus
+	Shelves          []model.UserShelf
 }
 
 type libraryBook struct {
@@ -1285,13 +1576,97 @@ func matchesQueryCatalog(cv store.CatalogView, workID, editionID uint32, tokens 
 }
 
 func (s *Service) GetBookDetail(userID, workID uint32) (BookDetail, error) {
+	type readInterval struct {
+		start, end model.Date
+		open       bool
+	}
+	type overlapCand struct {
+		workID, editionID uint32
+		overlapStart      model.Date
+		overlapEnd        model.Date
+		ongoing           bool
+		outcome           model.Outcome
+		started, ended    model.Date
+	}
+	today := dateOf(s.now())
+	toInterval := func(r model.ReadThrough) (readInterval, bool) {
+		if r.StartedDate == 0 {
+			return readInterval{}, false
+		}
+		if r.EndedDate == 0 {
+			if r.Outcome != model.OutcomeInProgress {
+				return readInterval{}, false
+			}
+			if today < r.StartedDate {
+				return readInterval{}, false
+			}
+			return readInterval{start: r.StartedDate, end: today, open: true}, true
+		}
+		if r.EndedDate < r.StartedDate {
+			return readInterval{}, false
+		}
+		return readInterval{start: r.StartedDate, end: r.EndedDate, open: false}, true
+	}
+
 	var entry libraryBook
 	var shelves []model.UserShelf
+	var overlapsByWork map[uint32]overlapCand
 	err := s.st.ViewLibrary(userID, func(v store.LibraryView) error {
-		if b, ok := v.GetBook(workID); ok {
-			entry = copyBook(v, b, true, true)
-			shelves = v.Shelves()
+		b, ok := v.GetBook(workID)
+		if !ok {
+			return nil
 		}
+		entry = copyBook(v, b, true, true)
+		shelves = v.Shelves()
+		var mine []readInterval
+		for _, r := range entry.reads {
+			if iv, ok := toInterval(r.ReadThrough); ok {
+				mine = append(mine, iv)
+			}
+		}
+		if len(mine) == 0 {
+			return nil
+		}
+		v.Books(func(other model.UserBook) bool {
+			if other.WorkID == workID {
+				return true
+			}
+			v.ReadThroughs(other.ID, func(r model.ReadThrough) bool {
+				ov, ok := toInterval(r)
+				if !ok {
+					return true
+				}
+				for _, m := range mine {
+					start := max(m.start, ov.start)
+					end := min(m.end, ov.end)
+					if start > end {
+						continue
+					}
+					cand := overlapCand{
+						workID:       other.WorkID,
+						editionID:    firstID(r.EditionID, other.EditionID),
+						overlapStart: start,
+						overlapEnd:   end,
+						ongoing:      m.open && ov.open,
+						outcome:      r.Outcome,
+						started:      r.StartedDate,
+						ended:        r.EndedDate,
+					}
+					if overlapsByWork == nil {
+						overlapsByWork = make(map[uint32]overlapCand)
+					}
+					prev, exists := overlapsByWork[other.WorkID]
+					if !exists ||
+						cand.overlapStart > prev.overlapStart ||
+						(cand.overlapStart == prev.overlapStart && cand.ongoing && !prev.ongoing) ||
+						(cand.overlapStart == prev.overlapStart && cand.ongoing == prev.ongoing && cand.overlapEnd > prev.overlapEnd) {
+						overlapsByWork[other.WorkID] = cand
+					}
+				}
+				return true
+			})
+			return true
+		})
 		return nil
 	})
 	if err != nil {
@@ -1302,9 +1677,66 @@ func (s *Service) GetBookDetail(userID, workID uint32) (BookDetail, error) {
 		return BookDetail{}, ErrNotFound
 	}
 	meta, _ := s.st.GetWorkMeta(workID)
+	editions := s.st.ListEditions(workID)
 	b := entry.book
+	var currentEdition model.Edition
+	if b.EditionID != 0 {
+		for _, ed := range editions {
+			if ed.ID == b.EditionID {
+				currentEdition = ed
+				break
+			}
+		}
+		if currentEdition.ID == 0 {
+			currentEdition, _ = s.st.GetEdition(b.EditionID)
+		}
+	} else if len(editions) > 0 {
+		currentEdition = editions[0]
+	}
+
+	var overlappingReads []OverlappingRead
+	if len(overlapsByWork) > 0 {
+		overlappingReads = make([]OverlappingRead, 0, len(overlapsByWork))
+		s.st.ViewCatalog(func(cv store.CatalogView) {
+			for _, c := range overlapsByWork {
+				ow, ok := cv.GetWork(c.workID)
+				if !ok {
+					continue
+				}
+				var ed model.Edition
+				if c.editionID != 0 {
+					ed, _ = cv.GetEdition(c.editionID)
+				}
+				overlappingReads = append(overlappingReads, OverlappingRead{
+					WorkID:             c.workID,
+					EditionID:          c.editionID,
+					Title:              ow.Title,
+					Authors:            ow.Authors,
+					CoverSHA256:        ed.CoverSHA256,
+					OpenLibraryCoverID: ed.OpenLibraryCoverID,
+					OverlapStart:       c.overlapStart,
+					OverlapEnd:         c.overlapEnd,
+					Ongoing:            c.ongoing,
+					Outcome:            c.outcome,
+					StartedDate:        c.started,
+					EndedDate:          c.ended,
+				})
+			}
+		})
+		slices.SortFunc(overlappingReads, func(a, b OverlappingRead) int {
+			if c := cmp.Compare(b.OverlapStart, a.OverlapStart); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.WorkID, b.WorkID)
+		})
+	}
+	if overlappingReads == nil {
+		overlappingReads = []OverlappingRead{}
+	}
+
 	return BookDetail{
-		Work: work, WorkMeta: meta, Editions: s.st.ListEditions(workID), SimilarWorks: s.SimilarWorks(workID, 6),
+		Work: work, WorkMeta: meta, Editions: editions, CurrentEdition: currentEdition,
+		SimilarWorks: s.SimilarWorks(workID, 6), OverlappingReads: overlappingReads,
 		HasUserBook: b.ID != 0, UserBook: b, UserBookText: entry.text, ReadThroughs: s.enrichReads(entry.reads, work),
 		EffectiveMoods: model.EffectiveMoods(work.Moods, b), EffectivePace: model.EffectivePace(work.Pace, b),
 		EffectiveFocus: model.EffectiveFocus(work.Focus, b), Shelves: bookShelves(shelves, b.Shelves),

@@ -78,38 +78,46 @@ func eastern(r rune) bool {
 func normalizeRune(r rune) rune {
 	r = unicode.ToLower(r)
 	switch r {
-	case 'ā', 'á', 'à', 'â', 'ä', 'ã', 'å':
+	case 'ā', 'á', 'à', 'â', 'ä', 'ã', 'å', 'ă', 'ą', 'ǎ':
 		return 'a'
 	case 'أ', 'إ', 'آ', 'ٱ':
 		return 'ا'
-	case 'ē', 'é', 'è', 'ê', 'ë':
+	case 'ē', 'é', 'è', 'ê', 'ë', 'ĕ', 'ė', 'ę', 'ě':
 		return 'e'
-	case 'ī', 'í', 'ì', 'î', 'ï', 'ı':
+	case 'ī', 'í', 'ì', 'î', 'ï', 'ĩ', 'ĭ', 'į', 'ı':
 		return 'i'
-	case 'ō', 'ó', 'ò', 'ô', 'ö', 'õ', 'ø':
+	case 'ō', 'ó', 'ò', 'ô', 'ö', 'õ', 'ø', 'ŏ', 'ő', 'ǒ':
 		return 'o'
-	case 'ū', 'ú', 'ù', 'û', 'ü':
+	case 'ū', 'ú', 'ù', 'û', 'ü', 'ũ', 'ŭ', 'ů', 'ű', 'ų', 'ǔ':
 		return 'u'
-	case 'ñ', 'ň':
+	case 'ñ', 'ń', 'ņ', 'ň':
 		return 'n'
-	case 'ç', 'č', 'ć':
+	case 'ç', 'ć', 'ĉ', 'ċ', 'č':
 		return 'c'
-	case 'ý', 'ÿ':
+	case 'ý', 'ÿ', 'ŷ':
 		return 'y'
-	case 'ł':
+	case 'ĺ', 'ļ', 'ľ', 'ŀ', 'ł':
 		return 'l'
 	case 'đ', 'ð', 'ď':
 		return 'd'
-	case 'š', 'ş':
+	case 'ś', 'ŝ', 'ş', 'š', 'ș':
 		return 's'
-	case 'ž':
+	case 'ź', 'ż', 'ž':
 		return 'z'
-	case 'ř':
+	case 'ŕ', 'ŗ', 'ř':
 		return 'r'
-	case 'ť':
+	case 'ţ', 'ť', 'ŧ', 'ț':
 		return 't'
-	case 'ğ':
+	case 'ĝ', 'ğ', 'ġ', 'ģ':
 		return 'g'
+	case 'ĥ', 'ħ':
+		return 'h'
+	case 'ĵ':
+		return 'j'
+	case 'ķ':
+		return 'k'
+	case 'ŵ':
+		return 'w'
 	case 'ى', 'ئ':
 		return 'ي'
 	case 'ة':
@@ -131,7 +139,7 @@ func normalize[T ~string | ~[]byte](dst []byte, s T) []byte {
 			case c >= 'A' && c <= 'Z':
 				c += 'a' - 'A'
 			case c >= 'a' && c <= 'z', c >= '0' && c <= '9':
-			case c == '\'':
+			case c == '\'', c == '`':
 				if previous == 'e' {
 					previous = 0
 				}
@@ -153,7 +161,7 @@ func normalize[T ~string | ~[]byte](dst []byte, s T) []byte {
 		switch {
 		case r == 'ـ', unicode.Is(unicode.Mn, r):
 			continue
-		case r == '’', r == 'ʼ':
+		case r == '’', r == '‘', r == 'ʼ':
 			if previous == 'e' {
 				previous = 0
 			}

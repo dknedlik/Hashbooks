@@ -240,6 +240,27 @@ func (cv CatalogView) GetEdition(id uint32) (model.Edition, bool) {
 	return cv.s.getEdition(id)
 }
 
+// ListEditions returns materialized editions for workID under the already-held
+// catalogMu.RLock(), in the same order as Store.ListEditions. It never acquires
+// slot.mu or searchMu and returns copies with no arena-backed slices.
+func (cv CatalogView) ListEditions(workID uint32) []model.Edition {
+	return cv.s.listEditions(workID)
+}
+
+// EditionHasContributorFold reports whether editionID has a contributor whose
+// Role and Name match role and name under strings.EqualFold. Zero heap allocations.
+func (cv CatalogView) EditionHasContributorFold(editionID uint32, role, name string) bool {
+	if !exists(editionID, len(cv.s.editions)) {
+		return false
+	}
+	for _, c := range cv.s.editionContribs[editionID] {
+		if strings.EqualFold(c.Role, role) && strings.EqualFold(c.Name, name) {
+			return true
+		}
+	}
+	return false
+}
+
 func asciiLowerByte(b byte) byte {
 	if b >= 'A' && b <= 'Z' {
 		return b + ('a' - 'A')

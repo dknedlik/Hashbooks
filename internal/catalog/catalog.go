@@ -73,6 +73,9 @@ type Catalog struct {
 	coverRefreshActive  bool
 	coverExists         map[[32]byte]uint64
 	coverDeleted        map[[32]byte]uint64
+	coverNeg            ttlCache[string]
+
+	metaBG workMetaBG
 
 	rateMu sync.Mutex
 	next   time.Time
@@ -86,16 +89,17 @@ type Catalog struct {
 var errOffline = errors.New("remote catalog is disabled")
 
 const (
-	defaultOpenLibrary = "https://openlibrary.org"
-	defaultCovers      = "https://covers.openlibrary.org"
-	maxJSON            = 2 << 20
-	maxCover           = 5 << 20
-	cacheSize          = 2000
-	cacheTTL           = 15 * time.Minute
-	previewCacheSize   = 256
-	authorCacheSize    = 4096
-	workCacheSize      = 512
-	workCacheTTL       = 15 * time.Minute
+	defaultOpenLibrary      = "https://openlibrary.org"
+	defaultCovers           = "https://covers.openlibrary.org"
+	defaultRemoteRatePerSec = 3
+	maxJSON                 = 2 << 20
+	maxCover                = 5 << 20
+	cacheSize               = 2000
+	cacheTTL                = 15 * time.Minute
+	previewCacheSize        = 256
+	authorCacheSize         = 4096
+	workCacheSize           = 512
+	workCacheTTL            = 15 * time.Minute
 )
 
 func New(st *store.Store, svc *service.Service, opts Options) *Catalog {
@@ -127,7 +131,7 @@ func New(st *store.Store, svc *service.Service, opts Options) *Catalog {
 		opts.CoverTimeout = 5 * time.Second
 	}
 	if !(opts.RemoteRatePerSec > 0) || math.IsInf(opts.RemoteRatePerSec, 0) {
-		opts.RemoteRatePerSec = 8
+		opts.RemoteRatePerSec = defaultRemoteRatePerSec
 	}
 	if opts.Now == nil {
 		opts.Now = time.Now
@@ -167,7 +171,9 @@ func New(st *store.Store, svc *service.Service, opts Options) *Catalog {
 		authorNames:  make(map[string]*list.Element),
 		workCache:    make(map[string]*list.Element),
 		previewCache: make(map[uint32]*list.Element),
-		coverExists:  make(map[[32]byte]uint64)}
+		coverExists:  make(map[[32]byte]uint64),
+		coverNeg:     newTTLCache[string](coverNegCacheSize),
+		metaBG:       newWorkMetaBG()}
 	c.RefreshCoverCache()
 	return c
 }
@@ -207,14 +213,17 @@ type remoteStatus int
 
 func (s remoteStatus) Error() string { return fmt.Sprintf("Open Library returned HTTP %d", s) }
 
+type rateWaitError struct{ err error }
+
+func (e rateWaitError) Error() string { return e.err.Error() }
+func (e rateWaitError) Unwrap() error { return e.err }
+
 func (c *Catalog) fetch(ctx context.Context, base, path string, timeout time.Duration, limit int64) ([]byte, error) {
 	if c.opts.DisableRemote {
 		return nil, errOffline
 	}
-	if ctx.Value(importLookup{}) != nil {
-		if err := c.waitRemote(ctx); err != nil {
-			return nil, err
-		}
+	if err := c.waitRemote(ctx); err != nil {
+		return nil, rateWaitError{err: err}
 	}
 	u, err := url.Parse(base)
 	if err != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
@@ -243,7 +252,10 @@ func (c *Catalog) fetch(ctx context.Context, base, path string, timeout time.Dur
 }
 
 func (c *Catalog) waitRemote(ctx context.Context) error {
-	for ctx.Err() == nil {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		c.rateMu.Lock()
 		now := time.Now()
 		wait := c.next.Sub(now)
@@ -258,10 +270,10 @@ func (c *Catalog) waitRemote(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			timer.Stop()
+			return ctx.Err()
 		case <-timer.C:
 		}
 	}
-	return ctx.Err()
 }
 
 type call[T any] struct {
@@ -420,4 +432,92 @@ func (c *Catalog) rememberWork(key string, work olBook) {
 		c.workLRU.Remove(last)
 	}
 	c.workCache[key] = c.workLRU.PushFront(workCacheEntry{key, work, c.opts.Now().Add(workCacheTTL)})
+}
+
+type ttlEntry[K comparable] struct {
+	key     K
+	expires time.Time
+}
+
+type ttlCache[K comparable] struct {
+	mu      sync.Mutex
+	maxSize int
+	entries map[K]*list.Element
+	lru     list.List
+}
+
+func newTTLCache[K comparable](maxSize int) ttlCache[K] {
+	return ttlCache[K]{
+		maxSize: maxSize,
+		entries: make(map[K]*list.Element),
+	}
+}
+
+func (tc *ttlCache[K]) contains(key K, now time.Time) bool {
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	el := tc.entries[key]
+	if el == nil {
+		return false
+	}
+	e := el.Value.(ttlEntry[K])
+	if !now.Before(e.expires) {
+		tc.lru.Remove(el)
+		delete(tc.entries, key)
+		return false
+	}
+	tc.lru.MoveToFront(el)
+	return true
+}
+
+func (tc *ttlCache[K]) add(key K, now time.Time, ttl time.Duration) {
+	if tc.maxSize <= 0 || ttl <= 0 {
+		return
+	}
+	expires := now.Add(ttl)
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	if tc.entries == nil {
+		tc.entries = make(map[K]*list.Element)
+	}
+	if el := tc.entries[key]; el != nil {
+		el.Value = ttlEntry[K]{key: key, expires: expires}
+		tc.lru.MoveToFront(el)
+		return
+	}
+	for tc.lru.Len() >= tc.maxSize {
+		last := tc.lru.Back()
+		if last == nil {
+			break
+		}
+		delete(tc.entries, last.Value.(ttlEntry[K]).key)
+		tc.lru.Remove(last)
+	}
+	tc.entries[key] = tc.lru.PushFront(ttlEntry[K]{key: key, expires: expires})
+}
+
+func (tc *ttlCache[K]) delete(key K) {
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	if el := tc.entries[key]; el != nil {
+		tc.lru.Remove(el)
+		delete(tc.entries, key)
+	}
+}
+
+// Close stops background catalog workers (such as ScheduleEnsureWorkMeta) and
+// waits for them to exit. It is safe to call multiple times.
+func (c *Catalog) Close() error {
+	if c == nil {
+		return nil
+	}
+	c.metaBG.mu.Lock()
+	c.metaBG.closed = true
+	cancel := c.metaBG.cancel
+	c.metaBG.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	c.metaBG.wg.Wait()
+	return nil
 }

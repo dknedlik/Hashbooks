@@ -830,3 +830,73 @@ func TestB12SymlinkedUsersAndShardRejectedOnV2VerifyAndInspect(t *testing.T) {
 		equal(t, rep.SnapshotCorruptUserFiles, 1)
 	})
 }
+
+func TestUserLibraryVersionAndViewVersion(t *testing.T) {
+	dir := t.TempDir()
+	s := capture(Open(dir, Options{DisableSync: true})).must(t)
+
+	equal(t, s.UserLibraryVersion(0), uint64(0))
+	equal(t, s.UserLibraryVersion(999), uint64(0))
+
+	w := capture(s.PutWork(model.Work{Title: "Versioned Book"})).must(t)
+	u1 := capture(s.CreateUser(model.User{Key: "ver-u1", Handle: "veru1"})).must(t)
+	u2 := capture(s.CreateUser(model.User{Key: "ver-u2", Handle: "veru2"})).must(t)
+
+	equal(t, s.UserLibraryVersion(u1.ID), uint64(0))
+	var viewVer uint64
+	check(t, s.ViewLibrary(u1.ID, func(v LibraryView) error {
+		viewVer = v.Version()
+		return nil
+	}))
+	equal(t, viewVer, uint64(0))
+
+	b1 := capture(s.PutUserBook(u1.ID, model.UserBook{WorkID: w.ID, Status: model.StatusTBR})).must(t)
+	v1 := s.UserLibraryVersion(u1.ID)
+	if v1 == 0 {
+		t.Fatal("expected non-zero library version after mutation")
+	}
+	check(t, s.ViewLibrary(u1.ID, func(v LibraryView) error {
+		viewVer = v.Version()
+		return nil
+	}))
+	equal(t, viewVer, v1)
+	equal(t, s.UserLibraryVersion(u2.ID), uint64(0))
+
+	// Mutating u2 must not bump u1's library version.
+	capture(s.PutUserBook(u2.ID, model.UserBook{WorkID: w.ID, Status: model.StatusReading})).must(t)
+	equal(t, s.UserLibraryVersion(u1.ID), v1)
+	v2u2 := s.UserLibraryVersion(u2.ID)
+	if v2u2 <= v1 {
+		t.Fatalf("expected u2 version %d > u1 version %d", v2u2, v1)
+	}
+
+	// Updating u1 bumps u1's version monotonically.
+	b1.Status = model.StatusFinished
+	capture(s.PutUserBook(u1.ID, b1)).must(t)
+	v1After := s.UserLibraryVersion(u1.ID)
+	if v1After <= v1 {
+		t.Fatalf("expected u1 version %d > %d", v1After, v1)
+	}
+
+	// Verify UserLibraryVersion stays zero-alloc and matches LibraryView.Version.
+	if allocs := testing.AllocsPerRun(50, func() {
+		if s.UserLibraryVersion(u1.ID) != v1After {
+			t.Fatal("unexpected version")
+		}
+	}); allocs != 0 {
+		t.Fatalf("UserLibraryVersion allocated %.1f times/run, want 0", allocs)
+	}
+
+	// Reopen from v2 snapshot: cold slots expose persisted version without hydrating.
+	check(t, s.Compact())
+	check(t, s.Close())
+	s = capture(Open(dir, Options{DisableSync: true})).must(t)
+	t.Cleanup(func() { check(t, s.Close()) })
+
+	before := s.Stats()
+	equal(t, s.UserLibraryVersion(u1.ID), v1After)
+	equal(t, s.UserLibraryVersion(u2.ID), v2u2)
+	after := s.Stats()
+	equal(t, after.ResidentUsers, before.ResidentUsers)
+	equal(t, after.HydrationsTotal, before.HydrationsTotal)
+}

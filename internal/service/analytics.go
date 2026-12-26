@@ -50,6 +50,12 @@ type StatsView struct {
 	FocusCounts                          [model.FocusBalanced + 1]uint32
 	GenreCounts                          [64]uint32
 	FormatCounts                         [model.FormatPaperback + 1]uint32
+	TBRCount                             uint32
+	ReadingCount                         uint32
+	PausedCount                          uint32
+	DNFCount                             uint32
+	OwnedCount                           uint32
+	AvgDaysToFinish                      float64
 	GoalProgress                         *GoalProgress
 	AvailableYears                       []int
 }
@@ -87,6 +93,7 @@ func (s *Service) GetStats(userID uint32, f StatsFilter) (StatsView, error) {
 	var months [12]readingActivity
 	var totals readingActivity
 	var ratingSum uint64
+	var finishDaysSum, finishDaysCount uint64
 	days := make(map[int64]readingActivity)
 	today := dateTime(dateOf(s.now()))
 	addYear := func(year int) {
@@ -157,18 +164,36 @@ func (s *Service) GetStats(userID uint32, f StatsFilter) (StatsView, error) {
 			if !inYear(ended) {
 				continue
 			}
-			var pageAmount, audioAmount float64
-			if len(r.ProgressLogs) == 0 && r.Outcome != model.OutcomeInProgress {
-				pageAmount, audioAmount = float64(pages), float64(seconds)
-				if r.Outcome == model.OutcomeDNF {
-					if r.DNFPages != 0 {
-						pageAmount = float64(r.DNFPages)
-					} else {
-						pageAmount *= float64(r.DNFPercent) / 100
-					}
+			if finished {
+				if d, ok := daysToFinish(r.StartedDate, r.EndedDate); ok {
+					finishDaysSum += uint64(d)
+					finishDaysCount++
 				}
 			}
+			var pageAmount, audioAmount float64
+			if len(r.ProgressLogs) == 0 && r.Outcome != model.OutcomeInProgress {
+				pageAmount, audioAmount = readCompletionAmounts(r.ReadThrough, pages, seconds)
+			}
 			credit(ended, finished, pageAmount, audioAmount)
+		}
+		countProfile := formats != 0
+		if f.Year == 0 {
+			countProfile = facets && (f.Format == 0 || b.Edition.Format == f.Format || formats != 0)
+		}
+		if countProfile {
+			switch b.UserBook.Status {
+			case model.StatusTBR:
+				out.TBRCount++
+			case model.StatusReading:
+				out.ReadingCount++
+			case model.StatusPaused:
+				out.PausedCount++
+			case model.StatusDNF:
+				out.DNFCount++
+			}
+			if b.UserBook.OwnedFormats != 0 {
+				out.OwnedCount++
+			}
 		}
 		if formats == 0 {
 			continue
@@ -190,6 +215,9 @@ func (s *Service) GetStats(userID uint32, f StatsFilter) (StatsView, error) {
 	out.BooksFinished, out.Pages, out.AudioMinutes = totals.finished, whole(totals.pages), whole(totals.seconds/60)
 	if out.RatedCount != 0 {
 		out.AverageRating = float64(ratingSum) / (4 * float64(out.RatedCount))
+	}
+	if finishDaysCount != 0 {
+		out.AvgDaysToFinish = float64(finishDaysSum) / float64(finishDaysCount)
 	}
 	start, end := today.AddDate(0, 0, -364), today.AddDate(0, 0, 1)
 	if f.Year != 0 {
@@ -244,4 +272,30 @@ func dayNumber(at time.Time) int64 {
 
 func whole(value float64) uint64 {
 	return uint64(math.Floor(value + 1e-9))
+}
+
+func daysToFinish(started, ended model.Date) (int, bool) {
+	if started == 0 || ended == 0 || ended < started {
+		return 0, false
+	}
+	return int(dayNumber(dateTime(ended))-dayNumber(dateTime(started))) + 1, true
+}
+
+func readCompletionAmounts(r model.ReadThrough, pages, seconds uint32) (pageAmount, audioAmount float64) {
+	pageAmount, audioAmount = float64(pages), float64(seconds)
+	if r.Outcome == model.OutcomeDNF {
+		if r.DNFPages != 0 {
+			pageAmount = float64(r.DNFPages)
+			if pages != 0 {
+				audioAmount *= min(1, float64(r.DNFPages)/float64(pages))
+			} else {
+				audioAmount *= float64(r.DNFPercent) / 100
+			}
+		} else {
+			pct := float64(r.DNFPercent) / 100
+			pageAmount *= pct
+			audioAmount *= pct
+		}
+	}
+	return pageAmount, audioAmount
 }

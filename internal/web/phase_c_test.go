@@ -421,6 +421,9 @@ func TestZeroJSGunzippedAllRoutes(t *testing.T) {
 		{"/shelf", true},
 		{fmt.Sprintf("/book/%d", work.ID), true},
 		{"/stats", true},
+		{"/journal", true},
+		{"/journal/2026", true},
+		{"/journal/2026/1", true},
 		{"/add", true},
 	}
 

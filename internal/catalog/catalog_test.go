@@ -304,7 +304,7 @@ func TestHTTPGuards(t *testing.T) {
 			http.NotFound(w, r)
 		}
 	})
-	c, st, svc, _, _ := setup(t, Options{HTTPClient: testClient(t, origin, target), OpenLibraryBaseURL: origin.URL, SearchTimeout: 150 * time.Millisecond})
+	c, st, svc, _, _ := setup(t, Options{HTTPClient: testClient(t, origin, target), OpenLibraryBaseURL: origin.URL, SearchTimeout: 150 * time.Millisecond, RemoteRatePerSec: 1000})
 	for _, query := range []string{"outside", "loop", "oversize", "timeout"} {
 		if _, err := c.SearchCombined(t.Context(), 0, query, SearchOptions{}); err == nil {
 			t.Fatalf("%s passed HTTP guard", query)
@@ -382,10 +382,11 @@ func TestCoverCacheAndFallback(t *testing.T) {
 			t.Errorf("accepted %q", bad)
 		}
 	}
+	badWork := checked(st.PutWork(model.Work{Title: `<Title> & "quotes"`, Authors: []string{"Author & Co."}}))(t)
 	for _, id := range []uint32{102, 103, 104, 105} {
-		edition := checked(st.PutEdition(model.Edition{WorkID: work.ID, Format: model.FormatAudiobook, OpenLibraryCoverID: id}))(t)
+		edition := checked(st.PutEdition(model.Edition{WorkID: badWork.ID, Format: model.FormatAudiobook, OpenLibraryCoverID: id}))(t)
 		got := checked(c.ResolveCover(t.Context(), edition.ID))(t)
-		want := RenderFallbackSVG(work.Title, work.Authors, work.ID, model.FormatAudiobook)
+		want := RenderFallbackSVG(badWork.Title, badWork.Authors, badWork.ID, model.FormatAudiobook)
 		if !bytes.Equal(got.SVGFallback, want) || !bytes.Contains(want, []byte("AUDIOBOOK")) ||
 			!bytes.Contains(want, []byte("&lt;Title&gt;")) || xml.Unmarshal(want, &struct{}{}) != nil {
 			t.Fatalf("fallback for %d = %s", id, got.SVGFallback)
@@ -1156,7 +1157,7 @@ func TestConcurrentImportFourWorkers(t *testing.T) {
 }
 
 func TestCoverArchiveRedirectAndMultiPathFallback(t *testing.T) {
-	img := image.NewRGBA(image.Rect(0, 0, 120, 180))
+	img := image.NewRGBA(image.Rect(0, 0, 200, 300))
 	img.SetRGBA(10, 10, color.RGBA{R: 60, G: 120, B: 180, A: 255})
 	var jpgBuf bytes.Buffer
 	ok(t, jpeg.Encode(&jpgBuf, img, &jpeg.Options{Quality: 85}))
@@ -1229,7 +1230,8 @@ func TestCoverArchiveRedirectAndMultiPathFallback(t *testing.T) {
 	}
 
 	// 3. Blocked redirect host does not leak.
-	eBlocked := checked(st.PutEdition(model.Edition{WorkID: w1.ID, OpenLibraryCoverID: 666}))(t)
+	wBlocked := checked(st.PutWork(model.Work{Title: "Blocked", Authors: []string{"Writer"}}))(t)
+	eBlocked := checked(st.PutEdition(model.Edition{WorkID: wBlocked.ID, OpenLibraryCoverID: 666}))(t)
 	resBlocked := checked(c.ResolveCover(t.Context(), eBlocked.ID))(t)
 	if resBlocked.ContentType != "image/svg+xml" {
 		t.Fatalf("blocked host should fall back to SVG, got %+v", resBlocked)

@@ -28,6 +28,11 @@ func TestTokenize(t *testing.T) {
 		{"Ā ē Ī ō Ū", []string{"a", "e", "i", "o", "u"}},
 		{"'Salem's Lot", []string{"salems", "lot"}},
 		{"’Salem’s Lot", []string{"salems", "lot"}},
+		{"‘Salem‘s Lot `Ender`s", []string{"salems", "lot", "enders"}},
+		{"ąęśźżńőűăěůșț ĄĘŚŹŻŃŐŰĂĚŮȘȚ", []string{"aeszznouaeust", "aeszznouaeust"}},
+		{"ǎĉċĕėĝġģĥħĩĭįĵķĺļľŀņŏŕŗŝţŧũŭųǔŵŷ", []string{"acceeggghhiiijkllllnorrsttuuuuwy"}},
+		{"ǍĈĊĔĖĜĠĢĤĦĨĬĮĴĶĹĻĽĿŅŎŔŖŜŢŦŨŬŲǓŴŶ", []string{"acceeggghhiiijkllllnorrsttuuuuwy"}},
+		{"Sïlver-Arrow Monte-Cristo", []string{"silver", "arrow", "monte", "cristo"}},
 	} {
 		equal(t, tokenize(tt.input), tt.want)
 	}

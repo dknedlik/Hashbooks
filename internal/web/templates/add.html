@@ -15,50 +15,86 @@
   {{template "add_results" .}}
 </section>
 
-<section class="card">
+<section class="card stack">
   <h2>Add manually</h2>
-  <form method="post" action="/add/manual">
+  {{if .DupWarning}}
+    <div class="flash flash-err stack" role="alert">
+      {{if .DupWarning.ISBNConflict}}
+        <p>ISBN conflict: <strong><a href="/book/{{.DupWarning.WorkID}}">{{.DupWarning.Title}}</a></strong>{{if .DupWarning.AuthorsText}} by {{.DupWarning.AuthorsText}}{{end}}{{if .DupWarning.YearText}} ({{.DupWarning.YearText}}){{end}}{{if .DupWarning.Reason}} &mdash; {{.DupWarning.Reason}}{{end}}. Remove or change the conflicting ISBN to add a separate book, or open the existing book.</p>
+      {{else}}
+        <p>Possible duplicate found: <strong><a href="/book/{{.DupWarning.WorkID}}">{{.DupWarning.Title}}</a></strong>{{if .DupWarning.AuthorsText}} by {{.DupWarning.AuthorsText}}{{end}}{{if .DupWarning.YearText}} ({{.DupWarning.YearText}}){{end}}{{if .DupWarning.Reason}} &mdash; {{.DupWarning.Reason}}{{end}}.</p>
+      {{end}}
+      <div class="row">
+        <a class="btn btn-sm" href="/book/{{.DupWarning.WorkID}}">View existing book</a>
+        <a class="btn btn-sm" href="/add">Cancel</a>
+      </div>
+    </div>
+  {{end}}
+  <form method="post" action="/add/manual" class="stack">
     <input type="hidden" name="csrf" value="{{index .CSRF "add_manual"}}">
+    {{if and .DupWarning (not .DupWarning.ISBNConflict)}}<input type="hidden" name="allow_duplicate" value="1">{{end}}
     <div class="grid-2">
       <div class="field">
         <label for="m-title">Title</label>
-        <input id="m-title" name="title" type="text" required>
+        <input id="m-title" name="title" type="text" required value="{{.Manual.Title}}">
+      </div>
+      <div class="field">
+        <label for="m-subtitle">Subtitle (optional)</label>
+        <input id="m-subtitle" name="subtitle" type="text" value="{{.Manual.Subtitle}}">
       </div>
       <div class="field">
         <label for="m-authors">Authors (comma-separated)</label>
-        <input id="m-authors" name="authors" type="text" placeholder="Ursula K. Le Guin">
+        <input id="m-authors" name="authors" type="text" placeholder="Ursula K. Le Guin" value="{{.Manual.Authors}}">
+      </div>
+      <div class="field">
+        <label for="m-contributors">Contributors (optional, e.g. Name (Role), &hellip;)</label>
+        <input id="m-contributors" name="contributors" type="text" placeholder="Jane Doe (Translator), John Smith (Narrator)" value="{{.Manual.Contributors}}">
       </div>
       <div class="field">
         <label for="m-isbn">ISBN-10 or ISBN-13</label>
-        <input id="m-isbn" name="isbn" type="text">
+        <input id="m-isbn" name="isbn" type="text" value="{{.Manual.ISBN}}">
       </div>
       <div class="field">
-        <label for="m-year">Year published</label>
-        <input id="m-year" name="year" type="number" min="1" max="9999">
+        <label for="m-year">Year published (negative for BCE)</label>
+        <input id="m-year" name="year" type="number" min="-32768" max="9999" value="{{.Manual.Year}}">
+      </div>
+      <div class="field">
+        <label for="m-series-name">Series name (optional)</label>
+        <input id="m-series-name" name="series_name" type="text" value="{{.Manual.SeriesName}}">
+      </div>
+      <div class="field">
+        <label for="m-series-pos">Series position (optional)</label>
+        <input id="m-series-pos" name="series_position" type="text" placeholder="1" value="{{.Manual.SeriesPosition}}">
       </div>
       <div class="field">
         <label for="m-pages">Pages</label>
-        <input id="m-pages" name="pages" type="number" min="0">
+        <input id="m-pages" name="pages" type="number" min="0" value="{{.Manual.Pages}}">
       </div>
       <div class="field">
         <label for="m-audio">Audio duration (minutes)</label>
-        <input id="m-audio" name="audio_minutes" type="number" min="0">
+        <input id="m-audio" name="audio_minutes" type="number" min="0" value="{{.Manual.AudioMinutes}}">
       </div>
       <div class="field">
         <label for="m-format">Format</label>
         <select id="m-format" name="format">
           <option value="">Unspecified</option>
-          {{range .Formats}}<option value="{{.Value}}">{{.Label}}</option>{{end}}
+          {{range .Formats}}<option value="{{.Value}}"{{if eq $.Manual.Format .Value}} selected{{end}}>{{.Label}}</option>{{end}}
         </select>
       </div>
       <div class="field">
         <label for="m-status">Shelf status</label>
         <select id="m-status" name="status">
-          {{range .Statuses}}<option value="{{.Value}}">{{.Label}}</option>{{end}}
+          {{range .Statuses}}<option value="{{.Value}}"{{if eq $.Manual.Status .Value}} selected{{end}}>{{.Label}}</option>{{end}}
         </select>
       </div>
     </div>
-    <button class="btn btn-primary" type="submit">Save book</button>
+    <div class="field">
+      <label for="m-description">Description (optional)</label>
+      <textarea id="m-description" name="description">{{.Manual.Description}}</textarea>
+    </div>
+    <div>
+      <button class="btn btn-primary" type="submit">{{if and .DupWarning (not .DupWarning.ISBNConflict)}}Add anyway{{else}}Save book{{end}}</button>
+    </div>
   </form>
 </section>
 {{end}}
@@ -79,7 +115,7 @@
               <div class="small muted">
                 {{if .AuthorsText}}{{.AuthorsText}}{{end}}{{if .YearText}} &middot; {{.YearText}}{{end}}{{if .IsRemote}} &middot; Open Library{{end}}
               </div>
-              {{if .InLibrary}}<span class="badge badge-finished">On Shelf: {{.StatusLabel}}</span>{{end}}
+              {{if .InLibrary}}<span class="badge badge-{{.StatusKey}}">In library &mdash; {{.StatusLabel}}</span>{{end}}
             </div>
             <div>
               {{if .InLibrary}}

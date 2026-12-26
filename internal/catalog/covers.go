@@ -27,10 +27,52 @@ import (
 )
 
 const (
-	coverQueueTimeout = 20 * time.Second
-	previewMaxWidth   = 160
-	previewJPEGQual   = 80
+	coverQueueTimeout    = 20 * time.Second
+	previewMaxWidth      = 160
+	previewJPEGQual      = 80
+	minCoverWidth        = 150
+	minCoverHeight       = 200
+	coverNegCacheSize    = 8192
+	coverNegTTLNotFound  = 24 * time.Hour
+	coverNegTTLTransient = 5 * time.Minute
 )
+
+func (c *Catalog) isCoverNegative(path string) bool {
+	return c.coverNeg.contains(path, c.opts.Now())
+}
+
+func (c *Catalog) rememberCoverNegative(path string, ttl time.Duration) {
+	c.coverNeg.add(path, c.opts.Now(), ttl)
+}
+
+func (c *Catalog) clearCoverNegative(path string) {
+	c.coverNeg.delete(path)
+}
+
+func coverErrorNegTTL(err error) (time.Duration, bool) {
+	if err == nil || errors.Is(err, errOffline) || errors.Is(err, context.Canceled) {
+		return 0, false
+	}
+	var rw rateWaitError
+	if errors.As(err, &rw) {
+		return 0, false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return coverNegTTLTransient, true
+	}
+	var st remoteStatus
+	if errors.As(err, &st) {
+		if st == http.StatusNotFound || st == http.StatusGone {
+			return coverNegTTLNotFound, true
+		}
+		return coverNegTTLTransient, true
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "exceeds size limit") || strings.Contains(msg, "outside the Open Library allowlist") {
+		return coverNegTTLNotFound, true
+	}
+	return coverNegTTLTransient, true
+}
 
 type previewEntry struct {
 	coverID uint32
@@ -78,10 +120,17 @@ func (c *Catalog) PreviewCoverByID(ctx context.Context, coverID uint32) ([]byte,
 	if c.opts.DisableRemote {
 		return nil, errOffline
 	}
+	path := fmt.Sprintf("/b/id/%d-S.jpg?default=false", coverID)
+	if c.isCoverNegative(path) {
+		return nil, store.ErrNotFound
+	}
 	key := fmt.Sprintf("preview:%d", coverID)
 	data, err := c.previews.do(ctx, key, func(flightCtx context.Context) ([]byte, error) {
 		if cached, ok := c.cachedPreview(coverID); ok {
 			return cached, nil
+		}
+		if c.isCoverNegative(path) {
+			return nil, store.ErrNotFound
 		}
 		release, err := c.acquireCoverSlot(flightCtx)
 		if err != nil {
@@ -91,9 +140,11 @@ func (c *Catalog) PreviewCoverByID(ctx context.Context, coverID uint32) ([]byte,
 
 		coverCtx, cancel := context.WithTimeout(flightCtx, c.opts.CoverTimeout)
 		defer cancel()
-		path := fmt.Sprintf("/b/id/%d-S.jpg?default=false", coverID)
 		raw, err := c.fetch(coverCtx, c.opts.CoversBaseURL, path, c.opts.CoverTimeout, maxCover)
 		if err != nil {
+			if ttl, record := coverErrorNegTTL(err); record && flightCtx.Err() == nil {
+				c.rememberCoverNegative(path, ttl)
+			}
 			if coverCtx.Err() != nil {
 				return nil, coverCtx.Err()
 			}
@@ -106,13 +157,15 @@ func (c *Catalog) PreviewCoverByID(ctx context.Context, coverID uint32) ([]byte,
 			}
 			return nil, err
 		}
-		encoded, ok, err := encodeCoverJPEG(raw, previewMaxWidth, previewJPEGQual)
+		encoded, ok, err := encodeCoverJPEG(raw, previewMaxWidth, previewJPEGQual, false)
 		if err != nil {
 			return nil, err
 		}
 		if !ok {
+			c.rememberCoverNegative(path, coverNegTTLNotFound)
 			return nil, store.ErrNotFound
 		}
+		c.clearCoverNegative(path)
 		c.rememberPreview(coverID, encoded)
 		return encoded, nil
 	})
@@ -133,10 +186,22 @@ func (c *Catalog) acquireCoverSlot(ctx context.Context) (func(), error) {
 	}
 }
 
-func encodeCoverJPEG(raw []byte, maxWidth, quality int) ([]byte, bool, error) {
+func validCoverDimensions(width, height int) bool {
+	if width < minCoverWidth || height < minCoverHeight ||
+		width > 4096 || height > 4096 || width*height > 16_000_000 {
+		return false
+	}
+	w, h := int64(width), int64(height)
+	return w*100 >= h*40 && w*100 <= h*98
+}
+
+func encodeCoverJPEG(raw []byte, maxWidth, quality int, enforceCoverDims bool) ([]byte, bool, error) {
 	cfg, format, err := image.DecodeConfig(bytes.NewReader(raw))
 	if err != nil || (format != "jpeg" && format != "png") ||
 		cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > 4096 || cfg.Height > 4096 || cfg.Width*cfg.Height > 16_000_000 {
+		return nil, false, nil
+	}
+	if enforceCoverDims && !validCoverDimensions(cfg.Width, cfg.Height) {
 		return nil, false, nil
 	}
 	img, _, err := image.Decode(bytes.NewReader(raw))
@@ -518,38 +583,68 @@ func (c *Catalog) ResolveCover(ctx context.Context, editionID uint32) (CoverResu
 	if result, ok := c.cachedCover(ed.CoverSHA256); ok {
 		return result, nil
 	}
-	var siblings []model.Edition
-	if ed.CoverSHA256 == [32]byte{} && ed.OpenLibraryCoverID == 0 {
-		for _, sibling := range c.st.ListEditions(ed.WorkID) {
-			if sibling.ID != ed.ID {
-				if result, ok := c.cachedCover(sibling.CoverSHA256); ok {
-					return result, nil
-				}
-				if len(coverPaths(sibling)) > 0 {
-					siblings = append(siblings, sibling)
-				}
-			}
-		}
-	}
 	work, _ := c.st.GetWork(ed.WorkID)
-	if !c.opts.DisableRemote {
-		for _, candidate := range append(siblings, ed) {
-			result, ok, err := c.resolveRemoteCover(ctx, candidate)
+	var tried []string
+	if ed.OpenLibraryCoverID != 0 {
+		if !c.opts.DisableRemote {
+			result, ok, err := c.resolveRemoteCover(ctx, ed, &tried)
 			if ok || err != nil {
 				return result, err
 			}
 		}
-		if model.NormalizeOLWorkKey(work.Key) != "" && ed.OpenLibraryCoverID == 0 {
-			coverID, err := c.lazyWorkCoverID(ctx, work)
-			if err != nil {
-				return CoverResult{}, err
+		// Fall back to sibling editions when this edition's cover ID is missing or invalid.
+		var siblings []model.Edition
+		for _, sibling := range c.st.ListEditions(ed.WorkID) {
+			if sibling.ID == ed.ID {
+				continue
 			}
-			if coverID > 0 {
-				c.persistCoverID(ed.ID, coverID)
-				ed.OpenLibraryCoverID = coverID
-				result, ok, err := c.resolveRemoteCover(ctx, ed)
+			if result, ok := c.cachedCover(sibling.CoverSHA256); ok {
+				return result, nil
+			}
+			if len(coverPaths(sibling)) > 0 {
+				siblings = append(siblings, sibling)
+			}
+		}
+		if !c.opts.DisableRemote {
+			for _, sibling := range siblings {
+				result, ok, err := c.resolveRemoteCover(ctx, sibling, &tried)
 				if ok || err != nil {
 					return result, err
+				}
+			}
+		}
+	} else {
+		var siblings []model.Edition
+		for _, sibling := range c.st.ListEditions(ed.WorkID) {
+			if sibling.ID == ed.ID {
+				continue
+			}
+			if result, ok := c.cachedCover(sibling.CoverSHA256); ok {
+				return result, nil
+			}
+			if len(coverPaths(sibling)) > 0 {
+				siblings = append(siblings, sibling)
+			}
+		}
+		if !c.opts.DisableRemote {
+			for _, candidate := range append(siblings, ed) {
+				result, ok, err := c.resolveRemoteCover(ctx, candidate, &tried)
+				if ok || err != nil {
+					return result, err
+				}
+			}
+			if model.NormalizeOLWorkKey(work.Key) != "" {
+				coverID, err := c.lazyWorkCoverID(ctx, work)
+				if err != nil {
+					return CoverResult{}, err
+				}
+				if coverID > 0 {
+					c.persistCoverID(ed.ID, coverID)
+					ed.OpenLibraryCoverID = coverID
+					result, ok, err := c.resolveRemoteCover(ctx, ed, &tried)
+					if ok || err != nil {
+						return result, err
+					}
 				}
 			}
 		}
@@ -597,10 +692,16 @@ func (c *Catalog) lazyWorkCoverID(ctx context.Context, work model.Work) (uint32,
 				}
 			}
 		}
+		workCtx := flightCtx
+		if flightCtx.Value(importLookup{}) == nil {
+			var cancel context.CancelFunc
+			workCtx, cancel = context.WithTimeout(flightCtx, c.jsonTimeout(flightCtx))
+			defer cancel()
+		}
 		var ol olBook
-		err := c.getJSON(flightCtx, workKey+".json", &ol)
+		err := c.getJSON(workCtx, workKey+".json", &ol)
 		if err != nil {
-			return 0, flightCtx.Err()
+			return 0, workCtx.Err()
 		}
 		return firstCover(ol.Covers), nil
 	})
@@ -617,17 +718,29 @@ func (c *Catalog) persistCoverID(editionID, coverID uint32) {
 	_, _ = c.st.PutEdition(current)
 }
 
-func (c *Catalog) resolveRemoteCover(ctx context.Context, ed model.Edition) (CoverResult, bool, error) {
+func (c *Catalog) resolveRemoteCover(ctx context.Context, ed model.Edition, tried *[]string) (CoverResult, bool, error) {
 	paths := coverPaths(ed)
 	if len(paths) == 0 {
 		return CoverResult{}, false, nil
 	}
 	for _, path := range paths {
+		if tried != nil {
+			if slices.Contains(*tried, path) {
+				continue
+			}
+			*tried = append(*tried, path)
+		}
+		if c.isCoverNegative(path) {
+			continue
+		}
 		digest, err := c.covers.do(ctx, path, func(flightCtx context.Context) ([32]byte, error) {
 			if current, ok := c.st.GetEdition(ed.ID); ok && slices.Contains(coverPaths(current), path) {
 				if _, ok := c.cachedCover(current.CoverSHA256); ok {
 					return current.CoverSHA256, nil
 				}
+			}
+			if c.isCoverNegative(path) {
+				return [32]byte{}, nil
 			}
 			digest, err := c.downloadCover(flightCtx, path)
 			if err != nil || digest == ([32]byte{}) {
@@ -677,6 +790,9 @@ func (c *Catalog) downloadCover(ctx context.Context, path string) ([32]byte, err
 	defer cancel()
 	raw, err := c.fetch(coverCtx, c.opts.CoversBaseURL, path, c.opts.CoverTimeout, maxCover)
 	if err != nil {
+		if ttl, record := coverErrorNegTTL(err); record && ctx.Err() == nil {
+			c.rememberCoverNegative(path, ttl)
+		}
 		if coverCtx.Err() != nil {
 			return zero, coverCtx.Err()
 		}
@@ -685,10 +801,15 @@ func (c *Catalog) downloadCover(ctx context.Context, path string) ([32]byte, err
 		}
 		return zero, nil
 	}
-	encodedBytes, ok, err := encodeCoverJPEG(raw, 360, 82)
-	if err != nil || !ok {
+	encodedBytes, ok, err := encodeCoverJPEG(raw, 360, 82, true)
+	if err != nil {
 		return zero, err
 	}
+	if !ok {
+		c.rememberCoverNegative(path, coverNegTTLNotFound)
+		return zero, nil
+	}
+	c.clearCoverNegative(path)
 	digest := sha256.Sum256(encodedBytes)
 	if _, ok := c.cachedCover(digest); ok {
 		return digest, nil

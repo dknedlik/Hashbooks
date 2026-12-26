@@ -364,6 +364,26 @@ func (s *Service) UpdateProfile(userID uint32, in UpdateProfileInput) (model.Use
 	return publicUser(u), err
 }
 
+// UpdateGoals atomically replaces only the user's YearlyGoals without
+// requiring callers to supply handle, display name, or email.
+func (s *Service) UpdateGoals(userID uint32, goals []model.YearlyGoal) error {
+	years := make(map[uint16]bool, len(goals))
+	for _, goal := range goals {
+		if goal.Validate() != nil || years[goal.Year] {
+			return ErrInvalid
+		}
+		years[goal.Year] = true
+	}
+	defer s.lockUser(userID)()
+	u, err := s.user(userID)
+	if err != nil {
+		return err
+	}
+	u.YearlyGoals = append([]model.YearlyGoal(nil), goals...)
+	_, err = s.st.UpdateUser(u)
+	return err
+}
+
 func (s *Service) ChangePassword(userID uint32, oldPassword, newPassword string) error {
 	u, err := s.user(userID)
 	if err != nil {

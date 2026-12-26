@@ -220,6 +220,10 @@ func (s *Store) getEdition(id uint32) (model.Edition, bool) {
 func (s *Store) ListEditions(workID uint32) []model.Edition {
 	s.catalogMu.RLock()
 	defer s.catalogMu.RUnlock()
+	return s.listEditions(workID)
+}
+
+func (s *Store) listEditions(workID uint32) []model.Edition {
 	if !exists(workID, len(s.works)) {
 		return nil
 	}

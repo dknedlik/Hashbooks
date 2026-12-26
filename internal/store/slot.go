@@ -32,15 +32,15 @@ type userSlot struct {
 
 	// stateMu is a leaf lock (may nest ONLY into pure leaf locks: genMu, dirtyMu,
 	// lruMu, or activeImportsMu — never reversed, never nested among leaves, never across I/O).
-	stateMu    sync.Mutex
-	state      uint8
-	loading    *loadAttempt
-	pins       int32
-	dirty      bool
-	lastMutLSN uint64
+	stateMu sync.Mutex
+	state   uint8
+	loading *loadAttempt
+	pins    int32
+	dirty   bool
 
 	// Lock-free atomic metadata readable without acquiring stateMu.
 	pinsAtomic        atomic.Int32  // mirror of pins (mutated under stateMu)
+	lastMutLSN        atomic.Uint64 // updated monotonically under slot.mu + stateMu (or single-threaded restore)
 	lastAccess        atomic.Int64  // monotonic nanoseconds since Store.startTime
 	activeImportCount atomic.Uint32 // exact count of ImportPending + ImportRunning jobs
 
@@ -436,8 +436,8 @@ func (s *Store) appliedUser(slot *userSlot, m mutation, activeImportDelta int32)
 		mutLSN = s.lsn.Add(1)
 	}
 	slot.stateMu.Lock()
-	if mutLSN > slot.lastMutLSN {
-		slot.lastMutLSN = mutLSN
+	if mutLSN > slot.lastMutLSN.Load() {
+		slot.lastMutLSN.Store(mutLSN)
 	}
 	if activeImportDelta != 0 {
 		prev := slot.activeImportCount.Load()
@@ -741,7 +741,7 @@ func (s *Store) flushSlot(slot *userSlot, prePinned bool, evictIfClean bool, use
 	)
 	slot.mu.RLock()
 	slot.stateMu.Lock()
-	snapLSN = slot.lastMutLSN
+	snapLSN = slot.lastMutLSN.Load()
 	slot.stateMu.Unlock()
 	empty = !slot.lib.hasPersistedState()
 	slot.mu.RUnlock()
@@ -775,7 +775,7 @@ func (s *Store) flushSlot(slot *userSlot, prePinned bool, evictIfClean bool, use
 		// re-reading snapLSN & emptiness under the same read lock so bytes match snapLSN exactly.
 		slot.mu.RLock()
 		slot.stateMu.Lock()
-		snapLSN = slot.lastMutLSN
+		snapLSN = slot.lastMutLSN.Load()
 		slot.stateMu.Unlock()
 		empty = !slot.lib.hasPersistedState()
 		if !empty {
@@ -845,7 +845,7 @@ func (s *Store) flushSlot(slot *userSlot, prePinned bool, evictIfClean bool, use
 	slot.pins--
 	slot.pinsAtomic.Store(slot.pins)
 	pinned = false
-	if slot.lastMutLSN == snapLSN {
+	if slot.lastMutLSN.Load() == snapLSN {
 		if empty {
 			s.publishActiveGenOpts(userGenDesc{userID: slot.id, gen: 0}, false, false)
 		} else {

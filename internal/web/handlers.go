@@ -296,6 +296,26 @@ func scopeLabel(sc model.TokenScope) string {
 	return strings.Join(parts, ", ")
 }
 
+// formatYear formats a signed int16 publication year safely for all values
+// including -32768 (widens to int before negation). Zero returns "".
+func formatYear(y int16) string {
+	if y == 0 {
+		return ""
+	}
+	n := int(y)
+	if n < 0 {
+		return strconv.Itoa(-n) + " BCE"
+	}
+	return strconv.Itoa(n)
+}
+
+func formatYearParam(raw string) string {
+	if v, err := strconv.Atoi(raw); err == nil && v >= -32768 && v <= 32767 && v != 0 {
+		return formatYear(int16(v))
+	}
+	return raw
+}
+
 func formatAudioDuration(seconds uint32) string {
 	if seconds == 0 {
 		return ""
@@ -1511,6 +1531,9 @@ func (s *Server) handleBookGet(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.cat != nil {
 		detail.WorkMeta = s.cat.OverlayWorkMeta(detail.Work, detail.WorkMeta)
+		if detail.WorkMeta.Description == "" && isOLWorkKey(detail.Work.Key) {
+			s.cat.ScheduleEnsureWorkMeta(detail.Work.ID)
+		}
 	}
 	allShelves, err := s.svc.ListShelves(user.ID)
 	if err != nil {
@@ -1531,11 +1554,13 @@ func (s *Server) handleBookGet(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	var currentEd model.Edition
-	for _, ed := range detail.Editions {
-		if ed.ID == detail.UserBook.EditionID {
-			currentEd = ed
-			break
+	currentEd := detail.CurrentEdition
+	if currentEd.ID == 0 {
+		for _, ed := range detail.Editions {
+			if ed.ID == detail.UserBook.EditionID {
+				currentEd = ed
+				break
+			}
 		}
 	}
 	if currentEd.ID == 0 && len(detail.Editions) > 0 {
@@ -1597,6 +1622,33 @@ func (s *Server) handleBookGet(w http.ResponseWriter, r *http.Request) {
 		csrfAdd = service.SignCSRF(sess.CSRFSecret, "add")
 	}
 
+	type overlappingReadView struct {
+		WorkID       uint32
+		Title        string
+		AuthorsText  string
+		CoverURL     string
+		OverlapStart model.Date
+		OverlapEnd   model.Date
+		Ongoing      bool
+	}
+	overlappingViews := make([]overlappingReadView, 0, len(detail.OverlappingReads))
+	for _, ov := range detail.OverlappingReads {
+		ed := model.Edition{
+			ID:                 ov.EditionID,
+			CoverSHA256:        ov.CoverSHA256,
+			OpenLibraryCoverID: ov.OpenLibraryCoverID,
+		}
+		overlappingViews = append(overlappingViews, overlappingReadView{
+			WorkID:       ov.WorkID,
+			Title:        ov.Title,
+			AuthorsText:  strings.Join(ov.Authors, ", "),
+			CoverURL:     s.coverURL(ed),
+			OverlapStart: ov.OverlapStart,
+			OverlapEnd:   ov.OverlapEnd,
+			Ongoing:      ov.Ongoing,
+		})
+	}
+
 	data := struct {
 		pageBase
 		Detail             service.BookDetail
@@ -1612,6 +1664,7 @@ func (s *Server) handleBookGet(w http.ResponseWriter, r *http.Request) {
 		RatingSteps        []ratingStep
 		Today              string
 		Similar            []similarCard
+		Overlapping        []overlappingReadView
 		EffectivePaceK     string
 		EffectiveFocusK    string
 		IsOLWork           bool
@@ -1644,6 +1697,7 @@ func (s *Server) handleBookGet(w http.ResponseWriter, r *http.Request) {
 		RatingSteps:        ratingStepsFor(detail.UserBook.Rating),
 		Today:              s.now().Format("2006-01-02"),
 		Similar:            simCards,
+		Overlapping:        overlappingViews,
 		EffectivePaceK:     strings.ToLower(paceLabel(detail.EffectivePace)),
 		EffectiveFocusK:    strings.ToLower(focusLabel(detail.EffectiveFocus)),
 		IsOLWork:           isOLWork,
@@ -2123,9 +2177,48 @@ type addHitView struct {
 	ISBN        string
 	HasRemoteEd bool
 	InLibrary   bool
+	StatusKey   string
 	StatusLabel string
 	CoverURL    string
 	IsRemote    bool
+}
+
+type manualBookForm struct {
+	Title          string
+	Subtitle       string
+	Authors        string
+	Contributors   string
+	ISBN           string
+	Year           string
+	SeriesName     string
+	SeriesPosition string
+	Pages          string
+	AudioMinutes   string
+	Format         string
+	Status         string
+	Description    string
+}
+
+type duplicateWarningView struct {
+	WorkID       uint32
+	Title        string
+	AuthorsText  string
+	YearText     string
+	Reason       string
+	ISBNConflict bool
+}
+
+type addPageData struct {
+	pageBase
+	AddCSRF       string
+	Query         string
+	IncludeRemote bool
+	Hits          []addHitView
+	SearchErr     string
+	Formats       []optionItem
+	Statuses      []optionItem
+	Manual        manualBookForm
+	DupWarning    *duplicateWarningView
 }
 
 var liveAddBufPool = sync.Pool{
@@ -2137,10 +2230,7 @@ var liveAddBufPool = sync.Pool{
 }
 
 func makeAddHitView(work model.Work, ed model.Edition, inLibrary bool, userStatus model.Status, hasRemoteEd bool) addHitView {
-	var yearText string
-	if work.Year != 0 {
-		yearText = strconv.Itoa(int(work.Year))
-	}
+	yearText := formatYear(work.Year)
 	isbn := ed.ISBN13
 	if isbn == "" {
 		isbn = ed.ISBN10
@@ -2156,6 +2246,7 @@ func makeAddHitView(work model.Work, ed model.Edition, inLibrary bool, userStatu
 		ISBN:        isbn,
 		HasRemoteEd: hasRemoteEd,
 		InLibrary:   inLibrary,
+		StatusKey:   statusKey(userStatus),
 		StatusLabel: statusLabel(userStatus),
 		IsRemote:    work.ID == 0 || hasRemoteEd,
 	}
@@ -2316,16 +2407,7 @@ func (s *Server) handleAddGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	data := struct {
-		pageBase
-		AddCSRF       string
-		Query         string
-		IncludeRemote bool
-		Hits          []addHitView
-		SearchErr     string
-		Formats       []optionItem
-		Statuses      []optionItem
-	}{
+	data := addPageData{
 		pageBase:      s.baseData(w, r, "Add Books — HashBooks", "add", &user, &sess, "logout", "add_manual"),
 		AddCSRF:       addCSRF,
 		Query:         query,
@@ -2437,6 +2519,98 @@ func (s *Server) handleAddPost(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
 }
 
+func parseManualContributors(raw string) []model.Contributor {
+	var out []model.Contributor
+	for _, part := range strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == ';' || r == '\n' || r == '\r'
+	}) {
+		s := model.NormalizeWhitespace(part)
+		if s == "" {
+			continue
+		}
+		name, role := s, "Contributor"
+		if open := strings.LastIndex(s, "("); open > 0 && strings.HasSuffix(s, ")") {
+			candName := model.NormalizeWhitespace(s[:open])
+			candRole := model.NormalizeWhitespace(s[open+1 : len(s)-1])
+			if candName != "" && candRole != "" {
+				name, role = candName, candRole
+			}
+		} else if colon := strings.Index(s, ":"); colon > 0 {
+			candName := model.NormalizeWhitespace(s[:colon])
+			candRole := model.NormalizeWhitespace(s[colon+1:])
+			if candName != "" && candRole != "" {
+				name, role = candName, candRole
+			}
+		}
+		c := model.Contributor{Name: name, Role: role}
+		if c.Validate() == nil {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func (s *Server) findISBNConflict(isbn13, isbn10 string) *duplicateWarningView {
+	for _, isbn := range []string{isbn13, isbn10} {
+		if isbn == "" {
+			continue
+		}
+		if ed, found := s.st.FindEditionByISBN(isbn); found {
+			if w, ok := s.st.GetWork(ed.WorkID); ok {
+				return &duplicateWarningView{
+					WorkID:       w.ID,
+					Title:        w.Title,
+					AuthorsText:  strings.Join(w.Authors, ", "),
+					YearText:     formatYear(w.Year),
+					Reason:       "matching ISBN " + isbn,
+					ISBNConflict: true,
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Server) findManualDuplicate(title string, authors []string) *duplicateWarningView {
+	normTitle := strings.ToLower(model.NormalizeWhitespace(title))
+	normAuthors := make(map[string]bool, len(authors))
+	for _, a := range authors {
+		if na := strings.ToLower(model.NormalizeWhitespace(a)); na != "" {
+			normAuthors[na] = true
+		}
+	}
+	for _, w := range s.st.SearchWorks(title, 12) {
+		if strings.ToLower(model.NormalizeWhitespace(w.Title)) != normTitle {
+			continue
+		}
+		if len(normAuthors) > 0 {
+			matched := false
+			for _, wa := range w.Authors {
+				if normAuthors[strings.ToLower(model.NormalizeWhitespace(wa))] {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
+		}
+		return &duplicateWarningView{
+			WorkID:      w.ID,
+			Title:       w.Title,
+			AuthorsText: strings.Join(w.Authors, ", "),
+			YearText:    formatYear(w.Year),
+			Reason: "matching title" + func() string {
+				if len(normAuthors) > 0 {
+					return " and author"
+				}
+				return ""
+			}(),
+		}
+	}
+	return nil
+}
+
 func (s *Server) handleAddManual(w http.ResponseWriter, r *http.Request) {
 	sess, user, ok := s.requireSession(w, r)
 	if !ok {
@@ -2445,43 +2619,59 @@ func (s *Server) handleAddManual(w http.ResponseWriter, r *http.Request) {
 	if !s.requireCSRF(w, r, sess, "add_manual") {
 		return
 	}
-	title := model.NormalizeWhitespace(r.FormValue("title"))
+	form := manualBookForm{
+		Title:          model.NormalizeWhitespace(r.FormValue("title")),
+		Subtitle:       model.NormalizeWhitespace(r.FormValue("subtitle")),
+		Authors:        strings.TrimSpace(r.FormValue("authors")),
+		Contributors:   strings.TrimSpace(r.FormValue("contributors")),
+		ISBN:           strings.TrimSpace(r.FormValue("isbn")),
+		Year:           strings.TrimSpace(r.FormValue("year")),
+		SeriesName:     model.NormalizeWhitespace(r.FormValue("series_name")),
+		SeriesPosition: model.NormalizeWhitespace(r.FormValue("series_position")),
+		Pages:          strings.TrimSpace(r.FormValue("pages")),
+		AudioMinutes:   strings.TrimSpace(r.FormValue("audio_minutes")),
+		Format:         strings.TrimSpace(r.FormValue("format")),
+		Status:         strings.TrimSpace(r.FormValue("status")),
+		Description:    strings.TrimSpace(r.FormValue("description")),
+	}
+	title := form.Title
 	if title == "" {
 		s.setFlash(w, "err", "Book title is required.")
 		http.Redirect(w, r, "/add", http.StatusSeeOther)
 		return
 	}
 	var authors []string
-	for _, a := range strings.Split(r.FormValue("authors"), ",") {
+	for _, a := range strings.Split(form.Authors, ",") {
 		if clean := model.NormalizeWhitespace(a); clean != "" {
 			authors = append(authors, clean)
 		}
 	}
+	contributors := parseManualContributors(form.Contributors)
 	var year int16
-	if rawY := strings.TrimSpace(r.FormValue("year")); rawY != "" {
-		if y, err := strconv.Atoi(rawY); err == nil && y > 0 && y <= 9999 {
+	if form.Year != "" {
+		if y, err := strconv.Atoi(form.Year); err == nil && y != 0 && y >= -32768 && y <= 9999 {
 			year = int16(y)
 		}
 	}
 	var pages uint32
-	if rawP := strings.TrimSpace(r.FormValue("pages")); rawP != "" {
-		if p, err := strconv.ParseUint(rawP, 10, 32); err == nil {
+	if form.Pages != "" {
+		if p, err := strconv.ParseUint(form.Pages, 10, 32); err == nil {
 			pages = uint32(p)
 		}
 	}
 	var audioSecs uint32
-	if rawA := strings.TrimSpace(r.FormValue("audio_minutes")); rawA != "" {
-		if m, err := strconv.ParseUint(rawA, 10, 32); err == nil {
+	if form.AudioMinutes != "" {
+		if m, err := strconv.ParseUint(form.AudioMinutes, 10, 32); err == nil {
 			audioSecs = uint32(m) * 60
 		}
 	}
-	format, _ := parseFormat(r.FormValue("format"))
+	format, _ := parseFormat(form.Format)
 	status := model.StatusTBR
-	if parsed, valid := parseStatus(r.FormValue("status")); valid {
+	if parsed, valid := parseStatus(form.Status); valid {
 		status = parsed
 	}
 	var isbn13, isbn10 string
-	if isbn := model.ValidISBN(r.FormValue("isbn")); isbn != "" {
+	if isbn := model.ValidISBN(form.ISBN); isbn != "" {
 		switch len(isbn) {
 		case 13:
 			isbn13 = isbn
@@ -2493,20 +2683,15 @@ func (s *Server) handleAddManual(w http.ResponseWriter, r *http.Request) {
 
 	var rnd [8]byte
 	_, _ = rand.Read(rnd[:])
-	work, err := s.st.PutWork(model.Work{
+	workInput := model.Work{
 		Key:         "manual:" + hex.EncodeToString(rnd[:]),
 		Title:       title,
 		Authors:     authors,
 		Year:        year,
 		MedianPages: pages,
-	})
-	if err != nil {
-		s.setFlash(w, "err", "Could not save manual book.")
-		http.Redirect(w, r, "/add", http.StatusSeeOther)
-		return
 	}
 	ed := model.Edition{
-		WorkID:       work.ID,
+		WorkID:       1, // validated prior to PutWork; overwritten with saved work.ID below
 		Title:        title,
 		Format:       format,
 		ISBN13:       isbn13,
@@ -2514,10 +2699,68 @@ func (s *Server) handleAddManual(w http.ResponseWriter, r *http.Request) {
 		PageCount:    pages,
 		AudioSeconds: audioSecs,
 		PublishYear:  year,
+		Contributors: contributors,
 	}
-	if ed.Validate() != nil {
-		ed.ISBN13, ed.ISBN10 = "", ""
+	if err := workInput.Validate(); err != nil {
+		s.setFlash(w, "err", "Could not save manual book.")
+		http.Redirect(w, r, "/add", http.StatusSeeOther)
+		return
 	}
+	if err := ed.Validate(); err != nil {
+		s.setFlash(w, "err", "Invalid edition details.")
+		http.Redirect(w, r, "/add", http.StatusSeeOther)
+		return
+	}
+
+	// ISBN uniqueness is enforced unconditionally (even with allow_duplicate=1)
+	// before creating any work so conflicts never orphan catalog records.
+	if conflict := s.findISBNConflict(ed.ISBN13, ed.ISBN10); conflict != nil {
+		data := addPageData{
+			pageBase:   s.baseData(w, r, "Add Books — HashBooks", "add", &user, &sess, "logout", "add_manual"),
+			AddCSRF:    service.SignCSRF(sess.CSRFSecret, "add"),
+			Formats:    allFormatOptions,
+			Statuses:   allStatusOptions,
+			Manual:     form,
+			DupWarning: conflict,
+		}
+		s.render(w, "add.html", http.StatusOK, data)
+		return
+	}
+
+	if r.FormValue("allow_duplicate") != "1" {
+		if dup := s.findManualDuplicate(title, authors); dup != nil {
+			data := addPageData{
+				pageBase:   s.baseData(w, r, "Add Books — HashBooks", "add", &user, &sess, "logout", "add_manual"),
+				AddCSRF:    service.SignCSRF(sess.CSRFSecret, "add"),
+				Formats:    allFormatOptions,
+				Statuses:   allStatusOptions,
+				Manual:     form,
+				DupWarning: dup,
+			}
+			s.render(w, "add.html", http.StatusOK, data)
+			return
+		}
+	}
+
+	work, err := s.st.PutWork(workInput)
+	if err != nil {
+		s.setFlash(w, "err", "Could not save manual book.")
+		http.Redirect(w, r, "/add", http.StatusSeeOther)
+		return
+	}
+	var metaErr bool
+	if form.Subtitle != "" || form.Description != "" || form.SeriesName != "" || form.SeriesPosition != "" {
+		if err := s.st.PutWorkMeta(model.WorkMeta{
+			WorkID:         work.ID,
+			Subtitle:       form.Subtitle,
+			Description:    form.Description,
+			SeriesName:     form.SeriesName,
+			SeriesPosition: form.SeriesPosition,
+		}); err != nil {
+			metaErr = true
+		}
+	}
+	ed.WorkID = work.ID
 	savedEd, err := s.st.PutEdition(ed)
 	if err != nil {
 		s.setFlash(w, "err", "Could not save edition details.")
@@ -2533,7 +2776,11 @@ func (s *Server) handleAddManual(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/add", http.StatusSeeOther)
 		return
 	}
-	s.setFlash(w, "msg", "Book added to your shelf.")
+	if metaErr {
+		s.setFlash(w, "err", "Book added, but additional metadata could not be saved.")
+	} else {
+		s.setFlash(w, "msg", "Book added to your shelf.")
+	}
 	http.Redirect(w, r, fmt.Sprintf("/book/%d", work.ID), http.StatusSeeOther)
 }
 

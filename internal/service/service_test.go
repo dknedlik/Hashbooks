@@ -511,36 +511,44 @@ func TestExports(t *testing.T) {
 	rawSecret := check(service.GenerateTOTPSecret())(t)
 	wantErr(t, f.s.EnableTOTP(uid, rawSecret, service.TOTPCode(rawSecret, *f.now)), nil)
 	_ = check(f.s.CreateShelf(uid, "Shelf One"))(t)
-	_ = check(f.s.AddBook(uid, service.AddBookInput{WorkID: wid, EditionID: f.print.ID, Shelves: 1}))(t)
+	_ = check(f.s.SaveSmartShelf(uid, model.SmartShelf{Name: "Owned Classics", ShelfSlot: -1, OwnedOnly: true}))(t)
+	_ = check(f.s.AddBook(uid, service.AddBookInput{WorkID: wid, EditionID: f.print.ID, Shelves: 1, OwnedFormats: model.OwnHardcover | model.OwnEbook}))(t)
 	_ = check(f.s.AddBook(f.bob.ID, service.AddBookInput{WorkID: f.sibling.ID}))(t)
 	_ = check(f.s.LogProgress(uid, wid, service.LogProgressInput{Unit: model.UnitPercent, Value: 10, Note: "log note"}))(t)
 	_ = check(f.s.UpdateStatus(uid, wid, model.StatusFinished, 0, 0))(t)
-	_, _, err := f.s.MarkDNF(uid, wid, service.MarkDNFInput{DNFReason: "DNF reason"})
+	_, _, err := f.s.MarkDNF(uid, wid, service.MarkDNFInput{DNFReason: "=DNF reason"})
 	wantErr(t, err, nil)
 	review := "Café, \"quoted\"\r\nreview"
-	_ = check(f.s.RateAndReview(uid, wid, service.RateReviewInput{ReviewText: review, PrivateNotes: "private notes", Rating: 19}))(t)
+	traits := model.CharTraits(0).Set(model.TraitStrongDev, model.TriYes).Set(model.TraitFlawed, model.TriComplicated)
+	_ = check(f.s.RateAndReview(uid, wid, service.RateReviewInput{ReviewText: review, PrivateNotes: "private notes", Rating: 19, CharTraits: traits}))(t)
 	var output bytes.Buffer
 	wantErr(t, f.s.ExportJSON(uid, &output), nil)
 	var data struct {
-		User  map[string]json.RawMessage
-		Books []struct {
+		User         map[string]json.RawMessage
+		SmartShelves []model.SmartShelf `json:"smart_shelves"`
+		Books        []struct {
 			Work         model.Work
 			ReadThroughs []service.ReadThroughDetail `json:"read_throughs"`
 		}
 	}
 	wantErr(t, json.Unmarshal(output.Bytes(), &data), nil)
-	if len(data.User) != 6 || len(data.Books) != 1 || data.Books[0].Work.ID != wid ||
+	if len(data.User) != 6 || len(data.SmartShelves) != 1 || data.SmartShelves[0].Name != "Owned Classics" ||
+		len(data.Books) != 1 || data.Books[0].Work.ID != wid ||
 		strings.Contains(strings.ToLower(output.String()), "password") || strings.Contains(strings.ToLower(output.String()), "totp") ||
 		data.Books[0].ReadThroughs[0].ProgressLogs[0].Note != "log note" ||
-		data.Books[0].ReadThroughs[1].DNFReason != "DNF reason" {
+		data.Books[0].ReadThroughs[1].DNFReason != "=DNF reason" {
 		t.Fatalf("unexpected JSON export %s", &output)
 	}
 	output.Reset()
 	wantErr(t, f.s.ExportCSV(uid, &output), nil)
 	rows := check(csv.NewReader(&output).ReadAll())(t)
-	if len(rows) != 2 || rows[1][2] != f.print.ISBN13 || rows[1][7] != "4.75" || rows[1][8] != "1" ||
+	if len(rows) != 2 || len(rows[0]) != 25 ||
+		rows[0][21] != "owned_formats" || rows[0][22] != "dnf_reason" || rows[0][23] != "char_traits" || rows[0][24] != "started_date" ||
+		rows[1][2] != f.print.ISBN13 || rows[1][7] != "4.75" || rows[1][8] != "1" ||
 		rows[1][9] != "2026-03-02" || rows[1][10] != "Shelf One" ||
-		rows[1][11] != strings.ReplaceAll(review, "\r\n", "\n") || rows[1][12] != "private notes" {
+		rows[1][11] != strings.ReplaceAll(review, "\r\n", "\n") || rows[1][12] != "private notes" ||
+		rows[1][21] != "hardcover; ebook" || rows[1][22] != "'=DNF reason" ||
+		rows[1][23] != "strong_dev=yes; flawed=complicated" || rows[1][24] != "2026-03-02" {
 		t.Fatalf("CSV export = %q", rows)
 	}
 	wantErr(t, f.s.ExportJSON(0, io.Discard), service.ErrNotFound)

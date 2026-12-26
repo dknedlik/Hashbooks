@@ -465,12 +465,7 @@ func (s *Server) parseTemplates() error {
 			}
 			return time.Unix(ts, 0).UTC().Format("2006-01-02")
 		},
-		"yearStr": func(y int16) string {
-			if y == 0 {
-				return ""
-			}
-			return fmt.Sprintf("%d", y)
-		},
+		"yearStr":  formatYear,
 		"audioStr": formatAudioDuration,
 		"hasMood": func(mask, bit model.MoodMask) bool {
 			return mask.Has(bit)
@@ -530,6 +525,7 @@ func (s *Server) parseTemplates() error {
 		"import.html",
 		"import_detail.html",
 		"stats.html",
+		"journal.html",
 		"settings.html",
 		"link_complete.html",
 		"error.html",
@@ -594,8 +590,11 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /import/{jobID}/resolve", s.handleImportResolve)
 	s.mux.HandleFunc("POST /import/{jobID}/rematch", s.handleImportRematch)
 
-	// Analytics
+	// Analytics & Reading Journal
 	s.mux.HandleFunc("GET /stats", s.handleStats)
+	s.mux.HandleFunc("GET /journal", s.handleJournalIndex)
+	s.mux.HandleFunc("GET /journal/{year}", s.handleJournalYear)
+	s.mux.HandleFunc("GET /journal/{year}/{month}", s.handleJournalMonth)
 
 	// Settings & Export
 	s.mux.HandleFunc("GET /settings", s.handleSettingsGet)

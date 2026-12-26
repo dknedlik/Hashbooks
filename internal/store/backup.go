@@ -544,9 +544,10 @@ func (s *Store) verifyUserGenFileCovered(path string, uid uint32, gen uint64) er
 		return fmt.Errorf("%w: %q user %d not covered by WAL history without snapshot.bin", ErrCorrupt, path, uid)
 	}
 	slot := s.libs[uid]
-	if includedLSN > s.LSN() || slot.lastMutLSN < includedLSN {
+	lastMutLSN := slot.lastMutLSN.Load()
+	if includedLSN > s.LSN() || lastMutLSN < includedLSN {
 		return fmt.Errorf("%w: %q includedLSN %d exceeds WAL coverage (store LSN %d, user lastMutLSN %d) without snapshot.bin",
-			ErrCorrupt, path, includedLSN, s.LSN(), slot.lastMutLSN)
+			ErrCorrupt, path, includedLSN, s.LSN(), lastMutLSN)
 	}
 	return nil
 }

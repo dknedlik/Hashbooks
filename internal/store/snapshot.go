@@ -1282,7 +1282,7 @@ func readSnapshotBodyV1(
 		// so subsequent Compact()/Backup()/eviction persist them as immutable PZU1 files.
 		for _, slot := range s.libs[1:] {
 			if slot.lib != nil && slot.lib.hasPersistedState() {
-				slot.lastMutLSN = lsn
+				slot.lastMutLSN.Store(lsn)
 				if !slot.dirty {
 					slot.dirty = true
 					if s.dirtyUsers == nil {
@@ -1430,7 +1430,7 @@ func readSnapshotBodyV2(
 				if desc.activeImportCount > 0 {
 					s.setActiveImportIndex(desc.userID, true)
 				}
-				slot.lastMutLSN = desc.includedLSN
+				slot.lastMutLSN.Store(desc.includedLSN)
 			}
 			if opts.onUserGen != nil {
 				if err := opts.onUserGen(desc); err != nil {

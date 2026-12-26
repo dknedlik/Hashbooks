@@ -674,8 +674,14 @@ func (c *Catalog) getWorkJSON(ctx context.Context, workKey string) (olBook, erro
 		if cached, ok := c.cachedWork(workKey); ok {
 			return cached, nil
 		}
+		workCtx := flightCtx
+		if flightCtx.Value(importLookup{}) == nil {
+			var cancel context.CancelFunc
+			workCtx, cancel = context.WithTimeout(flightCtx, c.jsonTimeout(flightCtx))
+			defer cancel()
+		}
 		var work olBook
-		if err := c.getJSON(flightCtx, workKey+".json", &work); err != nil {
+		if err := c.getJSON(workCtx, workKey+".json", &work); err != nil {
 			return olBook{}, err
 		}
 		c.rememberWork(workKey, work)
@@ -853,8 +859,14 @@ func (c *Catalog) fetchAuthorName(ctx context.Context, key string) (string, erro
 		if name, ok := c.cachedAuthor(key); ok {
 			return name, nil
 		}
+		authorCtx := flightCtx
+		if flightCtx.Value(importLookup{}) == nil {
+			var cancel context.CancelFunc
+			authorCtx, cancel = context.WithTimeout(flightCtx, c.jsonTimeout(flightCtx))
+			defer cancel()
+		}
 		var author struct{ Name string }
-		if err := c.getJSON(flightCtx, key+".json", &author); err != nil {
+		if err := c.getJSON(authorCtx, key+".json", &author); err != nil {
 			if err == remoteStatus(http.StatusNotFound) {
 				c.rememberAuthor(key, "")
 				return "", nil

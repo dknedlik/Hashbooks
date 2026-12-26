@@ -1,0 +1,174 @@
+{{define "content"}}
+<div class="stack">
+  <div>
+    <h1>{{.Heading}}</h1>
+    {{if .PeriodLabel}}<p class="muted small">{{.PeriodLabel}}</p>{{end}}
+  </div>
+
+  {{if .NavLinks}}
+  <nav class="card stack" aria-label="Journal navigation">
+    <div class="year-pills">
+      {{range .NavLinks}}
+        <a class="year-pill{{if .Active}} is-active{{end}}" href="{{.Href}}">{{.Label}}</a>
+      {{end}}
+    </div>
+    {{if .MonthLinks}}
+    <div class="year-pills" aria-label="Months">
+      {{range .MonthLinks}}
+        <a class="year-pill{{if .Active}} is-active{{end}}" href="{{.Href}}">{{.Label}}</a>
+      {{end}}
+    </div>
+    {{end}}
+  </nav>
+  {{end}}
+
+  {{if eq .Journal.Year 0}}
+    <section class="card stack">
+      <h2>Reading Years</h2>
+      <p class="small muted">Current snapshot: {{.Journal.PausedCount}} paused {{if eq .Journal.PausedCount 1}}book{{else}}books{{end}} (no historical pause/resume log is persisted).</p>
+      {{if .YearSummaries}}
+        <div class="grid-3">
+          {{range .YearSummaries}}
+            <a class="card stack" href="{{.Href}}">
+              <h3>{{.Year}}</h3>
+              <div class="kpi-value">{{.BooksFinished}}</div>
+              <div class="kpi-label">Books finished</div>
+              <div class="small muted">
+                {{.Pages}} pages &middot; {{.AudioMinutes}} audio min
+                {{if .DNFCount}} &middot; {{.DNFCount}} DNF{{end}}
+                {{if .RatedCount}} &middot; &#9733; {{float2 .AverageRating}} ({{.RatedCount}}){{end}}
+              </div>
+            </a>
+          {{end}}
+        </div>
+      {{else}}
+        <p class="muted small">No reading activity recorded yet. <a href="/add">Add a book</a> or <a href="/import">import your history</a> to start your journal.</p>
+      {{end}}
+    </section>
+  {{else}}
+    <section class="grid-3" aria-label="Period totals">
+      <div class="card">
+        <div class="kpi-value">{{.Journal.BooksFinished}}</div>
+        <div class="kpi-label">Books finished</div>
+      </div>
+      <div class="card">
+        <div class="kpi-value">{{.Journal.Pages}}</div>
+        <div class="kpi-label">Pages read</div>
+      </div>
+      <div class="card">
+        <div class="kpi-value">{{.Journal.AudioMinutes}}</div>
+        <div class="kpi-label">Audio minutes</div>
+      </div>
+      <div class="card">
+        <div class="kpi-value">{{if .Journal.RatedCount}}{{float2 .Journal.AverageRating}}{{else}}&mdash;{{end}}</div>
+        <div class="kpi-label">Average rating ({{.Journal.RatedCount}} rated)</div>
+      </div>
+      <div class="card">
+        <div class="kpi-value">{{.Journal.DNFCount}}</div>
+        <div class="kpi-label">Did not finish</div>
+      </div>
+      <div class="card">
+        <div class="kpi-value">{{.Journal.PausedCount}}</div>
+        <div class="kpi-label">Currently paused</div>
+      </div>
+    </section>
+
+    <p class="small muted">Note: Paused count ({{.Journal.PausedCount}}) reflects your current shelf snapshot; no historical pause/resume event log is persisted.</p>
+
+    {{if .Journal.GoalProgress}}
+    <section class="card">
+      <h2>{{.Journal.GoalProgress.Target.Year}} Goal Progress</h2>
+      {{.GoalSVG}}
+    </section>
+    {{end}}
+
+    <div class="grid-2">
+      <section class="card stack">
+        <h2>Highlights</h2>
+        {{if .Journal.LongestBook}}
+          <div>
+            <div class="tiny muted">Longest book</div>
+            <a href="/book/{{.Journal.LongestBook.WorkID}}"><strong>{{.Journal.LongestBook.Title}}</strong></a>
+            <span class="small muted">{{if .Journal.LongestBook.Pages}} &middot; {{.Journal.LongestBook.Pages}} pages{{end}}{{if .Journal.LongestBook.AudioMinutes}} &middot; {{.Journal.LongestBook.AudioMinutes}} audio min{{end}}</span>
+          </div>
+        {{end}}
+        {{if .Journal.HighestRated}}
+          <div>
+            <div class="tiny muted">Highest rated</div>
+            <a href="/book/{{.Journal.HighestRated.WorkID}}"><strong>{{.Journal.HighestRated.Title}}</strong></a>
+            <span class="badge badge-star">&#9733; {{ratingStr .Journal.HighestRated.Rating}}</span>
+          </div>
+        {{end}}
+        {{if gt .Journal.AvgDaysToFinish 0.0}}
+          <div>
+            <div class="tiny muted">Average days to finish</div>
+            <strong>{{float1 .Journal.AvgDaysToFinish}} days</strong>
+          </div>
+        {{end}}
+        {{if .Journal.MostReadAuthors}}
+          <div>
+            <div class="tiny muted">Most-read authors</div>
+            <ul class="log-list small">
+              {{range .Journal.MostReadAuthors}}
+                <li><a href="/shelf?author={{urlquery .Name}}">{{.Name}}</a> &middot; {{.Count}}</li>
+              {{end}}
+            </ul>
+          </div>
+        {{end}}
+        {{if and (not .Journal.LongestBook) (not .Journal.HighestRated) (not .Journal.MostReadAuthors)}}
+          <p class="small muted">No finished books in this period yet.</p>
+        {{end}}
+      </section>
+
+      <section class="card stack">
+        <h2>Publication Centuries</h2>
+        {{if .Journal.PubCenturies}}
+          <ul class="log-list small">
+            {{range .Journal.PubCenturies}}
+              <li><strong>{{.Label}}</strong> &middot; {{.Count}}</li>
+            {{end}}
+          </ul>
+        {{else}}
+          <p class="small muted">No publication year data for finished books in this period.</p>
+        {{end}}
+      </section>
+    </div>
+
+    <section class="card">
+      <h2>Activity Calendar</h2>
+      <div class="heatmap-wrap">{{.HeatmapSVG}}</div>
+    </section>
+
+    <section class="card stack">
+      <h2>Finished Books</h2>
+      {{if .Books}}
+        <div class="book-grid">
+          {{range .Books}}
+            <a class="book-card" href="/book/{{.WorkID}}">
+              <div class="book-cover-frame">
+                {{if .CoverURL}}<img src="{{.CoverURL}}" alt="Cover of {{.Title}}" loading="lazy">{{end}}
+              </div>
+              <div class="book-card-title">{{.Title}}</div>
+              {{if .AuthorsText}}<div class="book-card-author">{{.AuthorsText}}</div>{{end}}
+              <div class="row">
+                {{if .Format}}<span class="tag">{{formatName .Format}}</span>{{end}}
+                {{if .Rating}}<span class="badge badge-star">&#9733; {{ratingStr .Rating}}</span>{{end}}
+              </div>
+              <div class="tiny muted">
+                {{if .WorkYear}}{{yearStr .WorkYear}}{{end}}{{if .EndedDate}}{{if .WorkYear}} &middot; {{end}}Finished {{dateStr .EndedDate}}{{end}}
+              </div>
+              {{if or .Pages .AudioMinutes .DaysToFinish}}
+                <div class="tiny muted">
+                  {{if .Pages}}{{.Pages}}p{{end}}{{if .AudioMinutes}}{{if .Pages}} &middot; {{end}}{{.AudioMinutes}}m{{end}}{{if .DaysToFinish}}{{if or .Pages .AudioMinutes}} &middot; {{end}}{{.DaysToFinish}}d{{end}}
+                </div>
+              {{end}}
+            </a>
+          {{end}}
+        </div>
+      {{else}}
+        <p class="small muted">No finished books recorded for this period.</p>
+      {{end}}
+    </section>
+  {{end}}
+</div>
+{{end}}

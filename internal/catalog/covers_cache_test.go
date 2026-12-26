@@ -178,7 +178,7 @@ func TestCoverCacheMissingAndEmptyDir(t *testing.T) {
 }
 
 func TestCoverCacheWriteThroughAndSelfHeal(t *testing.T) {
-	img := image.NewRGBA(image.Rect(0, 0, 120, 180))
+	img := image.NewRGBA(image.Rect(0, 0, 200, 300))
 	img.SetRGBA(10, 10, color.RGBA{R: 40, G: 120, B: 200, A: 255})
 	var imgBytes bytes.Buffer
 	ok(t, png.Encode(&imgBytes, img))
@@ -191,7 +191,7 @@ func TestCoverCacheWriteThroughAndSelfHeal(t *testing.T) {
 			return mockResp(http.StatusNotFound, "text/plain", nil), nil
 		}),
 	}
-	cat, st, _, _, _ := setup(t, Options{HTTPClient: client})
+	cat, st, _, _, _ := setup(t, Options{HTTPClient: client, RemoteRatePerSec: 1000})
 	work := checked(st.PutWork(model.Work{Title: "Write Through", Authors: []string{"Author"}}))(t)
 	ed := checked(st.PutEdition(model.Edition{WorkID: work.ID, OpenLibraryCoverID: 555}))(t)
 
@@ -701,7 +701,7 @@ func TestCoverCacheConcurrentRace(t *testing.T) {
 	const numCovers = 8
 	images := make([][]byte, numCovers)
 	for i := range numCovers {
-		img := image.NewRGBA(image.Rect(0, 0, 40, 60))
+		img := image.NewRGBA(image.Rect(0, 0, 160, 240))
 		img.SetRGBA(0, 0, color.RGBA{R: uint8(i * 30), G: 100, B: 150, A: 255})
 		var buf bytes.Buffer
 		ok(t, png.Encode(&buf, img))
@@ -721,7 +721,7 @@ func TestCoverCacheConcurrentRace(t *testing.T) {
 		}),
 	}
 
-	cat, st, _, _, _ := setup(t, Options{HTTPClient: client})
+	cat, st, _, _, _ := setup(t, Options{HTTPClient: client, RemoteRatePerSec: 1000})
 	work := checked(st.PutWork(model.Work{Title: "Concurrent Covers", Authors: []string{"Author"}}))(t)
 	editions := make([]uint32, numCovers)
 	for i := range numCovers {

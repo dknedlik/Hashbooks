@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"hashbooks/internal/model"
 	"hashbooks/internal/olarchive"
@@ -456,4 +458,128 @@ func (c *Catalog) EnsureWorkMeta(ctx context.Context, workID uint32) (model.Work
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	return c.mergeWorkMeta(workID, l3Meta)
+}
+
+const (
+	workMetaQueueSize          = 64
+	workMetaWorkers            = 2
+	workMetaBGTimeout          = 10 * time.Second
+	workMetaCooldownMissing    = 24 * time.Hour
+	workMetaCooldownError      = 15 * time.Minute
+	workMetaCooldownMaxEntries = 4096
+)
+
+type workMetaBG struct {
+	mu       sync.Mutex
+	closed   bool
+	started  bool
+	queue    chan uint32
+	inFlight map[uint32]struct{}
+	cooldown ttlCache[uint32]
+	ctx      context.Context
+	cancel   context.CancelFunc
+	wg       sync.WaitGroup
+}
+
+func newWorkMetaBG() workMetaBG {
+	return workMetaBG{
+		inFlight: make(map[uint32]struct{}),
+		cooldown: newTTLCache[uint32](workMetaCooldownMaxEntries),
+	}
+}
+
+// ScheduleEnsureWorkMeta enqueues a non-blocking, deduplicated background
+// EnsureWorkMeta hydration for workID. It obeys the global Open Library rate
+// limiter, enforces per-work attempt cooldowns, and never acquires store locks
+// or blocks the caller (safe to invoke from HTML render paths or ViewCatalog
+// callbacks). It returns true if the work was enqueued.
+func (c *Catalog) ScheduleEnsureWorkMeta(workID uint32) bool {
+	if c == nil || workID == 0 {
+		return false
+	}
+	now := c.opts.Now()
+	c.metaBG.mu.Lock()
+	if c.metaBG.closed {
+		c.metaBG.mu.Unlock()
+		return false
+	}
+	if _, active := c.metaBG.inFlight[workID]; active {
+		c.metaBG.mu.Unlock()
+		return false
+	}
+	if c.metaBG.cooldown.contains(workID, now) {
+		c.metaBG.mu.Unlock()
+		return false
+	}
+	if c.metaBG.queue == nil {
+		c.metaBG.queue = make(chan uint32, workMetaQueueSize)
+	}
+	if c.metaBG.inFlight == nil {
+		c.metaBG.inFlight = make(map[uint32]struct{})
+	}
+	select {
+	case c.metaBG.queue <- workID:
+		c.metaBG.inFlight[workID] = struct{}{}
+		c.startWorkMetaWorkersLocked()
+		c.metaBG.mu.Unlock()
+		return true
+	default:
+		c.metaBG.mu.Unlock()
+		return false
+	}
+}
+
+func (c *Catalog) startWorkMetaWorkersLocked() {
+	if c.metaBG.started || c.metaBG.closed {
+		return
+	}
+	c.metaBG.ctx, c.metaBG.cancel = context.WithCancel(context.Background())
+	c.metaBG.started = true
+	queue := c.metaBG.queue
+	ctx := c.metaBG.ctx
+	c.metaBG.wg.Add(workMetaWorkers)
+	for range workMetaWorkers {
+		go c.workMetaWorker(ctx, queue)
+	}
+}
+
+func (c *Catalog) workMetaWorker(ctx context.Context, queue <-chan uint32) {
+	defer c.metaBG.wg.Done()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case workID := <-queue:
+			if ctx.Err() != nil {
+				c.finishWorkMetaJob(workID, false, 0)
+				return
+			}
+			jobCtx, cancel := context.WithTimeout(ctx, workMetaBGTimeout)
+			_, err := c.EnsureWorkMeta(jobCtx, workID)
+			cancel()
+			if err != nil {
+				if ctx.Err() != nil {
+					c.finishWorkMetaJob(workID, false, 0)
+					return
+				}
+				if errors.Is(err, store.ErrNotFound) {
+					c.finishWorkMetaJob(workID, true, workMetaCooldownMissing)
+				} else {
+					c.finishWorkMetaJob(workID, true, workMetaCooldownError)
+				}
+			} else {
+				c.finishWorkMetaJob(workID, true, workMetaCooldownMissing)
+			}
+		}
+	}
+}
+
+func (c *Catalog) finishWorkMetaJob(workID uint32, recordCooldown bool, ttl time.Duration) {
+	now := c.opts.Now()
+	c.metaBG.mu.Lock()
+	if recordCooldown && ttl > 0 {
+		c.metaBG.cooldown.add(workID, now, ttl)
+	}
+	delete(c.metaBG.inFlight, workID)
+	c.metaBG.mu.Unlock()
 }
