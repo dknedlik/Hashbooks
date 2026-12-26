@@ -8,12 +8,14 @@ Pure Go stdlib, zero external dependencies (backend + frontend: `go.mod` has zer
 
 ```text
 internal/model/      # 1. Core domain types, enums, bitmasks, keys, validation (zero I/O)
-internal/store/      # 1. Tier 1 engine: Catalog/Accounts/UserLibraries, TLV+CRC32 WAL, snapshots
+internal/store/      # 1. Tier 1/1.5 engine: Catalog/Accounts, lazy PZU1 user libraries, TLV+CRC32 WAL, PZS1 v1/v2 snapshots
+internal/olarchive/  # 1b. Read-only mmap OLA1 L2 archive (42M works / 55M editions / 33M ISBNs, Bloom + slab cache)
 internal/service/    # 2. Shared reading/account/analytics/export ops + ownership checks
-internal/catalog/    # 3. Open Library client, cover thumbnailer, CSV importers, classifier
+internal/catalog/    # 3. L1/L2/L3 Open Library client, cover thumbnailer, CSV importers, classifier
 internal/mcp/        # 4. Stdlib JSON-RPC 2.0 MCP server + scoped Bearer token auth
-internal/web/        # 5. Zero-JS-first SSR UI (+ ≤ 1 KB progressive app.js), CSP/CSRF/auth middleware, SVG charts
+internal/web/        # 5. Zero-JS-first SSR UI (+ 842 B gzipped app.js), CSP/CSRF/auth middleware, SVG charts
 cmd/hashbooks/       # 5. Binary entrypoint: config, store open, HTTP server, graceful shutdown
+cmd/hb-seed/         # 5b. Parallel streaming Open Library dump seeder (L1 snapshot.bin + L2 ol-archive.bin)
 ```
 
 ---
@@ -33,7 +35,7 @@ cmd/hashbooks/       # 5. Binary entrypoint: config, store open, HTTP server, gr
 
 | # | Module | Status | Complete Scope |
 |---|---|---|---|
-| **1** | `internal/model` + `internal/store` | **Done** | Pointer-free dense slices, arena text, delta-varint postings, 2-level Eytzinger router, Top-64 high-DF exact cache, group-commit TLV+CRC32 WAL, compacted snapshots, online backup/verify/inspect/salvage, 50k shadow oracle, `SIGKILL` crash loop, fault injection, golden v1 fixture, and 4 fuzzers. |
+| **1** | `internal/model` + `internal/store` + `internal/olarchive` | **Done** | Pointer-free dense slices, arena text, delta-varint postings, 2-level Eytzinger router, Top-64 high-DF exact cache, disposable `search.idx`, group-commit TLV+CRC32 WAL, `PZS1` v2 manifests + immutable `PZU1` per-user generations with lazy cold hydration & idle eviction (`0 allocs/op` hot `ViewLibrary`), read-only `OLA1` L2 archive (42.1M works), non-blocking hot hardlink backup, `O(1)`-RAM structural verify, read-only verify/inspect/salvage, 50k shadow oracle, `SIGKILL` crash loops, fault injection, golden v1/OLA1 fixtures, and fuzzers. |
 | **2** | Full `internal/model` + `internal/store` extensions | **Done** | Full canonical schema (`AuthIdentity`, `Session`, `AccessToken`, `ImportJob`/`ImportRow`, `Classification`, `WorkMeta`, `UserShelf`, `SmartShelf`, `User.YearlyGoals`, quarter-star `Rating`, BCE years, `Format`/`Mood`/`Pace`/`Focus`/`GenreTheme` masks, 5 external-ID hash tables) with 100% backwards-compatible TLV evolution. |
 | **3** | `internal/service` | **Done** | Reading/shelf/re-read/progress ops (including 100% auto-finish and edition switching), Smart Shelves, Author/Series collection filtering, cross-import Goodreads ↔ StoryGraph merge hardening, single-pass analytics, chunked CSV/JSON export, PBKDF2 + TOTP MFA + per-render XOR-masked CSRF. |
 | **4** | `internal/catalog` | **Done** | L1-first search + Open Library L2 client (batch ISBN prefetch via `/api/books?jscmd=details`, author/work caches, `archive.org` cover redirect allowlist, 12-slot cover pool, multi-path + lazy work-cover recovery, in-memory preview thumbnails), 8-worker deterministic Goodreads & StoryGraph CSV importers with review/rematch/picker queue, and classifier hook. |

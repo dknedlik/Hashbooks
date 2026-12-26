@@ -368,7 +368,7 @@ func checkBootstrapTarget(dir string) error {
 	if !info.IsDir() {
 		return fmt.Errorf("%q is not a directory", dir)
 	}
-	for _, name := range []string{"snapshot.bin", "snapshot.prev.bin"} {
+	for _, name := range []string{"snapshot.bin", "snapshot.prev.bin", "users"} {
 		if _, err := os.Lstat(filepath.Join(dir, name)); err == nil {
 			return fmt.Errorf("refusing to seed populated L1 directory: %s exists in %q", name, dir)
 		} else if !errors.Is(err, os.ErrNotExist) {

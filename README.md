@@ -19,11 +19,12 @@
 
 ## What Is Built & Verified
 
-* **Custom Pure-Go Storage Engine (`internal/store`)** — Pointer-free dense slices, arena-backed text, delta-varint postings, 2-level Eytzinger vocabulary router, selectively materialized Top-64 high-DF cache, leader-follower group-commit TLV+CRC32 WAL, atomic compacted snapshots, online `backup` / `verify` / `inspect` / `salvage`, 50k-step shadow-model oracle, `SIGKILL` crash loop, fault injection, golden v1 wire-compatibility tests, and fuzzers.
+* **Custom Pure-Go Storage Engine (`internal/store`)** — Pointer-free dense slices, arena-backed text, delta-varint postings, 2-level Eytzinger vocabulary router, selectively materialized Top-64 high-DF cache, snapshot-CRC-bound disposable `search.idx`, leader-follower group-commit TLV+CRC32 WAL, **versioned `PZS1` v2 manifests + immutable per-user `PZU1` generations with lazy cold hydration & idle eviction** (0-alloc hot `ViewLibrary`, intrusive resident-only LRU, pre-admission pinning, `O(active)` `ActiveImportUsers()`, non-blocking hot hardlink `backup`, `O(1)`-RAM structural verify, read-only `verify`, `inspect`, `salvage`), 50k-step shadow-model oracle, `SIGKILL` crash loops, fault injection, golden v1 wire-compatibility tests, and fuzzers.
+* **L2 Local Open Library Archive & Seeder (`internal/olarchive`, `cmd/hb-seed`)** — Pure-Go read-only `OLA1` memory-mapped archive holding **42.1M works, 55.7M editions, and 33.3M ISBNs** in `7.0 GiB` on disk (`47.9 MiB` RAM, `+3` `HeapObjects`), with pointer-free `vocabArena`, 16-shard 5 MiB slab block cache, 512-bit blocked ISBN Bloom filter (`41 ns` reject), and parallel GC-lean 5-pass streaming Open Library dump seeder (`cmd/hb-seed`) with optional `-covers-meta` dead-cover filtering.
 * **Domain & Reading Service (`internal/model`, `internal/service`)** — Canonical `Work` vs `Edition` separation, quarter-star ratings (`0.25–5.0`), signed `int16` BCE publication years, `Status` (`TBR`, `Reading`, `Paused`, `Finished`, `DNF`), multiple `ReadThrough`s, `ProgressLog`s (auto-moving `TBR` → `Reading` and auto-finishing at `100%` / `PageCount` / `AudioSeconds`), private facet overrides, **Smart Shelves**, clickable Author & Series collections, single-pass analytics, streaming JSON/CSV export, PBKDF2 + RFC 6238 TOTP MFA + per-render XOR-masked CSRF tokens.
-* **Catalog, Covers & Smart Importers (`internal/catalog`)** — L1-first local search with Open Library L2 cache-on-miss, batch ISBN prefetch (`/api/books?jscmd=details`), bounded author/work caches, 8-worker deterministic Goodreads & StoryGraph CSV importers with cross-import merge deduplication (enriching start dates, upgrading quarter-star ratings, preserving non-downgrading status), zero-JS live streaming progress, Open Library candidate & remote edition pickers, and content-addressed local cover cache (`covers/<sha256>.jpg`) with pixel-bomb guards and SVG fallbacks.
+* **Catalog, Covers & Smart Importers (`internal/catalog`)** — L1-first local search + local `OLA1` L2 archive lookup + Open Library live L3 fallback, batch ISBN prefetch (`/api/books?jscmd=details`), bounded author/work caches, 8-worker deterministic Goodreads & StoryGraph CSV importers with cross-import merge deduplication (enriching start dates, upgrading quarter-star ratings, preserving non-downgrading status), zero-JS live streaming progress, Open Library candidate & remote edition pickers, and content-addressed local cover cache (`covers/<sha256>.jpg`) with pixel-bomb guards and SVG fallbacks.
 * **MCP Server (`internal/mcp`)** — Stdlib JSON-RPC 2.0 MCP server with scoped `hb_...` Bearer tokens and 9 read/write tools.
-* **Zero-JS-First Web App & CLI (`internal/web`, `cmd/hashbooks`)** — Sub-millisecond zero-reflection `/shelf` renderer with 48/page pagination, auto-apply `<details>` filter menus, pooled `gzip` middleware, 6 clickable server-rendered SVG charts + 365-day heatmap, OAuth2 (Google, GitHub, Apple), pure-Go Reed-Solomon QR SVG for TOTP setup, PGO profile (`cmd/hashbooks/default.pgo`), automatic WAL compaction, live Unix-socket admin operations, and CLI subcommands (`serve`, `backup`, `compact`, `verify`, `inspect`, `salvage`). Currently ships at 0 B JS with a hard `≤ 1 KB` gzipped progressive-enhancement budget specified in [docs/plan.md](docs/plan.md).
+* **Zero-JS-First Web App & CLI (`internal/web`, `cmd/hashbooks`)** — Sub-millisecond zero-reflection `/shelf` renderer with 48/page pagination, auto-apply `<details>` filter menus, pre-compressed static assets (`/static/app.js` **842 B** gzipped, strict `≤ 1,024 B` budget + cookie-backed strict Zero-JS toggle), pooled `gzip` middleware, 6 clickable server-rendered SVG charts + 365-day heatmap, OAuth2 (Google, GitHub, Apple), pure-Go Reed-Solomon QR SVG for TOTP setup, PGO profile (`cmd/hashbooks/default.pgo`), automatic WAL compaction, idle user eviction flags (`-user-idle-ttl`, `-max-resident-users`), live Unix-socket admin operations, and CLI subcommands (`serve`, `backup`, `compact`, `verify`, `inspect`, `salvage`).
 
 ---
 
@@ -31,9 +32,10 @@
 
 | Workload | Measured Result |
 |---|---|
+| **Real 1M L1 + 42.1M L2 Open Library catalog** | **`421 MiB`** combined RAM (`47.9 MiB` L2, `+3` `HeapObjects`) · L2 open **`539 ms`** · Bloom reject **`41 ns`** · ISBN resolve **`2–6 µs`** · L2 cold search **`730 µs`** |
 | **2M works / 17M postings index** | `383–455 MiB` heap · `1.98–2.73 s` cold open · `GetWork` **83 ns** |
 | **2M-work full-text search** | Exact title **6.67 µs** · Title+author **7.83 µs** · Stopword `"the"` (provably exact) **15.42 µs** |
-| **10k users / 5M books / 20M logs** | `1.60 GiB` heap (`~150 KB/user`) · `ViewLibrary` **459 ns–1.83 µs** · `Compact()` **2.19 s** |
+| **10k cold users (`PZS1` v2 + `PZU1` lazy eviction)** | **`6.72 MiB`** post-GC heap (`~3` `HeapObjects`/user) · **`44.9 ms`** cold open · hot `ViewLibrary` **`341 ns` / `0 allocs/op`** · cold `ViewLibrary` **`70 µs`** |
 | **Durable group-commit WAL (`fsync`)** | **4,933 writes/s** (p99 `11.1 ms`) |
 | **500-book SSR `/shelf?show=all`** | **`0.82 ms`** (`~0.9 µs/book`) · **`16.2 KiB`** gzipped (`1.07 ms`) |
 | **Default 48-book SSR `/shelf`** | **`0.54 ms`** (`537 µs`) |
@@ -44,8 +46,8 @@
 ## Quick Start
 
 ```bash
-# Run locally (HTTP loopback dev mode)
-go run ./cmd/hashbooks serve -addr :8080 -data ./data -insecure-http
+# Run locally (HTTP loopback dev mode; optional -ol-archive, -user-idle-ttl, -max-resident-users)
+go run ./cmd/hashbooks serve -addr :8080 -data ./data -insecure-http -user-idle-ttl 30m -max-resident-users 0
 
 # Build PGO-optimized static binary
 go build -pgo=auto ./cmd/hashbooks
@@ -67,6 +69,7 @@ gofmt -l . && go build ./... && go vet ./... && staticcheck ./... && golangci-li
 
 * [docs/plan.md](docs/plan.md) — Implementation plan, completed module status, and mandatory 100%-clean verification gate.
 * [docs/product-roadmap.md](docs/product-roadmap.md) — HashBooks positioning and post-MVP roadmap (Reading Journal & Monthly/Annual Wraps, Opt-In Public Share Cards, Longitudinal Book Records, Reading Goals).
-* [docs/catalog-scaling-plan.md](docs/catalog-scaling-plan.md) — Reconciled 8-phase plan for scaling the global catalog (500k–1.5M launch seed → 2M–5M+ works), search ranking & popularity priors, offline bulk seeding, and operational capacity gates.
+* [docs/catalog-scaling-plan.md](docs/catalog-scaling-plan.md) — Reconciled plan for scaling the global catalog (1M L1 launch seed + 42M L2 `OLA1` local archive), search ranking & popularity priors, offline bulk seeding (`cmd/hb-seed`), and operational capacity gates.
+* [docs/lazy-user-eviction-plan.md](docs/lazy-user-eviction-plan.md) — Signed-off architecture for lazy per-user libraries & idle eviction (`PZS1` v2 manifests, immutable `PZU1` user generations, deadlock-free lock hierarchy, pre-admission pinning, non-blocking hot hardlink backups, and verification/salvage).
 * [docs/architecture.md](docs/architecture.md) — System design, zero-JS UI toolkit, pure-Go WAL/snapshot storage engine, zero-JS multi-tenant OAuth, MCP surface, and hosting profile.
 * [docs/domain-model.md](docs/domain-model.md) — Canonical data model (`Work`, `Edition`, `UserBook`, `ReadThrough`, `ProgressLog`, `ImportJob`, `SmartShelf`, auth/tokens) and GC-friendly in-memory representation.

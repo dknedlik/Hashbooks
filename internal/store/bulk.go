@@ -142,7 +142,7 @@ func checkEmptySeedDir(dir string) error {
 	if !info.IsDir() {
 		return fmt.Errorf("%w: %q is not a directory", ErrInvalid, dir)
 	}
-	for _, name := range []string{"snapshot.bin", "snapshot.prev.bin"} {
+	for _, name := range []string{"snapshot.bin", "snapshot.prev.bin", "users"} {
 		path := filepath.Join(dir, name)
 		if _, err := os.Lstat(path); err == nil {
 			return fmt.Errorf("%w: refusing to seed populated store directory (%s exists in %q)", ErrConflict, name, dir)

@@ -1702,6 +1702,16 @@ func BenchmarkParseWorkLine(b *testing.B) {
 	}
 }
 
+func TestCheckBootstrapTargetRejectsUsersDir(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "users"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkBootstrapTarget(dir); err == nil || !strings.Contains(err.Error(), "users") {
+		t.Fatalf("expected users/ rejection, got %v", err)
+	}
+}
+
 func BenchmarkParseEditionLine(b *testing.B) {
 	line := []byte(`/type/edition	/books/OL1001M	1	2024-01-01	{"title":"Dune","works":[{"key":"/works/OL100W"}],"isbn_13":["978-0-441-17271-9"],"isbn_10":["0-441-17271-7"],"physical_format":"Paperback","number_of_pages":688,"publish_date":"1990","publishers":["Ace Books"],"languages":[{"key":"/languages/eng"}],"covers":[99901],"contributors":[{"name":"John Schoenherr","role":"illustrator"}]}`)
 

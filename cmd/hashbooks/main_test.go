@@ -232,7 +232,7 @@ func TestCLIOfflineCompact(t *testing.T) {
 	if code := run([]string{"inspect", "-data", dataDir}, &out, &errBuf); code != 0 {
 		t.Fatalf("inspect exit=%d stderr=%s", code, errBuf.String())
 	}
-	if !strings.Contains(out.String(), "Snapshot:          exists=true valid=true lsn=1") || !strings.Contains(out.String(), "WAL:               bytes=0") {
+	if !strings.Contains(out.String(), "Snapshot:          exists=true valid=true version=2 lsn=1") || !strings.Contains(out.String(), "WAL:               bytes=0") {
 		t.Fatalf("unexpected inspect output after compact:\n%s", out.String())
 	}
 }
@@ -698,5 +698,99 @@ func TestServeOLArchiveFlagAndAutoDetect(t *testing.T) {
 		"-disable-remote",
 	}, &out, &errBuf, nil); code != 1 {
 		t.Fatalf("expected exit 1 for corrupt auto-detected ol-archive, got %d (stderr=%q)", code, errBuf.String())
+	}
+}
+
+func TestParseUserEvictionConfig(t *testing.T) {
+	cases := []struct {
+		idle    string
+		maxRes  string
+		wantTTL time.Duration
+		wantMax int
+		ok      bool
+	}{
+		{"30m", "0", 30 * time.Minute, 0, true},
+		{"0", "", 0, 0, true},
+		{"5s", "128", 5 * time.Second, 128, true},
+		{"-1m", "0", 0, 0, false},
+		{"bogus", "0", 0, 0, false},
+		{"30m", "-5", 0, 0, false},
+		{"30m", "abc", 0, 0, false},
+	}
+	for _, tc := range cases {
+		ttl, maxRes, err := parseUserEvictionConfig(tc.idle, tc.maxRes)
+		if tc.ok && (err != nil || ttl != tc.wantTTL || maxRes != tc.wantMax) {
+			t.Errorf("parseUserEvictionConfig(%q, %q) = (%v, %d, %v), want (%v, %d, nil)", tc.idle, tc.maxRes, ttl, maxRes, err, tc.wantTTL, tc.wantMax)
+		}
+		if !tc.ok && err == nil {
+			t.Errorf("parseUserEvictionConfig(%q, %q) succeeded, expected error", tc.idle, tc.maxRes)
+		}
+	}
+}
+
+func TestCLIServeEvictionFlagsAndInspectV2(t *testing.T) {
+	base := t.TempDir()
+	dataDir := filepath.Join(base, "data")
+	st, err := store.Open(dataDir, store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := st.CreateUser(model.User{Key: "u1", Handle: "alice"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := st.PutWork(model.Work{Key: "w1", Title: "Dune"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.PutUserBook(u.ID, model.UserBook{WorkID: w.ID, Status: model.StatusTBR}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Compact(); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	if code := run([]string{"inspect", "-data", dataDir}, &out, &errBuf); code != 0 {
+		t.Fatalf("inspect exit=%d stderr=%s", code, errBuf.String())
+	}
+	for _, want := range []string{"version=2", "user_files=1", "missing_user_files=0", "corrupt_user_files=0", "Incomplete Backup: false"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("inspect output missing %q:\n%s", want, out.String())
+		}
+	}
+
+	// Negative CLI flags and env vars rejected cleanly with exit 2.
+	for _, args := range [][]string{
+		{"serve", "-user-idle-ttl", "-10s", "-data", dataDir, "-admin-sock", "none"},
+		{"serve", "-max-resident-users", "-1", "-data", dataDir, "-admin-sock", "none"},
+	} {
+		out.Reset()
+		errBuf.Reset()
+		if code := run(args, &out, &errBuf); code != 2 {
+			t.Errorf("run(%v) = %d, want 2 (stderr=%q)", args, code, errBuf.String())
+		}
+	}
+	t.Setenv("HB_USER_IDLE_TTL", "15m")
+	t.Setenv("HB_MAX_RESIDENT_USERS", "4")
+	out.Reset()
+	errBuf.Reset()
+	ctx, cancel := context.WithCancel(context.Background())
+	code := runServeContext(ctx, []string{
+		"-addr", "127.0.0.1:0",
+		"-data", dataDir,
+		"-admin-sock", "none",
+		"-disable-remote",
+	}, &out, &errBuf, func(string) { cancel() })
+	if code != 0 {
+		t.Fatalf("serve with eviction env vars exit=%d stderr=%s", code, errBuf.String())
+	}
+	for _, want := range []string{"user_idle_ttl=15m0s", "max_resident_users=4"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("startup log missing %q:\n%s", want, out.String())
+		}
 	}
 }

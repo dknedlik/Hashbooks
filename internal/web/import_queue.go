@@ -53,6 +53,7 @@ type importQueue struct {
 	st        *store.Store
 	cat       *catalog.Catalog
 	dir       string
+	workers   int
 	now       func() time.Time
 	tasks     chan importTask
 	ctx       context.Context
@@ -91,6 +92,7 @@ func newImportQueue(st *store.Store, cat *catalog.Catalog, dir string, workers, 
 		st:             st,
 		cat:            cat,
 		dir:            dir,
+		workers:        workers,
 		now:            now,
 		tasks:          make(chan importTask, queueSize),
 		ctx:            ctx,
@@ -98,11 +100,14 @@ func newImportQueue(st *store.Store, cat *catalog.Catalog, dir string, workers, 
 		activeProgress: make(map[uint32]importLiveState),
 		userActive:     make(map[uint32]uint32),
 	}
-	for range workers {
+	return q, nil
+}
+
+func (q *importQueue) start() {
+	for range q.workers {
 		q.wg.Add(1)
 		go q.worker()
 	}
-	return q, nil
 }
 
 func (q *importQueue) csvPath(jobID uint32) string {
@@ -317,8 +322,8 @@ func (q *importQueue) runTask(task importTask) {
 	defer func() { _ = f.Close() }()
 	job, err := q.cat.RunImportForJob(q.ctx, task.userID, task.jobID, f, onProgress)
 	if job.ID == 0 {
-		if errors.Is(err, context.Canceled) {
-			// Job never started before shutdown; preserve staged CSV for recovery.
+		if errors.Is(err, context.Canceled) || errors.Is(err, store.ErrCorrupt) || errors.Is(err, os.ErrClosed) {
+			// Job never started before shutdown or store/hydration error; preserve staged CSV for recovery.
 			return
 		}
 		if err != nil && !errors.Is(err, store.ErrConflict) {
@@ -330,10 +335,12 @@ func (q *importQueue) runTask(task importTask) {
 	if err != nil && !errors.Is(err, context.Canceled) && (job.Status == model.ImportPending || job.Status == model.ImportRunning) {
 		q.failJob(task.userID, task.jobID, err.Error())
 	}
-	_ = os.Remove(csvPath)
+	if !errors.Is(err, store.ErrCorrupt) && !errors.Is(err, os.ErrClosed) {
+		_ = os.Remove(csvPath)
+	}
 }
 
-func (q *importQueue) recountJob(userID uint32, job *model.ImportJob) {
+func (q *importQueue) recountJob(userID uint32, job *model.ImportJob) error {
 	var total, matched, needsReview, skipped uint32
 	err := q.st.ViewLibrary(userID, func(v store.LibraryView) error {
 		v.ImportRows(job.ID, func(r model.ImportRow) bool {
@@ -350,12 +357,14 @@ func (q *importQueue) recountJob(userID uint32, job *model.ImportJob) {
 		})
 		return nil
 	})
-	if err == nil {
-		job.TotalRows = total
-		job.MatchedRows = matched
-		job.NeedsReviewRows = needsReview
-		job.SkippedRows = skipped
+	if err != nil {
+		return err
 	}
+	job.TotalRows = total
+	job.MatchedRows = matched
+	job.NeedsReviewRows = needsReview
+	job.SkippedRows = skipped
+	return nil
 }
 
 func (q *importQueue) failJob(userID, jobID uint32, msg string) {
@@ -379,8 +388,8 @@ func (q *importQueue) failJob(userID, jobID uint32, msg string) {
 	_, _ = q.st.PutImportJob(userID, job)
 }
 
-func (q *importQueue) recoverPendingImports() {
-	for userID := uint32(1); ; userID++ {
+func (q *importQueue) recoverPendingImports() error {
+	for _, userID := range q.st.ActiveImportUsers() {
 		var jobs []model.ImportJob
 		err := q.st.ViewLibrary(userID, func(v store.LibraryView) error {
 			v.ImportJobs(func(j model.ImportJob) bool {
@@ -391,11 +400,9 @@ func (q *importQueue) recoverPendingImports() {
 			})
 			return nil
 		})
-		if errors.Is(err, store.ErrNotFound) {
-			break
-		}
 		if err != nil {
-			continue
+			// Do not silently skip or discard staged CSVs on hydration/store errors.
+			return fmt.Errorf("recover pending imports for user %d: %w", userID, err)
 		}
 		for _, job := range jobs {
 			csvPath := q.csvPath(job.ID)
@@ -403,7 +410,9 @@ func (q *importQueue) recoverPendingImports() {
 			hasCSV := statErr == nil && !info.IsDir()
 			switch job.Status {
 			case model.ImportRunning:
-				q.recountJob(userID, &job)
+				if err := q.recountJob(userID, &job); err != nil {
+					return fmt.Errorf("recount running import %d for user %d: %w", job.ID, userID, err)
+				}
 				isInterruptedRematch := !hasCSV && job.TotalRows > 0 && job.NeedsReviewRows > 0
 				if isInterruptedRematch {
 					job.Status = model.ImportNeedsReview
@@ -413,11 +422,15 @@ func (q *importQueue) recoverPendingImports() {
 					job.ErrorText = restartInterruptedMsg
 				}
 				job.CompletedAt = q.now().Unix()
-				_, _ = q.st.PutImportJob(userID, job)
+				if _, err := q.st.PutImportJob(userID, job); err != nil {
+					return fmt.Errorf("update running import %d for user %d: %w", job.ID, userID, err)
+				}
 				_ = os.Remove(csvPath)
 			case model.ImportPending:
 				if !hasCSV {
-					q.recountJob(userID, &job)
+					if err := q.recountJob(userID, &job); err != nil {
+						return fmt.Errorf("recount pending import %d for user %d: %w", job.ID, userID, err)
+					}
 					isInterruptedRematch := job.TotalRows > 0 && job.NeedsReviewRows > 0
 					if isInterruptedRematch {
 						job.Status = model.ImportNeedsReview
@@ -427,20 +440,27 @@ func (q *importQueue) recoverPendingImports() {
 						job.ErrorText = restartInterruptedMsg
 					}
 					job.CompletedAt = q.now().Unix()
-					_, _ = q.st.PutImportJob(userID, job)
+					if _, err := q.st.PutImportJob(userID, job); err != nil {
+						return fmt.Errorf("update pending import %d for user %d: %w", job.ID, userID, err)
+					}
 					continue
 				}
 				if _, err := q.enqueue(importTask{userID: userID, jobID: job.ID, csvPath: csvPath}); err != nil {
-					q.recountJob(userID, &job)
+					if err := q.recountJob(userID, &job); err != nil {
+						return fmt.Errorf("recount overflow import %d for user %d: %w", job.ID, userID, err)
+					}
 					job.Status = model.ImportFailed
 					job.ErrorText = restartInterruptedMsg
 					job.CompletedAt = q.now().Unix()
-					_, _ = q.st.PutImportJob(userID, job)
+					if _, putErr := q.st.PutImportJob(userID, job); putErr != nil {
+						return fmt.Errorf("fail overflow import %d for user %d: %w", job.ID, userID, putErr)
+					}
 					_ = os.Remove(csvPath)
 				}
 			}
 		}
 	}
+	return nil
 }
 
 func (q *importQueue) close() {

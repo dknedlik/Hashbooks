@@ -145,6 +145,24 @@ func parseMemLimit(raw string) (int64, error) {
 	return num * mult, nil
 }
 
+const defaultUserIdleTTL = 30 * time.Minute
+
+func parseUserEvictionConfig(idleTTLStr, maxResidentStr string) (time.Duration, int, error) {
+	idleTTL, err := parseDurationOrZero(idleTTLStr)
+	if err != nil {
+		return 0, 0, fmt.Errorf("parsing -user-idle-ttl: %w", err)
+	}
+	rawMax := strings.TrimSpace(maxResidentStr)
+	if rawMax == "" || rawMax == "0" {
+		return idleTTL, 0, nil
+	}
+	maxRes, err := strconv.Atoi(rawMax)
+	if err != nil || maxRes < 0 {
+		return 0, 0, fmt.Errorf("invalid -max-resident-users %q (must be a non-negative integer)", maxResidentStr)
+	}
+	return idleTTL, maxRes, nil
+}
+
 func runServe(args []string, stdout, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -168,6 +186,8 @@ func runServeContext(ctx context.Context, args []string, stdout, stderr io.Write
 	adminSockFlag := fs.String("admin-sock", envString("HB_ADMIN_SOCK", "", ""), "Unix socket path for live backup/compact (default <data>/admin.sock, \"none\" to disable)")
 	compactIntervalStr := fs.String("compact-interval", envString("HB_COMPACT_INTERVAL", "", defaultCompactInterval.String()), "Maximum interval between WAL compactions when non-empty (0 disables)")
 	compactWALStr := fs.String("compact-wal-bytes", envString("HB_COMPACT_WAL_BYTES", "", defaultCompactWALSize), "Compact WAL once it reaches this size (0 disables)")
+	userIdleTTLStr := fs.String("user-idle-ttl", envString("HB_USER_IDLE_TTL", "", defaultUserIdleTTL.String()), "Idle TTL before evicting resident per-user libraries (0 disables)")
+	maxResidentStr := fs.String("max-resident-users", envString("HB_MAX_RESIDENT_USERS", "", "0"), "Maximum number of resident per-user libraries (0 unlimited)")
 
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -194,6 +214,11 @@ func runServeContext(ctx context.Context, args []string, stdout, stderr io.Write
 	compactWALBytes, err := parseByteSizeOrZero(*compactWALStr)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "error parsing -compact-wal-bytes: %v\n", err)
+		return 2
+	}
+	userIdleTTL, maxResidentUsers, err := parseUserEvictionConfig(*userIdleTTLStr, *maxResidentStr)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
 		return 2
 	}
 
@@ -244,7 +269,10 @@ func runServeContext(ctx context.Context, args []string, stdout, stderr io.Write
 		return 2
 	}
 
-	st, err := store.Open(*dataDir, store.Options{})
+	st, err := store.Open(*dataDir, store.Options{
+		UserIdleTTL:      userIdleTTL,
+		MaxResidentUsers: maxResidentUsers,
+	})
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "error opening store %q: %v\n", *dataDir, err)
 		return 1
@@ -359,6 +387,8 @@ func runServeContext(ctx context.Context, args []string, stdout, stderr io.Write
 		"admin_sock", adminSock,
 		"compact_interval", compactInterval.String(),
 		"compact_wal_bytes", compactWALBytes,
+		"user_idle_ttl", userIdleTTL.String(),
+		"max_resident_users", maxResidentUsers,
 		"lsn", st.LSN(),
 		"oauth_providers", strings.Join(providers, ","),
 		"mem_limit_bytes", memLimitBytes,
@@ -561,15 +591,17 @@ func runInspect(args []string, stdout, stderr io.Writer) int {
 	}
 	_, _ = fmt.Fprintf(stdout,
 		"Directory:         %s\n"+
-			"Snapshot:          exists=%t valid=%t lsn=%d\n"+
-			"Prev Snapshot:     exists=%t valid=%t lsn=%d\n"+
+			"Snapshot:          exists=%t valid=%t version=%d lsn=%d user_files=%d missing_user_files=%d corrupt_user_files=%d\n"+
+			"Prev Snapshot:     exists=%t valid=%t version=%d lsn=%d user_files=%d missing_user_files=%d corrupt_user_files=%d\n"+
 			"WAL:               bytes=%d valid_frames=%d valid_lsn=%d corrupt_offset=%d trailing_bytes=%d\n"+
-			"TOTP Key Present:  %t\n",
+			"TOTP Key Present:  %t\n"+
+			"Incomplete Backup: %t\n",
 		*dataDir,
-		rep.SnapshotExists, rep.SnapshotValid, rep.SnapshotLSN,
-		rep.PrevSnapshotExists, rep.PrevSnapshotValid, rep.PrevSnapshotLSN,
+		rep.SnapshotExists, rep.SnapshotValid, rep.SnapshotVersion, rep.SnapshotLSN, rep.SnapshotUserFiles, rep.SnapshotMissingUserFiles, rep.SnapshotCorruptUserFiles,
+		rep.PrevSnapshotExists, rep.PrevSnapshotValid, rep.PrevSnapshotVersion, rep.PrevSnapshotLSN, rep.PrevSnapshotUserFiles, rep.PrevSnapshotMissingUserFiles, rep.PrevSnapshotCorruptUserFiles,
 		rep.WALBytes, rep.WALValidFrames, rep.WALValidLSN, rep.WALCorruptOffset, rep.WALTrailingBytes,
 		rep.HasTOTPKey,
+		rep.IncompleteBackup,
 	)
 	return 0
 }

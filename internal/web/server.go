@@ -372,8 +372,12 @@ func New(st *store.Store, svc *service.Service, cat *catalog.Catalog, mcpSrv *mc
 	}
 	s.registerRoutes()
 	if hadExplicitImportDir {
-		iq.recoverPendingImports()
+		if err := iq.recoverPendingImports(); err != nil {
+			iq.close()
+			return nil, err
+		}
 	}
+	iq.start()
 	return s, nil
 }
 

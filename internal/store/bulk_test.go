@@ -341,3 +341,23 @@ func TestSeedBuilderPhaseAndValidationRules(t *testing.T) {
 		t.Fatalf("expected ErrInvalid for edition after WorkMeta, got %v", err)
 	}
 }
+
+func TestSeedBuilderRejectsUsersDir(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "users"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewSeedBuilder(dir); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict for empty users/ dir, got %v", err)
+	}
+	shard := filepath.Join(dir, "users", "1")
+	if err := os.MkdirAll(shard, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(shard, "1.0000000000000001.bin"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewSeedBuilder(dir); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict for populated users/ dir, got %v", err)
+	}
+}

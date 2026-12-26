@@ -761,7 +761,11 @@ func (s *Server) handleShelf(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	smartShelves, _ := s.svc.ListSmartShelves(user.ID)
+	smartShelves, err := s.svc.ListSmartShelves(user.ID)
+	if err != nil {
+		s.renderError(w, r, http.StatusInternalServerError, "Unable to load smart shelves.")
+		return
+	}
 	var activeSmart model.SmartShelf
 	smartParam := strings.TrimSpace(q.Get("smart"))
 	if smartParam != "" {
@@ -954,10 +958,18 @@ func (s *Server) handleShelf(w http.ResponseWriter, r *http.Request) {
 
 	page, err := s.svc.ListBooks(user.ID, filter)
 	if err != nil {
-		s.renderError(w, r, http.StatusBadRequest, "Invalid shelf filter.")
+		if errors.Is(err, store.ErrInvalid) || errors.Is(err, service.ErrInvalid) {
+			s.renderError(w, r, http.StatusBadRequest, "Invalid shelf filter.")
+			return
+		}
+		s.renderError(w, r, http.StatusInternalServerError, "Unable to load library.")
 		return
 	}
-	shelves, _ := s.svc.ListShelves(user.ID)
+	shelves, err := s.svc.ListShelves(user.ID)
+	if err != nil {
+		s.renderError(w, r, http.StatusInternalServerError, "Unable to load shelves.")
+		return
+	}
 
 	showParam := strings.ToLower(strings.TrimSpace(q.Get("show")))
 	showAll := showParam == "all"
@@ -1008,7 +1020,7 @@ func (s *Server) handleShelf(w http.ResponseWriter, r *http.Request) {
 			yearsSeen[y] = struct{}{}
 		}
 	}
-	_ = s.st.ViewLibrary(user.ID, func(v store.LibraryView) error {
+	if err := s.st.ViewLibrary(user.ID, func(v store.LibraryView) error {
 		v.Books(func(b model.UserBook) bool {
 			if b.Status.Valid() {
 				statusCounts[b.Status]++
@@ -1068,7 +1080,10 @@ func (s *Server) handleShelf(w http.ResponseWriter, r *http.Request) {
 			return true
 		})
 		return nil
-	})
+	}); err != nil {
+		s.renderError(w, r, http.StatusInternalServerError, "Unable to load library.")
+		return
+	}
 
 	years := make([]int, 0, len(yearsSeen))
 	for y := range yearsSeen {
@@ -1368,13 +1383,21 @@ func (s *Server) handleBookGet(w http.ResponseWriter, r *http.Request) {
 	}
 	detail, err := s.svc.GetBookDetail(user.ID, workID)
 	if err != nil {
-		s.renderError(w, r, http.StatusNotFound, "Book not found.")
+		if errors.Is(err, store.ErrNotFound) || errors.Is(err, service.ErrNotFound) {
+			s.renderError(w, r, http.StatusNotFound, "Book not found.")
+			return
+		}
+		s.renderError(w, r, http.StatusInternalServerError, "Unable to load book.")
 		return
 	}
 	if s.cat != nil {
 		detail.WorkMeta = s.cat.OverlayWorkMeta(detail.Work, detail.WorkMeta)
 	}
-	allShelves, _ := s.svc.ListShelves(user.ID)
+	allShelves, err := s.svc.ListShelves(user.ID)
+	if err != nil {
+		s.renderError(w, r, http.StatusInternalServerError, "Unable to load shelves.")
+		return
+	}
 
 	isOLWork := isOLWorkKey(detail.Work.Key)
 	showRemoteEditions := isOLWork && detail.HasUserBook && r.URL.Query().Get("editions") == "1"
@@ -1964,6 +1987,10 @@ func (s *Server) handleAddGet(w http.ResponseWriter, r *http.Request) {
 				IncludeRemote: true,
 			})
 			if err != nil {
+				if errors.Is(err, store.ErrCorrupt) || errors.Is(err, os.ErrClosed) {
+					s.renderError(w, r, http.StatusInternalServerError, "Unable to load library.")
+					return
+				}
 				searchErr = "Remote Open Library search had an error; showing available matches."
 			}
 			hits = s.toAddHitViews(res.Hits, isLive)
@@ -1974,20 +2001,23 @@ func (s *Server) handleAddGet(w http.ResponseWriter, r *http.Request) {
 				if ed, found := s.st.FindEditionByISBN(isbn); found {
 					if work, ok := s.st.GetWork(ed.WorkID); ok {
 						hit := catalog.SearchHit{Work: work, Edition: ed}
-						_ = s.st.ViewLibrary(user.ID, func(v store.LibraryView) error {
+						if err := s.st.ViewLibrary(user.ID, func(v store.LibraryView) error {
 							if ub, inLib := v.GetBook(work.ID); inLib {
 								hit.InLibrary = true
 								hit.UserStatus = ub.Status
 							}
 							return nil
-						})
+						}); err != nil {
+							s.renderError(w, r, http.StatusInternalServerError, "Unable to load library.")
+							return
+						}
 						raw = append(raw, hit)
 					}
 				}
 			} else {
 				works := s.st.SearchWorks(query, 24)
 				raw = make([]catalog.SearchHit, 0, len(works))
-				_ = s.st.ViewLibrary(user.ID, func(v store.LibraryView) error {
+				if err := s.st.ViewLibrary(user.ID, func(v store.LibraryView) error {
 					for _, work := range works {
 						eds := s.st.ListEditions(work.ID)
 						var ed model.Edition
@@ -2002,7 +2032,10 @@ func (s *Server) handleAddGet(w http.ResponseWriter, r *http.Request) {
 						raw = append(raw, hit)
 					}
 					return nil
-				})
+				}); err != nil {
+					s.renderError(w, r, http.StatusInternalServerError, "Unable to load library.")
+					return
+				}
 			}
 			hits = s.toAddHitViews(raw, isLive)
 		}
@@ -2295,7 +2328,7 @@ func (s *Server) handleImportGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var jobs []importJobView
-	_ = s.st.ViewLibrary(user.ID, func(v store.LibraryView) error {
+	if err := s.st.ViewLibrary(user.ID, func(v store.LibraryView) error {
 		v.ImportJobs(func(j model.ImportJob) bool {
 			jobs = append(jobs, importJobView{
 				ImportJob:   j,
@@ -2305,7 +2338,10 @@ func (s *Server) handleImportGet(w http.ResponseWriter, r *http.Request) {
 			return true
 		})
 		return nil
-	})
+	}); err != nil {
+		s.renderError(w, r, http.StatusInternalServerError, "Unable to load import jobs.")
+		return
+	}
 	slices.Reverse(jobs)
 	data := struct {
 		pageBase
@@ -2444,7 +2480,7 @@ func (s *Server) handleImportDetail(w http.ResponseWriter, r *http.Request) {
 	}
 	var job model.ImportJob
 	var reviewRows []importRowView
-	_ = s.st.ViewLibrary(user.ID, func(v store.LibraryView) error {
+	if err := s.st.ViewLibrary(user.ID, func(v store.LibraryView) error {
 		v.ImportJobs(func(j model.ImportJob) bool {
 			if j.ID == jobID {
 				job = j
@@ -2477,7 +2513,10 @@ func (s *Server) handleImportDetail(w http.ResponseWriter, r *http.Request) {
 			return true
 		})
 		return nil
-	})
+	}); err != nil {
+		s.renderError(w, r, http.StatusInternalServerError, "Unable to load import job.")
+		return
+	}
 	if job.ID == 0 {
 		s.renderError(w, r, http.StatusNotFound, "Import job not found.")
 		return
@@ -2558,7 +2597,7 @@ func (s *Server) handleImportRematch(w http.ResponseWriter, r *http.Request) {
 	var job model.ImportJob
 	var found bool
 	var unresolvedTotal uint32
-	_ = s.st.ViewLibrary(user.ID, func(v store.LibraryView) error {
+	if err := s.st.ViewLibrary(user.ID, func(v store.LibraryView) error {
 		v.ImportJobs(func(j model.ImportJob) bool {
 			if j.ID == jobID {
 				job = j
@@ -2577,7 +2616,10 @@ func (s *Server) handleImportRematch(w http.ResponseWriter, r *http.Request) {
 			return true
 		})
 		return nil
-	})
+	}); err != nil {
+		s.renderError(w, r, http.StatusInternalServerError, "Unable to load import job.")
+		return
+	}
 	if !found {
 		s.renderError(w, r, http.StatusNotFound, "Import job not found.")
 		return
@@ -2789,10 +2831,18 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 
 	stats, err := s.svc.GetStats(user.ID, filter)
 	if err != nil {
-		s.renderError(w, r, http.StatusBadRequest, "Invalid stats filter.")
+		if errors.Is(err, store.ErrInvalid) || errors.Is(err, service.ErrInvalid) {
+			s.renderError(w, r, http.StatusBadRequest, "Invalid stats filter.")
+			return
+		}
+		s.renderError(w, r, http.StatusInternalServerError, "Unable to load stats.")
 		return
 	}
-	shelves, _ := s.svc.ListShelves(user.ID)
+	shelves, err := s.svc.ListShelves(user.ID)
+	if err != nil {
+		s.renderError(w, r, http.StatusInternalServerError, "Unable to load shelves.")
+		return
+	}
 
 	var maxRatingCount uint32
 	var ratings []ratingBucket
@@ -2980,7 +3030,11 @@ func (s *Server) handleSettingsGet(w http.ResponseWriter, r *http.Request) {
 	}
 	s.totpMu.Unlock()
 
-	shelves, _ := s.svc.ListShelves(user.ID)
+	shelves, err := s.svc.ListShelves(user.ID)
+	if err != nil {
+		s.renderError(w, r, http.StatusInternalServerError, "Unable to load shelves.")
+		return
+	}
 	tokens, _ := s.svc.ListAccessTokens(user.ID)
 	identities := s.st.ListAuthIdentities(user.ID)
 	newTokLabel, newTokRaw := s.popOneTimeToken(w, r, user.ID)

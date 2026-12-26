@@ -327,7 +327,10 @@ func (s *Store) gcUserGenerations() (deleted int, err error) {
 	}
 	var candidates []genCandidate
 	for _, se := range shardEntries {
-		if se.Type()&os.ModeSymlink != 0 || !se.IsDir() {
+		if se.Type()&os.ModeSymlink != 0 {
+			return 0, fmt.Errorf("%w: symlink %q inside users/", ErrCorrupt, se.Name())
+		}
+		if !se.IsDir() {
 			continue
 		}
 		if _, ok := parseUserShardName(se.Name()); !ok {

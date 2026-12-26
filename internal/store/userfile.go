@@ -634,7 +634,10 @@ func cleanupUserGenTemps(dir string) error {
 		return err
 	}
 	for _, se := range shards {
-		if !se.IsDir() || se.Type()&os.ModeSymlink != 0 {
+		if se.Type()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: symlink %q inside users/", ErrCorrupt, se.Name())
+		}
+		if !se.IsDir() {
 			continue
 		}
 		if _, ok := parseUserShardName(se.Name()); !ok {

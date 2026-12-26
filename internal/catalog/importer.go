@@ -170,6 +170,15 @@ func (c *Catalog) RunImportForJob(ctx context.Context, userID, jobID uint32, r i
 		lock.Unlock()
 		return model.ImportJob{}, store.ErrConflict
 	}
+	c.imports.Store(jobID, true)
+	c.writeMu.Unlock()
+	started := false
+	defer func() {
+		if !started {
+			c.imports.Delete(jobID)
+		}
+	}()
+
 	var job model.ImportJob
 	err := c.st.ViewLibrary(userID, func(v store.LibraryView) error {
 		v.ImportJobs(func(j model.ImportJob) bool {
@@ -185,12 +194,10 @@ func (c *Catalog) RunImportForJob(ctx context.Context, userID, jobID uint32, r i
 		return nil
 	})
 	if err != nil {
-		c.writeMu.Unlock()
 		lock.Unlock()
 		return model.ImportJob{}, err
 	}
 	if job.Status != model.ImportPending && job.Status != model.ImportRunning {
-		c.writeMu.Unlock()
 		lock.Unlock()
 		return model.ImportJob{}, store.ErrConflict
 	}
@@ -200,7 +207,6 @@ func (c *Catalog) RunImportForJob(ctx context.Context, userID, jobID uint32, r i
 		job.ErrorText = err.Error()
 		job.CompletedAt = c.opts.Now().Unix()
 		saved, saveErr := c.st.PutImportJob(userID, job)
-		c.writeMu.Unlock()
 		lock.Unlock()
 		if saveErr == nil {
 			job = saved
@@ -212,13 +218,11 @@ func (c *Catalog) RunImportForJob(ctx context.Context, userID, jobID uint32, r i
 	job.ErrorText = ""
 	saved, saveErr := c.st.PutImportJob(userID, job)
 	if saveErr != nil {
-		c.writeMu.Unlock()
 		lock.Unlock()
 		return job, saveErr
 	}
 	job = saved
-	c.imports.Store(job.ID, true)
-	c.writeMu.Unlock()
+	started = true
 	lock.Unlock()
 	defer c.imports.Delete(job.ID)
 
@@ -555,6 +559,10 @@ func (c *Catalog) ReRunImportReview(ctx context.Context, userID, jobID uint32, o
 		c.writeMu.Unlock()
 		return model.ImportJob{}, store.ErrConflict
 	}
+	c.imports.Store(jobID, true)
+	c.writeMu.Unlock()
+	defer c.imports.Delete(jobID)
+
 	var job model.ImportJob
 	var items []parsedImportRow
 	err := c.st.ViewLibrary(userID, func(v store.LibraryView) error {
@@ -582,11 +590,9 @@ func (c *Catalog) ReRunImportReview(ctx context.Context, userID, jobID uint32, o
 		return nil
 	})
 	if err != nil {
-		c.writeMu.Unlock()
 		return model.ImportJob{}, err
 	}
 	if job.Status == model.ImportFailed || job.Status == model.ImportCompleted {
-		c.writeMu.Unlock()
 		return model.ImportJob{}, store.ErrConflict
 	}
 	job.Status = model.ImportRunning
@@ -594,12 +600,8 @@ func (c *Catalog) ReRunImportReview(ctx context.Context, userID, jobID uint32, o
 	if saved, saveErr := c.st.PutImportJob(userID, job); saveErr == nil {
 		job = saved
 	} else {
-		c.writeMu.Unlock()
 		return model.ImportJob{}, saveErr
 	}
-	c.imports.Store(jobID, true)
-	c.writeMu.Unlock()
-	defer c.imports.Delete(jobID)
 
 	lookupCtx := context.WithValue(ctx, importLookup{}, true)
 	runErr := c.processImportItems(lookupCtx, &job, items, true, onProgress)
