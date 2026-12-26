@@ -278,11 +278,18 @@ func verifyCrashValues[V any](t *testing.T, want map[uint32]V, get func(uint32) 
 	}
 }
 
-func crashFind[V any](libs []*userLibrary, id uint32, find func(*userLibrary, uint32) (uint32, bool), records func(*userLibrary) []V) (v V, ok bool) {
-	for _, lib := range libs[1:] {
-		if idx, found := find(lib, id); found {
-			return records(lib)[idx], true
+func crashFind[V any](t *testing.T, s *Store, id uint32, find func(*userLibrary, uint32) (uint32, bool), records func(*userLibrary) []V) (v V, ok bool) {
+	t.Helper()
+	for uid := uint32(1); int(uid) < len(s.libs); uid++ {
+		slot, err := s.pinHotLibrary(uid)
+		check(t, err)
+		idx, found := find(slot.lib, id)
+		if found {
+			v = records(slot.lib)[idx]
+			s.unpinLibrary(slot)
+			return v, true
 		}
+		s.unpinLibrary(slot)
 	}
 	return v, false
 }
@@ -293,12 +300,12 @@ func verifyCrashReceipts(t *testing.T, s *Store, o oracleState) {
 	verifyCrashValues(t, o.editions, s.GetEdition)
 	verifyCrashValues(t, o.users, s.GetUser)
 	verifyCrashValues(t, o.books, func(id uint32) (model.UserBook, bool) {
-		return crashFind(s.libs, id, (*userLibrary).bookIndex, func(l *userLibrary) []model.UserBook { return l.books })
+		return crashFind(t, s, id, (*userLibrary).bookIndex, func(l *userLibrary) []model.UserBook { return l.books })
 	})
 	verifyCrashValues(t, o.reads, func(id uint32) (model.ReadThrough, bool) {
-		return crashFind(s.libs, id, (*userLibrary).readIndex, func(l *userLibrary) []model.ReadThrough { return l.reads })
+		return crashFind(t, s, id, (*userLibrary).readIndex, func(l *userLibrary) []model.ReadThrough { return l.reads })
 	})
 	verifyCrashValues(t, o.logs, func(id uint32) (model.ProgressLog, bool) {
-		return crashFind(s.libs, id, (*userLibrary).logIndex, func(l *userLibrary) []model.ProgressLog { return l.logs })
+		return crashFind(t, s, id, (*userLibrary).logIndex, func(l *userLibrary) []model.ProgressLog { return l.logs })
 	})
 }

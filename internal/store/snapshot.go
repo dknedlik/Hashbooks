@@ -24,18 +24,83 @@ const (
 	snapHeader    = 16
 	recHeader     = 5
 	snapVersionV1 = 1
+	snapVersionV2 = 2
 )
+
+type snapshotMeta struct {
+	version    uint32
+	lsn        uint64
+	size       uint64
+	crc        uint32
+	globalSeq  globalSeqRecord
+	userGenCnt int
+}
+
+type snapshotReadOpts struct {
+	store     *Store
+	checkTLV  bool
+	needsTOTP *bool
+	onUserGen func(userGenDesc) error
+}
 
 func (s *Store) Compact() error {
 	if !s.enterOp() {
 		return os.ErrClosed
 	}
 	defer s.leaveOp()
-	now := time.Now().Unix()
-	snapLSN, snapSize, snapCRC, snapWorks, snapEditions, deltaDocs, baseSearch, saveSidecar, err := s.compactLocked(now)
+
+	// Reject poisoned or closed stores before performing Phase A flushes.
+	s.walMu.Lock()
+	err := s.writable()
+	s.walMu.Unlock()
 	if err != nil {
 		return err
 	}
+
+	now := time.Now().Unix()
+
+	// Phase A (outside walMu): durably pre-flush currently dirty users and
+	// structurally verify + durably sync reused clean generations before entering walMu (B3, B6).
+	verified, err := s.preflushDirtyUsers(true)
+	if err != nil {
+		return err
+	}
+	if verified == nil {
+		verified = make(map[userGenKey]struct{})
+	}
+	preCheck := s.snapshotActiveGenList(true)
+	if len(preCheck) > 0 {
+		verifyErr := func() error {
+			defer s.unpinGens(preCheck)
+			for _, d := range preCheck {
+				key := userGenKey{userID: d.userID, gen: d.gen}
+				if _, ok := verified[key]; ok {
+					continue
+				}
+				if err := s.ensureGenDurable(d.userID, d.gen); err != nil {
+					return err
+				}
+				if err := verifyUserGenFileStructural(userGenPath(s.dir, d.userID, d.gen), d); err != nil {
+					return err
+				}
+				verified[key] = struct{}{}
+			}
+			return nil
+		}()
+		if verifyErr != nil {
+			return verifyErr
+		}
+	}
+
+	// Phase B (inside walMu): flush any newly-dirtied users, verify any unverified
+	// generations, write v2 snapshot.tmp, verify, preserve snapshot.prev.bin,
+	// rename, syncDir, truncate WAL, promote gens.
+	snapLSN, snapSize, snapCRC, snapWorks, snapEditions, deltaDocs, baseSearch, saveSidecar, err := s.compactLocked(now, verified)
+	if err != nil {
+		return err
+	}
+
+	// Phase C (outside walMu, still under opWG): refresh search sidecar & GC old gens.
 	if saveSidecar {
 		defer s.sidecarWG.Done()
 		_ = s.saveSearchSidecar(snapLSN, snapSize, snapCRC, snapWorks, snapEditions, baseSearch)
@@ -44,15 +109,63 @@ func (s *Store) Compact() error {
 			return err
 		}
 	}
+	if _, gcErr := s.gcUserGenerations(); gcErr != nil {
+		s.recordBgErr(gcErr)
+	}
 	return nil
 }
 
-func (s *Store) compactLocked(now int64) (snapLSN, snapSize uint64, snapCRC, snapWorks, snapEditions uint32, deltaDocs int, baseSearch searchIndex, saveSidecar bool, err error) {
+func (s *Store) compactLocked(now int64, verified map[userGenKey]struct{}) (snapLSN, snapSize uint64, snapCRC, snapWorks, snapEditions uint32, deltaDocs int, baseSearch searchIndex, saveSidecar bool, err error) {
 	s.walMu.Lock()
 	defer s.walMu.Unlock()
 	if err = s.writable(); err != nil {
 		return 0, 0, 0, 0, 0, 0, searchIndex{}, false, err
 	}
+
+	// Flush any users dirtied since Phase A so every user is clean and durable at snapLSN.
+	// B1 happens-before: snapshotDirtyUserIDs() runs FIRST; any concurrent flush publishes
+	// activeGens BEFORE clearing dirtyUsers, so reading activeGens next is guaranteed fresh.
+	for _, uid := range s.snapshotDirtyUserIDs() {
+		if !exists(uid, len(s.libs)) {
+			continue
+		}
+		var desc userGenDesc
+		desc, err = s.flushSlotLocked(s.libs[uid])
+		if err != nil {
+			return 0, 0, 0, 0, 0, 0, searchIndex{}, false, err
+		}
+		if desc.gen != 0 && verified != nil {
+			verified[userGenKey{userID: desc.userID, gen: desc.gen}] = struct{}{}
+		}
+	}
+
+	manifestList := s.snapshotActiveGenList(false)
+	if err = s.validateManifestForPublish(manifestList, s.lsn.Load()); err != nil {
+		return 0, 0, 0, 0, 0, 0, searchIndex{}, false, err
+	}
+	// Ensure every generation referenced by the new checkpoint is durable (B3)
+	// and structurally intact on disk (B6) BEFORE overwriting snapshot.prev.bin or truncating WAL.
+	for _, d := range manifestList {
+		key := userGenKey{userID: d.userID, gen: d.gen}
+		if _, ok := verified[key]; ok {
+			continue
+		}
+		if err = s.ensureGenDurable(d.userID, d.gen); err != nil {
+			return 0, 0, 0, 0, 0, 0, searchIndex{}, false, err
+		}
+		if err = verifyUserGenFileStructural(userGenPath(s.dir, d.userID, d.gen), d); err != nil {
+			return 0, 0, 0, 0, 0, 0, searchIndex{}, false, err
+		}
+	}
+
+	var manifestMap map[uint32]userGenDesc
+	if len(manifestList) > 0 {
+		manifestMap = make(map[uint32]userGenDesc, len(manifestList))
+		for _, d := range manifestList {
+			manifestMap[d.userID] = d
+		}
+	}
+
 	tmp := filepath.Join(s.dir, "snapshot.tmp")
 	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
@@ -63,7 +176,7 @@ func (s *Store) compactLocked(now int64) (snapLSN, snapSize uint64, snapCRC, sna
 		err = s.fault("compact.write")
 	}
 	if err == nil {
-		err = s.writeSnapshot(f, now)
+		err = s.writeSnapshotV2(f, now, manifestList)
 	}
 	if err == nil && s.fault != nil {
 		err = s.fault("compact.sync")
@@ -79,20 +192,25 @@ func (s *Store) compactLocked(now int64) (snapLSN, snapSize uint64, snapCRC, sna
 			return 0, 0, 0, 0, 0, 0, searchIndex{}, false, fmt.Errorf("%w: snapshot verification: %v", ErrCorrupt, err)
 		}
 	}
-	if _, snapSize, snapCRC, err = readSnapshotInfo(tmp, nil, false, nil); err != nil {
+	meta, err := readSnapshotMeta(tmp, snapshotReadOpts{})
+	if err != nil {
 		return 0, 0, 0, 0, 0, 0, searchIndex{}, false, fmt.Errorf("%w: snapshot verification: %v", ErrCorrupt, err)
 	}
+	snapSize, snapCRC = meta.size, meta.crc
 	if s.fault != nil {
 		if err := s.fault("compact.rename"); err != nil {
 			return 0, 0, 0, 0, 0, 0, searchIndex{}, false, err
 		}
 	}
-	if err := preserveSnapshot(s.dir); err != nil {
+	preservedPrev, err := preserveSnapshot(s.dir)
+	if err != nil {
 		return 0, 0, 0, 0, 0, 0, searchIndex{}, false, err
 	}
 	if err := os.Rename(tmp, filepath.Join(s.dir, "snapshot.bin")); err != nil {
 		return 0, 0, 0, 0, 0, 0, searchIndex{}, false, err
 	}
+	// Promote manifest generations under genMu immediately upon snapshot publication.
+	s.promoteCurrentGens(manifestMap, preservedPrev)
 	if err := syncDir(s.dir); err != nil {
 		s.failed = err
 		return 0, 0, 0, 0, 0, 0, searchIndex{}, false, err
@@ -141,31 +259,111 @@ func (s *Store) compactLocked(now int64) (snapLSN, snapSize uint64, snapCRC, sna
 	return snapLSN, snapSize, snapCRC, snapWorks, snapEditions, deltaDocs, baseSearch, saveSidecar, nil
 }
 
-func preserveSnapshot(dir string) error {
+// compactV1 writes a legacy monolithic PZS1 v1 snapshot (used only by regenGoldenV1).
+func (s *Store) compactV1() error {
+	if !s.enterOp() {
+		return os.ErrClosed
+	}
+	defer s.leaveOp()
+	s.walMu.Lock()
+	defer s.walMu.Unlock()
+	if err := s.writable(); err != nil {
+		return err
+	}
+	tmp := filepath.Join(s.dir, "snapshot.tmp")
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(tmp) }()
+	err = s.writeSnapshotV1(f, time.Now().Unix())
+	if err == nil {
+		err = f.Sync()
+	}
+	if err = errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	if _, err := readSnapshot(tmp, nil); err != nil {
+		return fmt.Errorf("%w: snapshot verification: %v", ErrCorrupt, err)
+	}
+	if _, err := preserveSnapshot(s.dir); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, filepath.Join(s.dir, "snapshot.bin")); err != nil {
+		return err
+	}
+	if err := syncDir(s.dir); err != nil {
+		s.failed = err
+		return err
+	}
+	if err := errors.Join(s.wal.Truncate(0), s.wal.Sync()); err != nil {
+		s.failed = err
+		return err
+	}
+	s.setWALEnd(0)
+	return nil
+}
+
+func validUserGenByteBounds(d userGenDesc) bool {
+	if d.byteLen < userFileMinSize {
+		return false
+	}
+	totalPrimary := uint64(d.bookCount) + uint64(d.readCount) + uint64(d.logCount) + uint64(d.jobCount)
+	return totalPrimary <= (d.byteLen-userFileMinSize)/userFileMinRecBytes
+}
+
+func (s *Store) validateManifestForPublish(manifest []userGenDesc, snapLSN uint64) error {
+	var sumBooks, sumReads, sumLogs, sumJobs uint64
+	lastGen := s.lastGen.Load()
+	var prevUser uint32
+	for _, d := range manifest {
+		if d.userID == 0 || !exists(d.userID, len(s.users)) || d.userID <= prevUser {
+			return fmt.Errorf("%w: invalid manifest user %d", ErrCorrupt, d.userID)
+		}
+		if d.gen == 0 || d.gen > lastGen || d.includedLSN > snapLSN || !validUserGenByteBounds(d) {
+			return fmt.Errorf("%w: invalid manifest descriptor for user %d", ErrCorrupt, d.userID)
+		}
+		if d.activeImportCount > d.jobCount {
+			return fmt.Errorf("%w: invalid activeImportCount for user %d", ErrCorrupt, d.userID)
+		}
+		prevUser = d.userID
+		sumBooks += uint64(d.bookCount)
+		sumReads += uint64(d.readCount)
+		sumLogs += uint64(d.logCount)
+		sumJobs += uint64(d.jobCount)
+	}
+	if sumBooks != uint64(s.maxBookID) || sumReads != uint64(s.maxReadID) ||
+		sumLogs != uint64(s.maxLogID) || sumJobs != uint64(s.maxJobID) {
+		return fmt.Errorf("%w: manifest count totals mismatch global high-water counters", ErrCorrupt)
+	}
+	return nil
+}
+
+func preserveSnapshot(dir string) (bool, error) {
 	snap := filepath.Join(dir, "snapshot.bin")
 	if _, err := os.Stat(snap); errors.Is(err, os.ErrNotExist) {
-		return nil
+		return false, nil
 	} else if err != nil {
-		return err
+		return false, err
 	}
 	tmp := filepath.Join(dir, "snapshot.prev.tmp")
 	if err := os.Remove(tmp); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+		return false, err
 	}
 	defer func() { _ = os.Remove(tmp) }()
 	if err := os.Link(snap, tmp); err != nil {
 		if err := copySyncedFile(snap, tmp); err != nil {
-			return err
+			return false, err
 		}
 	}
 	if err := os.Rename(tmp, filepath.Join(dir, "snapshot.prev.bin")); err != nil {
-		return err
+		return false, err
 	}
 	// Renaming two hard links to the same inode can leave tmp in place.
 	if err := os.Remove(tmp); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+		return false, err
 	}
-	return syncDir(dir)
+	return true, syncDir(dir)
 }
 
 func syncDir(dir string) error {
@@ -213,12 +411,12 @@ func (s *Store) writeOrderedBooks(w *snapshotWriter) error {
 	var total uint64
 	var cursors []mergeCursor
 	for i := 1; i < len(s.libs); i++ {
-		books := s.libs[i].books
-		if len(books) <= 1 {
+		lib := s.libs[i].lib
+		if lib == nil || len(lib.books) <= 1 {
 			continue
 		}
-		total += uint64(len(books) - 1)
-		cursors = append(cursors, mergeCursor{libIdx: uint32(i), itemIdx: 1, id: books[1].ID})
+		total += uint64(len(lib.books) - 1)
+		cursors = append(cursors, mergeCursor{libIdx: uint32(i), itemIdx: 1, id: lib.books[1].ID})
 	}
 	if total != uint64(s.maxBookID) {
 		return ErrCorrupt
@@ -233,7 +431,7 @@ func (s *Store) writeOrderedBooks(w *snapshotWriter) error {
 		if c.id != expected {
 			return ErrCorrupt
 		}
-		books := s.libs[c.libIdx].books
+		books := s.libs[c.libIdx].lib.books
 		w.record(opBook, &books[c.itemIdx])
 		if w.err != nil {
 			return w.err
@@ -263,12 +461,12 @@ func (s *Store) writeOrderedReads(w *snapshotWriter) error {
 	var total uint64
 	var cursors []mergeCursor
 	for i := 1; i < len(s.libs); i++ {
-		reads := s.libs[i].reads
-		if len(reads) <= 1 {
+		lib := s.libs[i].lib
+		if lib == nil || len(lib.reads) <= 1 {
 			continue
 		}
-		total += uint64(len(reads) - 1)
-		cursors = append(cursors, mergeCursor{libIdx: uint32(i), itemIdx: 1, id: reads[1].ID})
+		total += uint64(len(lib.reads) - 1)
+		cursors = append(cursors, mergeCursor{libIdx: uint32(i), itemIdx: 1, id: lib.reads[1].ID})
 	}
 	if total != uint64(s.maxReadID) {
 		return ErrCorrupt
@@ -283,7 +481,7 @@ func (s *Store) writeOrderedReads(w *snapshotWriter) error {
 		if c.id != expected {
 			return ErrCorrupt
 		}
-		reads := s.libs[c.libIdx].reads
+		reads := s.libs[c.libIdx].lib.reads
 		w.record(opRead, &reads[c.itemIdx])
 		if w.err != nil {
 			return w.err
@@ -313,12 +511,12 @@ func (s *Store) writeOrderedLogs(w *snapshotWriter) error {
 	var total uint64
 	var cursors []mergeCursor
 	for i := 1; i < len(s.libs); i++ {
-		logs := s.libs[i].logs
-		if len(logs) <= 1 {
+		lib := s.libs[i].lib
+		if lib == nil || len(lib.logs) <= 1 {
 			continue
 		}
-		total += uint64(len(logs) - 1)
-		cursors = append(cursors, mergeCursor{libIdx: uint32(i), itemIdx: 1, id: logs[1].ID})
+		total += uint64(len(lib.logs) - 1)
+		cursors = append(cursors, mergeCursor{libIdx: uint32(i), itemIdx: 1, id: lib.logs[1].ID})
 	}
 	if total != uint64(s.maxLogID) {
 		return ErrCorrupt
@@ -333,7 +531,7 @@ func (s *Store) writeOrderedLogs(w *snapshotWriter) error {
 		if c.id != expected {
 			return ErrCorrupt
 		}
-		logs := s.libs[c.libIdx].logs
+		logs := s.libs[c.libIdx].lib.logs
 		// Keep v1 snapshot logs as *model.ProgressLog (no tag 6) for golden/v1 compatibility.
 		w.record(opLog, &logs[c.itemIdx])
 		if w.err != nil {
@@ -364,12 +562,12 @@ func (s *Store) writeOrderedJobs(w *snapshotWriter) error {
 	var total uint64
 	var cursors []mergeCursor
 	for i := 1; i < len(s.libs); i++ {
-		jobs := s.libs[i].jobs
-		if len(jobs) == 0 {
+		lib := s.libs[i].lib
+		if lib == nil || len(lib.jobs) == 0 {
 			continue
 		}
-		total += uint64(len(jobs))
-		cursors = append(cursors, mergeCursor{libIdx: uint32(i), itemIdx: 0, id: jobs[0].ID})
+		total += uint64(len(lib.jobs))
+		cursors = append(cursors, mergeCursor{libIdx: uint32(i), itemIdx: 0, id: lib.jobs[0].ID})
 	}
 	if total != uint64(s.maxJobID) {
 		return ErrCorrupt
@@ -384,7 +582,7 @@ func (s *Store) writeOrderedJobs(w *snapshotWriter) error {
 		if c.id != expected {
 			return ErrCorrupt
 		}
-		lib := s.libs[c.libIdx]
+		lib := s.libs[c.libIdx].lib
 		job := &lib.jobs[c.itemIdx]
 		w.record(opImportJob, job)
 		if w.err != nil {
@@ -452,11 +650,83 @@ func (w *snapshotWriter) write(p []byte) {
 	w.sum.Write(p)
 }
 
-func (s *Store) writeSnapshot(f *os.File, now int64) error {
-	w := snapshotWriter{buf: bufio.NewWriterSize(f, 64<<10), sum: crc32.NewIEEE()}
+// writeSnapshotV2 emits a versioned PZS1 v2 snapshot manifest referencing
+// immutable per-user PZU1 generation files via recUserGen descriptors.
+// Callers must hold walMu (or own Store exclusively).
+func (s *Store) writeSnapshotV2(f *os.File, now int64, manifest []userGenDesc) error {
+	if err := s.validateManifestForPublish(manifest, s.lsn.Load()); err != nil {
+		return err
+	}
+	bw := getBufioWriter(f)
+	defer putBufioWriter(bw)
+	w := snapshotWriter{buf: bw, sum: crc32.NewIEEE()}
 	var header [snapHeader]byte
 	copy(header[:], snapMagic)
-	header[4] = snapVersionV1
+	byteOrder.PutUint32(header[4:8], snapVersionV2)
+	byteOrder.PutUint64(header[8:], s.lsn.Load())
+	w.write(header[:])
+
+	total := s.recordCounts()
+	w.record(recCounts, &total)
+
+	gseq := globalSeqRecord{
+		maxBookID: s.maxBookID,
+		maxReadID: s.maxReadID,
+		maxLogID:  s.maxLogID,
+		maxJobID:  s.maxJobID,
+		lastGen:   s.lastGen.Load(),
+	}
+	w.record(recGlobalSeq, &gseq)
+
+	for i := 1; i < len(s.works) && w.err == nil; i++ {
+		work, _ := s.getWork(uint32(i))
+		w.record(opWork, &work)
+	}
+	for i := 1; i < len(s.editions) && w.err == nil; i++ {
+		edition, _ := s.getEdition(uint32(i))
+		w.record(opEdition, &edition)
+	}
+	for i := 1; i < len(s.works) && w.err == nil; i++ {
+		id := uint32(i)
+		meta := s.workMeta[id]
+		if hasWorkMeta(meta) {
+			plain := meta
+			plain.Classification = model.Classification{}
+			w.record(opWorkMeta, &plain)
+		}
+		if s.works[i].classified() {
+			w.record(opClassification, &classificationRecord{id, meta.Classification})
+		}
+	}
+	for i := 1; i < len(s.users) && w.err == nil; i++ {
+		w.record(opUser, &s.users[i])
+	}
+	s.writeAccountSnapshot(&w, now)
+	for i := range manifest {
+		if w.err != nil {
+			break
+		}
+		desc := manifest[i]
+		w.record(recUserGen, &desc)
+	}
+	if w.err != nil {
+		return w.err
+	}
+	trailer := byteOrder.AppendUint32(w.scratch[:0], w.sum.Sum32())
+	if _, err := w.buf.Write(trailer); err != nil {
+		return err
+	}
+	return w.buf.Flush()
+}
+
+// writeSnapshotV1 emits the legacy monolithic PZS1 v1 snapshot (used only for golden v1).
+func (s *Store) writeSnapshotV1(f *os.File, now int64) error {
+	bw := getBufioWriter(f)
+	defer putBufioWriter(bw)
+	w := snapshotWriter{buf: bw, sum: crc32.NewIEEE()}
+	var header [snapHeader]byte
+	copy(header[:], snapMagic)
+	byteOrder.PutUint32(header[4:8], snapVersionV1)
 	byteOrder.PutUint64(header[8:], s.lsn.Load())
 	w.write(header[:])
 	total := s.recordCounts()
@@ -485,7 +755,7 @@ func (s *Store) writeSnapshot(f *os.File, now int64) error {
 	}
 	for i := 1; i < len(s.users) && w.err == nil; i++ {
 		w.record(opUser, &s.users[i])
-		lib := s.libs[i]
+		lib := s.libs[i].lib
 		var sizes [12]byte
 		byteOrder.PutUint32(sizes[:4], uint32(len(lib.books)-1))
 		byteOrder.PutUint32(sizes[4:8], uint32(len(lib.reads)-1))
@@ -553,9 +823,13 @@ func (s *Store) writeAccountSnapshot(w *snapshotWriter, now int64) {
 }
 
 func (s *Store) writeLibrarySnapshot(w *snapshotWriter) {
-	for user, lib := range s.libs[1:] {
+	for user, slot := range s.libs[1:] {
 		if w.err != nil {
 			return
+		}
+		lib := slot.lib
+		if lib == nil {
+			continue
 		}
 		id := uint32(user + 1)
 		for _, key := range slices.Sorted(maps.Keys(lib.bookText)) {
@@ -587,66 +861,122 @@ func (s *Store) writeLibrarySnapshot(w *snapshotWriter) {
 	}
 }
 
-func (s *Store) readCurrentSnapshot() error {
-	_, _, err := s.readCurrentSnapshotInfo()
-	return err
+func (s *Store) readCurrentSnapshotInfo() (size uint64, crc uint32, err error) {
+	meta, err := s.readCurrentSnapshotMeta()
+	return meta.size, meta.crc, err
 }
 
-func (s *Store) readCurrentSnapshotInfo() (size uint64, crc uint32, err error) {
-	_, size, crc, err = readSnapshotInfo(filepath.Join(s.dir, "snapshot.bin"), s, false, nil)
-	if !errors.Is(err, os.ErrNotExist) {
-		return size, crc, err
+func (s *Store) readCurrentSnapshotMeta() (snapshotMeta, error) {
+	meta, err := readSnapshotMeta(filepath.Join(s.dir, "snapshot.bin"), snapshotReadOpts{store: s})
+	if !errors.Is(err, os.ErrNotExist) || errors.Is(err, ErrCorrupt) {
+		return meta, err
 	}
 	_, prevErr := os.Lstat(filepath.Join(s.dir, "snapshot.prev.bin"))
 	if prevErr == nil {
-		return 0, 0, fmt.Errorf("%w: snapshot.bin is missing while snapshot.prev.bin exists", ErrCorrupt)
+		return snapshotMeta{}, fmt.Errorf("%w: snapshot.bin is missing while snapshot.prev.bin exists", ErrCorrupt)
 	}
 	if !errors.Is(prevErr, os.ErrNotExist) {
-		return 0, 0, prevErr
+		return snapshotMeta{}, prevErr
 	}
-	return 0, 0, err
+	return snapshotMeta{}, err
+}
+
+// loadPrevSnapshotGens reads snapshot.prev.bin (if it exists and is a valid v2 manifest)
+// to populate s.prevGens for Generation GC and advance s.lastGen past preserved gens.
+// Operational I/O errors fail closed (returning err) so GC never deletes prevGens (B8).
+func (s *Store) loadPrevSnapshotGens() error {
+	prevPath := filepath.Join(s.dir, "snapshot.prev.bin")
+	var prevGens map[uint32]userGenDesc
+	var maxGen uint64
+	meta, err := readSnapshotMeta(prevPath, snapshotReadOpts{
+		onUserGen: func(desc userGenDesc) error {
+			if prevGens == nil {
+				prevGens = make(map[uint32]userGenDesc)
+			}
+			prevGens[desc.userID] = desc
+			if desc.gen > maxGen {
+				maxGen = desc.gen
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, ErrCorrupt) {
+			return nil
+		}
+		return fmt.Errorf("read snapshot.prev.bin: %w", err)
+	}
+	if meta.version != snapVersionV2 {
+		return nil
+	}
+	if meta.globalSeq.lastGen > maxGen {
+		maxGen = meta.globalSeq.lastGen
+	}
+	s.advanceLastGen(maxGen)
+	s.genMu.Lock()
+	s.prevGens = prevGens
+	s.genMu.Unlock()
+	return nil
 }
 
 // With no destination, verify the framing, counts and checksum without loading records.
 func readSnapshot(path string, s *Store) (uint64, error) {
-	lsn, _, _, err := readSnapshotInfo(path, s, false, nil)
-	return lsn, err
-}
-
-func readSnapshotCore(path string, s *Store, checkTLV bool, needsTOTP *bool) (uint64, error) {
-	lsn, _, _, err := readSnapshotInfo(path, s, checkTLV, needsTOTP)
-	return lsn, err
+	meta, err := readSnapshotMeta(path, snapshotReadOpts{store: s})
+	return meta.lsn, err
 }
 
 func readSnapshotInfo(path string, s *Store, checkTLV bool, needsTOTP *bool) (uint64, uint64, uint32, error) {
+	meta, err := readSnapshotMeta(path, snapshotReadOpts{store: s, checkTLV: checkTLV, needsTOTP: needsTOTP})
+	return meta.lsn, meta.size, meta.crc, err
+}
+
+func readSnapshotMeta(path string, opts snapshotReadOpts) (snapshotMeta, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return 0, 0, 0, err
+		return snapshotMeta{}, err
 	}
 	defer func() { _ = f.Close() }()
 
 	info, err := f.Stat()
 	if err != nil {
-		return 0, 0, 0, err
+		return snapshotMeta{}, err
 	}
 	end := info.Size() - crcSize
 	if end < snapHeader {
-		return 0, 0, 0, fmt.Errorf("%w: short snapshot", ErrCorrupt)
+		return snapshotMeta{}, fmt.Errorf("%w: short snapshot", ErrCorrupt)
 	}
-	buf := bufio.NewReaderSize(f, 64<<10)
+	buf := getBufioReader(f)
+	defer putBufioReader(buf)
 	body := &io.LimitedReader{R: buf, N: end}
 	sum := crc32.NewIEEE()
 	reader := io.TeeReader(body, sum)
 	var header [snapHeader]byte
 	if _, err := io.ReadFull(reader, header[:]); err != nil ||
 		string(header[:4]) != snapMagic {
-		return 0, 0, 0, fmt.Errorf("%w: snapshot header", ErrCorrupt)
+		return snapshotMeta{}, fmt.Errorf("%w: snapshot header", ErrCorrupt)
 	}
 	format := byteOrder.Uint32(header[4:8])
-	if format != snapVersionV1 {
-		return 0, 0, 0, fmt.Errorf("%w: snapshot version", ErrCorrupt)
-	}
 	lsn := byteOrder.Uint64(header[8:])
+	switch format {
+	case snapVersionV1:
+		return readSnapshotBodyV1(reader, body, buf, sum, uint64(info.Size()), lsn, opts)
+	case snapVersionV2:
+		return readSnapshotBodyV2(reader, body, buf, sum, uint64(info.Size()), lsn, opts)
+	default:
+		return snapshotMeta{}, fmt.Errorf("%w: snapshot version %d", ErrCorrupt, format)
+	}
+}
+
+func readSnapshotBodyV1(
+	reader io.Reader,
+	body *io.LimitedReader,
+	buf *bufio.Reader,
+	sum hash.Hash32,
+	fileSize uint64,
+	lsn uint64,
+	opts snapshotReadOpts,
+) (snapshotMeta, error) {
+	s := opts.store
 	var total, seen counts
 	var sparseLast [2]uint32
 	var libraryRemaining [3]uint32
@@ -656,25 +986,25 @@ func readSnapshotInfo(path string, s *Store, checkTLV bool, needsTOTP *bool) (ui
 	var payload []byte
 	for body.N != 0 {
 		if _, err := io.ReadFull(reader, entry[:]); err != nil {
-			return 0, 0, 0, fmt.Errorf("%w: snapshot record header: %v", ErrCorrupt, err)
+			return snapshotMeta{}, fmt.Errorf("%w: snapshot record header: %v", ErrCorrupt, err)
 		}
 		size := int64(byteOrder.Uint32(entry[1:]))
 		if size > body.N || size > maxPayload {
-			return 0, 0, 0, fmt.Errorf("%w: snapshot record length", ErrCorrupt)
+			return snapshotMeta{}, fmt.Errorf("%w: snapshot record length", ErrCorrupt)
 		}
 		payload = resize(payload, int(size))
 		if _, err := io.ReadFull(reader, payload); err != nil {
-			return 0, 0, 0, fmt.Errorf("%w: snapshot record: %v", ErrCorrupt, err)
+			return snapshotMeta{}, fmt.Errorf("%w: snapshot record: %v", ErrCorrupt, err)
 		}
 		if entry[0] == recCounts {
 			c := codec{src: payload, decoding: true}
 			c.counts(&total)
 			if haveCounts || c.bad {
-				return 0, 0, 0, fmt.Errorf("%w: snapshot record counts", ErrCorrupt)
+				return snapshotMeta{}, fmt.Errorf("%w: snapshot record counts", ErrCorrupt)
 			}
 			haveCounts = true
 			if err := checkSnapshotCounts(total, body.N); err != nil {
-				return 0, 0, 0, err
+				return snapshotMeta{}, err
 			}
 			if s != nil {
 				s.reserveSnapshot(total)
@@ -684,63 +1014,274 @@ func readSnapshotInfo(path string, s *Store, checkTLV bool, needsTOTP *bool) (ui
 		}
 		op := entry[0]
 		if !haveCounts || !validSnapshotOp(op) {
-			return 0, 0, 0, fmt.Errorf("%w: snapshot record type %d", ErrCorrupt, op)
+			return snapshotMeta{}, fmt.Errorf("%w: snapshot record type %d", ErrCorrupt, op)
 		}
 		switch op {
 		case opWork, opEdition, opUser, opBook, opRead, opLog:
 			i := op - opWork
 			if seen[i] >= total[i] {
-				return 0, 0, 0, fmt.Errorf("%w: snapshot record counts", ErrCorrupt)
+				return snapshotMeta{}, fmt.Errorf("%w: snapshot record counts", ErrCorrupt)
 			}
 			seen[i]++
 		}
 		if s != nil {
-			if err := s.applyPayload(op, payload, true, &sparseLast); err != nil {
-				return 0, 0, 0, fmt.Errorf("%w: snapshot record type %d: %v", ErrCorrupt, op, err)
+			if err := s.applyPayloadLSN(op, payload, true, &sparseLast, lsn); err != nil {
+				return snapshotMeta{}, fmt.Errorf("%w: snapshot record type %d: %v", ErrCorrupt, op, err)
 			}
-		} else if checkTLV {
-			if op == opUser && needsTOTP != nil {
+		} else if opts.checkTLV {
+			if op == opUser && opts.needsTOTP != nil {
 				hasTOTP, ok := hasNonEmptyTag(payload, 8)
 				if !ok {
-					return 0, 0, 0, fmt.Errorf("%w: snapshot record type %d TLV framing", ErrCorrupt, op)
+					return snapshotMeta{}, fmt.Errorf("%w: snapshot record type %d TLV framing", ErrCorrupt, op)
 				}
 				if hasTOTP {
-					*needsTOTP = true
+					*opts.needsTOTP = true
 				}
 			} else if !validateTLVFraming(payload) {
-				return 0, 0, 0, fmt.Errorf("%w: snapshot record type %d TLV framing", ErrCorrupt, op)
+				return snapshotMeta{}, fmt.Errorf("%w: snapshot record type %d TLV framing", ErrCorrupt, op)
 			}
 		}
 		if op == opUser {
 			if _, err := io.ReadFull(reader, sizes[:]); err != nil {
-				return 0, 0, 0, fmt.Errorf("%w: snapshot library counts: %v", ErrCorrupt, err)
+				return snapshotMeta{}, fmt.Errorf("%w: snapshot library counts: %v", ErrCorrupt, err)
 			}
 			var n [3]int
 			for i := range n {
 				count := byteOrder.Uint32(sizes[i*4:])
 				if count > libraryRemaining[i] {
-					return 0, 0, 0, fmt.Errorf("%w: snapshot library counts", ErrCorrupt)
+					return snapshotMeta{}, fmt.Errorf("%w: snapshot library counts", ErrCorrupt)
 				}
 				libraryRemaining[i] -= count
 				n[i] = int(count) + 1
 			}
 			if s != nil {
-				s.libs[len(s.libs)-1].reserveSnapshot(n)
+				s.libs[len(s.libs)-1].lib.reserveSnapshot(n)
 			}
 		}
 	}
 	if !haveCounts || total != seen || libraryRemaining != [3]uint32{} {
-		return 0, 0, 0, fmt.Errorf("%w: snapshot record counts", ErrCorrupt)
+		return snapshotMeta{}, fmt.Errorf("%w: snapshot record counts", ErrCorrupt)
 	}
 	var trailer [crcSize]byte
 	crc := sum.Sum32()
 	if _, err := io.ReadFull(buf, trailer[:]); err != nil || crc != byteOrder.Uint32(trailer[:]) {
-		return 0, 0, 0, fmt.Errorf("%w: snapshot checksum", ErrCorrupt)
+		return snapshotMeta{}, fmt.Errorf("%w: snapshot checksum", ErrCorrupt)
+	}
+	if s != nil {
+		s.lsn.Store(lsn)
+		// Legacy v1 users have no PZU1 generation yet; mark populated libraries dirty
+		// so subsequent Compact()/Backup()/eviction persist them as immutable PZU1 files.
+		for _, slot := range s.libs[1:] {
+			if slot.lib != nil && slot.lib.hasPersistedState() {
+				slot.lastMutLSN = lsn
+				if !slot.dirty {
+					slot.dirty = true
+					if s.dirtyUsers == nil {
+						s.dirtyUsers = make(map[uint32]struct{})
+					}
+					s.dirtyUsers[slot.id] = struct{}{}
+				}
+			}
+		}
+	}
+	return snapshotMeta{
+		version: snapVersionV1,
+		lsn:     lsn,
+		size:    fileSize,
+		crc:     crc,
+	}, nil
+}
+
+func readSnapshotBodyV2(
+	reader io.Reader,
+	body *io.LimitedReader,
+	buf *bufio.Reader,
+	sum hash.Hash32,
+	fileSize uint64,
+	lsn uint64,
+	opts snapshotReadOpts,
+) (snapshotMeta, error) {
+	s := opts.store
+	if s != nil {
+		s.loadingSnapshotV2 = true
+		defer func() { s.loadingSnapshotV2 = false }()
+	}
+
+	var (
+		total         counts
+		seen          [3]uint32
+		gseq          globalSeqRecord
+		sparseLast    [2]uint32
+		haveCounts    bool
+		haveGlobalSeq bool
+		seenUserGen   bool
+		lastUserGenID uint32
+		userGenCnt    int
+		sumBooks      uint64
+		sumReads      uint64
+		sumLogs       uint64
+		sumJobs       uint64
+		entry         [recHeader]byte
+		payload       []byte
+	)
+
+	for body.N != 0 {
+		if _, err := io.ReadFull(reader, entry[:]); err != nil {
+			return snapshotMeta{}, fmt.Errorf("%w: snapshot record header: %v", ErrCorrupt, err)
+		}
+		size := int64(byteOrder.Uint32(entry[1:]))
+		if size > body.N || size > maxPayload {
+			return snapshotMeta{}, fmt.Errorf("%w: snapshot record length", ErrCorrupt)
+		}
+		payload = resize(payload, int(size))
+		if _, err := io.ReadFull(reader, payload); err != nil {
+			return snapshotMeta{}, fmt.Errorf("%w: snapshot record: %v", ErrCorrupt, err)
+		}
+		op := entry[0]
+		switch op {
+		case recCounts:
+			c := codec{src: payload, decoding: true}
+			c.counts(&total)
+			if haveCounts || c.bad {
+				return snapshotMeta{}, fmt.Errorf("%w: snapshot v2 record counts", ErrCorrupt)
+			}
+			haveCounts = true
+			if err := checkSnapshotCountsV2(total, body.N); err != nil {
+				return snapshotMeta{}, err
+			}
+			if s != nil {
+				s.reserveSnapshotV2(total)
+			}
+			continue
+
+		case recGlobalSeq:
+			if !haveCounts || haveGlobalSeq || seenUserGen {
+				return snapshotMeta{}, fmt.Errorf("%w: snapshot v2 unexpected globalSeq", ErrCorrupt)
+			}
+			c := codec{src: payload, decoding: true}
+			c.globalSeqUnique(&gseq)
+			if c.bad {
+				return snapshotMeta{}, fmt.Errorf("%w: snapshot v2 globalSeq", ErrCorrupt)
+			}
+			if gseq.maxBookID != total[3] || gseq.maxReadID != total[4] || gseq.maxLogID != total[5] {
+				return snapshotMeta{}, fmt.Errorf("%w: snapshot v2 globalSeq mismatch with counts", ErrCorrupt)
+			}
+			haveGlobalSeq = true
+			if s != nil {
+				s.setMaxBookID(gseq.maxBookID)
+				s.setMaxReadID(gseq.maxReadID)
+				s.setMaxLogID(gseq.maxLogID)
+				s.setMaxJobID(gseq.maxJobID)
+				s.advanceLastGen(gseq.lastGen)
+			}
+			continue
+
+		case recUserGen:
+			if !haveCounts || !haveGlobalSeq || seen[2] != total[2] {
+				return snapshotMeta{}, fmt.Errorf("%w: snapshot v2 unexpected userGen", ErrCorrupt)
+			}
+			var desc userGenDesc
+			c := codec{src: payload, decoding: true}
+			c.userGenDescUnique(&desc)
+			if c.bad {
+				return snapshotMeta{}, fmt.Errorf("%w: snapshot v2 userGen", ErrCorrupt)
+			}
+			if desc.userID == 0 || desc.userID > total[2] || desc.userID <= lastUserGenID {
+				return snapshotMeta{}, fmt.Errorf("%w: snapshot v2 invalid or out-of-order userGen user %d", ErrCorrupt, desc.userID)
+			}
+			if desc.gen == 0 || desc.gen > gseq.lastGen {
+				return snapshotMeta{}, fmt.Errorf("%w: snapshot v2 invalid generation %d for user %d", ErrCorrupt, desc.gen, desc.userID)
+			}
+			if desc.includedLSN > lsn {
+				return snapshotMeta{}, fmt.Errorf("%w: snapshot v2 user %d includedLSN %d exceeds snapshotLSN %d", ErrCorrupt, desc.userID, desc.includedLSN, lsn)
+			}
+			if !validUserGenByteBounds(desc) || desc.activeImportCount > desc.jobCount {
+				return snapshotMeta{}, fmt.Errorf("%w: snapshot v2 invalid userGen descriptor for user %d", ErrCorrupt, desc.userID)
+			}
+			lastUserGenID = desc.userID
+			seenUserGen = true
+			userGenCnt++
+			sumBooks += uint64(desc.bookCount)
+			sumReads += uint64(desc.readCount)
+			sumLogs += uint64(desc.logCount)
+			sumJobs += uint64(desc.jobCount)
+
+			if s != nil {
+				if s.currentGens == nil {
+					s.currentGens = make(map[uint32]userGenDesc)
+				}
+				if s.activeGens == nil {
+					s.activeGens = make(map[uint32]userGenDesc)
+				}
+				s.currentGens[desc.userID] = desc
+				s.activeGens[desc.userID] = desc
+				slot := s.libs[desc.userID]
+				slot.activeImportCount.Store(desc.activeImportCount)
+				if desc.activeImportCount > 0 {
+					s.setActiveImportIndex(desc.userID, true)
+				}
+				slot.lastMutLSN = desc.includedLSN
+			}
+			if opts.onUserGen != nil {
+				if err := opts.onUserGen(desc); err != nil {
+					return snapshotMeta{}, err
+				}
+			}
+			continue
+		}
+
+		if !haveCounts || !haveGlobalSeq || seenUserGen || !validSnapshotOpV2(op) {
+			return snapshotMeta{}, fmt.Errorf("%w: snapshot v2 record type %d", ErrCorrupt, op)
+		}
+		switch op {
+		case opWork, opEdition, opUser:
+			i := op - opWork
+			if seen[i] >= total[i] {
+				return snapshotMeta{}, fmt.Errorf("%w: snapshot v2 record counts", ErrCorrupt)
+			}
+			seen[i]++
+		}
+		if s != nil {
+			if err := s.applyPayloadLSN(op, payload, true, &sparseLast, lsn); err != nil {
+				return snapshotMeta{}, fmt.Errorf("%w: snapshot v2 record type %d: %v", ErrCorrupt, op, err)
+			}
+		} else if opts.checkTLV {
+			if op == opUser && opts.needsTOTP != nil {
+				hasTOTP, ok := hasNonEmptyTag(payload, 8)
+				if !ok {
+					return snapshotMeta{}, fmt.Errorf("%w: snapshot v2 record type %d TLV framing", ErrCorrupt, op)
+				}
+				if hasTOTP {
+					*opts.needsTOTP = true
+				}
+			} else if !validateTLVFraming(payload) {
+				return snapshotMeta{}, fmt.Errorf("%w: snapshot v2 record type %d TLV framing", ErrCorrupt, op)
+			}
+		}
+	}
+
+	if !haveCounts || !haveGlobalSeq ||
+		seen[0] != total[0] || seen[1] != total[1] || seen[2] != total[2] ||
+		sumBooks != uint64(gseq.maxBookID) || sumReads != uint64(gseq.maxReadID) ||
+		sumLogs != uint64(gseq.maxLogID) || sumJobs != uint64(gseq.maxJobID) {
+		return snapshotMeta{}, fmt.Errorf("%w: snapshot v2 record counts", ErrCorrupt)
+	}
+	var trailer [crcSize]byte
+	crc := sum.Sum32()
+	if _, err := io.ReadFull(buf, trailer[:]); err != nil || crc != byteOrder.Uint32(trailer[:]) {
+		return snapshotMeta{}, fmt.Errorf("%w: snapshot checksum", ErrCorrupt)
 	}
 	if s != nil {
 		s.lsn.Store(lsn)
 	}
-	return lsn, uint64(info.Size()), crc, nil
+	return snapshotMeta{
+		version:    snapVersionV2,
+		lsn:        lsn,
+		size:       fileSize,
+		crc:        crc,
+		globalSeq:  gseq,
+		userGenCnt: userGenCnt,
+	}, nil
 }
 
 func validSnapshotOp(op byte) bool {
@@ -749,6 +1290,15 @@ func validSnapshotOp(op byte) bool {
 		return false
 	default:
 		return validOp(op)
+	}
+}
+
+func validSnapshotOpV2(op byte) bool {
+	switch op {
+	case opWork, opEdition, opWorkMeta, opClassification, opUser, opAuthIdentity, opSessionPut, opAccessToken:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -767,14 +1317,40 @@ func checkSnapshotCounts(total counts, remaining int64) error {
 	return nil
 }
 
+func checkSnapshotCountsV2(total counts, remaining int64) error {
+	// Only works, editions, and users are stored inline in v2 manifests.
+	var minSize int64
+	for i := range 3 {
+		n := total[i]
+		if uint64(n) >= uint64(math.MaxInt) {
+			return fmt.Errorf("%w: snapshot v2 record counts", ErrCorrupt)
+		}
+		minSize += int64(n) * (recHeader + 3)
+	}
+	if minSize > remaining {
+		return fmt.Errorf("%w: snapshot v2 record counts exceed file size", ErrCorrupt)
+	}
+	return nil
+}
+
 func (s *Store) reserveSnapshot(total counts) {
 	s.works = make([]workSlot, 1, int(total[0])+1)
 	s.editions = make([]editionSlot, 1, int(total[1])+1)
 	s.workEdHead = make([]uint32, 1, int(total[0])+1)
 	s.edNext = make([]uint32, 1, int(total[1])+1)
 	s.users = make([]model.User, 1, int(total[2])+1)
-	s.libs = make([]*userLibrary, 1, int(total[2])+1)
+	s.libs = make([]*userSlot, 1, int(total[2])+1)
 	s.legacyReadOwner = make([]uint32, 1, int(total[4])+1)
+}
+
+func (s *Store) reserveSnapshotV2(total counts) {
+	s.works = make([]workSlot, 1, int(total[0])+1)
+	s.editions = make([]editionSlot, 1, int(total[1])+1)
+	s.workEdHead = make([]uint32, 1, int(total[0])+1)
+	s.edNext = make([]uint32, 1, int(total[1])+1)
+	s.users = make([]model.User, 1, int(total[2])+1)
+	s.libs = make([]*userSlot, 1, int(total[2])+1)
+	s.legacyReadOwner = nil
 }
 
 func (lib *userLibrary) reserveSnapshot(n [3]int) {

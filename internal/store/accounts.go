@@ -15,6 +15,11 @@ import (
 // TOTPKey loads or provisions the private key used to seal enrollment secrets.
 // It is kept outside snapshots and the WAL.
 func (s *Store) TOTPKey() ([32]byte, error) {
+	var zero [32]byte
+	if !s.enterOp() {
+		return zero, os.ErrClosed
+	}
+	defer s.leaveOp()
 	s.totpMu.Lock()
 	defer s.totpMu.Unlock()
 	key, err := s.totpKey()
@@ -128,17 +133,23 @@ func (s *Store) putUser(op byte, u *model.User, m mutation) error {
 	if err := s.commit(op, u, m); err != nil || m.mode == staging {
 		return err
 	}
+	var addedHot *userSlot
 	s.accountsMu.Lock()
-	defer s.accountsMu.Unlock()
 	// Publish the new library and account together.
 	if !updating {
-		lib := &userLibrary{
-			books: make([]model.UserBook, 1), reads: make([]model.ReadThrough, 1),
-			logs: make([]model.ProgressLog, 1), byWork: make(map[uint32]uint32),
+		var slot *userSlot
+		if s.loadingSnapshotV2 {
+			slot = newColdUserSlot(u.ID)
+		} else {
+			slot = newHotUserSlot(u.ID, newUserLibrary())
+			if s.opts.UserIdleTTL > 0 {
+				slot.lastAccess.Store(s.nowMono())
+			}
+			addedHot = slot
 		}
 		s.libsMu.Lock()
-		defer s.libsMu.Unlock()
-		s.libs = append(s.libs, lib)
+		s.libs = append(s.libs, slot)
+		s.libsMu.Unlock()
 	} else {
 		old := s.users[u.ID]
 		delete(s.handles, normalizeName(old.Handle))
@@ -150,6 +161,11 @@ func (s *Store) putUser(op byte, u *model.User, m mutation) error {
 	saveValue(&s.users, u.ID, *u)
 	s.userKeys[u.Key], s.handles[handle] = u.ID, u.ID
 	s.applied(m)
+	s.accountsMu.Unlock()
+	if addedHot != nil {
+		s.lruAdd(addedHot)
+		s.maybeNudgeEvictor()
+	}
 	return nil
 }
 

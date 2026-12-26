@@ -1,11 +1,13 @@
 package store
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 )
 
 // enterOp admits a filesystem- or state-touching Store operation under opWG.
@@ -56,6 +58,7 @@ func (s *Store) pinGen(userID uint32, gen uint64) {
 }
 
 // unpinGen decrements the retention pin count for (userID, gen) under genMu.
+// Retains the backing map to avoid destroy/recreate churn (P11).
 func (s *Store) unpinGen(userID uint32, gen uint64) {
 	if gen == 0 {
 		return
@@ -65,9 +68,6 @@ func (s *Store) unpinGen(userID uint32, gen uint64) {
 	if s.genPins != nil {
 		if n := s.genPins[key]; n <= 1 {
 			delete(s.genPins, key)
-			if len(s.genPins) == 0 {
-				s.genPins = nil
-			}
 		} else {
 			s.genPins[key] = n - 1
 		}
@@ -75,10 +75,18 @@ func (s *Store) unpinGen(userID uint32, gen uint64) {
 	s.genMu.Unlock()
 }
 
-// publishActiveGen atomically updates activeGens[desc.userID] under genMu and
+// publishActiveGen atomically updates activeGens[desc.userID] under genMu,
+// optionally records unsynced status (for DisableSync runtime flushes), and
 // optionally releases a pre-write pin for (desc.userID, desc.gen).
 func (s *Store) publishActiveGen(desc userGenDesc, unpin bool) {
+	s.publishActiveGenOpts(desc, unpin, false)
+}
+
+func (s *Store) publishActiveGenOpts(desc userGenDesc, unpin bool, unsynced bool) {
 	s.genMu.Lock()
+	if old, existed := s.activeGens[desc.userID]; existed && old.gen != 0 && old.gen != desc.gen && s.unsyncedGens != nil {
+		delete(s.unsyncedGens, userGenKey{userID: desc.userID, gen: old.gen})
+	}
 	if desc.gen == 0 {
 		delete(s.activeGens, desc.userID)
 	} else {
@@ -86,18 +94,169 @@ func (s *Store) publishActiveGen(desc userGenDesc, unpin bool) {
 			s.activeGens = make(map[uint32]userGenDesc)
 		}
 		s.activeGens[desc.userID] = desc
+		key := userGenKey{userID: desc.userID, gen: desc.gen}
+		if unsynced {
+			if s.unsyncedGens == nil {
+				s.unsyncedGens = make(map[userGenKey]struct{})
+			}
+			s.unsyncedGens[key] = struct{}{}
+		} else if s.unsyncedGens != nil {
+			delete(s.unsyncedGens, key)
+		}
 		if unpin && s.genPins != nil {
-			key := userGenKey{userID: desc.userID, gen: desc.gen}
 			if n := s.genPins[key]; n <= 1 {
 				delete(s.genPins, key)
-				if len(s.genPins) == 0 {
-					s.genPins = nil
-				}
 			} else {
 				s.genPins[key] = n - 1
 			}
 		}
 	}
+	s.genMu.Unlock()
+}
+
+func (s *Store) isGenUnsynced(userID uint32, gen uint64) bool {
+	s.genMu.Lock()
+	_, ok := s.unsyncedGens[userGenKey{userID: userID, gen: gen}]
+	s.genMu.Unlock()
+	return ok
+}
+
+func (s *Store) markGenSynced(userID uint32, gen uint64) {
+	s.genMu.Lock()
+	delete(s.unsyncedGens, userGenKey{userID: userID, gen: gen})
+	s.genMu.Unlock()
+}
+
+// syncUserDirAncestry durably syncs shard dir (always), users/ (once per shard
+// per process lifetime), and store root (once per process lifetime) — fixing B10.
+func (s *Store) syncUserDirAncestry(userID uint32) error {
+	shard := userID % 256
+	shardDir := userShardDir(s.dir, userID)
+	if err := syncDir(shardDir); err != nil {
+		return err
+	}
+	if !s.syncedShards[shard].Load() {
+		if err := syncDir(filepath.Join(s.dir, "users")); err != nil {
+			return err
+		}
+		s.syncedShards[shard].Store(true)
+	}
+	if !s.syncedUsersDir.Load() {
+		if err := syncDir(s.dir); err != nil {
+			return err
+		}
+		s.syncedUsersDir.Store(true)
+	}
+	return nil
+}
+
+// ensureGenDurable ensures a generation file written with DisableSync: true is
+// fsynced along with its directory ancestry before Compact() or Backup() promotes it (B3).
+func (s *Store) ensureGenDurable(userID uint32, gen uint64) error {
+	if gen == 0 || !s.isGenUnsynced(userID, gen) {
+		return nil
+	}
+	path := userGenPath(s.dir, userID, gen)
+	linfo, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("%w %q", errMissingUserGen, path)
+		}
+		return err
+	}
+	if !linfo.Mode().IsRegular() {
+		return fmt.Errorf("%w: user generation path %q is not a regular file", ErrCorrupt, path)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("%w %q", errMissingUserGen, path)
+		}
+		return err
+	}
+	if err := errors.Join(f.Sync(), f.Close()); err != nil {
+		return err
+	}
+	if err := s.syncUserDirAncestry(userID); err != nil {
+		return err
+	}
+	s.markGenSynced(userID, gen)
+	return nil
+}
+
+// advanceLastGen advances s.lastGen so it is at least minGen.
+func (s *Store) advanceLastGen(minGen uint64) {
+	for {
+		cur := s.lastGen.Load()
+		if cur >= minGen {
+			return
+		}
+		if s.lastGen.CompareAndSwap(cur, minGen) {
+			return
+		}
+	}
+}
+
+// unpinGens decrements retention pins for all nonzero descriptors in one genMu critical section.
+func (s *Store) unpinGens(descs []userGenDesc) {
+	if len(descs) == 0 {
+		return
+	}
+	s.genMu.Lock()
+	if s.genPins != nil {
+		for i := range descs {
+			if descs[i].gen == 0 {
+				continue
+			}
+			key := userGenKey{userID: descs[i].userID, gen: descs[i].gen}
+			if n := s.genPins[key]; n <= 1 {
+				delete(s.genPins, key)
+			} else {
+				s.genPins[key] = n - 1
+			}
+		}
+	}
+	s.genMu.Unlock()
+}
+
+// snapshotActiveGenList copies all nonzero activeGens into a slice under genMu,
+// optionally pinning every entry in genPins, then sorts OUTSIDE genMu (P7).
+func (s *Store) snapshotActiveGenList(pin bool) []userGenDesc {
+	s.genMu.Lock()
+	n := len(s.activeGens)
+	if n == 0 {
+		s.genMu.Unlock()
+		return nil
+	}
+	list := make([]userGenDesc, 0, n)
+	if pin && s.genPins == nil {
+		s.genPins = make(map[userGenKey]uint32, n)
+	}
+	for uid, desc := range s.activeGens {
+		if desc.gen == 0 {
+			continue
+		}
+		list = append(list, desc)
+		if pin {
+			s.genPins[userGenKey{userID: uid, gen: desc.gen}]++
+		}
+	}
+	s.genMu.Unlock()
+
+	slices.SortFunc(list, func(a, b userGenDesc) int {
+		return cmp.Compare(a.userID, b.userID)
+	})
+	return list
+}
+
+// promoteCurrentGens updates currentGens (and optionally moves old currentGens
+// into prevGens) atomically under genMu.
+func (s *Store) promoteCurrentGens(next map[uint32]userGenDesc, preservePrev bool) {
+	s.genMu.Lock()
+	if preservePrev {
+		s.prevGens = s.currentGens
+	}
+	s.currentGens = next
 	s.genMu.Unlock()
 }
 
@@ -136,18 +295,23 @@ func (s *Store) snapshotRetentionSet() map[userGenKey]struct{} {
 
 // gcUserGenerations deletes unreferenced immutable PZU1 files under users/*/*.bin.
 // Protocol (serialized under gcMu):
-//  1. Enumerate candidate regular files on disk FIRST.
-//  2. Snapshot retention set atomically under genMu.
-//  3. Delete only enumerated candidates absent from the retention snapshot, outside genMu.
-//
-// Because writers pin (userID, gen) BEFORE creating files on disk, any file present
-// during step 1 is either retained in step 2 or genuinely obsolete; any file created
-// after step 1 is not in candidates and cannot be deleted.
+//  1. Verify users/ root (and each shard dir) is a real directory, never a symlink (B12).
+//  2. Enumerate candidate regular files on disk FIRST.
+//  3. Snapshot retention set atomically under genMu.
+//  4. Delete only enumerated candidates absent from the retention snapshot, outside genMu.
 func (s *Store) gcUserGenerations() (deleted int, err error) {
 	s.gcMu.Lock()
 	defer s.gcMu.Unlock()
 
 	usersDir := filepath.Join(s.dir, "users")
+	ok, err := checkRealDir(usersDir)
+	if err != nil {
+		return 0, err
+	}
+	if !ok {
+		return 0, nil
+	}
+
 	shardEntries, readErr := os.ReadDir(usersDir)
 	if errors.Is(readErr, os.ErrNotExist) {
 		return 0, nil
@@ -163,14 +327,20 @@ func (s *Store) gcUserGenerations() (deleted int, err error) {
 	}
 	var candidates []genCandidate
 	for _, se := range shardEntries {
-		// Never follow symlinks or inspect non-directory entries.
-		if !se.IsDir() || se.Type()&os.ModeSymlink != 0 {
+		if se.Type()&os.ModeSymlink != 0 || !se.IsDir() {
 			continue
 		}
 		if _, ok := parseUserShardName(se.Name()); !ok {
 			continue
 		}
 		shardDir := filepath.Join(usersDir, se.Name())
+		realShard, err := checkRealDir(shardDir)
+		if err != nil {
+			return 0, err
+		}
+		if !realShard {
+			continue
+		}
 		files, err := os.ReadDir(shardDir)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
@@ -211,6 +381,7 @@ func (s *Store) gcUserGenerations() (deleted int, err error) {
 			continue
 		}
 		deleted++
+		s.markGenSynced(c.key.userID, c.key.gen)
 		if !s.opts.DisableSync {
 			if touchedShards == nil {
 				touchedShards = make(map[string]struct{})

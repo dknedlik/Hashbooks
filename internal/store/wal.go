@@ -46,13 +46,20 @@ type commitReq struct {
 	op     byte
 	record any
 	user   uint32
+	slot   *userSlot
 	done   chan error
 	err    error
 	staged bool
 }
 
-func (s *Store) groupCommit(op byte, record any, user uint32) error {
-	req := &commitReq{op: op, record: record, user: user, done: make(chan error, 1)}
+func (s *Store) groupCommit(op byte, record any, user uint32, slot *userSlot) error {
+	pinned := slot
+	defer func() {
+		if pinned != nil {
+			s.unpinLibrary(pinned)
+		}
+	}()
+	req := &commitReq{op: op, record: record, user: user, slot: slot, done: make(chan error, 1)}
 	s.groupMu.Lock()
 	s.pending = append(s.pending, req)
 	if s.groupActive {
@@ -67,6 +74,12 @@ func (s *Store) groupCommit(op byte, record any, user uint32) error {
 		s.groupMu.Unlock()
 		done := s.flushGroup(batch[:n])
 		for _, r := range batch[:done] {
+			if r == req && pinned != nil {
+				// Release the leader's own pin immediately so subsequent drained
+				// batches do not keep earlier callers' libraries pinned.
+				s.unpinLibrary(pinned)
+				pinned = nil
+			}
 			r.done <- r.err
 		}
 		s.groupMu.Lock()
@@ -91,6 +104,19 @@ func (s *Store) flushGroup(batch []*commitReq) int {
 	n, done := 0, len(batch)
 	buf, lsn := s.scratch[:0], s.lsn.Load()
 	guard := make(map[groupKey]bool)
+	type tempPin struct {
+		req  *commitReq
+		slot *userSlot
+	}
+	var tempPinned []tempPin
+	defer func() {
+		for _, tp := range tempPinned {
+			// Clear borrowed slot pointer BEFORE releasing the temporary pin so a
+			// requeued request after a batch split can NEVER retain an unpinned slot (B2).
+			tp.req.slot = nil
+			s.unpinLibrary(tp.slot)
+		}
+	}()
 	for i, r := range batch {
 		if len(buf) >= maxGroupBytes {
 			done = i
@@ -108,6 +134,21 @@ func (s *Store) flushGroup(batch []*commitReq) int {
 				continue
 			}
 			r.user = u
+			if r.user != 0 && r.slot == nil && exists(r.user, len(s.libs)) {
+				slot := s.libs[r.user]
+				slot.stateMu.Lock()
+				if slot.state == stateHot {
+					slot.pins++
+					slot.pinsAtomic.Store(slot.pins)
+					r.slot = slot
+					tempPinned = append(tempPinned, tempPin{req: r, slot: slot})
+				}
+				slot.stateMu.Unlock()
+				if r.slot == nil {
+					r.err = errRetryPin
+					continue
+				}
+			}
 		}
 		accesses := s.groupAccesses(r, keys[:0])
 		if slices.ContainsFunc(accesses, func(a groupAccess) bool {
@@ -118,7 +159,7 @@ func (s *Store) flushGroup(batch []*commitReq) int {
 			break
 		}
 		newID := id != nil && *id == 0
-		r.err = s.mutate(r.op, r.record, mutation{mode: staging, user: r.user, added: added[r.op]})
+		r.err = s.mutate(r.op, r.record, mutation{mode: staging, user: r.user, added: added[r.op], slot: r.slot})
 		if r.err == errNoChange {
 			r.err = nil
 			continue
@@ -180,7 +221,7 @@ func (s *Store) flushGroup(batch []*commitReq) int {
 			}
 			r.err = err
 			if err == nil {
-				if err := s.mutate(r.op, r.record, mutation{mode: publishing, user: r.user}); err != nil {
+				if err := s.mutate(r.op, r.record, mutation{mode: publishing, user: r.user, slot: r.slot}); err != nil {
 					panic(fmt.Sprintf("validated WAL record failed to apply: %v", err))
 				}
 			}
@@ -315,9 +356,9 @@ func (s *Store) groupAccesses(r *commitReq, keys []groupAccess) []groupAccess {
 		addID(opEdition, v.EditionID, false)
 		addID(opDeleteUserShelf, v.UserID, false)
 		addBookWork(v.UserID, v.WorkID)
-		if v.ID != 0 && v.ID <= s.maxBookID && exists(v.UserID, len(s.libs)) {
-			if idx, found := s.libs[v.UserID].bookIndex(v.ID); found {
-				addBookWork(v.UserID, s.libs[v.UserID].books[idx].WorkID)
+		if v.ID != 0 && v.ID <= s.maxBookID && r.slot != nil {
+			if idx, found := r.slot.lib.bookIndex(v.ID); found {
+				addBookWork(v.UserID, r.slot.lib.books[idx].WorkID)
 			}
 		}
 	case *model.ReadThrough:
@@ -351,8 +392,8 @@ func (s *Store) groupAccesses(r *commitReq, keys []groupAccess) []groupAccess {
 		}
 		add(groupKey{op: opUserShelf, id: v.user, sub: uint32(v.Slot)}, true)
 		addKey(opUserShelf, v.user, normalizeName(v.Name))
-		if exists(v.user, len(s.libs)) {
-			addKey(opUserShelf, v.user, normalizeName(s.libs[v.user].shelves[v.Slot].Name))
+		if r.slot != nil {
+			addKey(opUserShelf, v.user, normalizeName(r.slot.lib.shelves[v.Slot].Name))
 		}
 	case *smartShelfRecord:
 		addID(opUser, v.user, false)
@@ -554,7 +595,7 @@ func scanWALHook(f walReader, base uint64, s *Store, onRecord func(op byte, payl
 		}
 		if lsn > base {
 			if s != nil {
-				if err := s.applyPayload(header[5], payload, false, nil); err != nil {
+				if err := s.applyPayloadLSN(header[5], payload, false, nil, lsn); err != nil {
 					return badFrame(fmt.Sprintf("LSN %d: %v", lsn, err), false)
 				}
 				s.lsn.Store(lsn)

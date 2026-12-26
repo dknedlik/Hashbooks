@@ -2,17 +2,59 @@ package store
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"math"
+	"os"
 
 	"hashbooks/internal/model"
 )
 
 // VerifyInvariants checks the store's in-memory indexes against their records.
+// Cold users are pre-hydrated and pinned outside walMu so lock order never
+// deadlocks against ViewLibrary callbacks acquiring catalogMu/accountsMu.
 // Like other methods taking walMu, it must not be called from a LibraryView callback.
 func (s *Store) VerifyInvariants() error {
-	s.walMu.Lock()
-	defer s.walMu.Unlock()
+	if !s.enterOp() {
+		return os.ErrClosed
+	}
+	defer s.leaveOp()
+
+	var pinned []*userSlot
+	defer func() {
+		for _, slot := range pinned {
+			s.unpinLibrary(slot)
+		}
+	}()
+
+	for {
+		s.libsMu.RLock()
+		n := len(s.libs)
+		s.libsMu.RUnlock()
+
+		for uid := uint32(len(pinned) + 1); int(uid) < n; uid++ {
+			slot, err := s.pinHotLibrary(uid)
+			if err != nil {
+				return err
+			}
+			pinned = append(pinned, slot)
+		}
+
+		s.walMu.Lock()
+		s.libsMu.RLock()
+		curN := len(s.libs)
+		s.libsMu.RUnlock()
+		if curN > len(pinned)+1 {
+			s.walMu.Unlock()
+			continue
+		}
+		err := s.verifyInvariantsLocked()
+		s.walMu.Unlock()
+		return err
+	}
+}
+
+func (s *Store) verifyInvariantsLocked() error {
 	s.searchMu.RLock()
 	defer s.searchMu.RUnlock()
 	s.catalogMu.RLock()
@@ -271,21 +313,22 @@ func (s *Store) verifyLibraries() error {
 	}
 	// Pre-check totals before allocating bitsets so a corrupt max*ID cannot OOM.
 	var totals [4]uint64
-	for i, lib := range s.libs[1:] {
+	for i, slot := range s.libs[1:] {
 		user := uint32(i + 1)
-		if lib == nil {
-			return invariant("user %d missing library", user)
+		if slot == nil {
+			return invariant("user %d missing slot", user)
 		}
-		lib.mu.RLock()
-		if len(lib.books) < 1 || len(lib.reads) < 1 || len(lib.logs) < 1 {
-			lib.mu.RUnlock()
-			return invariant("user %d missing library sentinels", user)
+		slot.mu.RLock()
+		lib := slot.lib
+		if lib == nil || len(lib.books) < 1 || len(lib.reads) < 1 || len(lib.logs) < 1 {
+			slot.mu.RUnlock()
+			return invariant("user %d missing library or sentinels", user)
 		}
 		totals[0] += uint64(len(lib.books) - 1)
 		totals[1] += uint64(len(lib.reads) - 1)
 		totals[2] += uint64(len(lib.logs) - 1)
 		totals[3] += uint64(len(lib.jobs))
-		lib.mu.RUnlock()
+		slot.mu.RUnlock()
 	}
 	maxIDs := [4]uint32{s.maxBookID, s.maxReadID, s.maxLogID, s.maxJobID}
 	names := [4]string{"book", "read", "log", "job"}
@@ -298,11 +341,11 @@ func (s *Store) verifyLibraries() error {
 	reads := newIDBitset(s.maxReadID)
 	logs := newIDBitset(s.maxLogID)
 	jobs := newIDBitset(s.maxJobID)
-	for i, lib := range s.libs[1:] {
+	for i, slot := range s.libs[1:] {
 		user := uint32(i + 1)
-		lib.mu.RLock()
-		err := s.verifyLibrary(user, lib, &books, &reads, &logs, &jobs)
-		lib.mu.RUnlock()
+		slot.mu.RLock()
+		err := s.verifyLibrary(user, slot.lib, slot.activeImportCount.Load(), &books, &reads, &logs, &jobs)
+		slot.mu.RUnlock()
 		if err != nil {
 			return err
 		}
@@ -315,7 +358,98 @@ func (s *Store) verifyLibraries() error {
 	return nil
 }
 
-func (s *Store) verifyLibrary(user uint32, lib *userLibrary, books, reads, logs, jobs *idBitset) error {
+// verifyLibrariesStreaming verifies all user libraries for offline read-only VerifyBackup
+// in O(1) user memory for untouched cold users, combined with global ID bitsets.
+func (s *Store) verifyLibrariesStreaming() error {
+	if len(s.libs) != len(s.users) {
+		return invariant("library/user count mismatch")
+	}
+	// Pre-check totals and on-disk cold file sizes BEFORE allocating bitsets so a
+	// forged tiny manifest with huge counts or huge byteLen cannot OOM (P9).
+	var totals [4]uint64
+	for i, slot := range s.libs[1:] {
+		user := uint32(i + 1)
+		if slot == nil {
+			return invariant("user %d missing slot", user)
+		}
+		if slot.state == stateHot {
+			lib := slot.lib
+			if lib == nil || len(lib.books) < 1 || len(lib.reads) < 1 || len(lib.logs) < 1 {
+				return invariant("user %d missing library or sentinels", user)
+			}
+			totals[0] += uint64(len(lib.books) - 1)
+			totals[1] += uint64(len(lib.reads) - 1)
+			totals[2] += uint64(len(lib.logs) - 1)
+			totals[3] += uint64(len(lib.jobs))
+		} else if desc, ok := s.currentGens[user]; ok && desc.gen != 0 {
+			if !validUserGenByteBounds(desc) {
+				return invariant("user %d manifest counts exceed byteLen %d", user, desc.byteLen)
+			}
+			path := userGenPath(s.dir, user, desc.gen)
+			fi, err := os.Lstat(path)
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					return fmt.Errorf("%w %q", errMissingUserGen, path)
+				}
+				return err
+			}
+			if !fi.Mode().IsRegular() || uint64(fi.Size()) != desc.byteLen {
+				return invariant("user %d generation file size mismatch", user)
+			}
+			totals[0] += uint64(desc.bookCount)
+			totals[1] += uint64(desc.readCount)
+			totals[2] += uint64(desc.logCount)
+			totals[3] += uint64(desc.jobCount)
+		}
+	}
+	maxIDs := [4]uint32{s.maxBookID, s.maxReadID, s.maxLogID, s.maxJobID}
+	names := [4]string{"book", "read", "log", "job"}
+	for i := range totals {
+		if totals[i] != uint64(maxIDs[i]) {
+			return invariant("%s ID coverage mismatch: %d records, maxID %d", names[i], totals[i], maxIDs[i])
+		}
+	}
+	books := newIDBitset(s.maxBookID)
+	reads := newIDBitset(s.maxReadID)
+	logs := newIDBitset(s.maxLogID)
+	jobs := newIDBitset(s.maxJobID)
+	for i, slot := range s.libs[1:] {
+		user := uint32(i + 1)
+		if slot.state == stateHot {
+			if err := s.verifyLibrary(user, slot.lib, slot.activeImportCount.Load(), &books, &reads, &logs, &jobs); err != nil {
+				return err
+			}
+			continue
+		}
+		desc, ok := s.currentGens[user]
+		if !ok || desc.gen == 0 {
+			if slot.activeImportCount.Load() != 0 {
+				return invariant("user %d empty cold library has nonzero activeImportCount", user)
+			}
+			continue
+		}
+		path := userGenPath(s.dir, user, desc.gen)
+		lib, err := readUserGenFileDesc(path, desc, s.maxBookID, s.maxReadID, s.maxLogID, s.maxJobID, s.checkWorkEdition)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("%w %q", errMissingUserGen, path)
+			}
+			return err
+		}
+		if err := s.verifyLibrary(user, lib, desc.activeImportCount, &books, &reads, &logs, &jobs); err != nil {
+			return err
+		}
+		// lib goes out of scope immediately so GC reclaims it before the next user.
+	}
+	for i, bs := range []*idBitset{&books, &reads, &logs, &jobs} {
+		if !bs.complete() {
+			return invariant("%s ID coverage incomplete: %d of %d", names[i], bs.count, bs.maxID)
+		}
+	}
+	return nil
+}
+
+func (s *Store) verifyLibrary(user uint32, lib *userLibrary, expectedActiveImports uint32, books, reads, logs, jobs *idBitset) error {
 	for _, err := range []error{
 		verifyUserIDs("book", books, lib.books, user, 1, func(b model.UserBook) (uint32, uint32) { return b.ID, b.UserID }),
 		verifyUserIDs("read", reads, lib.reads, user, 1, func(r model.ReadThrough) (uint32, uint32) { return r.ID, r.UserID }),
@@ -325,6 +459,18 @@ func (s *Store) verifyLibrary(user uint32, lib *userLibrary, books, reads, logs,
 		if err != nil {
 			return err
 		}
+	}
+	if err := s.verifyLibraryCatalogRefsLocked(lib); err != nil {
+		return err
+	}
+	var actualActive uint32
+	for i := range lib.jobs {
+		if isActiveImportStatus(lib.jobs[i].Status) {
+			actualActive++
+		}
+	}
+	if actualActive != expectedActiveImports {
+		return invariant("user %d activeImportCount %d, expected %d", user, expectedActiveImports, actualActive)
 	}
 	if err := verifyIndex("library book by work", lib.books, lib.byWork, func(b model.UserBook) uint32 { return b.WorkID }, false); err != nil {
 		return err

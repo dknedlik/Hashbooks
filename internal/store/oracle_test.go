@@ -100,7 +100,7 @@ func (o oracleState) verify(t *testing.T, s *Store) {
 			got.tokens[token.ID] = token
 		}
 		check(t, s.ViewLibrary(user, func(v LibraryView) error {
-			lib := s.libs[user]
+			lib := s.libs[user].lib
 			for id := range lib.bookText {
 				if x, ok := v.BookText(id); ok {
 					got.bookTexts[id] = x
@@ -737,9 +737,9 @@ func TestOracleInvariantCorruption(t *testing.T) {
 		}},
 		{"account index", func(s *Store) { s.emails["unexpected"] = 1 }},
 		{"book maxID mismatch", func(s *Store) { s.maxBookID++ }},
-		{"read cycle", func(s *Store) { s.libs[1].bookReads.next[1] = 1 }},
+		{"read cycle", func(s *Store) { s.libs[1].lib.bookReads.next[1] = 1 }},
 		{"orphan import row", func(s *Store) {
-			s.libs[1].rows = map[uint32]map[uint32]model.ImportRow{1: {0: {JobID: 1, UserID: 1}}}
+			s.libs[1].lib.rows = map[uint32]map[uint32]model.ImportRow{1: {0: {JobID: 1, UserID: 1}}}
 		}},
 		{"search posting offset", func(s *Store) {
 			if err := s.rebuildSearch(); err != nil {

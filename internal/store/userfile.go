@@ -14,16 +14,67 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"hashbooks/internal/model"
 )
 
 const (
-	userFileMagic   = "PZU1"
-	userFileVersion = uint16(1)
-	userFileHeader  = 64
-	userFileMinSize = userFileHeader + crcSize
+	userFileMagic       = "PZU1"
+	userFileVersion     = uint16(1)
+	userFileHeader      = 64
+	userFileMinSize     = userFileHeader + crcSize
+	userFileMinRecBytes = recHeader + 3
 )
+
+var (
+	bufioWriterPool = sync.Pool{
+		New: func() any { return bufio.NewWriterSize(nil, 64<<10) },
+	}
+	bufioReaderPool = sync.Pool{
+		New: func() any { return bufio.NewReaderSize(nil, 64<<10) },
+	}
+)
+
+func getBufioWriter(dst io.Writer) *bufio.Writer {
+	bw := bufioWriterPool.Get().(*bufio.Writer)
+	bw.Reset(dst)
+	return bw
+}
+
+func putBufioWriter(bw *bufio.Writer) {
+	bw.Reset(nil)
+	bufioWriterPool.Put(bw)
+}
+
+func getBufioReader(src io.Reader) *bufio.Reader {
+	br := bufioReaderPool.Get().(*bufio.Reader)
+	br.Reset(src)
+	return br
+}
+
+func putBufioReader(br *bufio.Reader) {
+	br.Reset(nil)
+	bufioReaderPool.Put(br)
+}
+
+// checkRealDir verifies path via Lstat (never following symlinks).
+// Returns (false, nil) if absent, (true, nil) if a real directory, or ErrCorrupt if symlink/non-dir.
+func checkRealDir(path string) (bool, error) {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return false, fmt.Errorf("%w: %q is not a real directory", ErrCorrupt, path)
+	}
+	return true, nil
+}
+
+var errMissingUserGen = fmt.Errorf("%w: missing user generation file", ErrCorrupt)
 
 // userGenKey uniquely identifies an immutable per-user generation file.
 type userGenKey struct {
@@ -289,8 +340,10 @@ func encodeUserGenStream(dst io.Writer, userID uint32, gen uint64, includedLSN u
 	byteOrder.PutUint32(hdr[44:48], smartShelfNext)
 	byteOrder.PutUint32(hdr[48:52], activeImports)
 
+	bw := getBufioWriter(dst)
+	defer putBufioWriter(bw)
 	w := userFileWriter{
-		bw:  bufio.NewWriterSize(dst, 64<<10),
+		bw:  bw,
 		sum: crc32.NewIEEE(),
 	}
 	w.write(hdr[:])
@@ -492,12 +545,12 @@ func ensureUserDir(path string) (created bool, err error) {
 	} else if !errors.Is(err, os.ErrExist) {
 		return false, err
 	}
-	info, err := os.Stat(path)
+	info, err := os.Lstat(path)
 	if err != nil {
 		return false, err
 	}
-	if !info.IsDir() {
-		return false, fmt.Errorf("%w: %q is not a directory", ErrCorrupt, path)
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return false, fmt.Errorf("%w: %q is not a real directory", ErrCorrupt, path)
 	}
 	return false, nil
 }
@@ -510,18 +563,18 @@ func writeUserGenFile(dir string, userID uint32, gen uint64, includedLSN uint64,
 
 // writeUserGenFileDesc atomically writes an immutable PZU1 generation file and
 // returns its verified descriptor for manifest/retention tracking.
+// When !disableSync, unconditionally syncs shard, users/, and root directories
+// so retries after an interrupted shard creation never miss a parent dir sync.
 func writeUserGenFileDesc(dir string, userID uint32, gen uint64, includedLSN uint64, lib *userLibrary, disableSync bool) (userGenDesc, error) {
 	if userID == 0 || gen == 0 || lib == nil {
 		return userGenDesc{}, fmt.Errorf("%w: invalid user generation parameters", ErrInvalid)
 	}
 	usersDir := filepath.Join(dir, "users")
-	createdUsers, err := ensureUserDir(usersDir)
-	if err != nil {
+	if _, err := ensureUserDir(usersDir); err != nil {
 		return userGenDesc{}, err
 	}
 	shardDir := userShardDir(dir, userID)
-	createdShard, err := ensureUserDir(shardDir)
-	if err != nil {
+	if _, err := ensureUserDir(shardDir); err != nil {
 		return userGenDesc{}, err
 	}
 
@@ -555,18 +608,221 @@ func writeUserGenFileDesc(dir string, userID uint32, gen uint64, includedLSN uin
 		if err := syncDir(shardDir); err != nil {
 			return userGenDesc{}, err
 		}
-		if createdShard {
-			if err := syncDir(usersDir); err != nil {
-				return userGenDesc{}, err
-			}
+		if err := syncDir(usersDir); err != nil {
+			return userGenDesc{}, err
 		}
-		if createdUsers {
-			if err := syncDir(dir); err != nil {
-				return userGenDesc{}, err
-			}
+		if err := syncDir(dir); err != nil {
+			return userGenDesc{}, err
 		}
 	}
 	return desc, nil
+}
+
+// cleanupUserGenTemps removes stale .u-<id>-*.tmp temp files from users/*/.
+// Refuses to traverse a symlinked users/ root or shard directory.
+func cleanupUserGenTemps(dir string) error {
+	usersDir := filepath.Join(dir, "users")
+	ok, err := checkRealDir(usersDir)
+	if err != nil || !ok {
+		return err
+	}
+	shards, err := os.ReadDir(usersDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, se := range shards {
+		if !se.IsDir() || se.Type()&os.ModeSymlink != 0 {
+			continue
+		}
+		if _, ok := parseUserShardName(se.Name()); !ok {
+			continue
+		}
+		shardDir := filepath.Join(usersDir, se.Name())
+		ok, err := checkRealDir(shardDir)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			continue
+		}
+		entries, err := os.ReadDir(shardDir)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		for _, fe := range entries {
+			if !fe.Type().IsRegular() || !isUserGenTempFilename(fe.Name()) {
+				continue
+			}
+			if err := os.Remove(filepath.Join(shardDir, fe.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// verifyUserGenFileStructural streams a PZU1 file in O(1) RAM, verifying exact
+// header/descriptor match, section ordering, primary record counts, TLV framing,
+// and IEEE CRC32 without allocating any userLibrary slices or maps.
+func verifyUserGenFileStructural(path string, expected userGenDesc) error {
+	shardOK, err := checkRealDir(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	if !shardOK {
+		return fmt.Errorf("%w %q", errMissingUserGen, path)
+	}
+	linfo, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("%w %q", errMissingUserGen, path)
+		}
+		return err
+	}
+	if !linfo.Mode().IsRegular() {
+		return fmt.Errorf("%w: user generation path %q is not a regular file", ErrCorrupt, path)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("%w %q", errMissingUserGen, path)
+		}
+		return err
+	}
+	defer func() { _ = f.Close() }()
+
+	fi, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("%w: user generation path %q is not a regular file", ErrCorrupt, path)
+	}
+	fileSize := fi.Size()
+	if fileSize < userFileMinSize {
+		return fmt.Errorf("%w: short PZU1 file (%d bytes)", ErrCorrupt, fileSize)
+	}
+	if uint64(fileSize) != expected.byteLen {
+		return fmt.Errorf("%w: PZU1 size mismatch: got %d, want %d", ErrCorrupt, fileSize, expected.byteLen)
+	}
+
+	br := getBufioReader(f)
+	defer putBufioReader(br)
+	bodyEnd := fileSize - crcSize
+	limited := &io.LimitedReader{R: br, N: bodyEnd}
+	sum := crc32.NewIEEE()
+	tr := io.TeeReader(limited, sum)
+
+	var hdr [userFileHeader]byte
+	if _, err := io.ReadFull(tr, hdr[:]); err != nil {
+		return fmt.Errorf("%w: PZU1 header: %v", ErrCorrupt, err)
+	}
+	if string(hdr[0:4]) != userFileMagic {
+		return fmt.Errorf("%w: PZU1 bad magic", ErrCorrupt)
+	}
+	if byteOrder.Uint16(hdr[4:6]) != userFileVersion {
+		return fmt.Errorf("%w: PZU1 unsupported version", ErrCorrupt)
+	}
+	if byteOrder.Uint16(hdr[6:8]) != 0 {
+		return fmt.Errorf("%w: PZU1 nonzero flags", ErrCorrupt)
+	}
+	for i := 52; i < userFileHeader; i++ {
+		if hdr[i] != 0 {
+			return fmt.Errorf("%w: PZU1 nonzero reserved header", ErrCorrupt)
+		}
+	}
+
+	got := userGenDesc{
+		userID:            byteOrder.Uint32(hdr[8:12]),
+		gen:               byteOrder.Uint64(hdr[12:20]),
+		includedLSN:       byteOrder.Uint64(hdr[20:28]),
+		byteLen:           uint64(fileSize),
+		bookCount:         byteOrder.Uint32(hdr[28:32]),
+		readCount:         byteOrder.Uint32(hdr[32:36]),
+		logCount:          byteOrder.Uint32(hdr[36:40]),
+		jobCount:          byteOrder.Uint32(hdr[40:44]),
+		activeImportCount: byteOrder.Uint32(hdr[48:52]),
+	}
+	want := expected
+	want.crc32 = 0
+	if got != want {
+		return fmt.Errorf("%w: PZU1 header descriptor mismatch", ErrCorrupt)
+	}
+	if uint64(got.activeImportCount) > uint64(got.jobCount) {
+		return fmt.Errorf("%w: PZU1 activeImportCount exceeds jobCount", ErrCorrupt)
+	}
+
+	var (
+		recHdr         [recHeader]byte
+		payload        []byte
+		currentSection uint8
+		seenBooks      uint32
+		seenReads      uint32
+		seenLogs       uint32
+		seenJobs       uint32
+	)
+	for limited.N != 0 {
+		if _, err := io.ReadFull(tr, recHdr[:]); err != nil {
+			return fmt.Errorf("%w: PZU1 record header: %v", ErrCorrupt, err)
+		}
+		op := recHdr[0]
+		sec := userFileSection(op)
+		if sec == 0 || sec < currentSection {
+			return fmt.Errorf("%w: PZU1 invalid or out-of-order record type %d", ErrCorrupt, op)
+		}
+		currentSection = sec
+		size := int64(byteOrder.Uint32(recHdr[1:recHeader]))
+		if size > limited.N || size > maxPayload {
+			return fmt.Errorf("%w: PZU1 invalid record length %d", ErrCorrupt, size)
+		}
+		payload = resize(payload, int(size))
+		if _, err := io.ReadFull(tr, payload); err != nil {
+			return fmt.Errorf("%w: PZU1 record body: %v", ErrCorrupt, err)
+		}
+		if !validateTLVFraming(payload) {
+			return fmt.Errorf("%w: PZU1 record type %d TLV framing", ErrCorrupt, op)
+		}
+		switch op {
+		case opBook:
+			seenBooks++
+			if seenBooks > got.bookCount {
+				return fmt.Errorf("%w: PZU1 too many books", ErrCorrupt)
+			}
+		case opRead:
+			seenReads++
+			if seenReads > got.readCount {
+				return fmt.Errorf("%w: PZU1 too many reads", ErrCorrupt)
+			}
+		case opLog:
+			seenLogs++
+			if seenLogs > got.logCount {
+				return fmt.Errorf("%w: PZU1 too many logs", ErrCorrupt)
+			}
+		case opImportJob:
+			seenJobs++
+			if seenJobs > got.jobCount {
+				return fmt.Errorf("%w: PZU1 too many jobs", ErrCorrupt)
+			}
+		}
+	}
+	if seenBooks != got.bookCount || seenReads != got.readCount || seenLogs != got.logCount || seenJobs != got.jobCount {
+		return fmt.Errorf("%w: PZU1 count mismatch", ErrCorrupt)
+	}
+	var trailer [crcSize]byte
+	if _, err := io.ReadFull(br, trailer[:]); err != nil {
+		return fmt.Errorf("%w: PZU1 checksum trailer: %v", ErrCorrupt, err)
+	}
+	gotCRC := sum.Sum32()
+	if gotCRC != byteOrder.Uint32(trailer[:]) || gotCRC != expected.crc32 {
+		return fmt.Errorf("%w: PZU1 checksum mismatch", ErrCorrupt)
+	}
+	return nil
 }
 
 // readUserGenFile loads and strictly validates an immutable PZU1 generation file
@@ -578,7 +834,7 @@ func readUserGenFile(
 	maxBookID, maxReadID, maxLogID, maxJobID uint32,
 	checkCatalog func(workID, editionID uint32) error,
 ) (*userLibrary, uint64, error) {
-	lib, desc, err := readUserGenFileInternal(path, expectedUserID, expectedGen, nil, maxBookID, maxReadID, maxLogID, maxJobID, checkCatalog)
+	lib, desc, err := readUserGenFileInternal(path, expectedUserID, expectedGen, nil, false, maxBookID, maxReadID, maxLogID, maxJobID, checkCatalog)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -586,14 +842,15 @@ func readUserGenFile(
 }
 
 // readUserGenFileDesc loads and validates a PZU1 generation file against a full
-// manifest descriptor (userID, gen, includedLSN, byteLen, crc32, and record counts).
+// manifest descriptor (userID, gen, includedLSN, byteLen, crc32, and record counts)
+// and ALWAYS enforces authoritative upper bounds on all 4 global ID counters.
 func readUserGenFileDesc(
 	path string,
 	desc userGenDesc,
 	maxBookID, maxReadID, maxLogID, maxJobID uint32,
 	checkCatalog func(workID, editionID uint32) error,
 ) (*userLibrary, error) {
-	lib, _, err := readUserGenFileInternal(path, desc.userID, desc.gen, &desc, maxBookID, maxReadID, maxLogID, maxJobID, checkCatalog)
+	lib, _, err := readUserGenFileInternal(path, desc.userID, desc.gen, &desc, true, maxBookID, maxReadID, maxLogID, maxJobID, checkCatalog)
 	return lib, err
 }
 
@@ -602,9 +859,17 @@ func readUserGenFileInternal(
 	expectedUserID uint32,
 	expectedGen uint64,
 	expectedDesc *userGenDesc,
+	enforceBounds bool,
 	maxBookID, maxReadID, maxLogID, maxJobID uint32,
 	checkCatalog func(workID, editionID uint32) error,
 ) (*userLibrary, userGenDesc, error) {
+	shardOK, err := checkRealDir(filepath.Dir(path))
+	if err != nil {
+		return nil, userGenDesc{}, err
+	}
+	if !shardOK {
+		return nil, userGenDesc{}, fmt.Errorf("user generation file %q: %w", path, os.ErrNotExist)
+	}
 	linfo, err := os.Lstat(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -631,7 +896,7 @@ func readUserGenFileInternal(
 	if !fi.Mode().IsRegular() {
 		return nil, userGenDesc{}, fmt.Errorf("%w: user generation path %q is not a regular file", ErrCorrupt, path)
 	}
-	return decodeUserGenReader(f, fi.Size(), expectedUserID, expectedGen, expectedDesc, maxBookID, maxReadID, maxLogID, maxJobID, checkCatalog)
+	return decodeUserGenReader(f, fi.Size(), expectedUserID, expectedGen, expectedDesc, enforceBounds, maxBookID, maxReadID, maxLogID, maxJobID, checkCatalog)
 }
 
 func decodeUserGenReader(
@@ -640,6 +905,7 @@ func decodeUserGenReader(
 	expectedUserID uint32,
 	expectedGen uint64,
 	expectedDesc *userGenDesc,
+	enforceBounds bool,
 	maxBookID, maxReadID, maxLogID, maxJobID uint32,
 	checkCatalog func(workID, editionID uint32) error,
 ) (*userLibrary, userGenDesc, error) {
@@ -653,7 +919,8 @@ func decodeUserGenReader(
 		return nil, userGenDesc{}, fmt.Errorf("%w: PZU1 size mismatch: got %d, want %d", ErrCorrupt, fileSize, expectedDesc.byteLen)
 	}
 
-	br := bufio.NewReaderSize(r, 64<<10)
+	br := getBufioReader(r)
+	defer putBufioReader(br)
 	bodyEnd := fileSize - crcSize
 	limited := &io.LimitedReader{R: br, N: bodyEnd}
 	sum := crc32.NewIEEE()
@@ -798,8 +1065,8 @@ func decodeUserGenReader(
 				return nil, userGenDesc{}, fmt.Errorf("%w: PZU1 too many books", ErrCorrupt)
 			}
 			var v model.UserBook
-			c.book(&v)
-			if c.bad || len(c.src) != 0 || v.UserID != userID || v.ID == 0 || v.ID <= lastBookID || (maxBookID != 0 && v.ID > maxBookID) {
+			c.bookUnique(&v)
+			if c.bad || len(c.src) != 0 || v.UserID != userID || v.ID == 0 || v.ID <= lastBookID || ((enforceBounds || maxBookID != 0) && v.ID > maxBookID) {
 				return nil, userGenDesc{}, fmt.Errorf("%w: PZU1 invalid book record", ErrCorrupt)
 			}
 			if err := v.Validate(); err != nil {
@@ -825,8 +1092,8 @@ func decodeUserGenReader(
 				return nil, userGenDesc{}, fmt.Errorf("%w: PZU1 too many reads", ErrCorrupt)
 			}
 			var v model.ReadThrough
-			c.read(&v)
-			if c.bad || len(c.src) != 0 || v.UserID != userID || v.ID == 0 || v.ID <= lastReadID || (maxReadID != 0 && v.ID > maxReadID) {
+			c.readUnique(&v)
+			if c.bad || len(c.src) != 0 || v.UserID != userID || v.ID == 0 || v.ID <= lastReadID || ((enforceBounds || maxReadID != 0) && v.ID > maxReadID) {
 				return nil, userGenDesc{}, fmt.Errorf("%w: PZU1 invalid read record", ErrCorrupt)
 			}
 			if err := v.Validate(); err != nil {
@@ -852,12 +1119,12 @@ func decodeUserGenReader(
 			if seenLogs >= logCount {
 				return nil, userGenDesc{}, fmt.Errorf("%w: PZU1 too many logs", ErrCorrupt)
 			}
-			lr, seenUser, err := decodeLogRecord(payload)
+			lr, seenUser, err := decodeLogRecordStrict(payload)
 			if err != nil || seenUser {
 				return nil, userGenDesc{}, fmt.Errorf("%w: PZU1 invalid log record", ErrCorrupt)
 			}
 			v := lr.ProgressLog
-			if v.ID == 0 || v.ID <= lastLogID || (maxLogID != 0 && v.ID > maxLogID) {
+			if v.ID == 0 || v.ID <= lastLogID || ((enforceBounds || maxLogID != 0) && v.ID > maxLogID) {
 				return nil, userGenDesc{}, fmt.Errorf("%w: PZU1 invalid log ID %d", ErrCorrupt, v.ID)
 			}
 			if err := v.Validate(); err != nil {
@@ -876,7 +1143,7 @@ func decodeUserGenReader(
 		case opUserBookText:
 			var uid uint32
 			var t model.UserBookText
-			c.fields(&uid, &t.UserBookID, &t.ReviewText, &t.PrivateNotes, &t.ContentWarningNote)
+			c.fieldsUnique(&uid, &t.UserBookID, &t.ReviewText, &t.PrivateNotes, &t.ContentWarningNote)
 			if c.bad || len(c.src) != 0 || uid != userID || t.UserBookID == 0 || t.UserBookID <= lastBookTextID || !hasBookText(t) {
 				return nil, userGenDesc{}, fmt.Errorf("%w: PZU1 invalid book text", ErrCorrupt)
 			}
@@ -892,7 +1159,7 @@ func decodeUserGenReader(
 		case opReadThroughReason:
 			var uid, id uint32
 			var text string
-			c.fields(&uid, &id, &text)
+			c.fieldsUnique(&uid, &id, &text)
 			if c.bad || len(c.src) != 0 || uid != userID || id == 0 || id <= lastReasonID || text == "" {
 				return nil, userGenDesc{}, fmt.Errorf("%w: PZU1 invalid read reason", ErrCorrupt)
 			}
@@ -908,7 +1175,7 @@ func decodeUserGenReader(
 		case opProgressNote:
 			var uid, id uint32
 			var text string
-			c.fields(&uid, &id, &text)
+			c.fieldsUnique(&uid, &id, &text)
 			if c.bad || len(c.src) != 0 || uid != userID || id == 0 || id <= lastNoteID || text == "" {
 				return nil, userGenDesc{}, fmt.Errorf("%w: PZU1 invalid progress note", ErrCorrupt)
 			}
@@ -924,7 +1191,7 @@ func decodeUserGenReader(
 		case opUserShelf:
 			var uid uint32
 			var sh model.UserShelf
-			c.fields(&uid, &sh.Slot, &sh.Name)
+			c.fieldsUnique(&uid, &sh.Slot, &sh.Name)
 			if c.bad || len(c.src) != 0 || uid != userID || sh.Slot >= 64 || (hasShelf && sh.Slot <= lastShelfSlot) {
 				return nil, userGenDesc{}, fmt.Errorf("%w: PZU1 invalid shelf", ErrCorrupt)
 			}
@@ -948,7 +1215,7 @@ func decodeUserGenReader(
 		case opSmartShelf:
 			var uid uint32
 			var sh model.SmartShelf
-			c.fields(&uid, &sh.ID, &sh.Name, &sh.HasStatus, (*uint8)(&sh.Status), &sh.ShelfSlot,
+			c.fieldsUnique(&uid, &sh.ID, &sh.Name, &sh.HasStatus, (*uint8)(&sh.Status), &sh.ShelfSlot,
 				(*uint8)(&sh.Format), &sh.YearFinished, (*uint64)(&sh.Mood), (*uint8)(&sh.Pace), (*uint8)(&sh.Focus),
 				(*uint64)(&sh.GenreTheme), (*uint8)(&sh.MinRating), (*uint8)(&sh.MaxRating), &sh.OwnedOnly,
 				&sh.MinPages, &sh.MaxPages, &sh.MinPubYear, &sh.MaxPubYear, &sh.Author, &sh.Series, &sh.Query, &sh.Sort)
@@ -975,9 +1242,9 @@ func decodeUserGenReader(
 				return nil, userGenDesc{}, fmt.Errorf("%w: PZU1 too many import jobs", ErrCorrupt)
 			}
 			var j model.ImportJob
-			c.fields(&j.ID, &j.UserID, (*uint8)(&j.Source), (*uint8)(&j.Status), &j.TotalRows, &j.MatchedRows,
+			c.fieldsUnique(&j.ID, &j.UserID, (*uint8)(&j.Source), (*uint8)(&j.Status), &j.TotalRows, &j.MatchedRows,
 				&j.NeedsReviewRows, &j.SkippedRows, &j.ErrorText, &j.CreatedAt, &j.CompletedAt)
-			if c.bad || len(c.src) != 0 || j.UserID != userID || j.ID == 0 || j.ID <= lastJobID || (maxJobID != 0 && j.ID > maxJobID) {
+			if c.bad || len(c.src) != 0 || j.UserID != userID || j.ID == 0 || j.ID <= lastJobID || ((enforceBounds || maxJobID != 0) && j.ID > maxJobID) {
 				return nil, userGenDesc{}, fmt.Errorf("%w: PZU1 invalid import job", ErrCorrupt)
 			}
 			if err := j.Validate(); err != nil {
@@ -992,7 +1259,7 @@ func decodeUserGenReader(
 
 		case opImportRow:
 			var row model.ImportRow
-			c.fields(&row.JobID, &row.RowIndex, &row.UserID, (*uint8)(&row.Status), &row.RawTitle, &row.RawAuthor, &row.RawISBN,
+			c.fieldsUnique(&row.JobID, &row.RowIndex, &row.UserID, (*uint8)(&row.Status), &row.RawTitle, &row.RawAuthor, &row.RawISBN,
 				&row.RawFormat, &row.RawStatus, &row.RawJSON, &row.ResolvedWorkID, &row.ResolvedEditionID)
 			if c.bad || len(c.src) != 0 || row.UserID != userID {
 				return nil, userGenDesc{}, fmt.Errorf("%w: PZU1 invalid import row", ErrCorrupt)

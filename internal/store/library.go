@@ -4,13 +4,11 @@ import (
 	"cmp"
 	"os"
 	"slices"
-	"sync"
 
 	"hashbooks/internal/model"
 )
 
 type userLibrary struct {
-	mu     sync.RWMutex
 	books  []model.UserBook
 	reads  []model.ReadThrough
 	logs   []model.ProgressLog
@@ -59,23 +57,84 @@ func (c *children) append(parent, child uint32) {
 	ends.last = child
 }
 
+// LibraryView provides read-only access to a user's library while the caller
+// holds the user's library read lock inside Store.ViewLibrary.
+// Methods replace escaping closure fields for zero-allocation hot views (P4).
 type LibraryView struct {
-	UserID       uint32
-	Books        func(fn func(model.UserBook) bool)
-	ReadThroughs func(userBookID uint32, fn func(model.ReadThrough) bool)
-	ProgressLogs func(readThroughID uint32, fn func(model.ProgressLog) bool)
-	GetBook      func(workID uint32) (model.UserBook, bool)
-	GetBookByID  func(userBookID uint32) (model.UserBook, bool)
-	BookText     func(userBookID uint32) (model.UserBookText, bool)
-	DNFReason    func(readThroughID uint32) (string, bool)
-	ProgressNote func(progressLogID uint32) (string, bool)
-	Shelves      func() []model.UserShelf
-	SmartShelves func() []model.SmartShelf
-	ImportJobs   func(fn func(model.ImportJob) bool)
-	ImportRows   func(jobID uint32, fn func(model.ImportRow) bool)
+	UserID uint32
+	lib    *userLibrary
 }
 
-// ViewLibrary calls fn under the user's read lock. Its functions are valid only
+func (v LibraryView) Books(fn func(model.UserBook) bool) {
+	for _, b := range v.lib.books[1:] {
+		if !fn(b) {
+			break
+		}
+	}
+}
+
+func (v LibraryView) ReadThroughs(userBookID uint32, fn func(model.ReadThrough) bool) {
+	i, found := v.lib.bookIndex(userBookID)
+	if found {
+		for n := v.lib.bookReads.ends[i].first; n != 0 && fn(v.lib.reads[n]); n = v.lib.bookReads.next[n] {
+		}
+	}
+}
+
+func (v LibraryView) ProgressLogs(readThroughID uint32, fn func(model.ProgressLog) bool) {
+	i, found := v.lib.readIndex(readThroughID)
+	if found {
+		for n := v.lib.readLogs.ends[i].first; n != 0 && fn(v.lib.logs[n]); n = v.lib.readLogs.next[n] {
+		}
+	}
+}
+
+func (v LibraryView) GetBook(workID uint32) (model.UserBook, bool) {
+	i := v.lib.byWork[workID]
+	return v.lib.books[i], i != 0
+}
+
+func (v LibraryView) GetBookByID(userBookID uint32) (model.UserBook, bool) {
+	i, found := v.lib.bookIndex(userBookID)
+	return v.lib.books[i], found
+}
+
+func (v LibraryView) BookText(userBookID uint32) (model.UserBookText, bool) {
+	t, ok := v.lib.bookText[userBookID]
+	return t, ok
+}
+
+func (v LibraryView) DNFReason(readThroughID uint32) (string, bool) {
+	r, ok := v.lib.reasons[readThroughID]
+	return r, ok
+}
+
+func (v LibraryView) ProgressNote(progressLogID uint32) (string, bool) {
+	n, ok := v.lib.notes[progressLogID]
+	return n, ok
+}
+
+func (v LibraryView) Shelves() []model.UserShelf {
+	return v.lib.listShelves()
+}
+
+func (v LibraryView) SmartShelves() []model.SmartShelf {
+	return v.lib.listSmartShelves()
+}
+
+func (v LibraryView) ImportJobs(fn func(model.ImportJob) bool) {
+	for _, job := range v.lib.jobs {
+		if !fn(job) {
+			break
+		}
+	}
+}
+
+func (v LibraryView) ImportRows(jobID uint32, fn func(model.ImportRow) bool) {
+	v.lib.importRows(jobID, fn)
+}
+
+// ViewLibrary calls fn under the user's read lock. Its methods are valid only
 // during fn. Callbacks may read catalog and accounts, and must not reenter
 // ViewLibrary or call methods acquiring walMu.
 func (s *Store) ViewLibrary(userID uint32, fn func(LibraryView) error) error {
@@ -83,70 +142,15 @@ func (s *Store) ViewLibrary(userID uint32, fn func(LibraryView) error) error {
 		return os.ErrClosed
 	}
 	defer s.leaveOp()
-	s.libsMu.RLock()
-	if !exists(userID, len(s.libs)) {
-		s.libsMu.RUnlock()
-		return ErrNotFound
+	slot, err := s.pinHotLibrary(userID)
+	if err != nil {
+		return err
 	}
-	lib := s.libs[userID]
-	s.libsMu.RUnlock()
+	defer s.unpinLibrary(slot)
 
-	lib.mu.RLock()
-	defer lib.mu.RUnlock()
-	return fn(LibraryView{
-		UserID: userID,
-		Books: func(fn func(model.UserBook) bool) {
-			for _, b := range lib.books[1:] {
-				if !fn(b) {
-					break
-				}
-			}
-		},
-		ReadThroughs: func(id uint32, fn func(model.ReadThrough) bool) {
-			i, found := lib.bookIndex(id)
-			if found {
-				for n := lib.bookReads.ends[i].first; n != 0 && fn(lib.reads[n]); n = lib.bookReads.next[n] {
-				}
-			}
-		},
-		ProgressLogs: func(id uint32, fn func(model.ProgressLog) bool) {
-			i, found := lib.readIndex(id)
-			if found {
-				for n := lib.readLogs.ends[i].first; n != 0 && fn(lib.logs[n]); n = lib.readLogs.next[n] {
-				}
-			}
-		},
-		GetBook: func(workID uint32) (model.UserBook, bool) {
-			i := lib.byWork[workID]
-			return lib.books[i], i != 0
-		},
-		GetBookByID: func(id uint32) (model.UserBook, bool) {
-			i, found := lib.bookIndex(id)
-			return lib.books[i], found
-		},
-		BookText: func(id uint32) (model.UserBookText, bool) {
-			v, ok := lib.bookText[id]
-			return v, ok
-		},
-		DNFReason: func(id uint32) (string, bool) {
-			v, ok := lib.reasons[id]
-			return v, ok
-		},
-		ProgressNote: func(id uint32) (string, bool) {
-			v, ok := lib.notes[id]
-			return v, ok
-		},
-		Shelves:      lib.listShelves,
-		SmartShelves: lib.listSmartShelves,
-		ImportJobs: func(fn func(model.ImportJob) bool) {
-			for _, job := range lib.jobs {
-				if !fn(job) {
-					break
-				}
-			}
-		},
-		ImportRows: lib.importRows,
-	})
+	slot.mu.RLock()
+	defer slot.mu.RUnlock()
+	return fn(LibraryView{UserID: userID, lib: slot.lib})
 }
 
 func (lib *userLibrary) bookIndex(id uint32) (uint32, bool) {
@@ -231,17 +235,28 @@ func (s *Store) AppendProgress(userID uint32, p model.ProgressLog) (model.Progre
 	return rec.ProgressLog, nil
 }
 
+func (s *Store) slotFor(user uint32, m mutation) *userSlot {
+	if m.slot != nil {
+		return m.slot
+	}
+	if !exists(user, len(s.libs)) {
+		return nil
+	}
+	return s.libs[user]
+}
+
 // checkOwned preserves exact ErrNotFound vs ErrForbidden precedence:
 // an ID outside 1..maxID returns ErrNotFound, while an existing ID absent from
 // the caller's library (including nonexistent callers) returns ErrForbidden.
-func (s *Store) checkOwned(user, id, maxID uint32, find func(*userLibrary, uint32) (uint32, bool)) (uint32, error) {
+func (s *Store) checkOwned(user, id, maxID uint32, m mutation, find func(*userLibrary, uint32) (uint32, bool)) (uint32, error) {
 	if id == 0 || id > maxID {
 		return 0, ErrNotFound
 	}
-	if !exists(user, len(s.libs)) {
+	slot := s.slotFor(user, m)
+	if slot == nil || slot.lib == nil {
 		return 0, ErrForbidden
 	}
-	i, found := find(s.libs[user], id)
+	i, found := find(slot.lib, id)
 	if !found {
 		return 0, ErrForbidden
 	}
@@ -264,13 +279,14 @@ func (s *Store) checkWorkEdition(work, edition uint32) error {
 }
 
 func (s *Store) putBook(op byte, b *model.UserBook, m mutation) error {
-	if !exists(b.UserID, len(s.libs)) {
+	slot := s.slotFor(b.UserID, m)
+	if slot == nil {
 		return ErrNotFound
 	}
 	if err := m.assignGlobalID(&b.ID, s.maxBookID); err != nil {
 		return err
 	}
-	lib := s.libs[b.UserID]
+	lib := slot.lib
 	var i uint32
 	if b.ID <= s.maxBookID {
 		var found bool
@@ -294,12 +310,12 @@ func (s *Store) putBook(op byte, b *model.UserBook, m mutation) error {
 	if err := s.commit(op, b, m); err != nil || m.mode == staging {
 		return err
 	}
-	lib.mu.Lock()
-	defer lib.mu.Unlock()
+	slot.mu.Lock()
+	defer slot.mu.Unlock()
 	if i == 0 {
 		i = uint32(len(lib.books))
 		if b.ID > s.maxBookID {
-			s.maxBookID = b.ID
+			s.setMaxBookID(b.ID)
 		}
 		lib.bookReads.addParent()
 	} else {
@@ -307,18 +323,19 @@ func (s *Store) putBook(op byte, b *model.UserBook, m mutation) error {
 	}
 	saveValue(&lib.books, i, *b)
 	lib.byWork[b.WorkID] = i
-	s.applied(m)
+	s.appliedUser(slot, m, 0)
 	return nil
 }
 
 func (s *Store) putRead(op byte, r *model.ReadThrough, m mutation) error {
-	if !exists(r.UserID, len(s.libs)) {
+	slot := s.slotFor(r.UserID, m)
+	if slot == nil {
 		return ErrNotFound
 	}
 	if err := m.assignGlobalID(&r.ID, s.maxReadID); err != nil {
 		return err
 	}
-	lib := s.libs[r.UserID]
+	lib := slot.lib
 	var i uint32
 	if r.ID <= s.maxReadID {
 		var found bool
@@ -333,7 +350,7 @@ func (s *Store) putRead(op byte, r *model.ReadThrough, m mutation) error {
 	if i != 0 && (lib.reads[i].UserBookID != r.UserBookID || lib.reads[i].WorkID != r.WorkID) {
 		return ErrInvalid
 	}
-	parent, err := s.checkOwned(r.UserID, r.UserBookID, s.maxBookID, (*userLibrary).bookIndex)
+	parent, err := s.checkOwned(r.UserID, r.UserBookID, s.maxBookID, m, (*userLibrary).bookIndex)
 	if err != nil {
 		return err
 	}
@@ -346,12 +363,12 @@ func (s *Store) putRead(op byte, r *model.ReadThrough, m mutation) error {
 	if err := s.commit(op, r, m); err != nil || m.mode == staging {
 		return err
 	}
-	lib.mu.Lock()
-	defer lib.mu.Unlock()
+	slot.mu.Lock()
+	defer slot.mu.Unlock()
 	if i == 0 {
 		i = uint32(len(lib.reads))
 		if r.ID > s.maxReadID {
-			s.maxReadID = r.ID
+			s.setMaxReadID(r.ID)
 		}
 		if m.mode == recovery && s.legacyReadOwner != nil {
 			saveValue(&s.legacyReadOwner, r.ID, r.UserID)
@@ -360,7 +377,7 @@ func (s *Store) putRead(op byte, r *model.ReadThrough, m mutation) error {
 		lib.readLogs.addParent()
 	}
 	saveValue(&lib.reads, i, *r)
-	s.applied(m)
+	s.appliedUser(slot, m, 0)
 	return nil
 }
 
@@ -382,13 +399,14 @@ func (s *Store) putLogValue(p *model.ProgressLog, user uint32, hasUser bool, exi
 	} else if !hasUser {
 		return ErrNotFound
 	}
-	if !exists(user, len(s.libs)) {
+	slot := s.slotFor(user, m)
+	if slot == nil {
 		return ErrNotFound
 	}
 	if err := m.assignGlobalID(&p.ID, s.maxLogID); err != nil {
 		return err
 	}
-	lib := s.libs[user]
+	lib := slot.lib
 	var i uint32
 	if p.ID <= s.maxLogID {
 		var found bool
@@ -403,7 +421,7 @@ func (s *Store) putLogValue(p *model.ProgressLog, user uint32, hasUser bool, exi
 	if i != 0 && lib.logs[i].ReadThroughID != p.ReadThroughID {
 		return ErrInvalid
 	}
-	parent, err := s.checkOwned(user, p.ReadThroughID, s.maxReadID, (*userLibrary).readIndex)
+	parent, err := s.checkOwned(user, p.ReadThroughID, s.maxReadID, m, (*userLibrary).readIndex)
 	if err != nil {
 		return err
 	}
@@ -423,16 +441,16 @@ func (s *Store) putLogValue(p *model.ProgressLog, user uint32, hasUser bool, exi
 	case staging:
 		return nil
 	}
-	lib.mu.Lock()
-	defer lib.mu.Unlock()
+	slot.mu.Lock()
+	defer slot.mu.Unlock()
 	if i == 0 {
 		i = uint32(len(lib.logs))
 		if p.ID > s.maxLogID {
-			s.maxLogID = p.ID
+			s.setMaxLogID(p.ID)
 		}
 		lib.readLogs.append(parent, i)
 	}
 	saveValue(&lib.logs, i, *p)
-	s.applied(m)
+	s.appliedUser(slot, m, 0)
 	return nil
 }

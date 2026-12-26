@@ -154,7 +154,10 @@ func regenGoldenV1(t *testing.T) {
 	row := g.rows[1]
 	row.Status, row.ResolvedWorkID = model.ImportRowAmbiguous, 0
 	check(t, s.PutImportRow(user, row))
-	check(t, s.Compact())
+	// Explicitly pinned to PZS1 v1 so v1_golden can never be overwritten with v2.
+	check(t, s.compactV1())
+	meta := capture(readSnapshotMeta(filepath.Join(dir, "snapshot.bin"), snapshotReadOpts{})).must(t)
+	equal(t, meta.version, uint32(snapVersionV1))
 
 	capture(s.UpdateUser(g.user)).must(t)
 	capture(s.PutEdition(g.edition)).must(t)

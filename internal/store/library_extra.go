@@ -107,17 +107,17 @@ func hasBookText(v model.UserBookText) bool {
 }
 
 func (s *Store) putBookText(v *bookTextRecord, m mutation) error {
-	if _, err := s.checkOwned(v.user, v.UserBookID, s.maxBookID, (*userLibrary).bookIndex); err != nil {
+	if _, err := s.checkOwned(v.user, v.UserBookID, s.maxBookID, m, (*userLibrary).bookIndex); err != nil {
 		return err
 	}
 	if err := s.commit(opUserBookText, v, m); err != nil || m.mode == staging {
 		return err
 	}
-	lib := s.libs[v.user]
-	lib.mu.Lock()
-	defer lib.mu.Unlock()
-	saveSparse(&lib.bookText, v.UserBookID, v.UserBookText, hasBookText(v.UserBookText))
-	s.applied(m)
+	slot := s.slotFor(v.user, m)
+	slot.mu.Lock()
+	defer slot.mu.Unlock()
+	saveSparse(&slot.lib.bookText, v.UserBookID, v.UserBookText, hasBookText(v.UserBookText))
+	s.appliedUser(slot, m, 0)
 	return nil
 }
 
@@ -128,21 +128,21 @@ func (s *Store) putLibraryNote(op byte, v *libraryNote, m mutation) error {
 		maxID = s.maxReadID
 		find = (*userLibrary).readIndex
 	}
-	if _, err := s.checkOwned(v.user, v.id, maxID, find); err != nil {
+	if _, err := s.checkOwned(v.user, v.id, maxID, m, find); err != nil {
 		return err
 	}
 	if err := s.commit(op, v, m); err != nil || m.mode == staging {
 		return err
 	}
-	lib := s.libs[v.user]
-	lib.mu.Lock()
-	defer lib.mu.Unlock()
-	table := &lib.notes
+	slot := s.slotFor(v.user, m)
+	slot.mu.Lock()
+	defer slot.mu.Unlock()
+	table := &slot.lib.notes
 	if op == opReadThroughReason {
-		table = &lib.reasons
+		table = &slot.lib.reasons
 	}
 	saveSparse(table, v.id, v.text, v.text != "")
-	s.applied(m)
+	s.appliedUser(slot, m, 0)
 	return nil
 }
 
@@ -168,14 +168,15 @@ func (lib *userLibrary) listSmartShelves() []model.SmartShelf {
 }
 
 func (s *Store) putSmartShelf(v *smartShelfRecord, m mutation) error {
-	if !exists(v.user, len(s.libs)) {
+	slot := s.slotFor(v.user, m)
+	if slot == nil {
 		return ErrNotFound
 	}
 	v.shelf.Name = model.NormalizeWhitespace(v.shelf.Name)
 	if err := v.shelf.Validate(); err != nil {
 		return invalid(err)
 	}
-	lib := s.libs[v.user]
+	lib := slot.lib
 	name := normalizeName(v.shelf.Name)
 	if m.mode == recovery || m.mode == publishing {
 		if v.shelf.ID == 0 {
@@ -209,8 +210,8 @@ func (s *Store) putSmartShelf(v *smartShelfRecord, m mutation) error {
 	if err := s.commit(opSmartShelf, v, m); err != nil || m.mode == staging {
 		return err
 	}
-	lib.mu.Lock()
-	defer lib.mu.Unlock()
+	slot.mu.Lock()
+	defer slot.mu.Unlock()
 	if v.shelf.ID > lib.nextSmartShelf {
 		lib.nextSmartShelf = v.shelf.ID
 	}
@@ -225,15 +226,16 @@ func (s *Store) putSmartShelf(v *smartShelfRecord, m mutation) error {
 	if !replaced {
 		lib.smartShelves = append(lib.smartShelves, v.shelf)
 	}
-	s.applied(m)
+	s.appliedUser(slot, m, 0)
 	return nil
 }
 
 func (s *Store) deleteSmartShelf(v *smartShelfDelete, m mutation) error {
-	if !exists(v.user, len(s.libs)) {
+	slot := s.slotFor(v.user, m)
+	if slot == nil {
 		return ErrNotFound
 	}
-	lib := s.libs[v.user]
+	lib := slot.lib
 	idx := -1
 	for i := range lib.smartShelves {
 		if lib.smartShelves[i].ID == v.id {
@@ -247,8 +249,8 @@ func (s *Store) deleteSmartShelf(v *smartShelfDelete, m mutation) error {
 	if err := s.commit(opDeleteSmartShelf, v, m); err != nil || m.mode == staging {
 		return err
 	}
-	lib.mu.Lock()
-	defer lib.mu.Unlock()
+	slot.mu.Lock()
+	defer slot.mu.Unlock()
 	for i := range lib.smartShelves {
 		if lib.smartShelves[i].ID == v.id {
 			lib.smartShelves = slices.Delete(lib.smartShelves, i, i+1)
@@ -258,43 +260,44 @@ func (s *Store) deleteSmartShelf(v *smartShelfDelete, m mutation) error {
 	if len(lib.smartShelves) == 0 {
 		lib.smartShelves = nil
 	}
-	s.applied(m)
+	s.appliedUser(slot, m, 0)
 	return nil
 }
 
 func (s *Store) putSmartShelfSeq(v *smartShelfSeq, m mutation) error {
-	if !exists(v.user, len(s.libs)) {
+	slot := s.slotFor(v.user, m)
+	if slot == nil {
 		return ErrNotFound
 	}
 	if err := s.commit(opSmartShelfSeq, v, m); err != nil || m.mode == staging {
 		return err
 	}
-	lib := s.libs[v.user]
-	lib.mu.Lock()
-	defer lib.mu.Unlock()
-	if v.next > lib.nextSmartShelf {
-		lib.nextSmartShelf = v.next
+	slot.mu.Lock()
+	defer slot.mu.Unlock()
+	if v.next > slot.lib.nextSmartShelf {
+		slot.lib.nextSmartShelf = v.next
 	}
-	s.applied(m)
+	s.appliedUser(slot, m, 0)
 	return nil
 }
 
 func (s *Store) putShelf(op byte, v *shelfRecord, m mutation) error {
-	if !exists(v.user, len(s.libs)) {
+	slot := s.slotFor(v.user, m)
+	if slot == nil {
 		return ErrNotFound
 	}
 	if v.Slot >= 64 {
 		return ErrInvalid
 	}
-	lib := s.libs[v.user]
+	lib := slot.lib
 	keep := op == opUserShelf
 	if keep {
 		if err := v.Validate(); err != nil {
 			return invalid(err)
 		}
 		name := normalizeName(v.Name)
-		for slot, shelf := range lib.shelves {
-			if slot != v.Slot && name == normalizeName(shelf.Name) {
+		for sSlot, shelf := range lib.shelves {
+			if sSlot != v.Slot && name == normalizeName(shelf.Name) {
 				return ErrConflict
 			}
 		}
@@ -302,8 +305,8 @@ func (s *Store) putShelf(op byte, v *shelfRecord, m mutation) error {
 	if err := s.commit(op, v, m); err != nil || m.mode == staging {
 		return err
 	}
-	lib.mu.Lock()
-	defer lib.mu.Unlock()
+	slot.mu.Lock()
+	defer slot.mu.Unlock()
 	saveSparse(&lib.shelves, v.Slot, v.UserShelf, keep)
 	if !keep {
 		mask := uint64(1) << v.Slot
@@ -316,12 +319,13 @@ func (s *Store) putShelf(op byte, v *shelfRecord, m mutation) error {
 			}
 		}
 	}
-	s.applied(m)
+	s.appliedUser(slot, m, 0)
 	return nil
 }
 
 func (s *Store) putImportJob(v *model.ImportJob, m mutation) error {
-	if !exists(v.UserID, len(s.libs)) {
+	slot := s.slotFor(v.UserID, m)
+	if slot == nil {
 		return ErrNotFound
 	}
 	if err := v.Validate(); err != nil {
@@ -330,7 +334,7 @@ func (s *Store) putImportJob(v *model.ImportJob, m mutation) error {
 	if err := m.assignGlobalID(&v.ID, s.maxJobID); err != nil {
 		return err
 	}
-	lib := s.libs[v.UserID]
+	lib := slot.lib
 	var index uint32
 	updating := v.ID <= s.maxJobID
 	if updating {
@@ -343,16 +347,28 @@ func (s *Store) putImportJob(v *model.ImportJob, m mutation) error {
 	if err := s.commit(opImportJob, v, m); err != nil || m.mode == staging {
 		return err
 	}
-	lib.mu.Lock()
-	defer lib.mu.Unlock()
+	slot.mu.Lock()
+	defer slot.mu.Unlock()
+	var activeDelta int32
 	if !updating {
 		index = uint32(len(lib.jobs))
 		if v.ID > s.maxJobID {
-			s.maxJobID = v.ID
+			s.setMaxJobID(v.ID)
+		}
+		if isActiveImportStatus(v.Status) {
+			activeDelta = 1
+		}
+	} else {
+		wasActive := isActiveImportStatus(lib.jobs[index].Status)
+		nowActive := isActiveImportStatus(v.Status)
+		if !wasActive && nowActive {
+			activeDelta = 1
+		} else if wasActive && !nowActive {
+			activeDelta = -1
 		}
 	}
 	saveValue(&lib.jobs, index, *v)
-	s.applied(m)
+	s.appliedUser(slot, m, activeDelta)
 	return nil
 }
 
@@ -366,7 +382,7 @@ func (lib *userLibrary) importRows(jobID uint32, fn func(model.ImportRow) bool) 
 }
 
 func (s *Store) putImportRow(v *model.ImportRow, m mutation) error {
-	if _, err := s.checkOwned(v.UserID, v.JobID, s.maxJobID, (*userLibrary).jobIndex); err != nil {
+	if _, err := s.checkOwned(v.UserID, v.JobID, s.maxJobID, m, (*userLibrary).jobIndex); err != nil {
 		return err
 	}
 	if err := v.Validate(); err != nil {
@@ -377,7 +393,8 @@ func (s *Store) putImportRow(v *model.ImportRow, m mutation) error {
 			return err
 		}
 	}
-	lib := s.libs[v.UserID]
+	slot := s.slotFor(v.UserID, m)
+	lib := slot.lib
 	rows := lib.rows[v.JobID]
 	next := *v
 	if old, ok := rows[v.RowIndex]; ok {
@@ -400,14 +417,14 @@ func (s *Store) putImportRow(v *model.ImportRow, m mutation) error {
 	if err := s.commit(opImportRow, v, m); err != nil || m.mode == staging {
 		return err
 	}
-	lib.mu.Lock()
-	defer lib.mu.Unlock()
+	slot.mu.Lock()
+	defer slot.mu.Unlock()
 	if rows == nil {
 		rows = make(map[uint32]model.ImportRow)
 		saveSparse(&lib.rows, v.JobID, rows, true)
 	}
 	rows[v.RowIndex] = next
-	s.applied(m)
+	s.appliedUser(slot, m, 0)
 	return nil
 }
 

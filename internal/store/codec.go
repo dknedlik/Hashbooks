@@ -36,12 +36,24 @@ const (
 	opDeleteSmartShelf
 	opSmartShelfSeq
 
+	// Snapshot-only v2 manifest records (never valid in WAL or v1 snapshots).
+	recGlobalSeq
+	recUserGen
+
 	maxPayload = 16 << 20
 )
 
 var byteOrder = binary.LittleEndian
 
 type counts [6]uint32
+
+type globalSeqRecord struct {
+	maxBookID uint32
+	maxReadID uint32
+	maxLogID  uint32
+	maxJobID  uint32
+	lastGen   uint64
+}
 
 type codec struct {
 	dst      []byte
@@ -113,6 +125,11 @@ func (c *codec) record(record any) {
 		c.log(v)
 	case *counts:
 		c.counts(v)
+	case *globalSeqRecord:
+		c.fields(&v.maxBookID, &v.maxReadID, &v.maxLogID, &v.maxJobID, &v.lastGen)
+	case *userGenDesc:
+		c.fields(&v.userID, &v.gen, &v.includedLSN, &v.byteLen, &v.crc32,
+			&v.bookCount, &v.readCount, &v.logCount, &v.jobCount, &v.activeImportCount)
 	case *model.WorkMeta:
 		c.workMeta(v)
 	case *model.Classification:
@@ -168,11 +185,20 @@ func (c *codec) logRecord(v *logRecord) {
 	c.fields(&v.ID, &v.ReadThroughID, &v.LoggedAt, (*uint8)(&v.Unit), &v.Value, &v.user)
 }
 
-// decodeLogRecord decodes opLog TLV fields while rejecting duplicate tag 6
-// (UserID) and explicit tag 6 == 0. Absent tag 6 indicates a legacy untagged
+// decodeLogRecord decodes opLog TLV fields while rejecting duplicate known tags
+// (1..6) and explicit tag 6 == 0. Absent tag 6 indicates a legacy untagged
 // record (seenUser == false).
 func decodeLogRecord(src []byte) (v logRecord, seenUser bool, err error) {
+	return decodeLogRecordOpts(src, false)
+}
+
+func decodeLogRecordStrict(src []byte) (v logRecord, seenUser bool, err error) {
+	return decodeLogRecordOpts(src, true)
+}
+
+func decodeLogRecordOpts(src []byte, rejectDuplicateKnown bool) (v logRecord, seenUser bool, err error) {
 	c := codec{src: src, decoding: true}
+	var seen uint8
 	for len(c.src) != 0 && !c.bad {
 		tag := c.src[0]
 		value, rest, ok := lengthValue(c.src[1:])
@@ -180,6 +206,13 @@ func decodeLogRecord(src []byte) (v logRecord, seenUser bool, err error) {
 			return logRecord{}, false, ErrCorrupt
 		}
 		c.src = rest
+		if rejectDuplicateKnown && tag <= 6 {
+			bit := uint8(1) << (tag - 1)
+			if seen&bit != 0 {
+				return logRecord{}, false, ErrCorrupt
+			}
+			seen |= bit
+		}
 		switch tag {
 		case 1:
 			c.decodeField(&v.ID, value)
@@ -291,6 +324,57 @@ func (c *codec) fields(fields ...any) {
 	for i, field := range fields {
 		c.encodeField(byte(i+1), field)
 	}
+}
+
+// fieldsUnique decodes TLV fields while rejecting duplicate known tags (1..64)
+// using a zero-allocation uint64 bitmask. Used for PZS1 v2 metadata and PZU1 records.
+func (c *codec) fieldsUnique(fields ...any) {
+	if !c.decoding {
+		c.fields(fields...)
+		return
+	}
+	var seen uint64
+	for len(c.src) != 0 && !c.bad {
+		tag := int(c.src[0])
+		value, rest, ok := lengthValue(c.src[1:])
+		if !ok || tag == 0 {
+			c.bad = true
+			return
+		}
+		c.src = rest
+		if tag <= len(fields) {
+			if tag <= 64 {
+				bit := uint64(1) << (tag - 1)
+				if seen&bit != 0 {
+					c.bad = true
+					return
+				}
+				seen |= bit
+			}
+			c.decodeField(fields[tag-1], value)
+		}
+	}
+}
+
+func (c *codec) bookUnique(v *model.UserBook) {
+	c.fieldsUnique(&v.ID, &v.UserID, &v.WorkID, &v.EditionID, (*uint8)(&v.Status), (*uint8)(&v.Rating),
+		&v.MoodsOverridden, (*uint64)(&v.MoodOverrides), &v.PaceOverridden, (*uint8)(&v.PaceOverride),
+		&v.AddedAt, &v.UpdatedAt, &v.Shelves, (*uint8)(&v.OwnedFormats),
+		&v.FocusOverridden, (*uint8)(&v.FocusOverride), (*uint8)(&v.CharTraits), &v.ReviewHasSpoilers)
+}
+
+func (c *codec) readUnique(v *model.ReadThrough) {
+	c.fieldsUnique(&v.ID, &v.UserBookID, &v.UserID, &v.WorkID, &v.EditionID, (*uint8)(&v.Outcome),
+		(*int32)(&v.StartedDate), (*int32)(&v.EndedDate), &v.DNFPercent, &v.DNFPages)
+}
+
+func (c *codec) globalSeqUnique(v *globalSeqRecord) {
+	c.fieldsUnique(&v.maxBookID, &v.maxReadID, &v.maxLogID, &v.maxJobID, &v.lastGen)
+}
+
+func (c *codec) userGenDescUnique(v *userGenDesc) {
+	c.fieldsUnique(&v.userID, &v.gen, &v.includedLSN, &v.byteLen, &v.crc32,
+		&v.bookCount, &v.readCount, &v.logCount, &v.jobCount, &v.activeImportCount)
 }
 
 func lengthValue(src []byte) (value, rest []byte, ok bool) {
@@ -475,6 +559,10 @@ func (c *codec) unsigned(value []byte, width int) uint64 {
 }
 
 func (s *Store) applyPayload(op byte, payload []byte, snapshot bool, sparseLast *[2]uint32) error {
+	return s.applyPayloadLSN(op, payload, snapshot, sparseLast, 0)
+}
+
+func (s *Store) applyPayloadLSN(op byte, payload []byte, snapshot bool, sparseLast *[2]uint32, lsn uint64) error {
 	c := codec{src: payload, decoding: true}
 	switch op {
 	case opWork:
@@ -483,48 +571,63 @@ func (s *Store) applyPayload(op byte, payload []byte, snapshot bool, sparseLast 
 		if c.bad || (snapshot && uint64(v.ID) != uint64(len(s.works))) {
 			return ErrCorrupt
 		}
-		return s.putWork(op, &v, mutation{mode: recovery})
+		return s.putWork(op, &v, mutation{mode: recovery, lsn: lsn})
 	case opEdition:
 		var v model.Edition
 		c.edition(&v)
 		if c.bad || (snapshot && uint64(v.ID) != uint64(len(s.editions))) {
 			return ErrCorrupt
 		}
-		return s.putEdition(op, &v, mutation{mode: recovery})
+		return s.putEdition(op, &v, mutation{mode: recovery, lsn: lsn})
 	case opUser:
 		var v model.User
 		c.user(&v)
 		if c.bad || (snapshot && uint64(v.ID) != uint64(len(s.users))) {
 			return ErrCorrupt
 		}
-		return s.putUser(op, &v, mutation{mode: recovery})
+		return s.putUser(op, &v, mutation{mode: recovery, lsn: lsn})
 	case opBook:
 		var v model.UserBook
 		c.book(&v)
 		if c.bad || (snapshot && uint64(v.ID) != uint64(s.maxBookID)+1) {
 			return ErrCorrupt
 		}
-		return s.putBook(op, &v, mutation{mode: recovery})
+		if !snapshot && exists(v.UserID, len(s.libs)) && s.libs[v.UserID].state == stateCold {
+			if err := s.hydrateColdSlotForRecovery(v.UserID); err != nil {
+				return err
+			}
+		}
+		return s.putBook(op, &v, mutation{mode: recovery, lsn: lsn})
 	case opRead:
 		var v model.ReadThrough
 		c.read(&v)
 		if c.bad || (snapshot && uint64(v.ID) != uint64(s.maxReadID)+1) {
 			return ErrCorrupt
 		}
-		return s.putRead(op, &v, mutation{mode: recovery})
+		if !snapshot && exists(v.UserID, len(s.libs)) && s.libs[v.UserID].state == stateCold {
+			if err := s.hydrateColdSlotForRecovery(v.UserID); err != nil {
+				return err
+			}
+		}
+		return s.putRead(op, &v, mutation{mode: recovery, lsn: lsn})
 	case opLog:
 		v, seenUser, err := decodeLogRecord(payload)
 		if err != nil || (snapshot && (seenUser || uint64(v.ID) != uint64(s.maxLogID)+1)) {
 			return ErrCorrupt
 		}
-		return s.putLogValue(&v.ProgressLog, v.user, seenUser, nil, mutation{mode: recovery})
+		if !snapshot && seenUser && exists(v.user, len(s.libs)) && s.libs[v.user].state == stateCold {
+			if err := s.hydrateColdSlotForRecovery(v.user); err != nil {
+				return err
+			}
+		}
+		return s.putLogValue(&v.ProgressLog, v.user, seenUser, nil, mutation{mode: recovery, lsn: lsn})
 	case opWorkMeta:
 		var v model.WorkMeta
 		c.record(&v)
 		if c.bad || (snapshot && (!hasWorkMeta(v) || !advanceSparse(&sparseLast[0], v.WorkID))) {
 			return ErrCorrupt
 		}
-		return s.putWorkMeta(&v, mutation{mode: recovery})
+		return s.putWorkMeta(&v, mutation{mode: recovery, lsn: lsn})
 	case opClassification:
 		var v classificationRecord
 		c.record(&v)
@@ -540,13 +643,13 @@ func (s *Store) applyPayload(op byte, payload []byte, snapshot bool, sparseLast 
 				return ErrCorrupt
 			}
 		}
-		return s.putClassification(&v, mutation{mode: recovery})
+		return s.putClassification(&v, mutation{mode: recovery, lsn: lsn})
 	default:
-		return s.applyColdPayload(op, &c, snapshot)
+		return s.applyColdPayload(op, &c, snapshot, lsn)
 	}
 }
 
-func (s *Store) applyColdPayload(op byte, c *codec, snapshot bool) error {
+func (s *Store) applyColdPayload(op byte, c *codec, snapshot bool, lsn uint64) error {
 	var record any
 	switch op {
 	case opUpdateUser:
@@ -584,7 +687,14 @@ func (s *Store) applyColdPayload(op byte, c *codec, snapshot bool) error {
 	if c.bad || snapshot && !s.validColdSnapshotRecord(op, record) {
 		return ErrCorrupt
 	}
-	return s.mutate(op, record, mutation{mode: recovery})
+	if !snapshot {
+		if u, isLib := recordUser(op, record, 0); isLib && exists(u, len(s.libs)) && s.libs[u].state == stateCold {
+			if err := s.hydrateColdSlotForRecovery(u); err != nil {
+				return err
+			}
+		}
+	}
+	return s.mutate(op, record, mutation{mode: recovery, lsn: lsn})
 }
 
 func (s *Store) validColdSnapshotRecord(op byte, record any) bool {
@@ -598,34 +708,34 @@ func (s *Store) validColdSnapshotRecord(op byte, record any) bool {
 	case *model.AccessToken:
 		return uint64(v.ID) == uint64(len(s.tokens))
 	case *bookTextRecord:
-		return exists(v.user, len(s.libs)) && hasBookText(v.UserBookText) && s.libs[v.user].bookText[v.UserBookID].UserBookID == 0
+		return exists(v.user, len(s.libs)) && s.libs[v.user].lib != nil && hasBookText(v.UserBookText) && s.libs[v.user].lib.bookText[v.UserBookID].UserBookID == 0
 	case *libraryNote:
-		if !exists(v.user, len(s.libs)) || v.text == "" {
+		if !exists(v.user, len(s.libs)) || s.libs[v.user].lib == nil || v.text == "" {
 			return false
 		}
-		lib := s.libs[v.user]
+		lib := s.libs[v.user].lib
 		if op == opReadThroughReason {
 			return lib.reasons[v.id] == ""
 		}
 		return lib.notes[v.id] == ""
 	case *shelfRecord:
-		return op == opUserShelf && exists(v.user, len(s.libs)) && s.libs[v.user].shelves[v.Slot].Name == ""
+		return op == opUserShelf && exists(v.user, len(s.libs)) && s.libs[v.user].lib != nil && s.libs[v.user].lib.shelves[v.Slot].Name == ""
 	case *smartShelfRecord:
-		if op != opSmartShelf || !exists(v.user, len(s.libs)) || v.shelf.ID == 0 {
+		if op != opSmartShelf || !exists(v.user, len(s.libs)) || s.libs[v.user].lib == nil || v.shelf.ID == 0 {
 			return false
 		}
-		for _, existing := range s.libs[v.user].smartShelves {
+		for _, existing := range s.libs[v.user].lib.smartShelves {
 			if existing.ID == v.shelf.ID {
 				return false
 			}
 		}
 		return true
 	case *smartShelfSeq:
-		return op == opSmartShelfSeq && exists(v.user, len(s.libs)) && v.next >= s.libs[v.user].nextSmartShelf
+		return op == opSmartShelfSeq && exists(v.user, len(s.libs)) && s.libs[v.user].lib != nil && v.next >= s.libs[v.user].lib.nextSmartShelf
 	case *model.ImportJob:
 		return uint64(v.ID) == uint64(s.maxJobID)+1
 	case *model.ImportRow:
-		return exists(v.UserID, len(s.libs)) && s.libs[v.UserID].rows[v.JobID][v.RowIndex].JobID == 0
+		return exists(v.UserID, len(s.libs)) && s.libs[v.UserID].lib != nil && s.libs[v.UserID].lib.rows[v.JobID][v.RowIndex].JobID == 0
 	default:
 		return false
 	}

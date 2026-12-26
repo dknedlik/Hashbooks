@@ -6,46 +6,523 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"syscall"
 	"time"
 )
 
+const backupIncompleteMarker = ".backup.incomplete"
+
 // Backup writes a point-in-time copy to a directory with no existing store data.
+// User generation files are hardlinked (falling back to synced copies across devices)
+// outside walMu while protected from Generation GC via genPins.
 func (s *Store) Backup(destDir string) error {
 	if !s.enterOp() {
 		return os.ErrClosed
 	}
 	defer s.leaveOp()
+
+	// Reject poisoned or closed stores before touching destDir.
 	s.walMu.Lock()
-	defer s.walMu.Unlock()
-	if err := s.writable(); err != nil {
+	err := s.writable()
+	s.walMu.Unlock()
+	if err != nil {
 		return err
 	}
+
 	dest, err := prepareDestination(s.dir, destDir, false)
 	if err != nil {
 		return err
 	}
-	s.totpMu.Lock()
-	defer s.totpMu.Unlock()
-	return s.writeBackup(s.dir, dest)
+
+	// Read-only pre-check BEFORE creating .backup.incomplete so a mistargeted Backup()
+	// killed mid-flight cannot poison an already-populated valid store (Minor 1).
+	for _, name := range []string{
+		"snapshot.bin", "snapshot.prev.bin", "wal.log", "totp.key",
+		"users", backupIncompleteMarker, "snapshot.tmp", "snapshot.bin.tmp", "wal.tmp",
+	} {
+		path := filepath.Join(dest, name)
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			if err != nil {
+				return err
+			}
+			return fmt.Errorf("%w: %q exists", ErrConflict, path)
+		}
+	}
+
+	// Acquire exclusive ownership of dest via O_CREATE|O_EXCL .backup.incomplete
+	// before writing any destination files, then re-verify emptiness under ownership (B5).
+	markerPath := filepath.Join(dest, backupIncompleteMarker)
+	mf, err := createBackupFile(markerPath)
+	if err != nil {
+		return err
+	}
+	if err := finishFile(mf, nil); err != nil {
+		_ = os.Remove(markerPath)
+		return err
+	}
+	if err := syncDir(dest); err != nil {
+		_ = os.Remove(markerPath)
+		return err
+	}
+
+	// Re-validate no pre-existing store artifacts exist under exclusive marker ownership (B5).
+	for _, name := range []string{
+		"snapshot.bin", "snapshot.prev.bin", "wal.log", "totp.key",
+		"users", "snapshot.tmp", "snapshot.bin.tmp", "wal.tmp",
+	} {
+		path := filepath.Join(dest, name)
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			_ = os.Remove(markerPath)
+			_ = syncDir(dest)
+			if err != nil {
+				return err
+			}
+			return fmt.Errorf("%w: %q exists", ErrConflict, path)
+		}
+	}
+
+	var (
+		published      bool
+		createdSnapTmp bool
+		createdWalTmp  bool
+		createdTOTP    bool
+		createdUsers   bool
+		renamedWAL     bool
+		renamedSnap    bool
+	)
+	snapTmp := filepath.Join(dest, "snapshot.tmp")
+	walTmp := filepath.Join(dest, "wal.tmp")
+	keyPath := filepath.Join(dest, "totp.key")
+	usersDest := filepath.Join(dest, "users")
+
+	// Safe rollback (B4): NEVER remove .backup.incomplete if any atomic rename
+	// has occurred OR if cleaning up staged artifacts / syncing dest fails!
+	defer func() {
+		if published || renamedWAL || renamedSnap {
+			return
+		}
+		var rmErr error
+		if createdWalTmp {
+			if e := os.Remove(walTmp); e != nil && !errors.Is(e, os.ErrNotExist) {
+				rmErr = errors.Join(rmErr, e)
+			}
+		}
+		if createdSnapTmp {
+			if e := os.Remove(snapTmp); e != nil && !errors.Is(e, os.ErrNotExist) {
+				rmErr = errors.Join(rmErr, e)
+			}
+		}
+		if createdTOTP {
+			if e := os.Remove(keyPath); e != nil && !errors.Is(e, os.ErrNotExist) {
+				rmErr = errors.Join(rmErr, e)
+			}
+		}
+		if createdUsers {
+			if e := os.RemoveAll(usersDest); e != nil && !errors.Is(e, os.ErrNotExist) {
+				rmErr = errors.Join(rmErr, e)
+			}
+		}
+		if rmErr == nil && syncDir(dest) == nil {
+			_ = os.Remove(markerPath)
+			_ = syncDir(dest)
+		}
+	}()
+
+	// Phase A (outside walMu): durably pre-flush currently dirty users (B3).
+	flushed, err := s.preflushDirtyUsers(true)
+	if err != nil {
+		return err
+	}
+
+	// Phase B (inside walMu): flush newly-dirtied users, capture & pin manifest gens,
+	// validate & copy totp.key (M3), write snapshot.tmp, and write empty wal.tmp.
+	var pinned []userGenDesc
+	defer func() {
+		if len(pinned) > 0 {
+			s.unpinGens(pinned)
+		}
+	}()
+
+	err = func() error {
+		s.walMu.Lock()
+		defer s.walMu.Unlock()
+		if err := s.writable(); err != nil {
+			return err
+		}
+		for _, uid := range s.snapshotDirtyUserIDs() {
+			if !exists(uid, len(s.libs)) {
+				continue
+			}
+			desc, err := s.flushSlotLocked(s.libs[uid])
+			if err != nil {
+				return err
+			}
+			if desc.gen != 0 {
+				if flushed == nil {
+					flushed = make(map[userGenKey]struct{})
+				}
+				flushed[userGenKey{userID: desc.userID, gen: desc.gen}] = struct{}{}
+			}
+		}
+		// B1 happens-before: snapshotActiveGenList runs AFTER dirtyUsers are drained.
+		manifestList := s.snapshotActiveGenList(true)
+		pinned = manifestList
+		if err := s.validateManifestForPublish(manifestList, s.lsn.Load()); err != nil {
+			return err
+		}
+
+		// Validate required totp.key presence & 32-byte regular file format before publishing (M3).
+		s.accountsMu.RLock()
+		needsTOTP := s.hasTOTPUsersLocked()
+		s.accountsMu.RUnlock()
+
+		s.totpMu.Lock()
+		totpCopied, totpErr := copyValidatedTOTPKey(s.dir, keyPath, needsTOTP)
+		s.totpMu.Unlock()
+		if totpErr != nil {
+			return totpErr
+		}
+		createdTOTP = totpCopied
+
+		f, err := createBackupFile(snapTmp)
+		if err != nil {
+			return err
+		}
+		createdSnapTmp = true
+		if err := finishFile(f, s.writeSnapshotV2(f, time.Now().Unix(), manifestList)); err != nil {
+			return err
+		}
+		if _, err := readSnapshotMeta(snapTmp, snapshotReadOpts{}); err != nil {
+			return err
+		}
+
+		wf, err := createBackupFile(walTmp)
+		if err != nil {
+			return err
+		}
+		createdWalTmp = true
+		return finishFile(wf, nil)
+	}()
+	if err != nil {
+		return err
+	}
+
+	// Phase C (outside walMu, while referenced generations remain pinned in genPins):
+	// durably sync any DisableSync runtime gens (B3), structurally verify reused source
+	// generations (B6), and hardlink (or copy on EXDEV) immutable PZU1 files into dest/users/.
+	if len(pinned) > 0 {
+		if _, err := ensureUserDir(usersDest); err != nil {
+			return err
+		}
+		createdUsers = true
+		syncedShards := make(map[string]struct{})
+		for _, desc := range pinned {
+			srcPath := userGenPath(s.dir, desc.userID, desc.gen)
+			if err := s.ensureGenDurable(desc.userID, desc.gen); err != nil {
+				return err
+			}
+			if _, fresh := flushed[userGenKey{userID: desc.userID, gen: desc.gen}]; !fresh {
+				if err := verifyUserGenFileStructural(srcPath, desc); err != nil {
+					return err
+				}
+			}
+			shardDir := userShardDir(dest, desc.userID)
+			if _, seen := syncedShards[shardDir]; !seen {
+				if _, err := ensureUserDir(shardDir); err != nil {
+					return err
+				}
+				syncedShards[shardDir] = struct{}{}
+			}
+			dstPath := userGenPath(dest, desc.userID, desc.gen)
+			if err := linkOrCopySyncedFile(srcPath, dstPath); err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					return fmt.Errorf("%w %q", errMissingUserGen, srcPath)
+				}
+				return err
+			}
+		}
+		for shardDir := range syncedShards {
+			if err := syncDir(shardDir); err != nil {
+				return err
+			}
+		}
+		if err := syncDir(usersDest); err != nil {
+			return err
+		}
+	}
+
+	// Ensure prerequisites are durable before atomic publication.
+	if err := syncDir(dest); err != nil {
+		return err
+	}
+	if err := os.Rename(walTmp, filepath.Join(dest, "wal.log")); err != nil {
+		return err
+	}
+	renamedWAL = true
+	if s.fault != nil {
+		if err := s.fault("backup.rename_snap"); err != nil {
+			return err
+		}
+	}
+	if err := os.Rename(snapTmp, filepath.Join(dest, "snapshot.bin")); err != nil {
+		return err
+	}
+	renamedSnap = true
+	if s.fault != nil {
+		if err := s.fault("backup.final_sync"); err != nil {
+			return err
+		}
+	}
+	// Make snapshot.bin and wal.log durable BEFORE removing .backup.incomplete.
+	if err := syncDir(dest); err != nil {
+		return err
+	}
+	if err := os.Remove(markerPath); err != nil {
+		return err
+	}
+	published = true
+	return syncDir(dest)
 }
 
-// VerifyBackup checks a snapshot and WAL without locking or changing the directory.
+func (s *Store) hasTOTPUsersLocked() bool {
+	for _, user := range s.users[1:] {
+		if len(user.TOTPSecretEnc) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func copyValidatedTOTPKey(srcDir, destKeyPath string, required bool) (copied bool, err error) {
+	srcKeyPath := filepath.Join(srcDir, "totp.key")
+	info, err := os.Lstat(srcKeyPath)
+	if errors.Is(err, os.ErrNotExist) {
+		if required {
+			return false, fmt.Errorf("%w: totp.key is missing", ErrCorrupt)
+		}
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !info.Mode().IsRegular() || info.Size() != 32 {
+		return false, fmt.Errorf("%w: totp.key must be a 32-byte file", ErrCorrupt)
+	}
+	if err := copySyncedFile(srcKeyPath, destKeyPath); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+var linkUserGenFile = os.Link
+
+func linkOrCopySyncedFile(src, dst string) error {
+	err := linkUserGenFile(src, dst)
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, syscall.EXDEV) || errors.Is(err, syscall.ENOSYS) || errors.Is(err, syscall.ENOTSUP) || errors.Is(err, syscall.EPERM) {
+		return copySyncedFile(src, dst)
+	}
+	return err
+}
+
+func checkBackupIncompleteMarkers(dir string) error {
+	for _, name := range []string{backupIncompleteMarker, "snapshot.tmp", "snapshot.bin.tmp", "wal.tmp"} {
+		if _, err := os.Lstat(filepath.Join(dir, name)); err == nil {
+			return fmt.Errorf("%w: incomplete backup marker %q present", ErrCorrupt, name)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
+// hasUsersDirFiles streams users/ in bounded O(1)-RAM ReadDir batches (P8),
+// rejecting a symlinked users/ root or shard directory (B12).
+func hasUsersDirFiles(dir string) (bool, error) {
+	usersDir := filepath.Join(dir, "users")
+	ok, err := checkRealDir(usersDir)
+	if err != nil || !ok {
+		return false, err
+	}
+	uf, err := os.Open(usersDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = uf.Close() }()
+
+	for {
+		entries, err := uf.ReadDir(64)
+		for _, entry := range entries {
+			if entry.Type()&os.ModeSymlink != 0 {
+				return false, fmt.Errorf("%w: symlink %q inside users/", ErrCorrupt, entry.Name())
+			}
+			if !entry.IsDir() {
+				return true, nil
+			}
+			shardDir := filepath.Join(usersDir, entry.Name())
+			sf, serr := os.Open(shardDir)
+			if serr != nil {
+				if errors.Is(serr, os.ErrNotExist) {
+					continue
+				}
+				return false, serr
+			}
+			sub, rerr := sf.ReadDir(1)
+			_ = sf.Close()
+			if len(sub) > 0 {
+				return true, nil
+			}
+			if rerr != nil && !errors.Is(rerr, io.EOF) {
+				return false, rerr
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+	}
+}
+
+// verifyWALStartsAtLSN1 checks that wal.log exists, is non-empty, and its first
+// frame has a valid header with LSN == 1 (used by B9 when snapshot.bin is missing
+// while users/ contains generation files).
+func verifyWALStartsAtLSN1(walPath string) error {
+	f, err := os.Open(walPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("%w: snapshot.bin missing while users/ is populated and wal.log is absent", ErrCorrupt)
+	}
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	var hdr [walHeader]byte
+	if _, err := io.ReadFull(f, hdr[:]); err != nil {
+		return fmt.Errorf("%w: snapshot.bin missing while users/ is populated and wal.log is empty or truncated", ErrCorrupt)
+	}
+	if !validWALHeader(hdr[:]) || byteOrder.Uint64(hdr[8:16]) != 1 {
+		return fmt.Errorf("%w: snapshot.bin missing while users/ is populated and wal.log does not start at LSN 1", ErrCorrupt)
+	}
+	return nil
+}
+
+// verifyUsersDirCoveredByStore checks that every canonical user generation file
+// under users/ belongs to a user reconstructed by WAL replay (B9).
+func (s *Store) verifyUsersDirCoveredByStore(dir string) error {
+	usersDir := filepath.Join(dir, "users")
+	ok, err := checkRealDir(usersDir)
+	if err != nil || !ok {
+		return err
+	}
+	uf, err := os.Open(usersDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	defer func() { _ = uf.Close() }()
+
+	for {
+		shards, rerr := uf.ReadDir(64)
+		for _, se := range shards {
+			if se.Type()&os.ModeSymlink != 0 {
+				return fmt.Errorf("%w: symlink %q inside users/", ErrCorrupt, se.Name())
+			}
+			if !se.IsDir() {
+				return fmt.Errorf("%w: unexpected file %q in users/ without snapshot.bin", ErrCorrupt, se.Name())
+			}
+			shardDir := filepath.Join(usersDir, se.Name())
+			sf, serr := os.Open(shardDir)
+			if serr != nil {
+				return serr
+			}
+			for {
+				files, ferr := sf.ReadDir(64)
+				for _, fe := range files {
+					if fe.Type()&os.ModeSymlink != 0 {
+						_ = sf.Close()
+						return fmt.Errorf("%w: symlink %q in users/%s", ErrCorrupt, fe.Name(), se.Name())
+					}
+					// Tolerate stale regular .u-<id>-*.tmp files left by a mid-eviction crash (Minor 2).
+					if fe.Type().IsRegular() && isUserGenTempFilename(fe.Name()) {
+						continue
+					}
+					uid, _, ok := parseUserGenRelPath(se.Name(), fe.Name())
+					if !ok || !exists(uid, len(s.libs)) {
+						_ = sf.Close()
+						return fmt.Errorf("%w: users/%s/%s not covered by WAL history without snapshot.bin", ErrCorrupt, se.Name(), fe.Name())
+					}
+				}
+				if errors.Is(ferr, io.EOF) {
+					break
+				}
+				if ferr != nil {
+					_ = sf.Close()
+					return ferr
+				}
+			}
+			_ = sf.Close()
+		}
+		if errors.Is(rerr, io.EOF) {
+			return nil
+		}
+		if rerr != nil {
+			return rerr
+		}
+	}
+}
+
+// VerifyBackup checks a snapshot, referenced PZU1 user generations, and WAL
+// strictly read-only without locking or modifying the target directory.
 func VerifyBackup(dir string) (uint64, error) {
-	s := newStore(dir)
-	s.legacyReadOwner = make([]uint32, 1)
-	defer func() { s.legacyReadOwner = nil }()
 	if err := checkDirectory(dir); err != nil {
 		return 0, err
 	}
-	if err := s.readCurrentSnapshot(); errors.Is(err, os.ErrNotExist) {
+	if err := checkBackupIncompleteMarkers(dir); err != nil {
+		return 0, err
+	}
+	if _, err := checkRealDir(filepath.Join(dir, "users")); err != nil {
+		return 0, err
+	}
+	s := newStore(dir)
+	s.legacyReadOwner = make([]uint32, 1)
+	defer func() { s.legacyReadOwner = nil }()
+
+	snapMeta, err := s.readCurrentSnapshotMeta()
+	if errors.Is(err, os.ErrNotExist) && !errors.Is(err, ErrCorrupt) {
 		if _, err := os.Stat(filepath.Join(dir, "wal.log")); errors.Is(err, os.ErrNotExist) {
 			return 0, fmt.Errorf("%w: snapshot.bin and wal.log are missing", ErrCorrupt)
 		} else if err != nil {
 			return 0, err
 		}
+		hasUsers, err := hasUsersDirFiles(dir)
+		if err != nil {
+			return 0, err
+		}
+		if hasUsers {
+			return 0, fmt.Errorf("%w: users/ files present without v2 snapshot.bin", ErrCorrupt)
+		}
 	} else if err != nil {
 		return 0, err
+	} else if snapMeta.version == snapVersionV2 {
+		s.legacyReadOwner = nil
+	} else {
+		hasUsers, err := hasUsersDirFiles(dir)
+		if err != nil {
+			return 0, err
+		}
+		if hasUsers {
+			return 0, fmt.Errorf("%w: users/ files present with v1 snapshot.bin", ErrCorrupt)
+		}
 	}
+
 	if _, err := readDirectoryWAL(dir, s.LSN(), s); err != nil {
 		return 0, err
 	}
@@ -53,38 +530,57 @@ func VerifyBackup(dir string) (uint64, error) {
 	if err := s.rebuildSearch(); err != nil {
 		return 0, err
 	}
-	if err := s.VerifyInvariants(); err != nil {
-		return 0, err
-	}
-	for _, user := range s.users[1:] {
-		if len(user.TOTPSecretEnc) == 0 {
-			continue
-		}
-		key, err := os.Stat(filepath.Join(dir, "totp.key"))
-		if errors.Is(err, os.ErrNotExist) {
-			return 0, fmt.Errorf("%w: totp.key is missing", ErrCorrupt)
-		}
-		if err != nil {
+	for _, verify := range []func() error{s.verifyCatalog, s.verifyAccounts, s.verifyLibrariesStreaming, s.search.verify} {
+		if err := verify(); err != nil {
 			return 0, err
 		}
-		if !key.Mode().IsRegular() || key.Size() != 32 {
-			return 0, fmt.Errorf("%w: totp.key must be a 32-byte file", ErrCorrupt)
-		}
-		break
+	}
+	if err := verifyTOTPKeyFile(dir, s.hasTOTPUsersLocked()); err != nil {
+		return 0, err
 	}
 	return s.LSN(), nil
 }
 
-// VerifyBackupStructural checks snapshot.bin (header, TLV framing, record counts,
-// CRC32), wal.log (frame headers, monotonic LSNs, TLV framing, CRC32), and
-// totp.key in O(1) RAM without loading records or rebuilding search indexes.
+func verifyTOTPKeyFile(dir string, required bool) error {
+	key, err := os.Stat(filepath.Join(dir, "totp.key"))
+	if errors.Is(err, os.ErrNotExist) {
+		if required {
+			return fmt.Errorf("%w: totp.key is missing", ErrCorrupt)
+		}
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !key.Mode().IsRegular() || key.Size() != 32 {
+		return fmt.Errorf("%w: totp.key must be a 32-byte file", ErrCorrupt)
+	}
+	return nil
+}
+
+// VerifyBackupStructural checks snapshot.bin (v1 or v2 header, TLV framing,
+// record counts, CRC32), every v2 manifest-referenced PZU1 user generation file
+// (existence, includedLSN <= snapshotLSN, header/size/counts/TLV/CRC32),
+// wal.log, and totp.key in O(1) RAM without loading records or rebuilding search indexes.
 func VerifyBackupStructural(dir string) (uint64, error) {
 	if err := checkDirectory(dir); err != nil {
 		return 0, err
 	}
+	if err := checkBackupIncompleteMarkers(dir); err != nil {
+		return 0, err
+	}
+	if _, err := checkRealDir(filepath.Join(dir, "users")); err != nil {
+		return 0, err
+	}
 	var needsTOTP bool
-	snapLSN, err := readSnapshotCore(filepath.Join(dir, "snapshot.bin"), nil, true, &needsTOTP)
-	snapMissing := errors.Is(err, os.ErrNotExist)
+	snapMeta, err := readSnapshotMeta(filepath.Join(dir, "snapshot.bin"), snapshotReadOpts{
+		checkTLV:  true,
+		needsTOTP: &needsTOTP,
+		onUserGen: func(desc userGenDesc) error {
+			return verifyUserGenFileStructural(userGenPath(dir, desc.userID, desc.gen), desc)
+		},
+	})
+	snapMissing := errors.Is(err, os.ErrNotExist) && !errors.Is(err, ErrCorrupt)
 	if snapMissing {
 		_, prevErr := os.Lstat(filepath.Join(dir, "snapshot.prev.bin"))
 		if prevErr == nil {
@@ -93,8 +589,23 @@ func VerifyBackupStructural(dir string) (uint64, error) {
 		if !errors.Is(prevErr, os.ErrNotExist) {
 			return 0, prevErr
 		}
+		hasUsers, err := hasUsersDirFiles(dir)
+		if err != nil {
+			return 0, err
+		}
+		if hasUsers {
+			return 0, fmt.Errorf("%w: users/ files present without v2 snapshot.bin", ErrCorrupt)
+		}
 	} else if err != nil {
 		return 0, err
+	} else if snapMeta.version != snapVersionV2 {
+		hasUsers, err := hasUsersDirFiles(dir)
+		if err != nil {
+			return 0, err
+		}
+		if hasUsers {
+			return 0, fmt.Errorf("%w: users/ files present with v1 snapshot.bin", ErrCorrupt)
+		}
 	}
 
 	walPath := filepath.Join(dir, "wal.log")
@@ -108,7 +619,7 @@ func VerifyBackupStructural(dir string) (uint64, error) {
 		return 0, err
 	} else {
 		defer func() { _ = wf.Close() }()
-		scan, err := scanWALHook(wf, snapLSN, nil, func(op byte, payload []byte) error {
+		scan, err := scanWALHook(wf, snapMeta.lsn, nil, func(op byte, payload []byte) error {
 			if op == opUser || op == opUpdateUser {
 				hasTOTP, ok := hasNonEmptyTag(payload, 8)
 				if !ok {
@@ -130,47 +641,74 @@ func VerifyBackupStructural(dir string) (uint64, error) {
 		walLSN = scan.last
 	}
 
-	keyInfo, err := os.Stat(filepath.Join(dir, "totp.key"))
-	if errors.Is(err, os.ErrNotExist) {
-		if needsTOTP {
-			return 0, fmt.Errorf("%w: totp.key is missing", ErrCorrupt)
-		}
-	} else if err != nil {
+	if err := verifyTOTPKeyFile(dir, needsTOTP); err != nil {
 		return 0, err
-	} else if !keyInfo.Mode().IsRegular() || keyInfo.Size() != 32 {
-		return 0, fmt.Errorf("%w: totp.key must be a 32-byte file", ErrCorrupt)
 	}
-	return max(snapLSN, walLSN), nil
+	return max(snapMeta.lsn, walLSN), nil
 }
 
 type DirReport struct {
 	SnapshotExists, SnapshotValid         bool
+	SnapshotVersion                       uint32
 	SnapshotLSN                           uint64
+	SnapshotUserFiles                     int
+	SnapshotMissingUserFiles              int
+	SnapshotCorruptUserFiles              int
 	PrevSnapshotExists, PrevSnapshotValid bool
+	PrevSnapshotVersion                   uint32
 	PrevSnapshotLSN                       uint64
+	PrevSnapshotUserFiles                 int
+	PrevSnapshotMissingUserFiles          int
+	PrevSnapshotCorruptUserFiles          int
 	WALBytes                              int64
 	WALValidFrames                        int
 	WALValidLSN                           uint64
 	WALCorruptOffset                      int64 // -1 when the complete WAL is valid.
 	WALTrailingBytes                      int64
 	HasTOTPKey                            bool
+	IncompleteBackup                      bool
 }
 
-// InspectDir checks snapshot framing and reports the structurally valid WAL prefix.
+// InspectDir checks snapshot framing, inline TLV validity (M4), v2 manifest user files,
+// and the structurally valid WAL prefix.
 func InspectDir(dir string) (DirReport, error) {
 	report := DirReport{WALCorruptOffset: -1}
 	if err := checkDirectory(dir); err != nil {
 		return report, err
 	}
-	var err error
-	report.SnapshotExists, report.SnapshotValid, report.SnapshotLSN, err = inspectSnapshot(dir, "snapshot.bin")
+	if _, err := checkRealDir(filepath.Join(dir, "users")); err != nil {
+		return report, err
+	}
+	if _, err := os.Lstat(filepath.Join(dir, backupIncompleteMarker)); err == nil {
+		report.IncompleteBackup = true
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return report, err
+	}
+
+	cur, err := inspectSnapshot(dir, "snapshot.bin")
 	if err != nil {
 		return report, err
 	}
-	report.PrevSnapshotExists, report.PrevSnapshotValid, report.PrevSnapshotLSN, err = inspectSnapshot(dir, "snapshot.prev.bin")
+	report.SnapshotExists = cur.exists
+	report.SnapshotValid = cur.valid
+	report.SnapshotVersion = cur.version
+	report.SnapshotLSN = cur.lsn
+	report.SnapshotUserFiles = cur.userFiles
+	report.SnapshotMissingUserFiles = cur.missingUserFiles
+	report.SnapshotCorruptUserFiles = cur.corruptUserFiles
+
+	prev, err := inspectSnapshot(dir, "snapshot.prev.bin")
 	if err != nil {
 		return report, err
 	}
+	report.PrevSnapshotExists = prev.exists
+	report.PrevSnapshotValid = prev.valid
+	report.PrevSnapshotVersion = prev.version
+	report.PrevSnapshotLSN = prev.lsn
+	report.PrevSnapshotUserFiles = prev.userFiles
+	report.PrevSnapshotMissingUserFiles = prev.missingUserFiles
+	report.PrevSnapshotCorruptUserFiles = prev.corruptUserFiles
+
 	base := report.SnapshotLSN
 	if !report.SnapshotValid {
 		base = report.PrevSnapshotLSN
@@ -192,15 +730,55 @@ func InspectDir(dir string) (DirReport, error) {
 	return report, err
 }
 
-func inspectSnapshot(dir, name string) (exists, valid bool, lsn uint64, err error) {
-	lsn, err = readSnapshot(filepath.Join(dir, name), nil)
+type snapInspection struct {
+	exists           bool
+	valid            bool
+	version          uint32
+	lsn              uint64
+	userFiles        int
+	missingUserFiles int
+	corruptUserFiles int
+}
+
+func inspectSnapshot(dir, name string) (snapInspection, error) {
+	var res snapInspection
+	var ioErr error
+	meta, err := readSnapshotMeta(filepath.Join(dir, name), snapshotReadOpts{
+		checkTLV: true, // M4: validate inline catalog/account TLV framing too.
+		onUserGen: func(desc userGenDesc) error {
+			res.userFiles++
+			uerr := verifyUserGenFileStructural(userGenPath(dir, desc.userID, desc.gen), desc)
+			if uerr == nil {
+				return nil
+			}
+			if errors.Is(uerr, errMissingUserGen) {
+				res.missingUserFiles++
+				return nil
+			}
+			if errors.Is(uerr, ErrCorrupt) {
+				res.corruptUserFiles++
+				return nil
+			}
+			ioErr = uerr
+			return uerr
+		},
+	})
+	if ioErr != nil {
+		return snapInspection{exists: true}, ioErr
+	}
 	switch {
 	case errors.Is(err, os.ErrNotExist):
-		return false, false, 0, nil
+		return snapInspection{}, nil
 	case errors.Is(err, ErrCorrupt):
-		return true, false, 0, nil
+		return snapInspection{exists: true, valid: false}, nil
+	case err != nil:
+		return snapInspection{exists: true}, err
 	default:
-		return true, err == nil, lsn, err
+		res.exists = true
+		res.version = meta.version
+		res.lsn = meta.lsn
+		res.valid = res.missingUserFiles == 0 && res.corruptUserFiles == 0
+		return res, nil
 	}
 }
 
@@ -212,54 +790,264 @@ type SalvageReport struct {
 	DroppedBytes     int64
 }
 
-// SalvageDir recovers a snapshot and the replayable WAL prefix into an empty directory.
-// The source should be offline or a stable copy.
+// trySalvageCheckpoint loads a checkpoint, eagerly validates every referenced
+// PZU1 file, replays the longest valid WAL prefix, rebuilds search, and runs
+// full VerifyInvariants() BEFORE accepting the candidate (M2).
+func trySalvageCheckpoint(srcDir, snapName string) (*Store, walScan, int64, int64, error) {
+	s := newStore(srcDir)
+	s.legacyReadOwner = make([]uint32, 1)
+	meta, err := readSnapshotMeta(filepath.Join(srcDir, snapName), snapshotReadOpts{store: s})
+	if err != nil {
+		s.legacyReadOwner = nil
+		return nil, walScan{}, -1, 0, err
+	}
+	if meta.version == snapVersionV2 {
+		s.legacyReadOwner = nil
+		for uid := uint32(1); int(uid) < len(s.libs); uid++ {
+			if err := s.hydrateColdSlotForRecovery(uid); err != nil {
+				return nil, walScan{}, -1, 0, err
+			}
+		}
+	}
+	// Verify snapshot invariants BEFORE WAL replay too (catches cross-user duplicate
+	// IDs or corrupt checkpoint state so SalvageDir falls back to snapshot.prev.bin — M2).
+	if err := s.verifyInvariantsLocked(); err != nil {
+		s.legacyReadOwner = nil
+		return nil, walScan{}, -1, 0, err
+	}
+	scan, walErr := readDirectoryWAL(srcDir, s.LSN(), s)
+	s.legacyReadOwner = nil
+	stoppedAt := int64(-1)
+	var dropped int64
+	if errors.Is(walErr, ErrCorrupt) {
+		stoppedAt = scan.offset
+		dropped = scan.end - scan.offset
+	} else if walErr != nil {
+		return nil, walScan{}, -1, 0, walErr
+	}
+	if err := s.rebuildSearch(); err != nil {
+		return nil, walScan{}, -1, 0, err
+	}
+	if err := s.VerifyInvariants(); err != nil {
+		return nil, walScan{}, -1, 0, err
+	}
+	return s, scan, stoppedAt, dropped, nil
+}
+
+// SalvageDir recovers a single coherent checkpoint (snapshot.bin or snapshot.prev.bin
+// with its exact matching PZU1 user generations) plus the replayable WAL prefix into
+// an empty destination directory as a self-contained v2 store.
 func SalvageDir(srcDir, destDir string) (SalvageReport, error) {
 	report := SalvageReport{StoppedAtOffset: -1}
 	if err := checkDirectory(srcDir); err != nil {
 		return report, err
 	}
-	s := newStore(srcDir)
-	s.legacyReadOwner = make([]uint32, 1)
-	_, currentErr := readSnapshot(filepath.Join(srcDir, "snapshot.bin"), s)
+
+	s, scan, stoppedAt, dropped, currentErr := trySalvageCheckpoint(srcDir, "snapshot.bin")
 	if currentErr != nil {
 		if !errors.Is(currentErr, os.ErrNotExist) && !errors.Is(currentErr, ErrCorrupt) {
-			s.legacyReadOwner = nil
 			return report, currentErr
 		}
-		s = newStore(srcDir)
-		s.legacyReadOwner = make([]uint32, 1)
-		_, prevErr := readSnapshot(filepath.Join(srcDir, "snapshot.prev.bin"), s)
+		var prevErr error
+		s, scan, stoppedAt, dropped, prevErr = trySalvageCheckpoint(srcDir, "snapshot.prev.bin")
 		switch {
 		case prevErr == nil:
 			report.UsedPrevSnapshot = true
 		case errors.Is(prevErr, os.ErrNotExist) && errors.Is(currentErr, os.ErrNotExist):
-		default:
+			// WAL-only salvage: fail closed if users/ is populated without a complete WAL starting at LSN 1 (B9).
+			hasUsers, uerr := hasUsersDirFiles(srcDir)
+			if uerr != nil {
+				return report, uerr
+			}
+			if hasUsers {
+				if err := verifyWALStartsAtLSN1(filepath.Join(srcDir, "wal.log")); err != nil {
+					return report, err
+				}
+			}
+			s = newStore(srcDir)
+			s.legacyReadOwner = make([]uint32, 1)
+			var walErr error
+			scan, walErr = readDirectoryWAL(srcDir, 0, s)
 			s.legacyReadOwner = nil
+			stoppedAt, dropped = -1, 0
+			if errors.Is(walErr, ErrCorrupt) {
+				stoppedAt = scan.offset
+				dropped = scan.end - scan.offset
+			} else if walErr != nil {
+				return report, walErr
+			}
+			if hasUsers {
+				if err := s.verifyUsersDirCoveredByStore(srcDir); err != nil {
+					return report, err
+				}
+			}
+			if err := s.rebuildSearch(); err != nil {
+				return report, err
+			}
+			if err := s.VerifyInvariants(); err != nil {
+				return report, err
+			}
+		default:
 			return report, errors.Join(currentErr, prevErr)
 		}
 	}
 
-	scan, err := readDirectoryWAL(srcDir, s.LSN(), s)
-	s.legacyReadOwner = nil
-	report.RecoveredFrames, report.RecoveredLSN = scan.applied, s.LSN()
-	if errors.Is(err, ErrCorrupt) {
-		report.StoppedAtOffset = scan.offset
-		report.DroppedBytes = scan.end - scan.offset
-	} else if err != nil {
+	// Validate required totp.key presence & format BEFORE creating/publishing destination (M3).
+	if err := verifyTOTPKeyFile(srcDir, s.hasTOTPUsersLocked()); err != nil {
 		return report, err
 	}
-	if err := s.rebuildSearch(); err != nil {
-		return report, err
-	}
-	if err := s.VerifyInvariants(); err != nil {
-		return report, err
-	}
+
+	report.RecoveredFrames = scan.applied
+	report.RecoveredLSN = s.LSN()
+	report.StoppedAtOffset = stoppedAt
+	report.DroppedBytes = dropped
+
 	dest, err := prepareDestination(srcDir, destDir, true)
 	if err != nil {
 		return report, err
 	}
-	return report, s.writeBackup(srcDir, dest)
+	return report, s.writeSelfContainedV2(srcDir, dest)
+}
+
+// writeSelfContainedV2 writes a complete, verified, self-contained v2 store
+// (snapshot.bin + freshly encoded PZU1 files + empty wal.log + validated totp.key)
+// into dest using the exclusive .backup.incomplete atomic completion protocol (B4, B5, M3).
+func (s *Store) writeSelfContainedV2(srcDir, dest string) error {
+	markerPath := filepath.Join(dest, backupIncompleteMarker)
+	mf, err := createBackupFile(markerPath)
+	if err != nil {
+		return err
+	}
+	if err := finishFile(mf, nil); err != nil {
+		_ = os.Remove(markerPath)
+		return err
+	}
+	if err := syncDir(dest); err != nil {
+		_ = os.Remove(markerPath)
+		return err
+	}
+	// Re-verify under exclusive .backup.incomplete ownership that dest contains ONLY
+	// our marker, preventing concurrent SalvageDir calls from racing and clobbering
+	// a completed sibling salvage (B5).
+	entries, err := os.ReadDir(dest)
+	if err != nil {
+		_ = os.Remove(markerPath)
+		_ = syncDir(dest)
+		return err
+	}
+	if len(entries) != 1 || entries[0].Name() != backupIncompleteMarker {
+		_ = os.Remove(markerPath)
+		_ = syncDir(dest)
+		return fmt.Errorf("%w: destination directory is not empty", ErrConflict)
+	}
+
+	var (
+		published      bool
+		createdSnapTmp bool
+		createdWalTmp  bool
+		createdTOTP    bool
+		createdUsers   bool
+		renamedWAL     bool
+		renamedSnap    bool
+	)
+	snapTmp := filepath.Join(dest, "snapshot.tmp")
+	walTmp := filepath.Join(dest, "wal.tmp")
+	keyPath := filepath.Join(dest, "totp.key")
+	usersDest := filepath.Join(dest, "users")
+	defer func() {
+		if published || renamedWAL || renamedSnap {
+			return
+		}
+		var rmErr error
+		if createdWalTmp {
+			if e := os.Remove(walTmp); e != nil && !errors.Is(e, os.ErrNotExist) {
+				rmErr = errors.Join(rmErr, e)
+			}
+		}
+		if createdSnapTmp {
+			if e := os.Remove(snapTmp); e != nil && !errors.Is(e, os.ErrNotExist) {
+				rmErr = errors.Join(rmErr, e)
+			}
+		}
+		if createdTOTP {
+			if e := os.Remove(keyPath); e != nil && !errors.Is(e, os.ErrNotExist) {
+				rmErr = errors.Join(rmErr, e)
+			}
+		}
+		if createdUsers {
+			if e := os.RemoveAll(usersDest); e != nil && !errors.Is(e, os.ErrNotExist) {
+				rmErr = errors.Join(rmErr, e)
+			}
+		}
+		if rmErr == nil && syncDir(dest) == nil {
+			_ = os.Remove(markerPath)
+			_ = syncDir(dest)
+		}
+	}()
+
+	var manifest []userGenDesc
+	lsn := s.LSN()
+	for uid := uint32(1); int(uid) < len(s.libs); uid++ {
+		slot := s.libs[uid]
+		if slot == nil || slot.lib == nil || !slot.lib.hasPersistedState() {
+			continue
+		}
+		gen, err := s.nextUserGen()
+		if err != nil {
+			return err
+		}
+		createdUsers = true
+		desc, err := writeUserGenFileDesc(dest, uid, gen, lsn, slot.lib, false)
+		if err != nil {
+			return err
+		}
+		manifest = append(manifest, desc)
+	}
+
+	totpCopied, err := copyValidatedTOTPKey(srcDir, keyPath, s.hasTOTPUsersLocked())
+	if err != nil {
+		return err
+	}
+	createdTOTP = totpCopied
+
+	sf, err := createBackupFile(snapTmp)
+	if err != nil {
+		return err
+	}
+	createdSnapTmp = true
+	if err := finishFile(sf, s.writeSnapshotV2(sf, time.Now().Unix(), manifest)); err != nil {
+		return err
+	}
+	if _, err := readSnapshotMeta(snapTmp, snapshotReadOpts{}); err != nil {
+		return err
+	}
+	wf, err := createBackupFile(walTmp)
+	if err != nil {
+		return err
+	}
+	createdWalTmp = true
+	if err := finishFile(wf, nil); err != nil {
+		return err
+	}
+	if err := syncDir(dest); err != nil {
+		return err
+	}
+	if err := os.Rename(walTmp, filepath.Join(dest, "wal.log")); err != nil {
+		return err
+	}
+	renamedWAL = true
+	if err := os.Rename(snapTmp, filepath.Join(dest, "snapshot.bin")); err != nil {
+		return err
+	}
+	renamedSnap = true
+	if err := syncDir(dest); err != nil {
+		return err
+	}
+	if err := os.Remove(markerPath); err != nil {
+		return err
+	}
+	published = true
+	return syncDir(dest)
 }
 
 func readDirectoryWAL(dir string, base uint64, s *Store) (walScan, error) {
@@ -355,68 +1143,6 @@ func mkdirBackup(path string) error {
 		return err
 	}
 	return syncDir(parent)
-}
-
-func (s *Store) writeBackup(src, dest string) error {
-	tmp := filepath.Join(dest, "snapshot.bin.tmp")
-	f, err := createBackupFile(tmp)
-	if err != nil {
-		return err
-	}
-	published := false
-	var created []string
-	defer func() {
-		if !published {
-			for _, path := range created {
-				_ = os.Remove(path)
-			}
-			_ = os.Remove(tmp)
-		}
-	}()
-
-	snap := filepath.Join(dest, "snapshot.bin")
-	wal := filepath.Join(dest, "wal.log")
-	key := filepath.Join(dest, "totp.key")
-	for _, path := range []string{snap, wal, key, filepath.Join(dest, "snapshot.prev.bin")} {
-		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
-			_ = f.Close()
-			if err != nil {
-				return err
-			}
-			return fmt.Errorf("%w: %q exists", ErrConflict, path)
-		}
-	}
-	if err := finishFile(f, s.writeSnapshot(f, time.Now().Unix())); err != nil {
-		return err
-	}
-	if _, err := readSnapshot(tmp, nil); err != nil {
-		return err
-	}
-	if err := copySyncedFile(filepath.Join(src, "totp.key"), key); err == nil {
-		created = append(created, key)
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	f, err = createBackupFile(wal)
-	if err != nil {
-		return err
-	}
-	created = append(created, wal)
-	if err := finishFile(f, nil); err != nil {
-		return err
-	}
-	// Make the prerequisites durable before publishing the completion marker.
-	if err := syncDir(dest); err != nil {
-		return err
-	}
-	if err := os.Link(tmp, snap); errors.Is(err, os.ErrExist) {
-		return fmt.Errorf("%w: %w", ErrConflict, err)
-	} else if err != nil {
-		return err
-	}
-	// Once the marker is visible, keep its prerequisites even if the final sync fails.
-	published = true
-	return errors.Join(os.Remove(tmp), syncDir(dest))
 }
 
 func createBackupFile(path string) (*os.File, error) {

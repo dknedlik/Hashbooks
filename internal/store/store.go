@@ -9,12 +9,17 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"hashbooks/internal/model"
 )
 
 type Options struct {
-	DisableSync bool
+	DisableSync          bool
+	UserIdleTTL          time.Duration
+	MaxResidentUsers     int
+	EvictInterval        time.Duration
+	MaxConcurrentFlushes int
 }
 
 var (
@@ -74,7 +79,42 @@ type Store struct {
 	tokenIDs         map[[32]byte]uint32
 
 	libsMu sync.RWMutex
-	libs   []*userLibrary
+	libs   []*userSlot
+
+	// dirtyMu is a pure leaf lock owning the set of dirty user IDs.
+	dirtyMu    sync.Mutex
+	dirtyUsers map[uint32]struct{}
+
+	// activeImportsMu is a pure leaf lock owning the O(active) set of user IDs
+	// with activeImportCount > 0 (P6).
+	activeImportsMu sync.Mutex
+	activeImports   map[uint32]struct{}
+
+	// Intrusive doubly-linked resident-only LRU (head = MRU, tail = LRU).
+	// lruMu is a pure leaf lock (never nests into any other lock).
+	lruMu         sync.Mutex
+	lruHead       *userSlot
+	lruTail       *userSlot
+	residentCount int
+	lruHeadPtr    atomic.Pointer[userSlot]
+
+	// Background idle evictor, bounded flush semaphore, and background error tracking (M5).
+	startTime  time.Time
+	evictStop  chan struct{}
+	evictNudge chan struct{}
+	evictWG    sync.WaitGroup
+	flushSem   chan struct{}
+	bgErrMu    sync.Mutex
+	bgErrs     uint64
+	lastBgErr  error
+
+	// In-process durable dir-sync cache for users/ and shard parents (B10).
+	syncedUsersDir atomic.Bool
+	syncedShards   [256]atomic.Bool
+
+	// True only while decoding opUser records inside a PZS1 v2 snapshot manifest
+	// (single-threaded Open/VerifyBackup/SalvageDir) so slots initialize in stateCold.
+	loadingSnapshotV2 bool
 
 	walMu    sync.Mutex
 	dir      string
@@ -92,11 +132,16 @@ type Store struct {
 	groupActive bool
 	pending     []*commitReq
 
-	// Committed global high-water IDs (mutated only on publication or recovery).
-	maxBookID uint32
-	maxReadID uint32
-	maxLogID  uint32
-	maxJobID  uint32
+	// Committed global high-water IDs (mutated only on publication or recovery),
+	// with atomic mirrors for lock-free upper-bound checks during live hydration (B7).
+	maxBookID       uint32
+	maxReadID       uint32
+	maxLogID        uint32
+	maxJobID        uint32
+	maxBookIDAtomic atomic.Uint32
+	maxReadIDAtomic atomic.Uint32
+	maxLogIDAtomic  atomic.Uint32
+	maxJobIDAtomic  atomic.Uint32
 
 	// Lifecycle gate: enterOp takes opMu.RLock to check closing + opWG.Add(1);
 	// Close takes opMu.Lock briefly to set closing before draining opWG.
@@ -108,13 +153,14 @@ type Store struct {
 	// Monotonic generation counter for immutable PZU1 per-user files (0 = none).
 	lastGen atomic.Uint64
 
-	// genMu is a pure leaf lock owning generation descriptors and retention pins.
+	// genMu is a pure leaf lock owning generation descriptors, unsynced flags, and retention pins.
 	// Never acquire any other lock or perform I/O while holding genMu.
-	genMu       sync.Mutex
-	currentGens map[uint32]userGenDesc
-	prevGens    map[uint32]userGenDesc
-	activeGens  map[uint32]userGenDesc
-	genPins     map[userGenKey]uint32
+	genMu        sync.Mutex
+	currentGens  map[uint32]userGenDesc
+	prevGens     map[uint32]userGenDesc
+	activeGens   map[uint32]userGenDesc
+	unsyncedGens map[userGenKey]struct{}
+	genPins      map[userGenKey]uint32
 
 	// gcMu serializes generation GC sweeps.
 	gcMu sync.Mutex
@@ -154,6 +200,16 @@ func Open(dir string, opts Options) (*Store, error) {
 			_ = lock.Close()
 		}
 	}()
+	// Reject interrupted backups BEFORE any temp cleanup.
+	if _, err := os.Lstat(filepath.Join(dir, backupIncompleteMarker)); err == nil {
+		return nil, fmt.Errorf("%w: incomplete backup marker %q present", ErrCorrupt, backupIncompleteMarker)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	// Reject symlinked users/ root BEFORE any cleanup or traversal (B12).
+	if _, err := checkRealDir(filepath.Join(dir, "users")); err != nil {
+		return nil, err
+	}
 	for _, name := range []string{"snapshot.tmp", "snapshot.prev.tmp"} {
 		if err := os.Remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return nil, err
@@ -162,15 +218,46 @@ func Open(dir string, opts Options) (*Store, error) {
 	if err := cleanupSearchSidecarTemps(dir); err != nil {
 		return nil, err
 	}
+	if err := cleanupUserGenTemps(dir); err != nil {
+		return nil, err
+	}
 	s := newStore(dir)
 	s.opts, s.lock = opts, lock
+	s.flushSem = make(chan struct{}, s.maxConcurrentFlushes())
 	s.legacyReadOwner = make([]uint32, 1)
 	defer func() { s.legacyReadOwner = nil }()
-	snapshotSize, snapshotCRC, err := s.readCurrentSnapshotInfo()
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	snapMeta, err := s.readCurrentSnapshotMeta()
+	snapMissing := errors.Is(err, os.ErrNotExist) && !errors.Is(err, ErrCorrupt)
+	if err != nil && !snapMissing {
+		return nil, err
+	}
+	var usersPresentWithoutSnap bool
+	if snapMissing {
+		// Fail closed BEFORE WAL creation or GC if snapshot.bin is missing while
+		// users/ contains generation files without a complete WAL starting at LSN 1 (B9).
+		hasUsers, uerr := hasUsersDirFiles(dir)
+		if uerr != nil {
+			return nil, uerr
+		}
+		if hasUsers {
+			usersPresentWithoutSnap = true
+			if err := verifyWALStartsAtLSN1(filepath.Join(dir, "wal.log")); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if snapMeta.version == snapVersionV2 {
+		// V2 snapshots use tagged opLog; legacyReadOwner is only for v1/WAL-only stores.
+		s.legacyReadOwner = nil
+	}
+	// Inspect snapshot.prev.bin (if valid v2) so prevGens are preserved by GC and
+	// s.lastGen advances past any preserved generations. Fail closed on operational I/O errors (B8).
+	if err := s.loadPrevSnapshotGens(); err != nil {
 		return nil, err
 	}
 	snapshotLSN := s.lsn.Load()
+	snapshotSize := snapMeta.size
+	snapshotCRC := snapMeta.crc
 	snapshotWorks := uint32(len(s.works) - 1)
 	snapshotEditions := uint32(len(s.editions) - 1)
 	loadedSidecar := false
@@ -194,6 +281,14 @@ func Open(dir string, opts Options) (*Store, error) {
 		return nil, err
 	}
 	s.legacyReadOwner = nil
+	if usersPresentWithoutSnap {
+		// Ensure every user present in users/ was actually reconstructed by the WAL
+		// before allowing startup GC to delete disposable runtime generations (B9).
+		if err := s.verifyUsersDirCoveredByStore(dir); err != nil {
+			_ = f.Close()
+			return nil, err
+		}
+	}
 	if s.deadWorkText != 0 || s.deadWorkAuthors != 0 {
 		s.repackWorkArenas()
 	}
@@ -216,16 +311,22 @@ func Open(dir string, opts Options) (*Store, error) {
 			_ = s.saveSearchSidecar(snapshotLSN, snapshotSize, snapshotCRC, snapshotWorks, snapshotEditions, s.search)
 		}
 	}
+	// Clean any unreferenced disposable PZU1 files left by a prior crash.
+	if _, gcErr := s.gcUserGenerations(); gcErr != nil {
+		s.recordBgErr(gcErr)
+	}
+	s.startEvictor()
 	opened = true
 	return s, nil
 }
 
 func newStore(dir string) *Store {
 	return &Store{
-		dir:   dir,
-		works: make([]workSlot, 1), authors: make([]textSpan, 1), editions: make([]editionSlot, 1),
+		dir:       dir,
+		startTime: time.Now(),
+		works:     make([]workSlot, 1), authors: make([]textSpan, 1), editions: make([]editionSlot, 1),
 		workEdHead: make([]uint32, 1), edNext: make([]uint32, 1),
-		users: make([]model.User, 1), libs: make([]*userLibrary, 1),
+		users: make([]model.User, 1), libs: make([]*userSlot, 1),
 		tokens: make([]accessTokenState, 1),
 		emails: make(map[string]uint32), identities: make(map[identityKey]model.AuthIdentity), identitiesByUser: make(map[uint32][]identityKey),
 		sessions: make(map[[32]byte]sessionState), tokenIDs: make(map[[32]byte]uint32),
@@ -236,13 +337,18 @@ func newStore(dir string) *Store {
 
 func (s *Store) Close() error {
 	s.opMu.Lock()
-	s.closing.Store(true)
+	firstClose := !s.closing.Swap(true)
+	evictStop := s.evictStop
 	s.opMu.Unlock()
+	if firstClose && evictStop != nil {
+		close(evictStop)
+	}
 
 	s.walMu.Lock()
 	if s.wal == nil {
 		done := s.closeDone
 		s.walMu.Unlock()
+		s.evictWG.Wait()
 		s.opWG.Wait()
 		s.sidecarWG.Wait()
 		if done != nil {
@@ -262,7 +368,8 @@ func (s *Store) Close() error {
 	s.lock = nil
 	s.walMu.Unlock()
 
-	// Wait for all admitted ops and any in-flight sidecar write before releasing LOCK.
+	// Wait for background evictor, all admitted ops, and any in-flight sidecar write before releasing LOCK.
+	s.evictWG.Wait()
 	s.opWG.Wait()
 	s.sidecarWG.Wait()
 	closeErr := errors.Join(err, wal.Close(), lock.Close())
@@ -298,26 +405,58 @@ func (s *Store) put(op byte, record any) error {
 	return s.putForUser(op, record, 0)
 }
 
+var errRetryPin = errors.New("retry pin")
+
 func (s *Store) putForUser(op byte, record any, user uint32) error {
 	if !s.enterOp() {
 		return os.ErrClosed
 	}
 	defer s.leaveOp()
-	if u, isLib := recordUser(op, record, user); isLib {
+	u, isLib := recordUser(op, record, user)
+	if isLib {
 		if user != 0 && u == 0 {
 			return ErrNotFound
 		}
 		user = u
 	}
-	if !s.opts.DisableSync {
-		return s.groupCommit(op, record, user)
+	for {
+		var slot *userSlot
+		if isLib && user != 0 {
+			var err error
+			slot, err = s.pinHotLibrary(user)
+			if err != nil {
+				if !errors.Is(err, ErrNotFound) {
+					return err
+				}
+				slot = nil
+			}
+		}
+		var err error
+		if !s.opts.DisableSync {
+			err = s.groupCommit(op, record, user, slot)
+		} else {
+			err = s.directCommit(op, record, user, isLib, slot)
+			if slot != nil {
+				s.unpinLibrary(slot)
+			}
+		}
+		if errors.Is(err, errRetryPin) {
+			continue
+		}
+		return err
 	}
+}
+
+func (s *Store) directCommit(op byte, record any, user uint32, isLib bool, slot *userSlot) error {
 	s.walMu.Lock()
 	defer s.walMu.Unlock()
 	if err := s.writable(); err != nil {
 		return err
 	}
-	return s.mutate(op, record, mutation{user: user})
+	if isLib && user != 0 && slot == nil && exists(user, len(s.libs)) {
+		return errRetryPin
+	}
+	return s.mutate(op, record, mutation{user: user, slot: slot})
 }
 
 type mutationMode uint8
@@ -333,6 +472,8 @@ type mutation struct {
 	mode  mutationMode
 	user  uint32
 	added int
+	slot  *userSlot
+	lsn   uint64
 }
 
 func (s *Store) mutate(op byte, record any, m mutation) error {
@@ -482,6 +623,26 @@ func (m mutation) assignGlobalID(id *uint32, committedMax uint32) error {
 }
 
 func invalid(err error) error { return fmt.Errorf("%w: %v", ErrInvalid, err) }
+
+func (s *Store) setMaxBookID(id uint32) {
+	s.maxBookID = id
+	s.maxBookIDAtomic.Store(id)
+}
+
+func (s *Store) setMaxReadID(id uint32) {
+	s.maxReadID = id
+	s.maxReadIDAtomic.Store(id)
+}
+
+func (s *Store) setMaxLogID(id uint32) {
+	s.maxLogID = id
+	s.maxLogIDAtomic.Store(id)
+}
+
+func (s *Store) setMaxJobID(id uint32) {
+	s.maxJobID = id
+	s.maxJobIDAtomic.Store(id)
+}
 
 func saveValue[T any](values *[]T, id uint32, value T) {
 	if uint64(id) == uint64(len(*values)) {

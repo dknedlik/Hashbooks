@@ -438,20 +438,20 @@ func TestVerifyInvariantsBitsets(t *testing.T) {
 		bad  func(*Store)
 	}{
 		{"duplicate book ID across users", func(s *Store) {
-			s.libs[2].books[1].ID = s.libs[1].books[1].ID
+			s.libs[2].lib.books[1].ID = s.libs[1].lib.books[1].ID
 		}},
 		{"book ID gap", func(s *Store) {
-			s.libs[2].books[1].ID = 99
+			s.libs[2].lib.books[1].ID = 99
 		}},
 		{"book ID out of order", func(s *Store) {
-			s.libs[1].books = append(s.libs[1].books, model.UserBook{ID: 1, UserID: 1, WorkID: 2})
+			s.libs[1].lib.books = append(s.libs[1].lib.books, model.UserBook{ID: 1, UserID: 1, WorkID: 2})
 			s.maxBookID++
 		}},
 		{"huge corrupt maxBookID does not OOM", func(s *Store) {
 			s.maxBookID = math.MaxUint32
 		}},
 		{"foreign import row bucket", func(s *Store) {
-			s.libs[2].rows = map[uint32]map[uint32]model.ImportRow{
+			s.libs[2].lib.rows = map[uint32]map[uint32]model.ImportRow{
 				1: {0: {JobID: 1, UserID: 2, RowIndex: 0}},
 			}
 		}},
@@ -493,12 +493,12 @@ func TestSnapshotMergeAndLogRecoveryAllocs(t *testing.T) {
 	// allocations (no per-library closure allocs).
 	const users = 1000
 	s := newStore("")
-	s.libs = make([]*userLibrary, users+1)
+	s.libs = make([]*userSlot, users+1)
 	s.maxBookID = users
 	for i := 1; i <= users; i++ {
-		s.libs[i] = &userLibrary{
+		s.libs[i] = newHotUserSlot(uint32(i), &userLibrary{
 			books: []model.UserBook{{}, {ID: uint32(i), UserID: uint32(i), WorkID: 1}},
-		}
+		})
 	}
 	w := snapshotWriter{buf: bufio.NewWriterSize(io.Discard, 64<<10), sum: crc32.NewIEEE(), scratch: make([]byte, 0, 256)}
 	allocs := testing.AllocsPerRun(5, func() {

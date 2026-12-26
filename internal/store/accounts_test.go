@@ -205,7 +205,7 @@ func TestLibrarySideTablesAndImports(t *testing.T) {
 	f := seedFixture(t, s)
 	a := f.user.ID
 	b := capture(s.CreateUser(model.User{Key: "b", Handle: "B"})).must(t).ID
-	lib := s.libs[a]
+	lib := s.libs[a].lib
 	text := model.UserBookText{UserBookID: f.book.ID}
 	check(t, s.PutUserBookText(a, text))
 	check(t, s.PutReadThroughReason(a, f.read.ID, ""))

@@ -221,7 +221,7 @@ func TestInspectAndSalvage(t *testing.T) {
 	report := capture(InspectDir(src)).must(t)
 	dropped := int64(len(bad) + len(after))
 	equal(t, report, DirReport{SnapshotExists: true, PrevSnapshotExists: true, PrevSnapshotValid: true,
-		PrevSnapshotLSN: 1, WALBytes: int64(len(valid)) + dropped, WALValidFrames: 3, WALValidLSN: 3,
+		PrevSnapshotVersion: snapVersionV2, PrevSnapshotLSN: 1, WALBytes: int64(len(valid)) + dropped, WALValidFrames: 3, WALValidLSN: 3,
 		WALCorruptOffset: int64(len(valid)), WALTrailingBytes: dropped, HasTOTPKey: true})
 
 	dest := filepath.Join(t.TempDir(), "nested", "salvage")
