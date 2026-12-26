@@ -107,6 +107,8 @@ func (c *codec) record(record any) {
 		c.book(v)
 	case *model.ReadThrough:
 		c.read(v)
+	case *logRecord:
+		c.logRecord(v)
 	case *model.ProgressLog:
 		c.log(v)
 	case *counts:
@@ -153,6 +155,57 @@ func (c *codec) read(v *model.ReadThrough) {
 
 func (c *codec) log(v *model.ProgressLog) {
 	c.fields(&v.ID, &v.ReadThroughID, &v.LoggedAt, (*uint8)(&v.Unit), &v.Value)
+}
+
+// logRecord wraps model.ProgressLog with WAL-only tag 6 (UserID) so
+// model.ProgressLog itself stays compact in resident user libraries.
+type logRecord struct {
+	model.ProgressLog
+	user uint32
+}
+
+func (c *codec) logRecord(v *logRecord) {
+	c.fields(&v.ID, &v.ReadThroughID, &v.LoggedAt, (*uint8)(&v.Unit), &v.Value, &v.user)
+}
+
+// decodeLogRecord decodes opLog TLV fields while rejecting duplicate tag 6
+// (UserID) and explicit tag 6 == 0. Absent tag 6 indicates a legacy untagged
+// record (seenUser == false).
+func decodeLogRecord(src []byte) (v logRecord, seenUser bool, err error) {
+	c := codec{src: src, decoding: true}
+	for len(c.src) != 0 && !c.bad {
+		tag := c.src[0]
+		value, rest, ok := lengthValue(c.src[1:])
+		if !ok || tag == 0 {
+			return logRecord{}, false, ErrCorrupt
+		}
+		c.src = rest
+		switch tag {
+		case 1:
+			c.decodeField(&v.ID, value)
+		case 2:
+			c.decodeField(&v.ReadThroughID, value)
+		case 3:
+			c.decodeField(&v.LoggedAt, value)
+		case 4:
+			c.decodeField((*uint8)(&v.Unit), value)
+		case 5:
+			c.decodeField(&v.Value, value)
+		case 6:
+			if seenUser {
+				return logRecord{}, false, ErrCorrupt
+			}
+			seenUser = true
+			c.decodeField(&v.user, value)
+			if c.bad || v.user == 0 {
+				return logRecord{}, false, ErrCorrupt
+			}
+		}
+	}
+	if c.bad {
+		return logRecord{}, false, ErrCorrupt
+	}
+	return v, seenUser, nil
 }
 
 func (c *codec) workMeta(v *model.WorkMeta) {
@@ -448,24 +501,23 @@ func (s *Store) applyPayload(op byte, payload []byte, snapshot bool, sparseLast 
 	case opBook:
 		var v model.UserBook
 		c.book(&v)
-		if c.bad || (snapshot && uint64(v.ID) != uint64(len(s.books))) {
+		if c.bad || (snapshot && uint64(v.ID) != uint64(s.maxBookID)+1) {
 			return ErrCorrupt
 		}
 		return s.putBook(op, &v, mutation{mode: recovery})
 	case opRead:
 		var v model.ReadThrough
 		c.read(&v)
-		if c.bad || (snapshot && uint64(v.ID) != uint64(len(s.reads))) {
+		if c.bad || (snapshot && uint64(v.ID) != uint64(s.maxReadID)+1) {
 			return ErrCorrupt
 		}
 		return s.putRead(op, &v, mutation{mode: recovery})
 	case opLog:
-		var v model.ProgressLog
-		c.log(&v)
-		if c.bad || (snapshot && uint64(v.ID) != uint64(len(s.logs))) {
+		v, seenUser, err := decodeLogRecord(payload)
+		if err != nil || (snapshot && (seenUser || uint64(v.ID) != uint64(s.maxLogID)+1)) {
 			return ErrCorrupt
 		}
-		return s.putLog(&v, mutation{mode: recovery})
+		return s.putLogValue(&v.ProgressLog, v.user, seenUser, nil, mutation{mode: recovery})
 	case opWorkMeta:
 		var v model.WorkMeta
 		c.record(&v)
@@ -571,7 +623,7 @@ func (s *Store) validColdSnapshotRecord(op byte, record any) bool {
 	case *smartShelfSeq:
 		return op == opSmartShelfSeq && exists(v.user, len(s.libs)) && v.next >= s.libs[v.user].nextSmartShelf
 	case *model.ImportJob:
-		return uint64(v.ID) == uint64(len(s.jobs))
+		return uint64(v.ID) == uint64(s.maxJobID)+1
 	case *model.ImportRow:
 		return exists(v.UserID, len(s.libs)) && s.libs[v.UserID].rows[v.JobID][v.RowIndex].JobID == 0
 	default:

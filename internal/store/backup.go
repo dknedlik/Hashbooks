@@ -28,6 +28,8 @@ func (s *Store) Backup(destDir string) error {
 // VerifyBackup checks a snapshot and WAL without locking or changing the directory.
 func VerifyBackup(dir string) (uint64, error) {
 	s := newStore(dir)
+	s.legacyReadOwner = make([]uint32, 1)
+	defer func() { s.legacyReadOwner = nil }()
 	if err := checkDirectory(dir); err != nil {
 		return 0, err
 	}
@@ -43,6 +45,7 @@ func VerifyBackup(dir string) (uint64, error) {
 	if _, err := readDirectoryWAL(dir, s.LSN(), s); err != nil {
 		return 0, err
 	}
+	s.legacyReadOwner = nil
 	if err := s.rebuildSearch(); err != nil {
 		return 0, err
 	}
@@ -213,23 +216,28 @@ func SalvageDir(srcDir, destDir string) (SalvageReport, error) {
 		return report, err
 	}
 	s := newStore(srcDir)
+	s.legacyReadOwner = make([]uint32, 1)
 	_, currentErr := readSnapshot(filepath.Join(srcDir, "snapshot.bin"), s)
 	if currentErr != nil {
 		if !errors.Is(currentErr, os.ErrNotExist) && !errors.Is(currentErr, ErrCorrupt) {
+			s.legacyReadOwner = nil
 			return report, currentErr
 		}
 		s = newStore(srcDir)
+		s.legacyReadOwner = make([]uint32, 1)
 		_, prevErr := readSnapshot(filepath.Join(srcDir, "snapshot.prev.bin"), s)
 		switch {
 		case prevErr == nil:
 			report.UsedPrevSnapshot = true
 		case errors.Is(prevErr, os.ErrNotExist) && errors.Is(currentErr, os.ErrNotExist):
 		default:
+			s.legacyReadOwner = nil
 			return report, errors.Join(currentErr, prevErr)
 		}
 	}
 
 	scan, err := readDirectoryWAL(srcDir, s.LSN(), s)
+	s.legacyReadOwner = nil
 	report.RecoveredFrames, report.RecoveredLSN = scan.applied, s.LSN()
 	if errors.Is(err, ErrCorrupt) {
 		report.StoppedAtOffset = scan.offset

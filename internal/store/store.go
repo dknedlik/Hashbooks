@@ -92,15 +92,16 @@ type Store struct {
 	groupActive bool
 	pending     []*commitReq
 
-	books []location
-	reads []location
-	logs  []location
-	jobs  []location
-}
+	// Committed global high-water IDs (mutated only on publication or recovery).
+	maxBookID uint32
+	maxReadID uint32
+	maxLogID  uint32
+	maxJobID  uint32
 
-type location struct {
-	user  uint32
-	index uint32
+	// Temporary dense readID->userID map used only during Open/VerifyBackup/SalvageDir
+	// to route legacy untagged opLog records from v1 snapshots or WAL-only stores.
+	// Always set to nil once recovery completes.
+	legacyReadOwner []uint32
 }
 
 func acquireDirLock(dir string) (*os.File, error) {
@@ -142,6 +143,8 @@ func Open(dir string, opts Options) (*Store, error) {
 	}
 	s := newStore(dir)
 	s.opts, s.lock = opts, lock
+	s.legacyReadOwner = make([]uint32, 1)
+	defer func() { s.legacyReadOwner = nil }()
 	snapshotSize, snapshotCRC, err := s.readCurrentSnapshotInfo()
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
@@ -168,6 +171,7 @@ func Open(dir string, opts Options) (*Store, error) {
 		_ = f.Close()
 		return nil, err
 	}
+	s.legacyReadOwner = nil
 	if s.deadWorkText != 0 || s.deadWorkAuthors != 0 {
 		s.repackWorkArenas()
 	}
@@ -200,12 +204,11 @@ func newStore(dir string) *Store {
 		works: make([]workSlot, 1), authors: make([]textSpan, 1), editions: make([]editionSlot, 1),
 		workEdHead: make([]uint32, 1), edNext: make([]uint32, 1),
 		users: make([]model.User, 1), libs: make([]*userLibrary, 1),
-		tokens: make([]accessTokenState, 1), jobs: make([]location, 1),
+		tokens: make([]accessTokenState, 1),
 		emails: make(map[string]uint32), identities: make(map[identityKey]model.AuthIdentity), identitiesByUser: make(map[uint32][]identityKey),
 		sessions: make(map[[32]byte]sessionState), tokenIDs: make(map[[32]byte]uint32),
 		tokensByUser: make(map[uint32][]uint32),
-		books:        make([]location, 1), reads: make([]location, 1), logs: make([]location, 1),
-		userKeys: make(map[string]uint32), handles: make(map[string]uint32),
+		userKeys:     make(map[string]uint32), handles: make(map[string]uint32),
 	}
 }
 
@@ -259,6 +262,12 @@ func (s *Store) put(op byte, record any) error {
 }
 
 func (s *Store) putForUser(op byte, record any, user uint32) error {
+	if u, isLib := recordUser(op, record, user); isLib {
+		if user != 0 && u == 0 {
+			return ErrNotFound
+		}
+		user = u
+	}
 	if !s.opts.DisableSync {
 		return s.groupCommit(op, record, user)
 	}
@@ -327,10 +336,49 @@ func (s *Store) mutate(op byte, record any, m mutation) error {
 		return s.putBook(op, v, m)
 	case *model.ReadThrough:
 		return s.putRead(op, v, m)
+	case *logRecord:
+		u, _ := recordUser(op, v, m.user)
+		return s.putLogValue(&v.ProgressLog, u, u != 0, v, m)
 	case *model.ProgressLog:
-		return s.putLog(v, m)
+		return s.putLogValue(v, m.user, m.user != 0, nil, m)
 	default:
 		return ErrInvalid
+	}
+}
+
+// recordUser returns the owning user ID for any per-user library mutation.
+// For *logRecord, v.user is authoritative; a zero or conflicting v.user yields 0.
+func recordUser(op byte, rec any, explicitUser uint32) (uint32, bool) {
+	switch v := rec.(type) {
+	case *model.UserBook:
+		return v.UserID, true
+	case *model.ReadThrough:
+		return v.UserID, true
+	case *logRecord:
+		if v.user != 0 && explicitUser != 0 && v.user != explicitUser {
+			return 0, true
+		}
+		return v.user, true
+	case *model.ProgressLog:
+		return explicitUser, true
+	case *bookTextRecord:
+		return v.user, true
+	case *libraryNote:
+		return v.user, true
+	case *shelfRecord:
+		return v.user, true
+	case *smartShelfRecord:
+		return v.user, true
+	case *smartShelfDelete:
+		return v.user, true
+	case *smartShelfSeq:
+		return v.user, true
+	case *model.ImportJob:
+		return v.UserID, true
+	case *model.ImportRow:
+		return v.UserID, true
+	default:
+		return 0, false
 	}
 }
 
@@ -368,6 +416,27 @@ func (m mutation) assignID(id *uint32, n int) error {
 		return fmt.Errorf("%w: ID space exhausted", ErrInvalid)
 	}
 	*id = uint32(n)
+	return nil
+}
+
+func (m mutation) assignGlobalID(id *uint32, committedMax uint32) error {
+	if m.mode == recovery || m.mode == publishing {
+		if *id == 0 || uint64(*id) > uint64(committedMax)+1 {
+			return ErrInvalid
+		}
+		return nil
+	}
+	if *id != 0 {
+		if uint64(*id) > uint64(committedMax) {
+			return ErrNotFound
+		}
+		return nil
+	}
+	next := uint64(committedMax) + uint64(m.added) + 1
+	if next > uint64(^uint32(0)) {
+		return fmt.Errorf("%w: ID space exhausted", ErrInvalid)
+	}
+	*id = uint32(next)
 	return nil
 }
 

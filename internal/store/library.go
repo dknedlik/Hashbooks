@@ -105,11 +105,9 @@ func (s *Store) ViewLibrary(userID uint32, fn func(LibraryView) error) error {
 			}
 		},
 		ProgressLogs: func(id uint32, fn func(model.ProgressLog) bool) {
-			i, found := slices.BinarySearchFunc(lib.reads[1:], id, func(r model.ReadThrough, id uint32) int {
-				return cmp.Compare(r.ID, id)
-			})
+			i, found := lib.readIndex(id)
 			if found {
-				for n := lib.readLogs.ends[i+1].first; n != 0 && fn(lib.logs[n]); n = lib.readLogs.next[n] {
+				for n := lib.readLogs.ends[i].first; n != 0 && fn(lib.logs[n]); n = lib.readLogs.next[n] {
 				}
 			}
 		},
@@ -146,14 +144,56 @@ func (s *Store) ViewLibrary(userID uint32, fn func(LibraryView) error) error {
 	})
 }
 
-func (lib *userLibrary) bookIndex(id uint32) (int, bool) {
+func (lib *userLibrary) bookIndex(id uint32) (uint32, bool) {
+	if len(lib.books) <= 1 || id == 0 {
+		return 0, false
+	}
 	i, found := slices.BinarySearchFunc(lib.books[1:], id, func(b model.UserBook, id uint32) int {
 		return cmp.Compare(b.ID, id)
 	})
 	if !found {
 		return 0, false
 	}
-	return i + 1, true
+	return uint32(i + 1), true
+}
+
+func (lib *userLibrary) readIndex(id uint32) (uint32, bool) {
+	if len(lib.reads) <= 1 || id == 0 {
+		return 0, false
+	}
+	i, found := slices.BinarySearchFunc(lib.reads[1:], id, func(r model.ReadThrough, id uint32) int {
+		return cmp.Compare(r.ID, id)
+	})
+	if !found {
+		return 0, false
+	}
+	return uint32(i + 1), true
+}
+
+func (lib *userLibrary) logIndex(id uint32) (uint32, bool) {
+	if len(lib.logs) <= 1 || id == 0 {
+		return 0, false
+	}
+	i, found := slices.BinarySearchFunc(lib.logs[1:], id, func(p model.ProgressLog, id uint32) int {
+		return cmp.Compare(p.ID, id)
+	})
+	if !found {
+		return 0, false
+	}
+	return uint32(i + 1), true
+}
+
+func (lib *userLibrary) jobIndex(id uint32) (uint32, bool) {
+	if len(lib.jobs) == 0 || id == 0 {
+		return 0, false
+	}
+	i, found := slices.BinarySearchFunc(lib.jobs, id, func(j model.ImportJob, id uint32) int {
+		return cmp.Compare(j.ID, id)
+	})
+	if !found {
+		return 0, false
+	}
+	return uint32(i), true
 }
 
 func (s *Store) PutUserBook(userID uint32, b model.UserBook) (model.UserBook, error) {
@@ -179,28 +219,28 @@ func (s *Store) PutReadThrough(userID uint32, r model.ReadThrough) (model.ReadTh
 }
 
 func (s *Store) AppendProgress(userID uint32, p model.ProgressLog) (model.ProgressLog, error) {
-	if err := s.putForUser(opLog, &p, userID); err != nil {
+	rec := logRecord{ProgressLog: p, user: userID}
+	if err := s.putForUser(opLog, &rec, userID); err != nil {
 		return model.ProgressLog{}, err
 	}
-	return p, nil
+	return rec.ProgressLog, nil
 }
 
-func owned(routes []location, id, user uint32) (uint32, error) {
-	if !exists(id, len(routes)) {
+// checkOwned preserves exact ErrNotFound vs ErrForbidden precedence:
+// an ID outside 1..maxID returns ErrNotFound, while an existing ID absent from
+// the caller's library (including nonexistent callers) returns ErrForbidden.
+func (s *Store) checkOwned(user, id, maxID uint32, find func(*userLibrary, uint32) (uint32, bool)) (uint32, error) {
+	if id == 0 || id > maxID {
 		return 0, ErrNotFound
 	}
-	loc := routes[id]
-	if loc.user != user {
+	if !exists(user, len(s.libs)) {
 		return 0, ErrForbidden
 	}
-	return loc.index, nil
-}
-
-func updateIndex(routes []location, id, user uint32) (uint32, error) {
-	if uint64(id) >= uint64(len(routes)) {
-		return 0, nil
+	i, found := find(s.libs[user], id)
+	if !found {
+		return 0, ErrForbidden
 	}
-	return owned(routes, id, user)
+	return i, nil
 }
 
 func (s *Store) checkWorkEdition(work, edition uint32) error {
@@ -222,12 +262,17 @@ func (s *Store) putBook(op byte, b *model.UserBook, m mutation) error {
 	if !exists(b.UserID, len(s.libs)) {
 		return ErrNotFound
 	}
-	if err := m.assignID(&b.ID, len(s.books)); err != nil {
+	if err := m.assignGlobalID(&b.ID, s.maxBookID); err != nil {
 		return err
 	}
-	i, err := updateIndex(s.books, b.ID, b.UserID)
-	if err != nil {
-		return err
+	lib := s.libs[b.UserID]
+	var i uint32
+	if b.ID <= s.maxBookID {
+		var found bool
+		i, found = lib.bookIndex(b.ID)
+		if !found {
+			return ErrForbidden
+		}
 	}
 	if err := b.Validate(); err != nil {
 		return invalid(err)
@@ -235,7 +280,6 @@ func (s *Store) putBook(op byte, b *model.UserBook, m mutation) error {
 	if err := s.checkWorkEdition(b.WorkID, b.EditionID); err != nil {
 		return err
 	}
-	lib := s.libs[b.UserID]
 	if other := lib.byWork[b.WorkID]; other != 0 && other != i {
 		return ErrConflict
 	}
@@ -249,7 +293,9 @@ func (s *Store) putBook(op byte, b *model.UserBook, m mutation) error {
 	defer lib.mu.Unlock()
 	if i == 0 {
 		i = uint32(len(lib.books))
-		s.books = append(s.books, location{b.UserID, i})
+		if b.ID > s.maxBookID {
+			s.maxBookID = b.ID
+		}
 		lib.bookReads.addParent()
 	} else {
 		delete(lib.byWork, lib.books[i].WorkID)
@@ -264,21 +310,25 @@ func (s *Store) putRead(op byte, r *model.ReadThrough, m mutation) error {
 	if !exists(r.UserID, len(s.libs)) {
 		return ErrNotFound
 	}
-	if err := m.assignID(&r.ID, len(s.reads)); err != nil {
+	if err := m.assignGlobalID(&r.ID, s.maxReadID); err != nil {
 		return err
 	}
-	i, err := updateIndex(s.reads, r.ID, r.UserID)
-	if err != nil {
-		return err
+	lib := s.libs[r.UserID]
+	var i uint32
+	if r.ID <= s.maxReadID {
+		var found bool
+		i, found = lib.readIndex(r.ID)
+		if !found {
+			return ErrForbidden
+		}
 	}
 	if err := r.Validate(); err != nil {
 		return invalid(err)
 	}
-	lib := s.libs[r.UserID]
 	if i != 0 && (lib.reads[i].UserBookID != r.UserBookID || lib.reads[i].WorkID != r.WorkID) {
 		return ErrInvalid
 	}
-	parent, err := owned(s.books, r.UserBookID, r.UserID)
+	parent, err := s.checkOwned(r.UserID, r.UserBookID, s.maxBookID, (*userLibrary).bookIndex)
 	if err != nil {
 		return err
 	}
@@ -295,7 +345,12 @@ func (s *Store) putRead(op byte, r *model.ReadThrough, m mutation) error {
 	defer lib.mu.Unlock()
 	if i == 0 {
 		i = uint32(len(lib.reads))
-		s.reads = append(s.reads, location{r.UserID, i})
+		if r.ID > s.maxReadID {
+			s.maxReadID = r.ID
+		}
+		if m.mode == recovery && s.legacyReadOwner != nil {
+			saveValue(&s.legacyReadOwner, r.ID, r.UserID)
+		}
 		lib.bookReads.append(parent, i)
 		lib.readLogs.addParent()
 	}
@@ -304,43 +359,72 @@ func (s *Store) putRead(op byte, r *model.ReadThrough, m mutation) error {
 	return nil
 }
 
-func (s *Store) putLog(p *model.ProgressLog, m mutation) error {
-	user := m.user
+func (s *Store) putLogValue(p *model.ProgressLog, user uint32, hasUser bool, existing *logRecord, m mutation) error {
 	if m.mode == recovery {
-		if !exists(p.ReadThroughID, len(s.reads)) {
-			return ErrNotFound
+		if hasUser {
+			if user == 0 {
+				return ErrCorrupt
+			}
+			if s.legacyReadOwner != nil && (!exists(p.ReadThroughID, len(s.legacyReadOwner)) || s.legacyReadOwner[p.ReadThroughID] != user) {
+				return ErrCorrupt
+			}
+		} else {
+			if s.legacyReadOwner == nil || !exists(p.ReadThroughID, len(s.legacyReadOwner)) || s.legacyReadOwner[p.ReadThroughID] == 0 {
+				return ErrNotFound
+			}
+			user = s.legacyReadOwner[p.ReadThroughID]
 		}
-		user = s.reads[p.ReadThroughID].user
+	} else if !hasUser {
+		return ErrNotFound
 	}
 	if !exists(user, len(s.libs)) {
 		return ErrNotFound
 	}
-	if err := m.assignID(&p.ID, len(s.logs)); err != nil {
+	if err := m.assignGlobalID(&p.ID, s.maxLogID); err != nil {
 		return err
 	}
-	i, err := updateIndex(s.logs, p.ID, user)
-	if err != nil {
-		return err
+	lib := s.libs[user]
+	var i uint32
+	if p.ID <= s.maxLogID {
+		var found bool
+		i, found = lib.logIndex(p.ID)
+		if !found {
+			return ErrForbidden
+		}
 	}
 	if err := p.Validate(); err != nil {
 		return invalid(err)
 	}
-	lib := s.libs[user]
 	if i != 0 && lib.logs[i].ReadThroughID != p.ReadThroughID {
 		return ErrInvalid
 	}
-	parent, err := owned(s.reads, p.ReadThroughID, user)
+	parent, err := s.checkOwned(user, p.ReadThroughID, s.maxReadID, (*userLibrary).readIndex)
 	if err != nil {
 		return err
 	}
-	if err := s.commit(opLog, p, m); err != nil || m.mode == staging {
-		return err
+	switch m.mode {
+	case direct:
+		rec := existing
+		if rec == nil {
+			r := logRecord{ProgressLog: *p, user: user}
+			rec = &r
+		} else {
+			rec.ProgressLog = *p
+			rec.user = user
+		}
+		if err := s.appendFrame(opLog, rec); err != nil {
+			return err
+		}
+	case staging:
+		return nil
 	}
 	lib.mu.Lock()
 	defer lib.mu.Unlock()
 	if i == 0 {
 		i = uint32(len(lib.logs))
-		s.logs = append(s.logs, location{user, i})
+		if p.ID > s.maxLogID {
+			s.maxLogID = p.ID
+		}
 		lib.readLogs.append(parent, i)
 	}
 	saveValue(&lib.logs, i, *p)

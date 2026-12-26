@@ -736,7 +736,7 @@ func TestOracleInvariantCorruption(t *testing.T) {
 			s.identitiesByUser[1] = []identityKey{{"test", "missing"}}
 		}},
 		{"account index", func(s *Store) { s.emails["unexpected"] = 1 }},
-		{"book route", func(s *Store) { s.books[1].index = 2 }},
+		{"book maxID mismatch", func(s *Store) { s.maxBookID++ }},
 		{"read cycle", func(s *Store) { s.libs[1].bookReads.next[1] = 1 }},
 		{"orphan import row", func(s *Store) {
 			s.libs[1].rows = map[uint32]map[uint32]model.ImportRow{1: {0: {JobID: 1, UserID: 1}}}

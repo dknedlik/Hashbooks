@@ -107,7 +107,7 @@ func hasBookText(v model.UserBookText) bool {
 }
 
 func (s *Store) putBookText(v *bookTextRecord, m mutation) error {
-	if _, err := owned(s.books, v.UserBookID, v.user); err != nil {
+	if _, err := s.checkOwned(v.user, v.UserBookID, s.maxBookID, (*userLibrary).bookIndex); err != nil {
 		return err
 	}
 	if err := s.commit(opUserBookText, v, m); err != nil || m.mode == staging {
@@ -122,11 +122,13 @@ func (s *Store) putBookText(v *bookTextRecord, m mutation) error {
 }
 
 func (s *Store) putLibraryNote(op byte, v *libraryNote, m mutation) error {
-	routes := s.logs
+	maxID := s.maxLogID
+	find := (*userLibrary).logIndex
 	if op == opReadThroughReason {
-		routes = s.reads
+		maxID = s.maxReadID
+		find = (*userLibrary).readIndex
 	}
-	if _, err := owned(routes, v.id, v.user); err != nil {
+	if _, err := s.checkOwned(v.user, v.id, maxID, find); err != nil {
 		return err
 	}
 	if err := s.commit(op, v, m); err != nil || m.mode == staging {
@@ -325,27 +327,29 @@ func (s *Store) putImportJob(v *model.ImportJob, m mutation) error {
 	if err := v.Validate(); err != nil {
 		return invalid(err)
 	}
-	if err := m.assignID(&v.ID, len(s.jobs)); err != nil {
+	if err := m.assignGlobalID(&v.ID, s.maxJobID); err != nil {
 		return err
 	}
-	updating := exists(v.ID, len(s.jobs))
+	lib := s.libs[v.UserID]
 	var index uint32
+	updating := v.ID <= s.maxJobID
 	if updating {
-		var err error
-		index, err = owned(s.jobs, v.ID, v.UserID)
-		if err != nil {
-			return err
+		var found bool
+		index, found = lib.jobIndex(v.ID)
+		if !found {
+			return ErrForbidden
 		}
 	}
 	if err := s.commit(opImportJob, v, m); err != nil || m.mode == staging {
 		return err
 	}
-	lib := s.libs[v.UserID]
 	lib.mu.Lock()
 	defer lib.mu.Unlock()
 	if !updating {
 		index = uint32(len(lib.jobs))
-		s.jobs = append(s.jobs, location{v.UserID, index})
+		if v.ID > s.maxJobID {
+			s.maxJobID = v.ID
+		}
 	}
 	saveValue(&lib.jobs, index, *v)
 	s.applied(m)
@@ -362,7 +366,7 @@ func (lib *userLibrary) importRows(jobID uint32, fn func(model.ImportRow) bool) 
 }
 
 func (s *Store) putImportRow(v *model.ImportRow, m mutation) error {
-	if _, err := owned(s.jobs, v.JobID, v.UserID); err != nil {
+	if _, err := s.checkOwned(v.UserID, v.JobID, s.maxJobID, (*userLibrary).jobIndex); err != nil {
 		return err
 	}
 	if err := v.Validate(); err != nil {

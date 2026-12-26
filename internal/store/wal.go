@@ -102,6 +102,13 @@ func (s *Store) flushGroup(batch []*commitReq) int {
 			continue
 		}
 		id := allocationID(r)
+		if u, isLib := recordUser(r.op, r.record, r.user); isLib {
+			if r.user != 0 && u == 0 {
+				r.err = ErrNotFound
+				continue
+			}
+			r.user = u
+		}
 		accesses := s.groupAccesses(r, keys[:0])
 		if slices.ContainsFunc(accesses, func(a groupAccess) bool {
 			write, seen := guard[a.key]
@@ -117,7 +124,13 @@ func (s *Store) flushGroup(batch []*commitReq) int {
 			continue
 		}
 		if r.err == nil {
-			next, err := encodeFrame(buf, r.op, r.record, lsn+uint64(n))
+			rec := r.record
+			if r.op == opLog {
+				if p, ok := r.record.(*model.ProgressLog); ok {
+					rec = &logRecord{ProgressLog: *p, user: r.user}
+				}
+			}
+			next, err := encodeFrame(buf, r.op, rec, lsn+uint64(n))
 			// Encoded frames bound the additions to catalog arenas. Near the
 			// limit, publish the prefix before validating against exact sizes.
 			arena := 0
@@ -145,13 +158,13 @@ func (s *Store) flushGroup(batch []*commitReq) int {
 			buf, r.err = next, err
 		}
 		if r.err == nil {
-			if newID {
+			if newID && r.op != opSmartShelf {
 				added[r.op]++
 			}
 			for _, a := range accesses {
 				guard[a.key] = a.write
 			}
-			if newID {
+			if newID && r.op != opSmartShelf {
 				guard[groupKey{op: r.op, id: *id}] = true
 			}
 			r.staged = true
@@ -204,12 +217,16 @@ func allocationID(r *commitReq) *uint32 {
 		return &v.ID
 	case *model.ReadThrough:
 		return &v.ID
+	case *logRecord:
+		return &v.ID
 	case *model.ProgressLog:
 		return &v.ID
 	case *model.AccessToken:
 		return &v.ID
 	case *model.ImportJob:
 		return &v.ID
+	case *smartShelfRecord:
+		return &v.shelf.ID
 	}
 	return nil
 }
@@ -298,9 +315,10 @@ func (s *Store) groupAccesses(r *commitReq, keys []groupAccess) []groupAccess {
 		addID(opEdition, v.EditionID, false)
 		addID(opDeleteUserShelf, v.UserID, false)
 		addBookWork(v.UserID, v.WorkID)
-		if exists(v.ID, len(s.books)) {
-			loc := s.books[v.ID]
-			addBookWork(loc.user, s.libs[loc.user].books[loc.index].WorkID)
+		if v.ID != 0 && v.ID <= s.maxBookID && exists(v.UserID, len(s.libs)) {
+			if idx, found := s.libs[v.UserID].bookIndex(v.ID); found {
+				addBookWork(v.UserID, s.libs[v.UserID].books[idx].WorkID)
+			}
 		}
 	case *model.ReadThrough:
 		addID(opRead, v.ID, true)
@@ -308,6 +326,10 @@ func (s *Store) groupAccesses(r *commitReq, keys []groupAccess) []groupAccess {
 		addID(opUser, v.UserID, false)
 		addID(opWork, v.WorkID, false)
 		addID(opEdition, v.EditionID, false)
+	case *logRecord:
+		addID(opLog, v.ID, true)
+		addID(opRead, v.ReadThroughID, false)
+		addID(opUser, v.user, false)
 	case *model.ProgressLog:
 		addID(opLog, v.ID, true)
 		addID(opRead, v.ReadThroughID, false)

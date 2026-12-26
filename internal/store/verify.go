@@ -218,17 +218,47 @@ func (s *Store) verifyAccounts() error {
 	})
 }
 
-// Coverage plus an exact reverse route for every local record also rules out
-// duplicate, dangling, and out-of-range global routes.
-func verifyRoutes[R any](name string, routes []location, records []R, user uint32, start int, ids func(R) (uint32, uint32)) error {
+// idBitset tracks seen 1-based uint32 IDs in compact pointer-free []uint64 words.
+type idBitset struct {
+	words []uint64
+	count uint64
+	maxID uint32
+}
+
+func newIDBitset(maxID uint32) idBitset {
+	if maxID == 0 {
+		return idBitset{}
+	}
+	return idBitset{words: make([]uint64, (uint64(maxID)+64)/64), maxID: maxID}
+}
+
+func (b *idBitset) add(id uint32) bool {
+	if id == 0 || id > b.maxID {
+		return false
+	}
+	w := id >> 6
+	mask := uint64(1) << (id & 63)
+	if b.words[w]&mask != 0 {
+		return false
+	}
+	b.words[w] |= mask
+	b.count++
+	return true
+}
+
+func (b *idBitset) complete() bool {
+	return b.count == uint64(b.maxID)
+}
+
+func verifyUserIDs[R any](name string, seen *idBitset, records []R, user uint32, start int, ids func(R) (uint32, uint32)) error {
 	if len(records) < start {
 		return invariant("user %d missing %s sentinel", user, name)
 	}
 	var prev uint32
 	for i := start; i < len(records); i++ {
 		id, owner := ids(records[i])
-		if id <= prev || !exists(id, len(routes)) || routes[id] != (location{user, uint32(i)}) || owner != user {
-			return invariant("user %d %s local slot %d has invalid route for ID %d", user, name, i, id)
+		if id <= prev || owner != user || !seen.add(id) {
+			return invariant("user %d %s local slot %d has invalid or duplicate ID %d", user, name, i, id)
 		}
 		prev = id
 	}
@@ -239,37 +269,58 @@ func (s *Store) verifyLibraries() error {
 	if len(s.libs) != len(s.users) {
 		return invariant("library/user count mismatch")
 	}
-	var totals [4]int
+	// Pre-check totals before allocating bitsets so a corrupt max*ID cannot OOM.
+	var totals [4]uint64
 	for i, lib := range s.libs[1:] {
 		user := uint32(i + 1)
 		if lib == nil {
 			return invariant("user %d missing library", user)
 		}
 		lib.mu.RLock()
-		err := s.verifyLibrary(user, lib)
-		totals[0] += len(lib.books) - 1
-		totals[1] += len(lib.reads) - 1
-		totals[2] += len(lib.logs) - 1
-		totals[3] += len(lib.jobs)
+		if len(lib.books) < 1 || len(lib.reads) < 1 || len(lib.logs) < 1 {
+			lib.mu.RUnlock()
+			return invariant("user %d missing library sentinels", user)
+		}
+		totals[0] += uint64(len(lib.books) - 1)
+		totals[1] += uint64(len(lib.reads) - 1)
+		totals[2] += uint64(len(lib.logs) - 1)
+		totals[3] += uint64(len(lib.jobs))
+		lib.mu.RUnlock()
+	}
+	maxIDs := [4]uint32{s.maxBookID, s.maxReadID, s.maxLogID, s.maxJobID}
+	names := [4]string{"book", "read", "log", "job"}
+	for i := range totals {
+		if totals[i] != uint64(maxIDs[i]) {
+			return invariant("%s ID coverage mismatch: %d records, maxID %d", names[i], totals[i], maxIDs[i])
+		}
+	}
+	books := newIDBitset(s.maxBookID)
+	reads := newIDBitset(s.maxReadID)
+	logs := newIDBitset(s.maxLogID)
+	jobs := newIDBitset(s.maxJobID)
+	for i, lib := range s.libs[1:] {
+		user := uint32(i + 1)
+		lib.mu.RLock()
+		err := s.verifyLibrary(user, lib, &books, &reads, &logs, &jobs)
 		lib.mu.RUnlock()
 		if err != nil {
 			return err
 		}
 	}
-	for i, routes := range [][]location{s.books, s.reads, s.logs, s.jobs} {
-		if len(routes) != totals[i]+1 || routes[0] != (location{}) {
-			return invariant("%s route coverage", [...]string{"book", "read", "log", "job"}[i])
+	for i, bs := range []*idBitset{&books, &reads, &logs, &jobs} {
+		if !bs.complete() {
+			return invariant("%s ID coverage incomplete: %d of %d", names[i], bs.count, bs.maxID)
 		}
 	}
 	return nil
 }
 
-func (s *Store) verifyLibrary(user uint32, lib *userLibrary) error {
+func (s *Store) verifyLibrary(user uint32, lib *userLibrary, books, reads, logs, jobs *idBitset) error {
 	for _, err := range []error{
-		verifyRoutes("book", s.books, lib.books, user, 1, func(b model.UserBook) (uint32, uint32) { return b.ID, b.UserID }),
-		verifyRoutes("read", s.reads, lib.reads, user, 1, func(r model.ReadThrough) (uint32, uint32) { return r.ID, r.UserID }),
-		verifyRoutes("log", s.logs, lib.logs, user, 1, func(p model.ProgressLog) (uint32, uint32) { return p.ID, user }),
-		verifyRoutes("job", s.jobs, lib.jobs, user, 0, func(j model.ImportJob) (uint32, uint32) { return j.ID, j.UserID }),
+		verifyUserIDs("book", books, lib.books, user, 1, func(b model.UserBook) (uint32, uint32) { return b.ID, b.UserID }),
+		verifyUserIDs("read", reads, lib.reads, user, 1, func(r model.ReadThrough) (uint32, uint32) { return r.ID, r.UserID }),
+		verifyUserIDs("log", logs, lib.logs, user, 1, func(p model.ProgressLog) (uint32, uint32) { return p.ID, user }),
+		verifyUserIDs("job", jobs, lib.jobs, user, 0, func(j model.ImportJob) (uint32, uint32) { return j.ID, j.UserID }),
 	} {
 		if err != nil {
 			return err
@@ -290,7 +341,7 @@ func (s *Store) verifyLibrary(user uint32, lib *userLibrary) error {
 	}
 	// Import rows are stored as job -> row index -> record.
 	for job, rows := range lib.rows {
-		if !exists(job, len(s.jobs)) || s.jobs[job].user != user || len(rows) == 0 {
+		if _, found := lib.jobIndex(job); !found || len(rows) == 0 {
 			return invariant("user %d has orphan or empty import row bucket %d", user, job)
 		}
 		for index, row := range rows {

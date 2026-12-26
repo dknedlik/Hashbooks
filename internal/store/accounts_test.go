@@ -563,6 +563,43 @@ func TestGroupCommitColdDependencies(t *testing.T) {
 		})
 		return nil
 	}))
+
+	// Moving a book to another work must serialize against allocating a new book on the released work.
+	work2 := capture(s.PutWork(model.Work{Key: "work-2", Title: "Second Work"})).must(t)
+	work3 := capture(s.PutWork(model.Work{Key: "work-3", Title: "Third Work"})).must(t)
+	movable := capture(s.PutUserBook(f.user.ID, model.UserBook{WorkID: work2.ID})).must(t)
+	movedBook := movable
+	movedBook.WorkID = work3.ID
+	reclaimedBook := model.UserBook{UserID: f.user.ID, WorkID: work2.ID}
+	applyPair(commitReq{op: opBook, record: &movedBook},
+		commitReq{op: opBook, record: &reclaimedBook})
+	equal(t, reclaimedBook.ID, movable.ID+1)
+
+	// A staged read must serialize before a tagged progress log referencing its allocated ID.
+	newRead := model.ReadThrough{UserID: f.user.ID, UserBookID: reclaimedBook.ID, WorkID: reclaimedBook.WorkID}
+	nextReadID := f.read.ID + 1
+	taggedLog := logRecord{
+		ProgressLog: model.ProgressLog{ReadThroughID: nextReadID, LoggedAt: 100, Unit: model.UnitPages, Value: 12},
+		user:        f.user.ID,
+	}
+	applyPair(commitReq{op: opRead, record: &newRead},
+		commitReq{op: opLog, record: &taggedLog})
+	equal(t, newRead.ID, nextReadID)
+	equal(t, taggedLog.ReadThroughID, nextReadID)
+
+	// Two different users simultaneously allocating local smart-shelf ID 1 must batch together.
+	bob := capture(s.CreateUser(model.User{Key: "smart-bob", Handle: "smart-bob"})).must(t)
+	sAlice := smartShelfRecord{user: f.user.ID, shelf: model.SmartShelf{Name: "Alice First", ShelfSlot: -1}}
+	sBob := smartShelfRecord{user: bob.ID, shelf: model.SmartShelf{Name: "Bob First", ShelfSlot: -1}}
+	pair := []*commitReq{
+		{op: opSmartShelf, record: &sAlice},
+		{op: opSmartShelf, record: &sBob},
+	}
+	equal(t, s.flushGroup(pair), 2)
+	check(t, pair[0].err)
+	check(t, pair[1].err)
+	equal(t, sAlice.shelf.ID, uint32(1))
+	equal(t, sBob.shelf.ID, uint32(1))
 }
 
 func TestConcurrentColdGroupCommitAndCompaction(t *testing.T) {

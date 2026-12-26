@@ -20,10 +20,10 @@ import (
 )
 
 const (
-	snapMagic   = "PZS1"
-	snapHeader  = 16
-	recHeader   = 5
-	snapVersion = 1
+	snapMagic     = "PZS1"
+	snapHeader    = 16
+	recHeader     = 5
+	snapVersionV1 = 1
 )
 
 func (s *Store) Compact() error {
@@ -174,7 +174,244 @@ func syncDir(dir string) error {
 
 func (s *Store) recordCounts() counts {
 	return counts{uint32(len(s.works) - 1), uint32(len(s.editions) - 1), uint32(len(s.users) - 1),
-		uint32(len(s.books) - 1), uint32(len(s.reads) - 1), uint32(len(s.logs) - 1)}
+		s.maxBookID, s.maxReadID, s.maxLogID}
+}
+
+type mergeCursor struct {
+	libIdx, itemIdx, id uint32
+}
+
+func mergeHeapInit(h []mergeCursor) {
+	for i := len(h)/2 - 1; i >= 0; i-- {
+		mergeHeapFixDown(h, i)
+	}
+}
+
+func mergeHeapFixDown(h []mergeCursor, i int) {
+	n := len(h)
+	for {
+		child := 2*i + 1
+		if child >= n {
+			break
+		}
+		if child+1 < n && h[child+1].id < h[child].id {
+			child++
+		}
+		if h[i].id <= h[child].id {
+			break
+		}
+		h[i], h[child] = h[child], h[i]
+		i = child
+	}
+}
+
+func (s *Store) writeOrderedBooks(w *snapshotWriter) error {
+	var total uint64
+	var cursors []mergeCursor
+	for i := 1; i < len(s.libs); i++ {
+		books := s.libs[i].books
+		if len(books) <= 1 {
+			continue
+		}
+		total += uint64(len(books) - 1)
+		cursors = append(cursors, mergeCursor{libIdx: uint32(i), itemIdx: 1, id: books[1].ID})
+	}
+	if total != uint64(s.maxBookID) {
+		return ErrCorrupt
+	}
+	if len(cursors) == 0 {
+		return nil
+	}
+	mergeHeapInit(cursors)
+	var expected uint32 = 1
+	for len(cursors) > 0 {
+		c := &cursors[0]
+		if c.id != expected {
+			return ErrCorrupt
+		}
+		books := s.libs[c.libIdx].books
+		w.record(opBook, &books[c.itemIdx])
+		if w.err != nil {
+			return w.err
+		}
+		expected++
+		if uint64(c.itemIdx)+1 < uint64(len(books)) {
+			c.itemIdx++
+			nextID := books[c.itemIdx].ID
+			if nextID <= c.id {
+				return ErrCorrupt
+			}
+			c.id = nextID
+			mergeHeapFixDown(cursors, 0)
+		} else {
+			last := len(cursors) - 1
+			cursors[0] = cursors[last]
+			cursors = cursors[:last]
+			if len(cursors) > 0 {
+				mergeHeapFixDown(cursors, 0)
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Store) writeOrderedReads(w *snapshotWriter) error {
+	var total uint64
+	var cursors []mergeCursor
+	for i := 1; i < len(s.libs); i++ {
+		reads := s.libs[i].reads
+		if len(reads) <= 1 {
+			continue
+		}
+		total += uint64(len(reads) - 1)
+		cursors = append(cursors, mergeCursor{libIdx: uint32(i), itemIdx: 1, id: reads[1].ID})
+	}
+	if total != uint64(s.maxReadID) {
+		return ErrCorrupt
+	}
+	if len(cursors) == 0 {
+		return nil
+	}
+	mergeHeapInit(cursors)
+	var expected uint32 = 1
+	for len(cursors) > 0 {
+		c := &cursors[0]
+		if c.id != expected {
+			return ErrCorrupt
+		}
+		reads := s.libs[c.libIdx].reads
+		w.record(opRead, &reads[c.itemIdx])
+		if w.err != nil {
+			return w.err
+		}
+		expected++
+		if uint64(c.itemIdx)+1 < uint64(len(reads)) {
+			c.itemIdx++
+			nextID := reads[c.itemIdx].ID
+			if nextID <= c.id {
+				return ErrCorrupt
+			}
+			c.id = nextID
+			mergeHeapFixDown(cursors, 0)
+		} else {
+			last := len(cursors) - 1
+			cursors[0] = cursors[last]
+			cursors = cursors[:last]
+			if len(cursors) > 0 {
+				mergeHeapFixDown(cursors, 0)
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Store) writeOrderedLogs(w *snapshotWriter) error {
+	var total uint64
+	var cursors []mergeCursor
+	for i := 1; i < len(s.libs); i++ {
+		logs := s.libs[i].logs
+		if len(logs) <= 1 {
+			continue
+		}
+		total += uint64(len(logs) - 1)
+		cursors = append(cursors, mergeCursor{libIdx: uint32(i), itemIdx: 1, id: logs[1].ID})
+	}
+	if total != uint64(s.maxLogID) {
+		return ErrCorrupt
+	}
+	if len(cursors) == 0 {
+		return nil
+	}
+	mergeHeapInit(cursors)
+	var expected uint32 = 1
+	for len(cursors) > 0 {
+		c := &cursors[0]
+		if c.id != expected {
+			return ErrCorrupt
+		}
+		logs := s.libs[c.libIdx].logs
+		// Keep v1 snapshot logs as *model.ProgressLog (no tag 6) for golden/v1 compatibility.
+		w.record(opLog, &logs[c.itemIdx])
+		if w.err != nil {
+			return w.err
+		}
+		expected++
+		if uint64(c.itemIdx)+1 < uint64(len(logs)) {
+			c.itemIdx++
+			nextID := logs[c.itemIdx].ID
+			if nextID <= c.id {
+				return ErrCorrupt
+			}
+			c.id = nextID
+			mergeHeapFixDown(cursors, 0)
+		} else {
+			last := len(cursors) - 1
+			cursors[0] = cursors[last]
+			cursors = cursors[:last]
+			if len(cursors) > 0 {
+				mergeHeapFixDown(cursors, 0)
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Store) writeOrderedJobs(w *snapshotWriter) error {
+	var total uint64
+	var cursors []mergeCursor
+	for i := 1; i < len(s.libs); i++ {
+		jobs := s.libs[i].jobs
+		if len(jobs) == 0 {
+			continue
+		}
+		total += uint64(len(jobs))
+		cursors = append(cursors, mergeCursor{libIdx: uint32(i), itemIdx: 0, id: jobs[0].ID})
+	}
+	if total != uint64(s.maxJobID) {
+		return ErrCorrupt
+	}
+	if len(cursors) == 0 {
+		return nil
+	}
+	mergeHeapInit(cursors)
+	var expected uint32 = 1
+	for len(cursors) > 0 {
+		c := &cursors[0]
+		if c.id != expected {
+			return ErrCorrupt
+		}
+		lib := s.libs[c.libIdx]
+		job := &lib.jobs[c.itemIdx]
+		w.record(opImportJob, job)
+		if w.err != nil {
+			return w.err
+		}
+		lib.importRows(job.ID, func(row model.ImportRow) bool {
+			w.record(opImportRow, &row)
+			return w.err == nil
+		})
+		if w.err != nil {
+			return w.err
+		}
+		expected++
+		if uint64(c.itemIdx)+1 < uint64(len(lib.jobs)) {
+			c.itemIdx++
+			nextID := lib.jobs[c.itemIdx].ID
+			if nextID <= c.id {
+				return ErrCorrupt
+			}
+			c.id = nextID
+			mergeHeapFixDown(cursors, 0)
+		} else {
+			last := len(cursors) - 1
+			cursors[0] = cursors[last]
+			cursors = cursors[:last]
+			if len(cursors) > 0 {
+				mergeHeapFixDown(cursors, 0)
+			}
+		}
+	}
+	return nil
 }
 
 type snapshotWriter struct {
@@ -215,7 +452,7 @@ func (s *Store) writeSnapshot(f *os.File, now int64) error {
 	w := snapshotWriter{buf: bufio.NewWriterSize(f, 64<<10), sum: crc32.NewIEEE()}
 	var header [snapHeader]byte
 	copy(header[:], snapMagic)
-	header[4] = snapVersion
+	header[4] = snapVersionV1
 	byteOrder.PutUint64(header[8:], s.lsn.Load())
 	w.write(header[:])
 	total := s.recordCounts()
@@ -251,23 +488,14 @@ func (s *Store) writeSnapshot(f *os.File, now int64) error {
 		byteOrder.PutUint32(sizes[8:], uint32(len(lib.logs)-1))
 		w.write(sizes[:])
 	}
-	for _, loc := range s.books[1:] {
-		if w.err != nil {
-			break
-		}
-		w.record(opBook, &s.libs[loc.user].books[loc.index])
+	if err := s.writeOrderedBooks(&w); err != nil {
+		return err
 	}
-	for _, loc := range s.reads[1:] {
-		if w.err != nil {
-			break
-		}
-		w.record(opRead, &s.libs[loc.user].reads[loc.index])
+	if err := s.writeOrderedReads(&w); err != nil {
+		return err
 	}
-	for _, loc := range s.logs[1:] {
-		if w.err != nil {
-			break
-		}
-		w.record(opLog, &s.libs[loc.user].logs[loc.index])
+	if err := s.writeOrderedLogs(&w); err != nil {
+		return err
 	}
 	s.writeAccountSnapshot(&w, now)
 	s.writeLibrarySnapshot(&w)
@@ -349,17 +577,9 @@ func (s *Store) writeLibrarySnapshot(w *snapshotWriter) {
 			w.record(opSmartShelfSeq, &smartShelfSeq{user: id, next: lib.nextSmartShelf})
 		}
 	}
-	for _, loc := range s.jobs[1:] {
-		if w.err != nil {
-			return
-		}
-		lib := s.libs[loc.user]
-		job := &lib.jobs[loc.index]
-		w.record(opImportJob, job)
-		lib.importRows(job.ID, func(row model.ImportRow) bool {
-			w.record(opImportRow, &row)
-			return w.err == nil
-		})
+	if err := s.writeOrderedJobs(w); err != nil {
+		w.err = err
+		return
 	}
 }
 
@@ -419,7 +639,7 @@ func readSnapshotInfo(path string, s *Store, checkTLV bool, needsTOTP *bool) (ui
 		return 0, 0, 0, fmt.Errorf("%w: snapshot header", ErrCorrupt)
 	}
 	format := byteOrder.Uint32(header[4:8])
-	if format != snapVersion {
+	if format != snapVersionV1 {
 		return 0, 0, 0, fmt.Errorf("%w: snapshot version", ErrCorrupt)
 	}
 	lsn := byteOrder.Uint64(header[8:])
@@ -550,9 +770,7 @@ func (s *Store) reserveSnapshot(total counts) {
 	s.edNext = make([]uint32, 1, int(total[1])+1)
 	s.users = make([]model.User, 1, int(total[2])+1)
 	s.libs = make([]*userLibrary, 1, int(total[2])+1)
-	s.books = make([]location, 1, int(total[3])+1)
-	s.reads = make([]location, 1, int(total[4])+1)
-	s.logs = make([]location, 1, int(total[5])+1)
+	s.legacyReadOwner = make([]uint32, 1, int(total[4])+1)
 }
 
 func (lib *userLibrary) reserveSnapshot(n [3]int) {

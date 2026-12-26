@@ -404,7 +404,7 @@ func (b *SeedBuilder) Close() (SeedStats, error) {
 	}
 	var header [snapHeader]byte
 	copy(header[:], snapMagic)
-	header[4] = snapVersion
+	header[4] = snapVersionV1
 	byteOrder.PutUint64(header[8:], lsn)
 	w.write(header[:])
 	total := counts{b.workCount, b.edCount, 0, 0, 0, 0}
