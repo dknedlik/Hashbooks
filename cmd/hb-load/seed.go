@@ -47,7 +47,6 @@ const (
 type SeedConfig struct {
 	DataDir          string
 	BaseSnapshot     string
-	ForceOverwrite   bool
 	OLArchivePath    string
 	CorpusPath       string // defaults to filepath.Join(DataDir, "load-corpus.bin")
 	ActiveUsers      int

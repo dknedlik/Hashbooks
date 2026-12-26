@@ -122,9 +122,10 @@ Push deliberately past the knee of each curve to derive exact production values 
    - `hb-load watch` auto-aborts if host disk `/` drops below 15% free (auto-detecting the NVMe block device via `findmnt -no SOURCE -T`).
 2. **Full-Iron Execution Window:**
    - Stop `hashbooks.service` during `S1–S6` so the stress server gets all 8 vCPUs, 16 GiB RAM (true `-mem-limit 12GiB`), and uncontended NVMe.
-   - Launch stress `hashbooks serve` via a transient systemd service (survives SSH disconnects) under `env -i` with explicit flags:
-     `-disable-remote -trust-proxy -insecure-http -base-url https://bench.hashbooks.org:18443 -data /var/lib/hashbooks/stress-test/run -ol-archive /var/lib/hashbooks/ol-archive.bin -addr 127.0.0.1:18080 -admin-sock /var/lib/hashbooks/stress-test/run/admin.sock -mem-limit 12GiB`
-     (plus `-mutex-profile-fraction 10 -block-profile-rate 10000` during profiling passes).
+   - Seed once with `hb-load seed -cookie-secure ...` (`__Host-sid` / `__Host-csrf`, matching production cookies; `hb-load` sends manual `Cookie:` headers so it works over plain loopback HTTP too).
+   - Launch stress `hashbooks serve` via a transient systemd service (survives SSH disconnects) under `env -i` with explicit flags (no `-insecure-http`):
+     `-disable-remote -trust-proxy -base-url https://bench.hashbooks.org:18443 -data /var/lib/hashbooks/stress-test/run -ol-archive /var/lib/hashbooks/ol-archive.bin -addr 127.0.0.1:18080 -admin-sock /var/lib/hashbooks/stress-test/run/admin.sock -mem-limit 12GiB`
+     (use `-base-url http://127.0.0.1:18080` for the S4 direct-loopback pass; add `-mutex-profile-fraction 10 -block-profile-rate 10000` during profiling passes).
 3. **Completely Isolated `caddy-stress.service`:**
    ```caddyfile
    {
