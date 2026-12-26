@@ -5,21 +5,56 @@ import (
 	"io"
 	"net/http"
 	"path"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 )
 
-const gzipMinSize = 512
+// gzipMinSize skips compression below ~1 TCP MSS (1400 B), where gzip spends
+// CPU on dynamic Huffman setup without saving a network packet.
+const gzipMinSize = 1400
 
-var gzipWriterPool = sync.Pool{
-	New: func() any {
-		w, err := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
-		if err != nil {
-			panic(err)
-		}
-		return w
-	},
+// gzipWriterFreeList retains a bounded set of *gzip.Writer instances across
+// GC cycles (sync.Pool evicts them on every GC, triggering costly flate
+// dictionary reallocations). Capped at 6 (~4.7 MiB total pinned heap even on
+// high-core hosts); overflow writers fall back to gzipWriterPool.
+const maxGzipFreeList = 6
+
+var (
+	gzipWriterFreeList = make(chan *gzip.Writer, min(max(2, 2*runtime.GOMAXPROCS(0)), maxGzipFreeList))
+	gzipWriterPool     sync.Pool
+)
+
+func getGzipWriter(w io.Writer) *gzip.Writer {
+	select {
+	case gz := <-gzipWriterFreeList:
+		gz.Reset(w)
+		return gz
+	default:
+	}
+	if v := gzipWriterPool.Get(); v != nil {
+		gz := v.(*gzip.Writer)
+		gz.Reset(w)
+		return gz
+	}
+	gz, err := gzip.NewWriterLevel(w, gzip.BestSpeed)
+	if err != nil {
+		panic(err)
+	}
+	return gz
+}
+
+func putGzipWriter(gz *gzip.Writer) {
+	if gz == nil {
+		return
+	}
+	gz.Reset(io.Discard)
+	select {
+	case gzipWriterFreeList <- gz:
+	default:
+		gzipWriterPool.Put(gz)
+	}
 }
 
 func acceptsGzip(r *http.Request) bool {
@@ -89,6 +124,7 @@ type gzipResponseWriter struct {
 	wroteHeader bool
 	bypass      bool
 	started     bool
+	closed      bool
 	gz          *gzip.Writer
 	buf         []byte
 }
@@ -120,9 +156,7 @@ func (g *gzipResponseWriter) startGzip() {
 	h.Set("Content-Encoding", "gzip")
 	addVaryAcceptEncoding(h)
 	g.ResponseWriter.WriteHeader(g.status)
-	gz := gzipWriterPool.Get().(*gzip.Writer)
-	gz.Reset(g.ResponseWriter)
-	g.gz = gz
+	g.gz = getGzipWriter(g.ResponseWriter)
 }
 
 func (g *gzipResponseWriter) flushRaw() {
@@ -176,6 +210,9 @@ func (g *gzipResponseWriter) Write(p []byte) (int, error) {
 }
 
 func (g *gzipResponseWriter) Flush() {
+	if g.closed {
+		return
+	}
 	if g.started && g.gz != nil {
 		_ = g.gz.Flush()
 	} else if !g.bypass {
@@ -191,10 +228,13 @@ func (g *gzipResponseWriter) Unwrap() http.ResponseWriter {
 }
 
 func (g *gzipResponseWriter) close() {
+	if g.closed {
+		return
+	}
+	g.closed = true
 	if g.started && g.gz != nil {
 		_ = g.gz.Close()
-		g.gz.Reset(io.Discard)
-		gzipWriterPool.Put(g.gz)
+		putGzipWriter(g.gz)
 		g.gz = nil
 		return
 	}

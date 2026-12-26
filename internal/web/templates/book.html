@@ -23,7 +23,7 @@
           {{range .Detail.Shelves}}<a class="tag" href="/shelf?shelf={{.Slot}}">{{.Name}}</a>{{end}}
         {{else}}
           <form method="post" action="/add" class="row">
-            <input type="hidden" name="csrf" value="{{index .CSRF "add"}}">
+            <input type="hidden" name="csrf" value="{{.CSRFAdd}}">
             <input type="hidden" name="work_id" value="{{.Detail.Work.ID}}">
             {{if .CurrentEdition.ID}}<input type="hidden" name="edition_id" value="{{.CurrentEdition.ID}}">{{end}}
             <select name="status" aria-label="Status">
@@ -39,20 +39,20 @@
         <button class="btn btn-primary btn-sm" type="button" popovertarget="quick-log">Log progress</button>
         {{if .HasActiveRead}}
           <form method="post" action="/book/{{.Detail.Work.ID}}/finish">
-            <input type="hidden" name="csrf" value="{{index .CSRF (printf "book:%d:finish" .Detail.Work.ID)}}">
+            <input type="hidden" name="csrf" value="{{.CSRFFinish}}">
             <button class="btn btn-sm" type="submit">Finish</button>
           </form>
           <button class="btn btn-danger btn-sm" type="button" popovertarget="dnf-drawer">Mark DNF</button>
         {{else}}
           <form method="post" action="/book/{{.Detail.Work.ID}}/reread">
-            <input type="hidden" name="csrf" value="{{index .CSRF (printf "book:%d:reread" .Detail.Work.ID)}}">
+            <input type="hidden" name="csrf" value="{{.CSRFReread}}">
             <button class="btn btn-sm" type="submit">Start re-read</button>
           </form>
         {{end}}
       </div>
 
       <form method="post" action="/book/{{.Detail.Work.ID}}/status" class="row">
-        <input type="hidden" name="csrf" value="{{index .CSRF (printf "book:%d:status" .Detail.Work.ID)}}">
+        <input type="hidden" name="csrf" value="{{.CSRFStatus}}">
         <label class="small muted" for="book-status">Status</label>
         <select id="book-status" name="status">
           {{range .Statuses}}
@@ -85,7 +85,7 @@
       <button class="btn btn-sm" type="button" popovertarget="quick-log" popovertargetaction="hide">Close</button>
     </div>
     <form method="post" action="/book/{{.Detail.Work.ID}}/progress">
-      <input type="hidden" name="csrf" value="{{index .CSRF (printf "book:%d:progress" .Detail.Work.ID)}}">
+      <input type="hidden" name="csrf" value="{{.CSRFProgress}}">
       <div class="field">
         <label for="prog-unit">Unit</label>
         <select id="prog-unit" name="unit">
@@ -113,7 +113,7 @@
       <button class="btn btn-sm" type="button" popovertarget="dnf-drawer" popovertargetaction="hide">Close</button>
     </div>
     <form method="post" action="/book/{{.Detail.Work.ID}}/dnf">
-      <input type="hidden" name="csrf" value="{{index .CSRF (printf "book:%d:dnf" .Detail.Work.ID)}}">
+      <input type="hidden" name="csrf" value="{{.CSRFDNF}}">
       <div class="field">
         <label for="dnf-pct">Stopped at percent (0–100)</label>
         <input id="dnf-pct" name="dnf_percent" type="number" min="0" max="100" inputmode="numeric">
@@ -149,12 +149,12 @@
       {{end}}
 
       <form method="post" action="/book/{{.Detail.Work.ID}}/review">
-        <input type="hidden" name="csrf" value="{{index .CSRF (printf "book:%d:review" .Detail.Work.ID)}}">
+        <input type="hidden" name="csrf" value="{{.CSRFReview}}">
         <fieldset class="rating-picker" aria-label="Quarter-star rating">
           <legend class="sr-only">Rating</legend>
           {{range .RatingSteps}}
-            <input type="radio" id="rate-{{.Value}}" name="rating" value="{{.Value}}"{{if eq (printf "%d" $.Detail.UserBook.Rating) (printf "%d" .Value)}} checked{{end}}>
-            <label for="rate-{{.Value}}" title="{{.Label}}" class="{{if .IsWhole}}whole-star{{else if not .HalfOnly}}quarter-step{{end}}">{{if .IsWhole}}&#9733;{{else if .HalfOnly}}&frac12;{{else}}&middot;{{end}}</label>
+            <input type="radio" id="rate-{{.Value}}" name="rating" value="{{.Value}}"{{if .Selected}} checked{{end}}>
+            <label for="rate-{{.Value}}" title="{{.Label}}" class="{{.Class}}">{{if .IsWhole}}&#9733;{{else if .HalfOnly}}&frac12;{{else}}&middot;{{end}}</label>
           {{end}}
         </fieldset>
         <div class="small muted">
@@ -187,7 +187,7 @@
       <div>
         <h2>Shelves &amp; Owned Formats</h2>
         <form method="post" action="/book/{{.Detail.Work.ID}}/shelves" class="stack">
-          <input type="hidden" name="csrf" value="{{index .CSRF (printf "book:%d:shelves" .Detail.Work.ID)}}">
+          <input type="hidden" name="csrf" value="{{.CSRFShelves}}">
           {{if .AllShelves}}
             <div class="chip-grid">
               {{range .AllShelves}}
@@ -203,7 +203,7 @@
           <div class="chip-grid">
             {{range .OwnedOptions}}
               <label class="chip-check">
-                <input type="checkbox" name="owned" value="{{.Name}}"{{if hasOwned $.Detail.UserBook.OwnedFormats .Bit}} checked{{end}}>
+                <input type="checkbox" name="owned" value="{{.Name}}"{{if .Checked}} checked{{end}}>
                 <span>Own {{.Label}}</span>
               </label>
             {{end}}
@@ -226,7 +226,7 @@
         </div>
         {{if .Detail.Editions}}
         <form method="post" action="/book/{{.Detail.Work.ID}}/edition" class="row">
-          <input type="hidden" name="csrf" value="{{index .CSRF (printf "book:%d:edition" .Detail.Work.ID)}}">
+          <input type="hidden" name="csrf" value="{{.CSRFEdition}}">
           <select name="edition_id" aria-label="Choose edition">
             {{range .Detail.Editions}}
               <option value="{{.ID}}"{{if eq .ID $.Detail.UserBook.EditionID}} selected{{end}}>
@@ -266,7 +266,7 @@
                     </div>
                   </div>
                   <form method="post" action="/book/{{$.Detail.Work.ID}}/edition">
-                    <input type="hidden" name="csrf" value="{{index $.CSRF (printf "book:%d:edition" $.Detail.Work.ID)}}">
+                    <input type="hidden" name="csrf" value="{{$.CSRFEdition}}">
                     <input type="hidden" name="edition_key" value="{{.Edition.OpenLibraryKey}}">
                     <button class="btn btn-primary btn-sm" type="submit">Use this edition</button>
                   </form>
@@ -283,7 +283,7 @@
       <details>
         <summary class="small muted">Personal mood, pace &amp; focus overrides</summary>
         <form method="post" action="/book/{{.Detail.Work.ID}}/overrides" class="stack">
-          <input type="hidden" name="csrf" value="{{index .CSRF (printf "book:%d:overrides" .Detail.Work.ID)}}">
+          <input type="hidden" name="csrf" value="{{.CSRFOverrides}}">
           <label class="check-row">
             <input type="checkbox" name="moods_overridden" value="1"{{if .Detail.UserBook.MoodsOverridden}} checked{{end}}>
             <span>Override moods</span>
@@ -361,12 +361,12 @@
     <h2>Works like this</h2>
     <div class="book-grid">
       {{range .Similar}}
-        <a class="book-card" href="/book/{{.Work.ID}}">
+        <a class="book-card" href="/book/{{.WorkID}}">
           <div class="book-cover-frame">
-            {{if .CoverURL}}<img src="{{.CoverURL}}" alt="Cover of {{.Work.Title}}" loading="lazy">{{end}}
+            {{if .CoverURL}}<img src="{{.CoverURL}}" alt="Cover of {{.Title}}" loading="lazy">{{end}}
           </div>
-          <div class="book-card-title">{{.Work.Title}}</div>
-          {{if .Work.Authors}}<div class="book-card-author">{{join .Work.Authors ", "}}</div>{{end}}
+          <div class="book-card-title">{{.Title}}</div>
+          {{if .AuthorsText}}<div class="book-card-author">{{.AuthorsText}}</div>{{end}}
         </a>
       {{end}}
     </div>

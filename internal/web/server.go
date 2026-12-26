@@ -19,6 +19,7 @@ import (
 	"net/netip"
 	"net/url"
 	"path"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -88,6 +89,9 @@ type Server struct {
 
 	pages         map[string]*template.Template
 	staticAssets  map[string]*staticAsset
+	staticLanding [2]staticPage
+	static404     [2]staticPage
+	static429     [2]staticPage
 	htmlCSP       string
 	strictHTMLCSP string
 
@@ -118,6 +122,52 @@ type staticAsset struct {
 	gzETag      string
 	raw         []byte
 	gzipped     []byte
+}
+
+type staticPage struct {
+	raw       []byte
+	gz        []byte
+	etagRaw   string
+	etagGz    string
+	lenRawStr string
+	lenGzStr  string
+}
+
+func buildStaticPage(t *template.Template, data any) (staticPage, error) {
+	var rawBuf bytes.Buffer
+	if err := t.ExecuteTemplate(&rawBuf, "base", data); err != nil {
+		return staticPage{}, err
+	}
+	raw := rawBuf.Bytes()
+	sum := sha256.Sum256(raw)
+	hexSum := fmt.Sprintf("%x", sum[:16])
+
+	var gzBuf bytes.Buffer
+	gw, err := gzip.NewWriterLevel(&gzBuf, gzip.BestCompression)
+	if err != nil {
+		return staticPage{}, err
+	}
+	if _, err := gw.Write(raw); err != nil {
+		return staticPage{}, err
+	}
+	if err := gw.Close(); err != nil {
+		return staticPage{}, err
+	}
+	var gz []byte
+	var etagGz, lenGzStr string
+	if gzBuf.Len() < len(raw) {
+		gz = gzBuf.Bytes()
+		etagGz = `"` + hexSum + `-gz"`
+		lenGzStr = strconv.Itoa(len(gz))
+	}
+	return staticPage{
+		raw:       raw,
+		gz:        gz,
+		etagRaw:   `"` + hexSum + `"`,
+		etagGz:    etagGz,
+		lenRawStr: strconv.Itoa(len(raw)),
+		lenGzStr:  lenGzStr,
+	}, nil
 }
 
 func staticContentType(name string) string {
@@ -370,6 +420,10 @@ func New(st *store.Store, svc *service.Service, cat *catalog.Catalog, mcpSrv *mc
 		iq.close()
 		return nil, err
 	}
+	if err := s.prerenderStaticPages(); err != nil {
+		iq.close()
+		return nil, err
+	}
 	s.registerRoutes()
 	if hadExplicitImportDir {
 		if err := iq.recoverPendingImports(); err != nil {
@@ -485,6 +539,7 @@ func (s *Server) parseTemplates() error {
 		if err != nil {
 			return fmt.Errorf("parse template %s: %w", name, err)
 		}
+		dedentTemplateSet(t)
 		s.pages[name] = t
 	}
 	return nil
@@ -592,7 +647,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	if !strings.HasPrefix(r.URL.Path, "/static/") && !strings.HasPrefix(r.URL.Path, "/covers/") {
 		if !s.allowRate(r, false) {
-			s.renderError(w, r, http.StatusTooManyRequests, "Too many requests. Please slow down.")
+			s.serveStatic429(w, r)
 			return
 		}
 	}
@@ -607,6 +662,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	if strings.HasPrefix(r.URL.Path, "/static/") || r.URL.Path == "/manifest.webmanifest" {
 		s.mux.ServeHTTP(w, r)
+		return
+	}
+	if r.URL.Path == "/" && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+		s.handleRoot(w, r)
 		return
 	}
 	withGzip(w, r, s.mux.ServeHTTP)
@@ -758,9 +817,23 @@ func (s *Server) anonCSRFCookieName() string {
 	return "__Host-csrf"
 }
 
+func isValidAnonCSRF(v string) bool {
+	if len(v) < 32 || len(v) > 64 {
+		return false
+	}
+	for i := range len(v) {
+		c := v[i]
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
 func (s *Server) ensureAnonCSRF(w http.ResponseWriter, r *http.Request) string {
 	name := s.anonCSRFCookieName()
-	if c, err := r.Cookie(name); err == nil && len(c.Value) >= 32 {
+	if c, err := r.Cookie(name); err == nil && isValidAnonCSRF(c.Value) {
 		return c.Value
 	}
 	tok, err := randomURLString(24)
@@ -780,11 +853,11 @@ func (s *Server) ensureAnonCSRF(w http.ResponseWriter, r *http.Request) string {
 }
 
 func (s *Server) verifyAnonCSRF(r *http.Request, formToken string) bool {
-	if formToken == "" {
+	if !isValidAnonCSRF(formToken) {
 		return false
 	}
 	c, err := r.Cookie(s.anonCSRFCookieName())
-	if err != nil || c.Value == "" {
+	if err != nil || !isValidAnonCSRF(c.Value) {
 		return false
 	}
 	return subtle.ConstantTimeCompare([]byte(c.Value), []byte(formToken)) == 1
@@ -954,8 +1027,178 @@ func (s *Server) noJSCookieName() string {
 }
 
 func (s *Server) isStrictZeroJS(r *http.Request) bool {
+	if len(r.Header["Cookie"]) == 0 {
+		return false
+	}
 	c, err := r.Cookie(s.noJSCookieName())
 	return err == nil && c.Value == "1"
+}
+
+func (s *Server) strictVariantIdx(r *http.Request) int {
+	if s.isStrictZeroJS(r) {
+		return 1
+	}
+	return 0
+}
+
+func (s *Server) hasCookie(r *http.Request, name string) bool {
+	if len(r.Header["Cookie"]) == 0 {
+		return false
+	}
+	c, err := r.Cookie(name)
+	return err == nil && c.Value != ""
+}
+
+func (s *Server) hasSessionCookie(r *http.Request) bool {
+	return s.hasCookie(r, s.sessionCookieName())
+}
+
+func (s *Server) hasFlashCookie(r *http.Request) bool {
+	if len(r.Header["Cookie"]) == 0 {
+		return false
+	}
+	return s.hasCookie(r, s.flashCookieName("msg")) || s.hasCookie(r, s.flashCookieName("err"))
+}
+
+type errorPageData struct {
+	pageBase
+	Status  int
+	Heading string
+	Message string
+}
+
+func (s *Server) prerenderStaticPages() error {
+	landingTmpl, ok := s.pages["landing.html"]
+	if !ok {
+		return errors.New("missing landing.html template")
+	}
+	errTmpl, ok := s.pages["error.html"]
+	if !ok {
+		return errors.New("missing error.html template")
+	}
+	for i := range 2 {
+		strict := i == 1
+		lp, err := buildStaticPage(landingTmpl, struct{ pageBase }{
+			pageBase: pageBase{
+				Title:            "HashBooks — Quiet Reading Tracker",
+				StrictZeroJS:     strict,
+				DisableLocalAuth: s.opts.DisableLocalAuth,
+			},
+		})
+		if err != nil {
+			return fmt.Errorf("prerender landing (strict=%v): %w", strict, err)
+		}
+		s.staticLanding[i] = lp
+
+		p404, err := buildStaticPage(errTmpl, errorPageData{
+			pageBase: pageBase{
+				Title:            "404 — HashBooks",
+				StrictZeroJS:     strict,
+				DisableLocalAuth: s.opts.DisableLocalAuth,
+			},
+			Status:  http.StatusNotFound,
+			Heading: http.StatusText(http.StatusNotFound),
+			Message: "We could not find that page.",
+		})
+		if err != nil {
+			return fmt.Errorf("prerender 404 (strict=%v): %w", strict, err)
+		}
+		s.static404[i] = p404
+
+		p429, err := buildStaticPage(errTmpl, errorPageData{
+			pageBase: pageBase{
+				Title:            "429 — HashBooks",
+				StrictZeroJS:     strict,
+				DisableLocalAuth: s.opts.DisableLocalAuth,
+			},
+			Status:  http.StatusTooManyRequests,
+			Heading: http.StatusText(http.StatusTooManyRequests),
+			Message: "Too many requests. Please slow down.",
+		})
+		if err != nil {
+			return fmt.Errorf("prerender 429 (strict=%v): %w", strict, err)
+		}
+		s.static429[i] = p429
+	}
+	return nil
+}
+
+func addVaryToken(h http.Header, token string) {
+	for _, existing := range h.Values("Vary") {
+		for part := range strings.SplitSeq(existing, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), token) {
+				return
+			}
+		}
+	}
+	h.Add("Vary", token)
+}
+
+func setStaticVaryHeaders(h http.Header) {
+	if len(h["Vary"]) == 0 {
+		h.Set("Vary", "Cookie, Accept-Encoding")
+		return
+	}
+	addVaryToken(h, "Cookie")
+	addVaryToken(h, "Accept-Encoding")
+}
+
+func (s *Server) serveStaticLanding(w http.ResponseWriter, r *http.Request) {
+	p := &s.staticLanding[s.strictVariantIdx(r)]
+	useGzip := r.Method != http.MethodHead && len(p.gz) > 0 && len(r.Header["Accept-Encoding"]) > 0 && acceptsGzip(r)
+	etag := p.etagRaw
+	body := p.raw
+	lenStr := p.lenRawStr
+	if useGzip {
+		etag = p.etagGz
+		body = p.gz
+		lenStr = p.lenGzStr
+	}
+	h := w.Header()
+	h.Set("Content-Type", "text/html; charset=utf-8")
+	h.Set("Cache-Control", "public, max-age=0, must-revalidate")
+	setStaticVaryHeaders(h)
+	h.Set("ETag", etag)
+	if etagMatches(r.Header.Get("If-None-Match"), etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	if useGzip {
+		h.Set("Content-Encoding", "gzip")
+	}
+	h.Set("Content-Length", lenStr)
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(body)
+	}
+}
+
+func (s *Server) serveStaticError(w http.ResponseWriter, r *http.Request, status int, p *staticPage) {
+	useGzip := r.Method != http.MethodHead && len(p.gz) > 0 && len(r.Header["Accept-Encoding"]) > 0 && acceptsGzip(r)
+	body := p.raw
+	lenStr := p.lenRawStr
+	h := w.Header()
+	h.Set("Content-Type", "text/html; charset=utf-8")
+	setStaticVaryHeaders(h)
+	if useGzip {
+		body = p.gz
+		lenStr = p.lenGzStr
+		h.Set("Content-Encoding", "gzip")
+	}
+	h.Set("Content-Length", lenStr)
+	w.WriteHeader(status)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(body)
+	}
+}
+
+func (s *Server) serveStatic404(w http.ResponseWriter, r *http.Request) {
+	s.serveStaticError(w, r, http.StatusNotFound, &s.static404[s.strictVariantIdx(r)])
+}
+
+func (s *Server) serveStatic429(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Retry-After", "1")
+	s.serveStaticError(w, r, http.StatusTooManyRequests, &s.static429[s.strictVariantIdx(r)])
 }
 
 type pageBase struct {
@@ -992,14 +1235,40 @@ func (s *Server) baseData(w http.ResponseWriter, r *http.Request, title, nav str
 	}
 }
 
+const (
+	defaultRenderBufCap = 32 << 10
+	maxPooledRenderBuf  = 256 << 10
+)
+
+var renderBufPool = sync.Pool{
+	New: func() any {
+		return bytes.NewBuffer(make([]byte, 0, defaultRenderBufCap))
+	},
+}
+
+func getRenderBuf() *bytes.Buffer {
+	buf := renderBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	return buf
+}
+
+func putRenderBuf(buf *bytes.Buffer) {
+	if buf == nil || buf.Cap() > maxPooledRenderBuf {
+		return
+	}
+	buf.Reset()
+	renderBufPool.Put(buf)
+}
+
 func (s *Server) render(w http.ResponseWriter, tmplName string, status int, data any) {
 	t, ok := s.pages[tmplName]
 	if !ok {
 		http.Error(w, "template not found", http.StatusInternalServerError)
 		return
 	}
-	var buf bytes.Buffer
-	if err := t.ExecuteTemplate(&buf, "base", data); err != nil {
+	buf := getRenderBuf()
+	defer putRenderBuf(buf)
+	if err := t.ExecuteTemplate(buf, "base", data); err != nil {
 		http.Error(w, "template render error", http.StatusInternalServerError)
 		return
 	}
@@ -1009,6 +1278,18 @@ func (s *Server) render(w http.ResponseWriter, tmplName string, status int, data
 }
 
 func (s *Server) renderError(w http.ResponseWriter, r *http.Request, status int, message string) {
+	if status == http.StatusNotFound && !s.hasSessionCookie(r) && !s.hasFlashCookie(r) {
+		if message == "" || message == "We could not find that page." {
+			s.serveStatic404(w, r)
+			return
+		}
+	}
+	if status == http.StatusTooManyRequests && !s.hasSessionCookie(r) && !s.hasFlashCookie(r) {
+		if message == "" || message == "Too many requests. Please slow down." {
+			s.serveStatic429(w, r)
+			return
+		}
+	}
 	var userPtr *model.User
 	var sessPtr *model.Session
 	var actions []string
@@ -1016,13 +1297,17 @@ func (s *Server) renderError(w http.ResponseWriter, r *http.Request, status int,
 		userPtr = &user
 		sessPtr = &sess
 		actions = []string{"logout"}
+	} else if !s.hasFlashCookie(r) {
+		if status == http.StatusNotFound && (message == "" || message == "We could not find that page.") {
+			s.serveStatic404(w, r)
+			return
+		}
+		if status == http.StatusTooManyRequests && (message == "" || message == "Too many requests. Please slow down.") {
+			s.serveStatic429(w, r)
+			return
+		}
 	}
-	data := struct {
-		pageBase
-		Status  int
-		Heading string
-		Message string
-	}{
+	data := errorPageData{
 		pageBase: s.baseData(w, r, fmt.Sprintf("%d — HashBooks", status), "", userPtr, sessPtr, actions...),
 		Status:   status,
 		Heading:  http.StatusText(status),

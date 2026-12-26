@@ -2,9 +2,7 @@ package web
 
 import (
 	"bytes"
-	"html"
 	"net/http"
-	"net/url"
 	"strconv"
 	"sync"
 
@@ -14,12 +12,14 @@ import (
 const (
 	defaultShelfPageSize = 48
 	maxShelfShowAll      = 2000
+	shelfBufInitCap      = 48 << 10
+	shelfSpillThreshold  = 64 << 10
 	maxPooledShelfBuf    = 256 << 10
 )
 
 var shelfBufPool = sync.Pool{
 	New: func() any {
-		return bytes.NewBuffer(make([]byte, 0, 32<<10))
+		return bytes.NewBuffer(make([]byte, 0, shelfBufInitCap))
 	},
 }
 
@@ -113,7 +113,19 @@ func appendQueryParam(buf *bytes.Buffer, first *bool, k, v string) {
 	}
 	buf.WriteString(k)
 	buf.WriteByte('=')
-	buf.WriteString(url.QueryEscape(v))
+	writeQueryEscaped(buf, v)
+}
+
+func appendQueryParamInt(buf *bytes.Buffer, first *bool, k string, v int64) {
+	if *first {
+		buf.WriteByte('?')
+		*first = false
+	} else {
+		buf.WriteString("&amp;")
+	}
+	buf.WriteString(k)
+	buf.WriteByte('=')
+	writeInt(buf, v)
 }
 
 func writeShelfHref(buf *bytes.Buffer, p shelfQueryParams, overrideKey, overrideVal string, page int) {
@@ -151,7 +163,7 @@ func writeShelfHrefBase(buf *bytes.Buffer, p shelfQueryParams, k1, v1, k2, v2 st
 			appendQueryParam(buf, &first, "show", p.Show)
 		}
 		if page > 1 {
-			appendQueryParam(buf, &first, "page", strconv.Itoa(page))
+			appendQueryParamInt(buf, &first, "page", int64(page))
 		}
 		return
 	}
@@ -182,7 +194,7 @@ func writeShelfHrefBase(buf *bytes.Buffer, p shelfQueryParams, k1, v1, k2, v2 st
 	appendQueryParam(buf, &first, "sort", pick("sort", p.Sort))
 	appendQueryParam(buf, &first, "show", pick("show", p.Show))
 	if page > 1 {
-		appendQueryParam(buf, &first, "page", strconv.Itoa(page))
+		appendQueryParamInt(buf, &first, "page", int64(page))
 	}
 }
 
@@ -193,7 +205,7 @@ func writeHiddenInput(buf *bytes.Buffer, name, val string) {
 	buf.WriteString(`<input type="hidden" name="`)
 	buf.WriteString(name)
 	buf.WriteString(`" value="`)
-	buf.WriteString(html.EscapeString(val))
+	writeEscapedHTML(buf, val)
 	buf.WriteString(`">`)
 }
 
@@ -203,10 +215,10 @@ func writeFilterMenu(buf *bytes.Buffer, label, activeLabel, paramKey, activeVal,
 		buf.WriteString(` filter-menu-active`)
 	}
 	buf.WriteString(`"><summary>`)
-	buf.WriteString(html.EscapeString(label))
+	writeEscapedHTML(buf, label)
 	if activeVal != "" && activeLabel != "" {
 		buf.WriteString(`: `)
-		buf.WriteString(html.EscapeString(activeLabel))
+		writeEscapedHTML(buf, activeLabel)
 	}
 	buf.WriteString(`</summary><div class="filter-menu-panel" role="menu">`)
 	if anyLabel != "" {
@@ -217,7 +229,7 @@ func writeFilterMenu(buf *bytes.Buffer, label, activeLabel, paramKey, activeVal,
 		buf.WriteString(`" href="`)
 		writeShelfHref(buf, p, paramKey, "", 0)
 		buf.WriteString(`">`)
-		buf.WriteString(html.EscapeString(anyLabel))
+		writeEscapedHTML(buf, anyLabel)
 		buf.WriteString(`</a>`)
 	}
 	for _, opt := range opts {
@@ -228,7 +240,7 @@ func writeFilterMenu(buf *bytes.Buffer, label, activeLabel, paramKey, activeVal,
 		buf.WriteString(`" href="`)
 		writeShelfHref(buf, p, paramKey, opt.Value, 0)
 		buf.WriteString(`">`)
-		buf.WriteString(html.EscapeString(opt.Label))
+		writeEscapedHTML(buf, opt.Label)
 		buf.WriteString(`</a>`)
 	}
 	buf.WriteString(`</div></details>`)
@@ -260,7 +272,7 @@ func writeLengthFilterMenu(buf *bytes.Buffer, p shelfQueryParams) {
 	buf.WriteString(`"><summary>Length`)
 	if activeLabel != "" {
 		buf.WriteString(`: `)
-		buf.WriteString(html.EscapeString(activeLabel))
+		writeEscapedHTML(buf, activeLabel)
 	}
 	buf.WriteString(`</summary><div class="filter-menu-panel" role="menu">`)
 	buf.WriteString(`<a class="filter-menu-item`)
@@ -278,7 +290,7 @@ func writeLengthFilterMenu(buf *bytes.Buffer, p shelfQueryParams) {
 		buf.WriteString(`" href="`)
 		writeShelfHrefPair(buf, p, "min_pages", opt.Min, "max_pages", opt.Max)
 		buf.WriteString(`">`)
-		buf.WriteString(html.EscapeString(opt.Label))
+		writeEscapedHTML(buf, opt.Label)
 		buf.WriteString(`</a>`)
 	}
 	buf.WriteString(`</div></details>`)
@@ -293,24 +305,14 @@ func activeOptionLabel(opts []optionItem, val string) string {
 	return val
 }
 
-func writeInt(buf *bytes.Buffer, n int) {
-	var tmp [20]byte
-	buf.Write(strconv.AppendInt(tmp[:0], int64(n), 10))
-}
-
-func writeUint(buf *bytes.Buffer, n uint64) {
-	var tmp [20]byte
-	buf.Write(strconv.AppendUint(tmp[:0], n, 10))
-}
-
 func writeFilterChip(buf *bytes.Buffer, p shelfQueryParams, label, val, k1, k2 string) {
 	buf.WriteString(`<a class="filter-chip" href="`)
 	writeShelfHrefPair(buf, p, k1, "", k2, "")
 	buf.WriteString(`"><span>`)
-	buf.WriteString(html.EscapeString(label))
+	writeEscapedHTML(buf, label)
 	if val != "" {
 		buf.WriteString(`: `)
-		buf.WriteString(html.EscapeString(val))
+		writeEscapedHTML(buf, val)
 	}
 	buf.WriteString(`</span> <span aria-hidden="true">&times;</span></a>`)
 }
@@ -362,7 +364,7 @@ func renderShelfFast(w http.ResponseWriter, data *shelfPageData) {
         <a href="/settings">Settings</a>
         <form class="nav-logout" method="post" action="/logout">
           <input type="hidden" name="csrf" value="`)
-	buf.WriteString(html.EscapeString(data.LogoutCSRF))
+	writeEscapedHTML(buf, data.LogoutCSRF)
 	buf.WriteString(`">
           <button type="submit">Sign out</button>
         </form>
@@ -376,19 +378,19 @@ func renderShelfFast(w http.ResponseWriter, data *shelfPageData) {
 
 	if data.FlashMsg != "" {
 		buf.WriteString(`      <div class="flash flash-ok" role="status">`)
-		buf.WriteString(html.EscapeString(data.FlashMsg))
+		writeEscapedHTML(buf, data.FlashMsg)
 		buf.WriteString("</div>\n")
 	}
 	if data.FlashErr != "" {
 		buf.WriteString(`      <div class="flash flash-err" role="alert">`)
-		buf.WriteString(html.EscapeString(data.FlashErr))
+		writeEscapedHTML(buf, data.FlashErr)
 		buf.WriteString("</div>\n")
 	}
 
 	buf.WriteString(`<div class="row-between">
   <h1>`)
 	if data.ActiveSmartName != "" {
-		buf.WriteString(html.EscapeString(data.ActiveSmartName))
+		writeEscapedHTML(buf, data.ActiveSmartName)
 	} else {
 		buf.WriteString(`Your Shelf`)
 	}
@@ -422,7 +424,7 @@ func renderShelfFast(w http.ResponseWriter, data *shelfPageData) {
 	writeHiddenInput(buf, "show", p.Show)
 	buf.WriteString(`    <label class="sr-only" for="f-q">Search shelf</label>
     <input id="f-q" name="q" type="search" autocomplete="off" value="`)
-	buf.WriteString(html.EscapeString(p.Q))
+	writeEscapedHTML(buf, p.Q)
 	buf.WriteString(`" placeholder="Search title or author…">
     <button class="btn btn-sm" type="submit">Search</button>
   </form>
@@ -457,7 +459,10 @@ func renderShelfFast(w http.ResponseWriter, data *shelfPageData) {
 </section>
 `)
 
-	writeShelfResults(buf, data)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+
+	writeShelfResults(w, buf, data)
 
 	buf.WriteString(`
     </div>
@@ -473,9 +478,9 @@ func renderShelfFast(w http.ResponseWriter, data *shelfPageData) {
 </html>
 `)
 
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(buf.Bytes())
+	if buf.Len() > 0 {
+		_, _ = w.Write(buf.Bytes())
+	}
 }
 
 func renderShelfLiveFast(w http.ResponseWriter, data *shelfPageData) {
@@ -491,11 +496,14 @@ func renderShelfLiveFast(w http.ResponseWriter, data *shelfPageData) {
 	writeShelfTabs(buf, data)
 	writeShelfSmartBar(buf, data)
 	writeShelfFilterBar(buf, data)
-	writeShelfResults(buf, data)
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(buf.Bytes())
+
+	writeShelfResults(w, buf, data)
+	if buf.Len() > 0 {
+		_, _ = w.Write(buf.Bytes())
+	}
 }
 
 func writeShelfTabs(buf *bytes.Buffer, data *shelfPageData) {
@@ -509,9 +517,9 @@ func writeShelfTabs(buf *bytes.Buffer, data *shelfPageData) {
 		buf.WriteString(`" href="`)
 		writeShelfHref(buf, p, "status", tab.Key, 0)
 		buf.WriteString(`"><span>`)
-		buf.WriteString(html.EscapeString(tab.Label))
+		writeEscapedHTML(buf, tab.Label)
 		buf.WriteString(`</span><span class="tab-count">`)
-		writeInt(buf, tab.Count)
+		writeInt(buf, int64(tab.Count))
 		buf.WriteString(`</span></a>`)
 	}
 	buf.WriteString(`</nav>`)
@@ -531,14 +539,14 @@ func writeShelfSmartBar(buf *bytes.Buffer, data *shelfPageData) {
 			buf.WriteString(`" href="/shelf?smart=`)
 			writeUint(buf, uint64(sh.ID))
 			buf.WriteString(`">`)
-			buf.WriteString(html.EscapeString(sh.Name))
+			writeEscapedHTML(buf, sh.Name)
 			buf.WriteString(`</a>`)
 		}
 		if data.ActiveSmartID != 0 {
 			buf.WriteString(`<form class="smart-delete-form" method="post" action="/shelf/smart/`)
 			writeUint(buf, uint64(data.ActiveSmartID))
 			buf.WriteString(`/delete"><input type="hidden" name="csrf" value="`)
-			buf.WriteString(html.EscapeString(data.SmartDeleteCSRF))
+			writeEscapedHTML(buf, data.SmartDeleteCSRF)
 			buf.WriteString(`"><button class="btn btn-sm btn-danger" type="submit">Delete smart shelf</button></form>`)
 		}
 		if canSaveSmart {
@@ -642,15 +650,15 @@ func writeShelfFilterBar(buf *bytes.Buffer, data *shelfPageData) {
 
 func writeShelfCount(buf *bytes.Buffer, data *shelfPageData) {
 	buf.WriteString(`<span id="shelf-count" class="small muted filter-count">`)
-	writeInt(buf, data.ShownCount)
+	writeInt(buf, int64(data.ShownCount))
 	if data.ShownCount != data.Total {
 		buf.WriteString(` of `)
-		writeInt(buf, data.Total)
+		writeInt(buf, int64(data.Total))
 	}
 	buf.WriteString(` books</span>`)
 }
 
-func writeShelfResults(buf *bytes.Buffer, data *shelfPageData) {
+func writeShelfResults(w http.ResponseWriter, buf *bytes.Buffer, data *shelfPageData) {
 	p := data.Params
 	buf.WriteString(`<div id="shelf-results" aria-live="polite">`)
 	if len(data.Cards) > 0 {
@@ -660,15 +668,15 @@ func writeShelfResults(buf *bytes.Buffer, data *shelfPageData) {
 			buf.WriteString(`<a class="book-card" href="/book/`)
 			writeUint(buf, uint64(card.Work.ID))
 			buf.WriteString(`"><div class="book-cover-frame">`)
-			if card.CoverURL != "" {
+			if len(card.CoverURL) > 0 && card.CoverURL[0] == '/' && (len(card.CoverURL) == 1 || (card.CoverURL[1] != '/' && card.CoverURL[1] != '\\')) {
 				buf.WriteString(`<img src="`)
-				buf.WriteString(html.EscapeString(card.CoverURL))
+				writeEscapedHTML(buf, card.CoverURL)
 				buf.WriteString(`" alt="Cover of `)
-				buf.WriteString(html.EscapeString(card.Work.Title))
+				writeEscapedHTML(buf, card.Work.Title)
 				buf.WriteString(`" loading="lazy" decoding="async">`)
 			}
 			buf.WriteString(`</div><div class="book-card-title">`)
-			buf.WriteString(html.EscapeString(card.Work.Title))
+			writeEscapedHTML(buf, card.Work.Title)
 			buf.WriteString(`</div>`)
 			if len(card.Work.Authors) > 0 {
 				buf.WriteString(`<div class="book-card-author">`)
@@ -676,7 +684,7 @@ func writeShelfResults(buf *bytes.Buffer, data *shelfPageData) {
 					if j > 0 {
 						buf.WriteString(`, `)
 					}
-					buf.WriteString(html.EscapeString(a))
+					writeEscapedHTML(buf, a)
 				}
 				buf.WriteString(`</div>`)
 			}
@@ -687,18 +695,22 @@ func writeShelfResults(buf *bytes.Buffer, data *shelfPageData) {
 			buf.WriteString(`</span>`)
 			if card.UserBook.Rating != 0 {
 				buf.WriteString(`<span class="badge badge-star">&#9733; `)
-				buf.WriteString(card.UserBook.Rating.String())
+				buf.WriteString(formatRating(card.UserBook.Rating))
 				buf.WriteString(`</span>`)
 			}
 			buf.WriteString(`</div>`)
 			if card.HasProgress {
 				buf.WriteString(`<progress class="progress" value="`)
-				writeInt(buf, card.ProgressPct)
+				writeInt(buf, int64(card.ProgressPct))
 				buf.WriteString(`" max="100"></progress><span class="tiny muted">`)
-				buf.WriteString(html.EscapeString(card.ProgressText))
+				writeEscapedHTML(buf, card.ProgressText)
 				buf.WriteString(`</span>`)
 			}
 			buf.WriteString(`</a>`)
+			if w != nil && buf.Len() > shelfSpillThreshold {
+				_, _ = w.Write(buf.Bytes())
+				buf.Reset()
+			}
 		}
 		buf.WriteString(`</div>`)
 
@@ -706,10 +718,10 @@ func writeShelfResults(buf *bytes.Buffer, data *shelfPageData) {
 			buf.WriteString(`<nav class="pagination" aria-label="Shelf pages">`)
 			if data.ShowAll {
 				buf.WriteString(`<span class="small muted">Showing `)
-				writeInt(buf, data.ShownCount)
+				writeInt(buf, int64(data.ShownCount))
 				if data.ShowAllCapped {
 					buf.WriteString(` of `)
-					writeInt(buf, data.Total)
+					writeInt(buf, int64(data.Total))
 					buf.WriteString(` (capped at `)
 					writeInt(buf, maxShelfShowAll)
 					buf.WriteString(`)`)
@@ -718,7 +730,7 @@ func writeShelfResults(buf *bytes.Buffer, data *shelfPageData) {
 				buf.WriteString(`<a class="btn btn-sm" href="`)
 				writeShelfHref(buf, p, "show", "", 1)
 				buf.WriteString(`">Paginate (`)
-				writeInt(buf, data.PageSize)
+				writeInt(buf, int64(data.PageSize))
 				buf.WriteString(`/page)</a>`)
 			} else {
 				buf.WriteString(`<div class="row">`)
@@ -730,9 +742,9 @@ func writeShelfResults(buf *bytes.Buffer, data *shelfPageData) {
 					buf.WriteString(`<span class="btn btn-sm btn-disabled" aria-disabled="true">&larr; Prev</span>`)
 				}
 				buf.WriteString(`<span class="small muted">Page `)
-				writeInt(buf, data.Page)
+				writeInt(buf, int64(data.Page))
 				buf.WriteString(` of `)
-				writeInt(buf, data.TotalPages)
+				writeInt(buf, int64(data.TotalPages))
 				buf.WriteString(`</span>`)
 				if data.Page < data.TotalPages {
 					buf.WriteString(`<a class="btn btn-sm" href="`)
@@ -744,7 +756,7 @@ func writeShelfResults(buf *bytes.Buffer, data *shelfPageData) {
 				buf.WriteString(`</div><a class="btn btn-sm" href="`)
 				writeShelfHref(buf, p, "show", "all", 0)
 				buf.WriteString(`">Show all (`)
-				writeInt(buf, data.Total)
+				writeInt(buf, int64(data.Total))
 				buf.WriteString(`)</a>`)
 			}
 			buf.WriteString(`</nav>`)

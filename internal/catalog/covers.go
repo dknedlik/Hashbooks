@@ -159,21 +159,141 @@ type CoverResult struct {
 	ContentType string
 }
 
+func isLowerHexByte(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+}
+
+func fromLowerHex(b byte) (byte, bool) {
+	switch {
+	case b >= '0' && b <= '9':
+		return b - '0', true
+	case b >= 'a' && b <= 'f':
+		return b - 'a' + 10, true
+	default:
+		return 0, false
+	}
+}
+
+func parseCoverDigest(digest string) ([32]byte, bool) {
+	var out [32]byte
+	if len(digest) != 64 {
+		return out, false
+	}
+	for i := range 32 {
+		hi, ok1 := fromLowerHex(digest[i*2])
+		lo, ok2 := fromLowerHex(digest[i*2+1])
+		if !ok1 || !ok2 {
+			return [32]byte{}, false
+		}
+		out[i] = hi<<4 | lo
+	}
+	return out, true
+}
+
+// RefreshCoverCache scans CoverDir once and rebuilds the in-memory set of
+// existing content-addressed cover files. Only regular, non-symlink
+// <CoverDir>/<xx>/<64-lowercase-hex>.jpg files inside non-symlink two-hex-char
+// shard directories are indexed.
+func (c *Catalog) RefreshCoverCache() {
+	found := make(map[[32]byte]struct{})
+	if c.opts.CoverDir != "" {
+		shards, err := os.ReadDir(c.opts.CoverDir)
+		if err == nil {
+			for _, shard := range shards {
+				if shard.Type()&os.ModeType != os.ModeDir {
+					continue
+				}
+				shardName := shard.Name()
+				if len(shardName) != 2 || !isLowerHexByte(shardName[0]) || !isLowerHexByte(shardName[1]) {
+					continue
+				}
+				entries, err := os.ReadDir(filepath.Join(c.opts.CoverDir, shardName))
+				if err != nil {
+					continue
+				}
+				for _, ent := range entries {
+					if !ent.Type().IsRegular() {
+						continue
+					}
+					digest, ok := strings.CutSuffix(ent.Name(), ".jpg")
+					if !ok || len(digest) != 64 || digest[0] != shardName[0] || digest[1] != shardName[1] {
+						continue
+					}
+					sha, ok := parseCoverDigest(digest)
+					if !ok || sha == [32]byte{} {
+						continue
+					}
+					found[sha] = struct{}{}
+				}
+			}
+		}
+	}
+	c.coverMu.Lock()
+	c.coverExists = found
+	c.coverMu.Unlock()
+}
+
+// HasCover reports whether a cover JPEG with the given SHA-256 digest is known
+// to exist in the local cover cache directory. It uses an in-memory index
+// populated at startup and updated on cover writes, performing zero syscalls
+// and zero heap allocations.
+func (c *Catalog) HasCover(sha [32]byte) bool {
+	if sha == [32]byte{} || c.opts.CoverDir == "" {
+		return false
+	}
+	c.coverMu.RLock()
+	_, ok := c.coverExists[sha]
+	c.coverMu.RUnlock()
+	return ok
+}
+
+func (c *Catalog) rememberCover(sha [32]byte) {
+	if sha == [32]byte{} || c.opts.CoverDir == "" {
+		return
+	}
+	c.coverMu.Lock()
+	if c.coverExists == nil {
+		c.coverExists = make(map[[32]byte]struct{})
+	}
+	c.coverExists[sha] = struct{}{}
+	c.coverMu.Unlock()
+}
+
+func (c *Catalog) forgetCover(sha [32]byte) {
+	if sha == [32]byte{} {
+		return
+	}
+	c.coverMu.Lock()
+	delete(c.coverExists, sha)
+	c.coverMu.Unlock()
+}
+
 func (c *Catalog) CoverFilePath(digest string) (string, bool) {
-	if len(digest) != 64 || strings.ContainsFunc(digest, func(r rune) bool {
-		return (r < '0' || r > '9') && (r < 'a' || r > 'f')
-	}) {
+	if c.opts.CoverDir == "" {
+		return "", false
+	}
+	sha, ok := parseCoverDigest(digest)
+	if !ok {
 		return "", false
 	}
 	dir := filepath.Join(c.opts.CoverDir, digest[:2])
 	info, err := os.Lstat(dir)
 	if err != nil || !info.IsDir() {
+		if c.HasCover(sha) {
+			c.forgetCover(sha)
+		}
 		return "", false
 	}
 	path := filepath.Join(dir, digest+".jpg")
 	info, err = os.Lstat(path)
 	if err != nil || !info.Mode().IsRegular() {
+		if c.HasCover(sha) {
+			c.forgetCover(sha)
+		}
 		return "", false
+	}
+	if !c.HasCover(sha) {
+		c.rememberCover(sha)
 	}
 	return path, true
 }
@@ -383,6 +503,7 @@ func (c *Catalog) downloadCover(ctx context.Context, path string) ([32]byte, err
 	if err := writeCover(dir, hex+".jpg", encodedBytes); err != nil {
 		return zero, err
 	}
+	c.rememberCover(digest)
 	return digest, nil
 }
 

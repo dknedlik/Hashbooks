@@ -1,11 +1,9 @@
 package web
 
 import (
-	"fmt"
-	"html"
+	"bytes"
 	"html/template"
-	"net/url"
-	"strings"
+	"strconv"
 	"time"
 	"unicode/utf8"
 
@@ -20,47 +18,100 @@ type FacetBar struct {
 	Count uint32
 }
 
-var shortMonthNames = [12]string{
-	"Jan", "Feb", "Mar", "Apr", "May", "Jun",
-	"Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-}
-
-func svgEscape(s string) string {
-	return html.EscapeString(s)
-}
-
-func svgTruncate(s string, maxRunes int) string {
-	if utf8.RuneCountInString(s) <= maxRunes {
-		return s
+var (
+	shortMonthNames = [12]string{
+		"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+		"Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 	}
-	var b strings.Builder
+	wholeStarLabels = [6]string{"", "1★", "2★", "3★", "4★", "5★"}
+)
+
+// writeSVGTruncatedEscaped writes s truncated to at most maxRunes runes (matching
+// svgTruncate's rune-based truncation and invalid-UTF-8 -> U+FFFD replacement on
+// truncated strings) with HTML escaping directly into b.
+func writeSVGTruncatedEscaped(b *bytes.Buffer, s string, maxRunes int) {
+	if maxRunes <= 0 {
+		b.WriteString("…")
+		return
+	}
+	if utf8.RuneCountInString(s) <= maxRunes {
+		writeEscapedHTML(b, s)
+		return
+	}
 	count := 0
 	for _, r := range s {
 		if count >= maxRunes-1 {
-			b.WriteRune('…')
+			b.WriteString("…")
 			break
 		}
-		b.WriteRune(r)
+		switch r {
+		case '&':
+			b.WriteString("&amp;")
+		case '\'':
+			b.WriteString("&#39;")
+		case '<':
+			b.WriteString("&lt;")
+		case '>':
+			b.WriteString("&gt;")
+		case '"':
+			b.WriteString("&#34;")
+		default:
+			b.WriteRune(r)
+		}
 		count++
 	}
-	return b.String()
 }
 
-func shelfHref(params url.Values) string {
-	if len(params) == 0 {
-		return "/shelf"
+func writeModelDate(b *bytes.Buffer, d model.Date) {
+	if d == 0 {
+		return
 	}
-	return "/shelf?" + params.Encode()
+	if d > 0 && d <= 99999999 {
+		y := int(d) / 10000
+		m := (int(d) / 100) % 100
+		day := int(d) % 100
+		var tmp [10]byte
+		tmp[0] = byte('0' + y/1000)
+		tmp[1] = byte('0' + (y/100)%10)
+		tmp[2] = byte('0' + (y/10)%10)
+		tmp[3] = byte('0' + y%10)
+		tmp[4] = '-'
+		tmp[5] = byte('0' + m/10)
+		tmp[6] = byte('0' + m%10)
+		tmp[7] = '-'
+		tmp[8] = byte('0' + day/10)
+		tmp[9] = byte('0' + day%10)
+		b.Write(tmp[:])
+		return
+	}
+	b.WriteString(d.String())
 }
 
 func emptyChartSVG(title string, width, height int, message string) template.HTML {
-	var b strings.Builder
-	fmt.Fprintf(&b, `<svg xmlns="http://www.w3.org/2000/svg" class="chart-svg" viewBox="0 0 %d %d" role="img" aria-label="%s">`,
-		width, height, svgEscape(title))
-	fmt.Fprintf(&b, `<title>%s</title>`, svgEscape(title+" — "+message))
-	fmt.Fprintf(&b, `<rect x="1" y="1" width="%d" height="%d" rx="8" class="chart-bg" stroke="var(--border)" stroke-width="1"/>`, width-2, height-2)
-	fmt.Fprintf(&b, `<text x="%d" y="%d" text-anchor="middle" class="chart-empty">%s</text>`, width/2, height/2+5, svgEscape(message))
-	b.WriteString(`</svg>`)
+	b := getSVGBuf()
+	defer putSVGBuf(b)
+
+	b.WriteString(`<svg xmlns="http://www.w3.org/2000/svg" class="chart-svg" viewBox="0 0 `)
+	writeInt(b, int64(width))
+	b.WriteByte(' ')
+	writeInt(b, int64(height))
+	b.WriteString(`" role="img" aria-label="`)
+	writeEscapedHTML(b, title)
+	b.WriteString(`"><title>`)
+	writeEscapedHTML(b, title)
+	b.WriteString(` — `)
+	writeEscapedHTML(b, message)
+	b.WriteString(`</title><rect x="1" y="1" width="`)
+	writeInt(b, int64(width-2))
+	b.WriteString(`" height="`)
+	writeInt(b, int64(height-2))
+	b.WriteString(`" rx="8" class="chart-bg" stroke="var(--border)" stroke-width="1"/><text x="`)
+	writeInt(b, int64(width/2))
+	b.WriteString(`" y="`)
+	writeInt(b, int64(height/2+5))
+	b.WriteString(`" text-anchor="middle" class="chart-empty">`)
+	writeEscapedHTML(b, message)
+	b.WriteString(`</text></svg>`)
 	return template.HTML(b.String())
 }
 
@@ -74,15 +125,15 @@ func RenderGoalSVG(gp *service.GoalProgress) template.HTML {
 
 	const width = 640
 	type goalRow struct {
-		label   string
-		current string
-		pct     float64
-		href    string
-		color   string
+		label     string
+		curVal    uint64
+		targetVal uint64
+		isAudio   bool
+		pct       float64
+		color     string
 	}
-	var rows []goalRow
-	yearStr := fmt.Sprintf("%d", gp.Target.Year)
-	finishedHref := shelfHref(url.Values{"year": {yearStr}, "status": {"finished"}})
+	var rowsBuf [3]goalRow
+	rows := rowsBuf[:0]
 
 	var ringPct float64
 	ringLabel := "Books"
@@ -90,11 +141,11 @@ func RenderGoalSVG(gp *service.GoalProgress) template.HTML {
 		pct := min(100, float64(gp.BooksFinished)*100/float64(gp.Target.Books))
 		ringPct = pct
 		rows = append(rows, goalRow{
-			label:   "Books",
-			current: fmt.Sprintf("%d / %d", gp.BooksFinished, gp.Target.Books),
-			pct:     pct,
-			href:    finishedHref,
-			color:   "var(--accent)",
+			label:     "Books",
+			curVal:    uint64(gp.BooksFinished),
+			targetVal: uint64(gp.Target.Books),
+			pct:       pct,
+			color:     "var(--accent)",
 		})
 	}
 	if gp.Target.Pages > 0 {
@@ -104,11 +155,11 @@ func RenderGoalSVG(gp *service.GoalProgress) template.HTML {
 			ringLabel = "Pages"
 		}
 		rows = append(rows, goalRow{
-			label:   "Pages",
-			current: fmt.Sprintf("%d / %d", gp.Pages, gp.Target.Pages),
-			pct:     pct,
-			href:    finishedHref,
-			color:   "var(--accent-2)",
+			label:     "Pages",
+			curVal:    gp.Pages,
+			targetVal: uint64(gp.Target.Pages),
+			pct:       pct,
+			color:     "var(--accent-2)",
 		})
 	}
 	if gp.Target.AudioMinutes > 0 {
@@ -118,11 +169,12 @@ func RenderGoalSVG(gp *service.GoalProgress) template.HTML {
 			ringLabel = "Audio"
 		}
 		rows = append(rows, goalRow{
-			label:   "Audio",
-			current: fmt.Sprintf("%.1fh / %.1fh", float64(gp.AudioMinutes)/60.0, float64(gp.Target.AudioMinutes)/60.0),
-			pct:     pct,
-			href:    shelfHref(url.Values{"year": {yearStr}, "format": {"audiobook"}}),
-			color:   "var(--star)",
+			label:     "Audio",
+			curVal:    gp.AudioMinutes,
+			targetVal: uint64(gp.Target.AudioMinutes),
+			isAudio:   true,
+			pct:       pct,
+			color:     "var(--star)",
 		})
 	}
 
@@ -138,34 +190,134 @@ func RenderGoalSVG(gp *service.GoalProgress) template.HTML {
 	ringCY := float64(height) / 2.0
 	dashLen := circ * ringPct / 100.0
 
-	var b strings.Builder
-	title := fmt.Sprintf("%d Reading Goal Progress", gp.Target.Year)
-	fmt.Fprintf(&b, `<svg xmlns="http://www.w3.org/2000/svg" class="chart-svg" viewBox="0 0 %d %d" role="img" aria-label="%s">`,
-		width, height, svgEscape(title))
-	fmt.Fprintf(&b, `<title>%s</title>`, svgEscape(title))
+	b := getSVGBuf()
+	defer putSVGBuf(b)
+
+	year := int64(gp.Target.Year)
+	b.WriteString(`<svg xmlns="http://www.w3.org/2000/svg" class="chart-svg" viewBox="0 0 `)
+	writeInt(b, width)
+	b.WriteByte(' ')
+	writeInt(b, int64(height))
+	b.WriteString(`" role="img" aria-label="`)
+	writeInt(b, year)
+	b.WriteString(` Reading Goal Progress"><title>`)
+	writeInt(b, year)
+	b.WriteString(` Reading Goal Progress</title>`)
 
 	// Circular ring
-	fmt.Fprintf(&b, `<circle cx="%.1f" cy="%.1f" r="%.1f" fill="none" stroke="var(--surface-muted)" stroke-width="10"/>`, ringCX, ringCY, ringR)
+	b.WriteString(`<circle cx="`)
+	writeFloat1(b, ringCX)
+	b.WriteString(`" cy="`)
+	writeFloat1(b, ringCY)
+	b.WriteString(`" r="`)
+	writeFloat1(b, ringR)
+	b.WriteString(`" fill="none" stroke="var(--surface-muted)" stroke-width="10"/>`)
 	if dashLen > 0 {
-		fmt.Fprintf(&b, `<circle cx="%.1f" cy="%.1f" r="%.1f" fill="none" stroke="var(--accent)" stroke-width="10" stroke-linecap="round" stroke-dasharray="%.2f %.2f" transform="rotate(-90 %.1f %.1f)"/>`,
-			ringCX, ringCY, ringR, dashLen, circ, ringCX, ringCY)
+		b.WriteString(`<circle cx="`)
+		writeFloat1(b, ringCX)
+		b.WriteString(`" cy="`)
+		writeFloat1(b, ringCY)
+		b.WriteString(`" r="`)
+		writeFloat1(b, ringR)
+		b.WriteString(`" fill="none" stroke="var(--accent)" stroke-width="10" stroke-linecap="round" stroke-dasharray="`)
+		writeFloat2(b, dashLen)
+		b.WriteByte(' ')
+		writeFloat2(b, circ)
+		b.WriteString(`" transform="rotate(-90 `)
+		writeFloat1(b, ringCX)
+		b.WriteByte(' ')
+		writeFloat1(b, ringCY)
+		b.WriteString(`)"/>`)
 	}
-	fmt.Fprintf(&b, `<text x="%.1f" y="%.1f" text-anchor="middle" class="chart-ring-pct">%.0f%%</text>`, ringCX, ringCY+4, ringPct)
-	fmt.Fprintf(&b, `<text x="%.1f" y="%.1f" text-anchor="middle" class="chart-axis">%s</text>`, ringCX, ringCY+18, svgEscape(ringLabel))
+	b.WriteString(`<text x="`)
+	writeFloat1(b, ringCX)
+	b.WriteString(`" y="`)
+	writeFloat1(b, ringCY+4)
+	b.WriteString(`" text-anchor="middle" class="chart-ring-pct">`)
+	writeFloat0(b, ringPct)
+	b.WriteString(`%</text><text x="`)
+	writeFloat1(b, ringCX)
+	b.WriteString(`" y="`)
+	writeFloat1(b, ringCY+18)
+	b.WriteString(`" text-anchor="middle" class="chart-axis">`)
+	b.WriteString(ringLabel)
+	b.WriteString(`</text>`)
 
 	// Horizontal bars
 	startY := (height - (len(rows)*34 - 10)) / 2
-	for i, row := range rows {
+	for i := range rows {
+		row := &rows[i]
 		y := startY + i*34
 		fillW := float64(barW) * row.pct / 100.0
-		tip := fmt.Sprintf("%s: %s (%.0f%%)", row.label, row.current, row.pct)
-		fmt.Fprintf(&b, `<a href="%s" class="chart-bar-link"><title>%s</title>`, svgEscape(row.href), svgEscape(tip))
-		fmt.Fprintf(&b, `<text x="%d" y="%d" class="chart-label">%s</text>`, barX, y+10, svgEscape(row.label))
-		fmt.Fprintf(&b, `<text x="%d" y="%d" text-anchor="end" class="chart-value">%s (%.0f%%)</text>`, barX+barW, y+10, svgEscape(row.current), row.pct)
-		fmt.Fprintf(&b, `<rect x="%d" y="%d" width="%d" height="%d" rx="7" fill="var(--surface-muted)"/>`, barX, y+14, barW, barH)
+
+		// Strict url.Values.Encode() alphabetical key ordering:
+		// format < year; status < year.
+		if row.isAudio {
+			b.WriteString(`<a href="/shelf?format=audiobook&amp;year=`)
+		} else {
+			b.WriteString(`<a href="/shelf?status=finished&amp;year=`)
+		}
+		writeInt(b, year)
+		b.WriteString(`" class="chart-bar-link"><title>`)
+		b.WriteString(row.label)
+		b.WriteString(`: `)
+		if row.isAudio {
+			writeFloat1(b, float64(row.curVal)/60.0)
+			b.WriteString(`h / `)
+			writeFloat1(b, float64(row.targetVal)/60.0)
+			b.WriteByte('h')
+		} else {
+			writeUint(b, row.curVal)
+			b.WriteString(` / `)
+			writeUint(b, row.targetVal)
+		}
+		b.WriteString(` (`)
+		writeFloat0(b, row.pct)
+		b.WriteString(`%)</title><text x="`)
+		writeInt(b, barX)
+		b.WriteString(`" y="`)
+		writeInt(b, int64(y+10))
+		b.WriteString(`" class="chart-label">`)
+		b.WriteString(row.label)
+		b.WriteString(`</text><text x="`)
+		writeInt(b, barX+barW)
+		b.WriteString(`" y="`)
+		writeInt(b, int64(y+10))
+		b.WriteString(`" text-anchor="end" class="chart-value">`)
+		if row.isAudio {
+			writeFloat1(b, float64(row.curVal)/60.0)
+			b.WriteString(`h / `)
+			writeFloat1(b, float64(row.targetVal)/60.0)
+			b.WriteByte('h')
+		} else {
+			writeUint(b, row.curVal)
+			b.WriteString(` / `)
+			writeUint(b, row.targetVal)
+		}
+		b.WriteString(` (`)
+		writeFloat0(b, row.pct)
+		b.WriteString(`%)</text><rect x="`)
+		writeInt(b, barX)
+		b.WriteString(`" y="`)
+		writeInt(b, int64(y+14))
+		b.WriteString(`" width="`)
+		writeInt(b, barW)
+		b.WriteString(`" height="`)
+		writeInt(b, barH)
+		b.WriteString(`" rx="7" fill="var(--surface-muted)"/>`)
 		if fillW > 0 {
 			w := max(6.0, fillW)
-			fmt.Fprintf(&b, `<rect x="%d" y="%d" width="%.1f" height="%d" rx="7" fill="%s"/>`, barX, y+14, w, barH, row.color)
+			b.WriteString(`<rect x="`)
+			writeInt(b, barX)
+			b.WriteString(`" y="`)
+			writeInt(b, int64(y+14))
+			b.WriteString(`" width="`)
+			writeFloat1(b, w)
+			b.WriteString(`" height="`)
+			writeInt(b, barH)
+			b.WriteString(`" rx="7" fill="`)
+			b.WriteString(row.color)
+			b.WriteString(`"/>`)
 		}
 		b.WriteString(`</a>`)
 	}
@@ -203,65 +355,129 @@ func RenderMonthlySVG(months [12]service.MonthStat, year int) template.HTML {
 		totalAudio += m.AudioMinutes
 	}
 
-	title := "Monthly Books and Reading Activity"
-	if year > 0 {
-		title = fmt.Sprintf("%d Monthly Books and Reading Activity", year)
-	}
 	if totalBooks == 0 && totalPages == 0 && totalAudio == 0 {
-		return emptyChartSVG(title, width, 160, "No monthly reading activity recorded yet.")
+		if year > 0 {
+			var titleBuf [64]byte
+			t := strconv.AppendInt(titleBuf[:0], int64(year), 10)
+			t = append(t, " Monthly Books and Reading Activity"...)
+			return emptyChartSVG(string(t), width, 160, "No monthly reading activity recorded yet.")
+		}
+		return emptyChartSVG("Monthly Books and Reading Activity", width, 160, "No monthly reading activity recorded yet.")
 	}
 
-	var b strings.Builder
-	fmt.Fprintf(&b, `<svg xmlns="http://www.w3.org/2000/svg" class="chart-svg" viewBox="0 0 %d %d" role="img" aria-label="%s">`,
-		width, height, svgEscape(title))
-	fmt.Fprintf(&b, `<title>%s</title>`, svgEscape(title))
+	b := getSVGBuf()
+	defer putSVGBuf(b)
+
+	b.WriteString(`<svg xmlns="http://www.w3.org/2000/svg" class="chart-svg" viewBox="0 0 `)
+	writeInt(b, width)
+	b.WriteByte(' ')
+	writeInt(b, height)
+	b.WriteString(`" role="img" aria-label="`)
+	if year > 0 {
+		writeInt(b, int64(year))
+		b.WriteByte(' ')
+	}
+	b.WriteString(`Monthly Books and Reading Activity"><title>`)
+	if year > 0 {
+		writeInt(b, int64(year))
+		b.WriteByte(' ')
+	}
+	b.WriteString(`Monthly Books and Reading Activity</title>`)
 
 	// Legend
-	fmt.Fprintf(&b, `<rect x="%d" y="10" width="10" height="10" rx="2" fill="var(--accent)"/>`, padL)
-	fmt.Fprintf(&b, `<text x="%d" y="19" class="chart-axis">Books finished (%d)</text>`, padL+15, totalBooks)
-	fmt.Fprintf(&b, `<rect x="%d" y="10" width="10" height="10" rx="2" fill="var(--accent-2)" opacity="0.65"/>`, padL+155)
-	fmt.Fprintf(&b, `<text x="%d" y="19" class="chart-axis">Pages / audio volume</text>`, padL+170)
+	b.WriteString(`<rect x="`)
+	writeInt(b, padL)
+	b.WriteString(`" y="10" width="10" height="10" rx="2" fill="var(--accent)"/><text x="`)
+	writeInt(b, padL+15)
+	b.WriteString(`" y="19" class="chart-axis">Books finished (`)
+	writeUint(b, uint64(totalBooks))
+	b.WriteString(`)</text><rect x="`)
+	writeInt(b, padL+155)
+	b.WriteString(`" y="10" width="10" height="10" rx="2" fill="var(--accent-2)" opacity="0.65"/><text x="`)
+	writeInt(b, padL+170)
+	b.WriteString(`" y="19" class="chart-axis">Pages / audio volume</text>`)
 
 	// Horizontal guide lines
 	baseY := padT + plotH
 	for i := 0; i <= 2; i++ {
 		gy := baseY - (plotH*i)/2
-		fmt.Fprintf(&b, `<line x1="%d" y1="%d" x2="%d" y2="%d" stroke="var(--border)" stroke-width="1"/>`, padL, gy, width-padR, gy)
+		b.WriteString(`<line x1="`)
+		writeInt(b, padL)
+		b.WriteString(`" y1="`)
+		writeInt(b, int64(gy))
+		b.WriteString(`" x2="`)
+		writeInt(b, width-padR)
+		b.WriteString(`" y2="`)
+		writeInt(b, int64(gy))
+		b.WriteString(`" stroke="var(--border)" stroke-width="1"/>`)
 		if maxBooks > 0 {
 			labelVal := (int(maxBooks) * i) / 2
-			fmt.Fprintf(&b, `<text x="%d" y="%d" text-anchor="end" class="chart-axis">%d</text>`, padL-6, gy+4, labelVal)
+			b.WriteString(`<text x="`)
+			writeInt(b, padL-6)
+			b.WriteString(`" y="`)
+			writeInt(b, int64(gy+4))
+			b.WriteString(`" text-anchor="end" class="chart-axis">`)
+			writeInt(b, int64(labelVal))
+			b.WriteString(`</text>`)
 		}
 	}
 
 	slotW := float64(plotW) / 12.0
 	barW := slotW * 0.42
 	volW := slotW * 0.22
-	params := url.Values{"status": {"finished"}}
+
+	// Pre-format href once on stack (alphabetical key order: status < year).
+	var hrefBuf [48]byte
+	hrefBytes := append(hrefBuf[:0], "/shelf?status=finished"...)
 	if year > 0 {
-		params.Set("year", fmt.Sprintf("%d", year))
+		hrefBytes = append(hrefBytes, "&amp;year="...)
+		hrefBytes = strconv.AppendInt(hrefBytes, int64(year), 10)
 	}
-	href := shelfHref(params)
 
 	for i, m := range months {
 		cx := float64(padL) + (float64(i)+0.5)*slotW
 		bx := cx - (barW+volW+2)/2
 		vx := bx + barW + 2
 
-		tip := fmt.Sprintf("%s: %d finished · %d pages · %d audio min",
-			m.Month.String(), m.BooksFinished, m.Pages, m.AudioMinutes)
-		fmt.Fprintf(&b, `<a href="%s" class="chart-bar-link"><title>%s</title>`, svgEscape(href), svgEscape(tip))
+		b.WriteString(`<a href="`)
+		b.Write(hrefBytes)
+		b.WriteString(`" class="chart-bar-link"><title>`)
+		writeEscapedHTML(b, m.Month.String())
+		b.WriteString(`: `)
+		writeUint(b, uint64(m.BooksFinished))
+		b.WriteString(` finished · `)
+		writeUint(b, m.Pages)
+		b.WriteString(` pages · `)
+		writeUint(b, m.AudioMinutes)
+		b.WriteString(` audio min</title>`)
 
 		// Primary bar: books finished
 		if m.BooksFinished > 0 && maxBooks > 0 {
 			bh := max(4.0, float64(plotH)*float64(m.BooksFinished)/float64(maxBooks))
 			by := float64(baseY) - bh
-			fmt.Fprintf(&b, `<rect x="%.1f" y="%.1f" width="%.1f" height="%.1f" rx="3" fill="var(--accent)" class="chart-bar"/>`,
-				bx, by, barW, bh)
-			fmt.Fprintf(&b, `<text x="%.1f" y="%.1f" text-anchor="middle" class="chart-value">%d</text>`,
-				bx+barW/2, by-4, m.BooksFinished)
+			b.WriteString(`<rect x="`)
+			writeFloat1(b, bx)
+			b.WriteString(`" y="`)
+			writeFloat1(b, by)
+			b.WriteString(`" width="`)
+			writeFloat1(b, barW)
+			b.WriteString(`" height="`)
+			writeFloat1(b, bh)
+			b.WriteString(`" rx="3" fill="var(--accent)" class="chart-bar"/><text x="`)
+			writeFloat1(b, bx+barW/2)
+			b.WriteString(`" y="`)
+			writeFloat1(b, by-4)
+			b.WriteString(`" text-anchor="middle" class="chart-value">`)
+			writeUint(b, uint64(m.BooksFinished))
+			b.WriteString(`</text>`)
 		} else {
-			fmt.Fprintf(&b, `<rect x="%.1f" y="%d" width="%.1f" height="2" rx="1" fill="var(--surface-muted)"/>`,
-				bx, baseY-2, barW)
+			b.WriteString(`<rect x="`)
+			writeFloat1(b, bx)
+			b.WriteString(`" y="`)
+			writeInt(b, int64(baseY-2))
+			b.WriteString(`" width="`)
+			writeFloat1(b, barW)
+			b.WriteString(`" height="2" rx="1" fill="var(--surface-muted)"/>`)
 		}
 
 		// Secondary bar: pages + audio minutes
@@ -269,21 +485,37 @@ func RenderMonthlySVG(months [12]service.MonthStat, year int) template.HTML {
 		if vol > 0 && maxVol > 0 {
 			vh := max(3.0, float64(plotH)*float64(vol)/float64(maxVol))
 			vy := float64(baseY) - vh
-			fmt.Fprintf(&b, `<rect x="%.1f" y="%.1f" width="%.1f" height="%.1f" rx="2" fill="var(--accent-2)" opacity="0.65" class="chart-bar"/>`,
-				vx, vy, volW, vh)
+			b.WriteString(`<rect x="`)
+			writeFloat1(b, vx)
+			b.WriteString(`" y="`)
+			writeFloat1(b, vy)
+			b.WriteString(`" width="`)
+			writeFloat1(b, volW)
+			b.WriteString(`" height="`)
+			writeFloat1(b, vh)
+			b.WriteString(`" rx="2" fill="var(--accent-2)" opacity="0.65" class="chart-bar"/>`)
 		}
 
 		// Month label
-		fmt.Fprintf(&b, `<text x="%.1f" y="%d" text-anchor="middle" class="chart-axis">%s</text>`,
-			cx, baseY+16, shortMonthNames[i])
-		b.WriteString(`</a>`)
+		b.WriteString(`<text x="`)
+		writeFloat1(b, cx)
+		b.WriteString(`" y="`)
+		writeInt(b, int64(baseY+16))
+		b.WriteString(`" text-anchor="middle" class="chart-axis">`)
+		b.WriteString(shortMonthNames[i])
+		b.WriteString(`</text></a>`)
 	}
 
 	// Footer caption
-	fmt.Fprintf(&b, `<text x="%d" y="%d" class="chart-axis">Total: %d pages · %.1fh audio</text>`,
-		padL, height-8, totalPages, float64(totalAudio)/60.0)
-
-	b.WriteString(`</svg>`)
+	b.WriteString(`<text x="`)
+	writeInt(b, padL)
+	b.WriteString(`" y="`)
+	writeInt(b, height-8)
+	b.WriteString(`" class="chart-axis">Total: `)
+	writeUint(b, totalPages)
+	b.WriteString(` pages · `)
+	writeFloat1(b, float64(totalAudio)/60.0)
+	b.WriteString(`h audio</text></svg>`)
 	return template.HTML(b.String())
 }
 
@@ -313,12 +545,39 @@ func RenderHeatmapSVG(days []service.DayStat, currentStreak, longestStreak int) 
 		}
 		return score
 	}
+
+	// Precompute maxScore and hoist per-year hrefs outside the 365-day render loop
+	// (a 365/366-day window spans at most 2 distinct years; stack table handles up to 4).
+	type yearHref struct {
+		year int
+		buf  [48]byte
+		n    int
+	}
+	var yearHrefs [4]yearHref
+	numYearHrefs := 0
 	var maxScore uint64
 	for _, d := range days {
 		if sc := dayScore(d); sc > maxScore {
 			maxScore = sc
 		}
+		if year := int(d.Date) / 10000; year > 0 && numYearHrefs < len(yearHrefs) {
+			found := false
+			for j := 0; j < numYearHrefs; j++ {
+				if yearHrefs[j].year == year {
+					found = true
+					break
+				}
+			}
+			if !found {
+				e := &yearHrefs[numYearHrefs]
+				e.year = year
+				n := copy(e.buf[:], `/shelf?status=finished&amp;year=`)
+				e.n = len(strconv.AppendInt(e.buf[:n], int64(year), 10))
+				numYearHrefs++
+			}
+		}
 	}
+
 	levelFor := func(d service.DayStat) int {
 		if d.Activity == 0 && d.Pages == 0 && d.AudioMinutes == 0 {
 			return 0
@@ -343,22 +602,47 @@ func RenderHeatmapSVG(days []service.DayStat, currentStreak, longestStreak int) 
 	firstDate := time.Date(int(days[0].Date)/10000, time.Month(days[0].Date/100%100), int(days[0].Date%100), 0, 0, 0, 0, time.UTC)
 	startOffset := int(firstDate.Weekday())
 
-	var b strings.Builder
-	title := fmt.Sprintf("Reading Streak Heatmap (%d days, current streak %d, longest streak %d)", len(days), currentStreak, longestStreak)
-	fmt.Fprintf(&b, `<svg xmlns="http://www.w3.org/2000/svg" class="chart-svg heatmap-svg" viewBox="0 0 %d %d" role="img" aria-label="%s">`,
-		width, height, svgEscape(title))
-	fmt.Fprintf(&b, `<title>%s</title>`, svgEscape(title))
-
-	// Weekday labels (Mon, Wed, Fri)
-	for _, wd := range []struct {
-		row   int
-		label string
-	}{{1, "Mon"}, {3, "Wed"}, {5, "Fri"}} {
-		y := padT + wd.row*step + cell - 2
-		fmt.Fprintf(&b, `<text x="%d" y="%d" text-anchor="end" class="chart-axis">%s</text>`, padL-6, y, wd.label)
+	b := getSVGBuf()
+	defer putSVGBuf(b)
+	if need := len(days)*160 + 512; b.Cap() < need {
+		b.Grow(need)
 	}
 
-	// Month labels aligned to column starts
+	b.WriteString(`<svg xmlns="http://www.w3.org/2000/svg" class="chart-svg heatmap-svg" viewBox="0 0 `)
+	writeInt(b, width)
+	b.WriteByte(' ')
+	writeInt(b, height)
+	b.WriteString(`" role="img" aria-label="Reading Streak Heatmap (`)
+	writeInt(b, int64(len(days)))
+	b.WriteString(` days, current streak `)
+	writeInt(b, int64(currentStreak))
+	b.WriteString(`, longest streak `)
+	writeInt(b, int64(longestStreak))
+	b.WriteString(`)"><title>Reading Streak Heatmap (`)
+	writeInt(b, int64(len(days)))
+	b.WriteString(` days, current streak `)
+	writeInt(b, int64(currentStreak))
+	b.WriteString(`, longest streak `)
+	writeInt(b, int64(longestStreak))
+	b.WriteString(`)</title>`)
+
+	// Weekday labels (Mon, Wed, Fri)
+	weekdays := [3]struct {
+		row   int
+		label string
+	}{{1, "Mon"}, {3, "Wed"}, {5, "Fri"}}
+	for _, wd := range weekdays {
+		y := padT + wd.row*step + cell - 2
+		b.WriteString(`<text x="`)
+		writeInt(b, padL-6)
+		b.WriteString(`" y="`)
+		writeInt(b, int64(y))
+		b.WriteString(`" text-anchor="end" class="chart-axis">`)
+		b.WriteString(wd.label)
+		b.WriteString(`</text>`)
+	}
+
+	// Month labels aligned to column starts + cells
 	lastMonth := 0
 	lastMonthCol := -3
 	for i, d := range days {
@@ -371,7 +655,13 @@ func RenderHeatmapSVG(days []service.DayStat, currentStreak, longestStreak int) 
 		year := int(d.Date) / 10000
 		month := int(d.Date/100) % 100
 		if month >= 1 && month <= 12 && month != lastMonth && col-lastMonthCol >= 3 {
-			fmt.Fprintf(&b, `<text x="%d" y="%d" class="chart-axis">%s</text>`, padL+col*step, padT-8, shortMonthNames[month-1])
+			b.WriteString(`<text x="`)
+			writeInt(b, int64(padL+col*step))
+			b.WriteString(`" y="`)
+			writeInt(b, padT-8)
+			b.WriteString(`" class="chart-axis">`)
+			b.WriteString(shortMonthNames[month-1])
+			b.WriteString(`</text>`)
 			lastMonth = month
 			lastMonthCol = col
 		}
@@ -379,31 +669,75 @@ func RenderHeatmapSVG(days []service.DayStat, currentStreak, longestStreak int) 
 		x := padL + col*step
 		y := padT + row*step
 		lvl := levelFor(d)
-		tip := fmt.Sprintf("%s: %d pages · %d min · %d finished", d.Date.String(), d.Pages, d.AudioMinutes, d.BooksFinished)
-		if lvl > 0 && year > 0 {
-			href := shelfHref(url.Values{"year": {fmt.Sprintf("%d", year)}, "status": {"finished"}})
-			fmt.Fprintf(&b, `<a href="%s"><rect x="%d" y="%d" width="%d" height="%d" rx="2" class="hm-cell hm-%d"><title>%s</title></rect></a>`,
-				svgEscape(href), x, y, cell, cell, lvl, svgEscape(tip))
-		} else {
-			fmt.Fprintf(&b, `<rect x="%d" y="%d" width="%d" height="%d" rx="2" class="hm-cell hm-%d"><title>%s</title></rect>`,
-				x, y, cell, cell, lvl, svgEscape(tip))
+		linked := lvl > 0 && year > 0
+		if linked {
+			b.WriteString(`<a href="`)
+			wrote := false
+			for j := 0; j < numYearHrefs; j++ {
+				if yearHrefs[j].year == year {
+					b.Write(yearHrefs[j].buf[:yearHrefs[j].n])
+					wrote = true
+					break
+				}
+			}
+			if !wrote {
+				b.WriteString(`/shelf?status=finished&amp;year=`)
+				writeInt(b, int64(year))
+			}
+			b.WriteString(`">`)
+		}
+		b.WriteString(`<rect x="`)
+		writeInt(b, int64(x))
+		b.WriteString(`" y="`)
+		writeInt(b, int64(y))
+		b.WriteString(`" width="11" height="11" rx="2" class="hm-cell hm-`)
+		b.WriteByte(byte('0' + lvl))
+		b.WriteString(`"><title>`)
+		writeModelDate(b, d.Date)
+		b.WriteString(`: `)
+		writeUint(b, d.Pages)
+		b.WriteString(` pages · `)
+		writeUint(b, d.AudioMinutes)
+		b.WriteString(` min · `)
+		writeUint(b, uint64(d.BooksFinished))
+		b.WriteString(` finished</title></rect>`)
+		if linked {
+			b.WriteString(`</a>`)
 		}
 	}
 
 	// Footer: streak summary + discrete legend
 	footY := height - 10
-	fmt.Fprintf(&b, `<text x="%d" y="%d" class="chart-axis">Current streak: %dd · Longest streak: %dd</text>`,
-		padL, footY, currentStreak, longestStreak)
+	b.WriteString(`<text x="`)
+	writeInt(b, padL)
+	b.WriteString(`" y="`)
+	writeInt(b, int64(footY))
+	b.WriteString(`" class="chart-axis">Current streak: `)
+	writeInt(b, int64(currentStreak))
+	b.WriteString(`d · Longest streak: `)
+	writeInt(b, int64(longestStreak))
+	b.WriteString(`d</text>`)
 
 	legX := width - padR - 5*step - 56
-	fmt.Fprintf(&b, `<text x="%d" y="%d" text-anchor="end" class="chart-axis">Less</text>`, legX-4, footY)
+	b.WriteString(`<text x="`)
+	writeInt(b, int64(legX-4))
+	b.WriteString(`" y="`)
+	writeInt(b, int64(footY))
+	b.WriteString(`" text-anchor="end" class="chart-axis">Less</text>`)
 	for lvl := 0; lvl <= 4; lvl++ {
-		fmt.Fprintf(&b, `<rect x="%d" y="%d" width="%d" height="%d" rx="2" class="hm-cell hm-%d"/>`,
-			legX+lvl*step, footY-cell+2, cell, cell, lvl)
+		b.WriteString(`<rect x="`)
+		writeInt(b, int64(legX+lvl*step))
+		b.WriteString(`" y="`)
+		writeInt(b, int64(footY-cell+2))
+		b.WriteString(`" width="11" height="11" rx="2" class="hm-cell hm-`)
+		b.WriteByte(byte('0' + lvl))
+		b.WriteString(`"/>`)
 	}
-	fmt.Fprintf(&b, `<text x="%d" y="%d" class="chart-axis">More</text>`, legX+5*step+2, footY)
-
-	b.WriteString(`</svg>`)
+	b.WriteString(`<text x="`)
+	writeInt(b, int64(legX+5*step+2))
+	b.WriteString(`" y="`)
+	writeInt(b, int64(footY))
+	b.WriteString(`" class="chart-axis">More</text></svg>`)
 	return template.HTML(b.String())
 }
 
@@ -426,40 +760,77 @@ func RenderRatingHistogramSVG(hist [21]uint32, avg float64, ratedCount uint32) t
 			maxCount = hist[i]
 		}
 	}
-	title := "Quarter-Star Rating Distribution"
+	const title = "Quarter-Star Rating Distribution"
 	if ratedCount == 0 || maxCount == 0 {
 		return emptyChartSVG(title, width, 150, "No rated books match this filter.")
 	}
 
-	var b strings.Builder
-	fmt.Fprintf(&b, `<svg xmlns="http://www.w3.org/2000/svg" class="chart-svg" viewBox="0 0 %d %d" role="img" aria-label="%s">`,
-		width, height, svgEscape(title))
-	fmt.Fprintf(&b, `<title>%s — mean %.2f stars across %d books</title>`, svgEscape(title), avg, ratedCount)
+	b := getSVGBuf()
+	defer putSVGBuf(b)
+
+	b.WriteString(`<svg xmlns="http://www.w3.org/2000/svg" class="chart-svg" viewBox="0 0 `)
+	writeInt(b, width)
+	b.WriteByte(' ')
+	writeInt(b, height)
+	b.WriteString(`" role="img" aria-label="`)
+	b.WriteString(title)
+	b.WriteString(`"><title>`)
+	b.WriteString(title)
+	b.WriteString(` — mean `)
+	writeFloat2(b, avg)
+	b.WriteString(` stars across `)
+	writeUint(b, uint64(ratedCount))
+	b.WriteString(` books</title>`)
 
 	// Mean rating badge
-	badgeText := fmt.Sprintf("Mean %.2f ★ · %d rated", avg, ratedCount)
-	fmt.Fprintf(&b, `<rect x="%d" y="6" width="166" height="22" rx="11" fill="var(--accent-soft)" stroke="var(--accent)" stroke-opacity="0.35"/>`, width-padR-166)
-	fmt.Fprintf(&b, `<text x="%d" y="21" text-anchor="middle" class="chart-badge-text">%s</text>`, width-padR-83, svgEscape(badgeText))
+	b.WriteString(`<rect x="`)
+	writeInt(b, width-padR-166)
+	b.WriteString(`" y="6" width="166" height="22" rx="11" fill="var(--accent-soft)" stroke="var(--accent)" stroke-opacity="0.35"/><text x="`)
+	writeInt(b, width-padR-83)
+	b.WriteString(`" y="21" text-anchor="middle" class="chart-badge-text">Mean `)
+	writeFloat2(b, avg)
+	b.WriteString(` ★ · `)
+	writeUint(b, uint64(ratedCount))
+	b.WriteString(` rated</text>`)
 
 	// Gridlines
 	baseY := padT + plotH
 	for i := 0; i <= 2; i++ {
 		gy := baseY - (plotH*i)/2
-		fmt.Fprintf(&b, `<line x1="%d" y1="%d" x2="%d" y2="%d" stroke="var(--border)" stroke-width="1"/>`, padL, gy, width-padR, gy)
-		labelVal := (int(maxCount) * i) / 2
-		fmt.Fprintf(&b, `<text x="%d" y="%d" text-anchor="end" class="chart-axis">%d</text>`, padL-6, gy+4, labelVal)
+		b.WriteString(`<line x1="`)
+		writeInt(b, padL)
+		b.WriteString(`" y1="`)
+		writeInt(b, int64(gy))
+		b.WriteString(`" x2="`)
+		writeInt(b, width-padR)
+		b.WriteString(`" y2="`)
+		writeInt(b, int64(gy))
+		b.WriteString(`" stroke="var(--border)" stroke-width="1"/><text x="`)
+		writeInt(b, padL-6)
+		b.WriteString(`" y="`)
+		writeInt(b, int64(gy+4))
+		b.WriteString(`" text-anchor="end" class="chart-axis">`)
+		writeInt(b, int64((int(maxCount)*i)/2))
+		b.WriteString(`</text>`)
 	}
 
 	slotW := float64(plotW) / 20.0
 	barW := slotW * 0.76
 	for i := 1; i <= 20; i++ {
-		r := model.Rating(i)
-		rStr := r.String()
+		rStr := formatRating(model.Rating(i))
 		count := hist[i]
 		x := float64(padL) + float64(i-1)*slotW + (slotW-barW)/2
-		href := shelfHref(url.Values{"min_rating": {rStr}, "max_rating": {rStr}})
-		tip := fmt.Sprintf("%s ★ — %d books", rStr, count)
-		fmt.Fprintf(&b, `<a href="%s" class="chart-bar-link"><title>%s</title>`, svgEscape(href), svgEscape(tip))
+
+		// Strict url.Values.Encode() alphabetical key ordering: max_rating < min_rating.
+		b.WriteString(`<a href="/shelf?max_rating=`)
+		b.WriteString(rStr)
+		b.WriteString(`&amp;min_rating=`)
+		b.WriteString(rStr)
+		b.WriteString(`" class="chart-bar-link"><title>`)
+		b.WriteString(rStr)
+		b.WriteString(` ★ — `)
+		writeUint(b, uint64(count))
+		b.WriteString(` books</title>`)
 		if count > 0 {
 			bh := max(4.0, float64(plotH)*float64(count)/float64(maxCount))
 			by := float64(baseY) - bh
@@ -467,17 +838,44 @@ func RenderRatingHistogramSVG(hist [21]uint32, avg float64, ratedCount uint32) t
 			if i%4 != 0 {
 				fill = "var(--accent)"
 			}
-			fmt.Fprintf(&b, `<rect x="%.1f" y="%.1f" width="%.1f" height="%.1f" rx="3" fill="%s" class="chart-bar"/>`, x, by, barW, bh, fill)
-			fmt.Fprintf(&b, `<text x="%.1f" y="%.1f" text-anchor="middle" class="chart-value-sm">%d</text>`, x+barW/2, by-4, count)
+			b.WriteString(`<rect x="`)
+			writeFloat1(b, x)
+			b.WriteString(`" y="`)
+			writeFloat1(b, by)
+			b.WriteString(`" width="`)
+			writeFloat1(b, barW)
+			b.WriteString(`" height="`)
+			writeFloat1(b, bh)
+			b.WriteString(`" rx="3" fill="`)
+			b.WriteString(fill)
+			b.WriteString(`" class="chart-bar"/><text x="`)
+			writeFloat1(b, x+barW/2)
+			b.WriteString(`" y="`)
+			writeFloat1(b, by-4)
+			b.WriteString(`" text-anchor="middle" class="chart-value-sm">`)
+			writeUint(b, uint64(count))
+			b.WriteString(`</text>`)
 		} else {
-			fmt.Fprintf(&b, `<rect x="%.1f" y="%d" width="%.1f" height="2" rx="1" fill="var(--surface-muted)"/>`, x, baseY-2, barW)
+			b.WriteString(`<rect x="`)
+			writeFloat1(b, x)
+			b.WriteString(`" y="`)
+			writeInt(b, int64(baseY-2))
+			b.WriteString(`" width="`)
+			writeFloat1(b, barW)
+			b.WriteString(`" height="2" rx="1" fill="var(--surface-muted)"/>`)
 		}
 		if i == 2 || i%4 == 0 {
-			lbl := rStr
+			b.WriteString(`<text x="`)
+			writeFloat1(b, x+barW/2)
+			b.WriteString(`" y="`)
+			writeInt(b, int64(baseY+16))
+			b.WriteString(`" text-anchor="middle" class="chart-axis">`)
 			if i%4 == 0 {
-				lbl = fmt.Sprintf("%d★", i/4)
+				b.WriteString(wholeStarLabels[i/4])
+			} else {
+				b.WriteString(rStr)
 			}
-			fmt.Fprintf(&b, `<text x="%.1f" y="%d" text-anchor="middle" class="chart-axis">%s</text>`, x+barW/2, baseY+16, svgEscape(lbl))
+			b.WriteString(`</text>`)
 		}
 		b.WriteString(`</a>`)
 	}
@@ -514,28 +912,66 @@ func RenderFacetBarsSVG(title, queryParam string, items []FacetBar) template.HTM
 	)
 	height := padT + len(items)*rowH + padB
 
-	var b strings.Builder
-	fmt.Fprintf(&b, `<svg xmlns="http://www.w3.org/2000/svg" class="chart-svg" viewBox="0 0 %d %d" role="img" aria-label="%s">`,
-		width, height, svgEscape(title))
-	fmt.Fprintf(&b, `<title>%s</title>`, svgEscape(title))
+	b := getSVGBuf()
+	defer putSVGBuf(b)
+
+	b.WriteString(`<svg xmlns="http://www.w3.org/2000/svg" class="chart-svg" viewBox="0 0 `)
+	writeInt(b, width)
+	b.WriteByte(' ')
+	writeInt(b, int64(height))
+	b.WriteString(`" role="img" aria-label="`)
+	writeEscapedHTML(b, title)
+	b.WriteString(`"><title>`)
+	writeEscapedHTML(b, title)
+	b.WriteString(`</title>`)
 
 	for i, it := range items {
 		y := padT + i*rowH
-		href := shelfHref(url.Values{queryParam: {it.Key}})
-		tip := fmt.Sprintf("%s: %d books", it.Label, it.Count)
-		dispLabel := svgTruncate(it.Label, 18)
 		fillW := float64(barW) * float64(it.Count) / float64(maxCount)
 		if it.Count > 0 && fillW < 6 {
 			fillW = 6
 		}
-		fmt.Fprintf(&b, `<a href="%s" class="chart-bar-link"><title>%s</title>`, svgEscape(href), svgEscape(tip))
-		fmt.Fprintf(&b, `<text x="%d" y="%d" text-anchor="end" class="chart-label">%s</text>`, labelW, y+12, svgEscape(dispLabel))
-		fmt.Fprintf(&b, `<rect x="%d" y="%d" width="%d" height="%d" rx="4" fill="var(--surface-muted)"/>`, barX, y, barW, barH)
+		b.WriteString(`<a href="/shelf?`)
+		writeQueryEscaped(b, queryParam)
+		b.WriteByte('=')
+		writeQueryEscaped(b, it.Key)
+		b.WriteString(`" class="chart-bar-link"><title>`)
+		writeEscapedHTML(b, it.Label)
+		b.WriteString(`: `)
+		writeUint(b, uint64(it.Count))
+		b.WriteString(` books</title><text x="`)
+		writeInt(b, labelW)
+		b.WriteString(`" y="`)
+		writeInt(b, int64(y+12))
+		b.WriteString(`" text-anchor="end" class="chart-label">`)
+		writeSVGTruncatedEscaped(b, it.Label, 18)
+		b.WriteString(`</text><rect x="`)
+		writeInt(b, barX)
+		b.WriteString(`" y="`)
+		writeInt(b, int64(y))
+		b.WriteString(`" width="`)
+		writeInt(b, barW)
+		b.WriteString(`" height="`)
+		writeInt(b, barH)
+		b.WriteString(`" rx="4" fill="var(--surface-muted)"/>`)
 		if fillW > 0 {
-			fmt.Fprintf(&b, `<rect x="%d" y="%d" width="%.1f" height="%d" rx="4" fill="var(--accent)" class="chart-bar"/>`, barX, y, fillW, barH)
+			b.WriteString(`<rect x="`)
+			writeInt(b, barX)
+			b.WriteString(`" y="`)
+			writeInt(b, int64(y))
+			b.WriteString(`" width="`)
+			writeFloat1(b, fillW)
+			b.WriteString(`" height="`)
+			writeInt(b, barH)
+			b.WriteString(`" rx="4" fill="var(--accent)" class="chart-bar"/>`)
 		}
-		fmt.Fprintf(&b, `<text x="%d" y="%d" class="chart-value">%d</text>`, barX+barW+8, y+12, it.Count)
-		b.WriteString(`</a>`)
+		b.WriteString(`<text x="`)
+		writeInt(b, barX+barW+8)
+		b.WriteString(`" y="`)
+		writeInt(b, int64(y+12))
+		b.WriteString(`" class="chart-value">`)
+		writeUint(b, uint64(it.Count))
+		b.WriteString(`</text></a>`)
 	}
 
 	b.WriteString(`</svg>`)
@@ -551,14 +987,15 @@ func RenderFormatSVG(counts [model.FormatPaperback + 1]uint32) template.HTML {
 		count uint32
 		color string
 	}
-	all := []fmtEntry{
+	all := [5]fmtEntry{
 		{"hardcover", "Hardcover", counts[model.FormatHardcover], "var(--accent)"},
 		{"paperback", "Paperback", counts[model.FormatPaperback], "var(--accent-2)"},
 		{"ebook", "Ebook", counts[model.FormatEbook], "var(--star)"},
 		{"audiobook", "Audiobook", counts[model.FormatAudiobook], "#5c7a99"},
 		{"print", "Print", counts[model.FormatPrint], "var(--muted)"},
 	}
-	var active []fmtEntry
+	var activeBuf [5]fmtEntry
+	active := activeBuf[:0]
 	var total uint32
 	for _, f := range all {
 		if f.count > 0 {
@@ -581,14 +1018,29 @@ func RenderFormatSVG(counts [model.FormatPaperback + 1]uint32) template.HTML {
 	)
 	height := legY + len(active)*rowH + 12
 
-	var b strings.Builder
-	title := fmt.Sprintf("Format Breakdown (%d total)", total)
-	fmt.Fprintf(&b, `<svg xmlns="http://www.w3.org/2000/svg" class="chart-svg" viewBox="0 0 %d %d" role="img" aria-label="%s">`,
-		width, height, svgEscape(title))
-	fmt.Fprintf(&b, `<title>%s</title>`, svgEscape(title))
+	b := getSVGBuf()
+	defer putSVGBuf(b)
+
+	b.WriteString(`<svg xmlns="http://www.w3.org/2000/svg" class="chart-svg" viewBox="0 0 `)
+	writeInt(b, width)
+	b.WriteByte(' ')
+	writeInt(b, int64(height))
+	b.WriteString(`" role="img" aria-label="Format Breakdown (`)
+	writeUint(b, uint64(total))
+	b.WriteString(` total)"><title>Format Breakdown (`)
+	writeUint(b, uint64(total))
+	b.WriteString(` total)</title>`)
 
 	// Background track
-	fmt.Fprintf(&b, `<rect x="%d" y="%d" width="%d" height="%d" rx="6" fill="var(--surface-muted)"/>`, padX, stackY, stackW, stackH)
+	b.WriteString(`<rect x="`)
+	writeInt(b, padX)
+	b.WriteString(`" y="`)
+	writeInt(b, stackY)
+	b.WriteString(`" width="`)
+	writeInt(b, stackW)
+	b.WriteString(`" height="`)
+	writeInt(b, stackH)
+	b.WriteString(`" rx="6" fill="var(--surface-muted)"/>`)
 
 	// Stacked proportional segments
 	curX := float64(padX)
@@ -601,11 +1053,25 @@ func RenderFormatSVG(counts [model.FormatPaperback + 1]uint32) template.HTML {
 			segW = 0
 		}
 		pct := float64(f.count) * 100 / float64(total)
-		href := shelfHref(url.Values{"format": {f.key}})
-		tip := fmt.Sprintf("%s: %d books (%.0f%%)", f.label, f.count, pct)
-		fmt.Fprintf(&b, `<a href="%s" class="chart-bar-link"><title>%s</title>`, svgEscape(href), svgEscape(tip))
-		fmt.Fprintf(&b, `<rect x="%.1f" y="%d" width="%.1f" height="%d" fill="%s"/>`, curX, stackY, segW, stackH, f.color)
-		b.WriteString(`</a>`)
+		b.WriteString(`<a href="/shelf?format=`)
+		b.WriteString(f.key)
+		b.WriteString(`" class="chart-bar-link"><title>`)
+		b.WriteString(f.label)
+		b.WriteString(`: `)
+		writeUint(b, uint64(f.count))
+		b.WriteString(` books (`)
+		writeFloat0(b, pct)
+		b.WriteString(`%)</title><rect x="`)
+		writeFloat1(b, curX)
+		b.WriteString(`" y="`)
+		writeInt(b, stackY)
+		b.WriteString(`" width="`)
+		writeFloat1(b, segW)
+		b.WriteString(`" height="`)
+		writeInt(b, stackH)
+		b.WriteString(`" fill="`)
+		b.WriteString(f.color)
+		b.WriteString(`"/></a>`)
 		curX += segW
 	}
 
@@ -613,13 +1079,33 @@ func RenderFormatSVG(counts [model.FormatPaperback + 1]uint32) template.HTML {
 	for i, f := range active {
 		y := legY + i*rowH
 		pct := float64(f.count) * 100 / float64(total)
-		href := shelfHref(url.Values{"format": {f.key}})
-		tip := fmt.Sprintf("Show %s books (%d)", f.label, f.count)
-		fmt.Fprintf(&b, `<a href="%s" class="chart-bar-link"><title>%s</title>`, svgEscape(href), svgEscape(tip))
-		fmt.Fprintf(&b, `<rect x="%d" y="%d" width="12" height="12" rx="3" fill="%s"/>`, padX, y+2, f.color)
-		fmt.Fprintf(&b, `<text x="%d" y="%d" class="chart-label">%s</text>`, padX+20, y+12, svgEscape(f.label))
-		fmt.Fprintf(&b, `<text x="%d" y="%d" text-anchor="end" class="chart-value">%d (%.0f%%)</text>`, width-padX, y+12, f.count, pct)
-		b.WriteString(`</a>`)
+		b.WriteString(`<a href="/shelf?format=`)
+		b.WriteString(f.key)
+		b.WriteString(`" class="chart-bar-link"><title>Show `)
+		b.WriteString(f.label)
+		b.WriteString(` books (`)
+		writeUint(b, uint64(f.count))
+		b.WriteString(`)</title><rect x="`)
+		writeInt(b, padX)
+		b.WriteString(`" y="`)
+		writeInt(b, int64(y+2))
+		b.WriteString(`" width="12" height="12" rx="3" fill="`)
+		b.WriteString(f.color)
+		b.WriteString(`"/><text x="`)
+		writeInt(b, padX+20)
+		b.WriteString(`" y="`)
+		writeInt(b, int64(y+12))
+		b.WriteString(`" class="chart-label">`)
+		b.WriteString(f.label)
+		b.WriteString(`</text><text x="`)
+		writeInt(b, width-padX)
+		b.WriteString(`" y="`)
+		writeInt(b, int64(y+12))
+		b.WriteString(`" text-anchor="end" class="chart-value">`)
+		writeUint(b, uint64(f.count))
+		b.WriteString(` (`)
+		writeFloat0(b, pct)
+		b.WriteString(`%)</text></a>`)
 	}
 
 	b.WriteString(`</svg>`)

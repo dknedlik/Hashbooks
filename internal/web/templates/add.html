@@ -75,31 +75,31 @@
               {{if .CoverURL}}<img src="{{.CoverURL}}" alt="" loading="lazy">{{else}}<span>No cover</span>{{end}}
             </div>
             <div>
-              <strong>{{if .Work.ID}}<a href="/book/{{.Work.ID}}">{{.Work.Title}}</a>{{else}}{{.Work.Title}}{{end}}</strong>
+              <strong>{{if .WorkID}}<a href="/book/{{.WorkID}}">{{.Title}}</a>{{else}}{{.Title}}{{end}}</strong>
               <div class="small muted">
-                {{if .Work.Authors}}{{join .Work.Authors ", "}}{{end}}{{if .Work.Year}} &middot; {{yearStr .Work.Year}}{{end}}{{if .IsRemote}} &middot; Open Library{{end}}
+                {{if .AuthorsText}}{{.AuthorsText}}{{end}}{{if .YearText}} &middot; {{.YearText}}{{end}}{{if .IsRemote}} &middot; Open Library{{end}}
               </div>
               {{if .InLibrary}}<span class="badge badge-finished">On Shelf: {{.StatusLabel}}</span>{{end}}
             </div>
             <div>
               {{if .InLibrary}}
-                <a class="btn btn-sm" href="/book/{{.Work.ID}}">View</a>
+                <a class="btn btn-sm" href="/book/{{.WorkID}}">View</a>
               {{else}}
                 <form method="post" action="/add">
-                  <input type="hidden" name="csrf" value="{{index $.CSRF "add"}}">
-                  {{if .Work.ID}}
-                    <input type="hidden" name="work_id" value="{{.Work.ID}}">
-                    {{if .Edition.ID}}
-                      <input type="hidden" name="edition_id" value="{{.Edition.ID}}">
-                    {{else if or .Edition.OpenLibraryKey .Edition.ISBN13 .Edition.ISBN10}}
-                      <input type="hidden" name="work_key" value="{{.Work.Key}}">
-                      <input type="hidden" name="edition_key" value="{{.Edition.OpenLibraryKey}}">
-                      <input type="hidden" name="isbn" value="{{if .Edition.ISBN13}}{{.Edition.ISBN13}}{{else}}{{.Edition.ISBN10}}{{end}}">
+                  <input type="hidden" name="csrf" value="{{$.AddCSRF}}">
+                  {{if .WorkID}}
+                    <input type="hidden" name="work_id" value="{{.WorkID}}">
+                    {{if .EditionID}}
+                      <input type="hidden" name="edition_id" value="{{.EditionID}}">
+                    {{else if .HasRemoteEd}}
+                      <input type="hidden" name="work_key" value="{{.WorkKey}}">
+                      <input type="hidden" name="edition_key" value="{{.EditionKey}}">
+                      <input type="hidden" name="isbn" value="{{.ISBN}}">
                     {{end}}
                   {{else}}
-                    <input type="hidden" name="work_key" value="{{.Work.Key}}">
-                    <input type="hidden" name="edition_key" value="{{.Edition.OpenLibraryKey}}">
-                    <input type="hidden" name="isbn" value="{{if .Edition.ISBN13}}{{.Edition.ISBN13}}{{else}}{{.Edition.ISBN10}}{{end}}">
+                    <input type="hidden" name="work_key" value="{{.WorkKey}}">
+                    <input type="hidden" name="edition_key" value="{{.EditionKey}}">
+                    <input type="hidden" name="isbn" value="{{.ISBN}}">
                   {{end}}
                   <input type="hidden" name="status" value="tbr">
                   <button class="btn btn-primary btn-sm" type="submit">+ Add</button>

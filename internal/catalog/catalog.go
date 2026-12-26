@@ -66,6 +66,9 @@ type Catalog struct {
 	previewCache map[uint32]*list.Element
 	previewLRU   list.List
 
+	coverMu     sync.RWMutex
+	coverExists map[[32]byte]struct{}
+
 	rateMu sync.Mutex
 	next   time.Time
 
@@ -153,12 +156,15 @@ func New(st *store.Store, svc *service.Service, opts Options) *Catalog {
 		transport = http.DefaultTransport
 	}
 	client.Transport = guardedTransport{transport, explicit}
-	return &Catalog{st: st, svc: svc, opts: opts, http: client,
+	c := &Catalog{st: st, svc: svc, opts: opts, http: client,
 		coverSlots:   make(chan struct{}, 12),
 		cache:        make(map[string]*list.Element),
 		authorNames:  make(map[string]*list.Element),
 		workCache:    make(map[string]*list.Element),
-		previewCache: make(map[uint32]*list.Element)}
+		previewCache: make(map[uint32]*list.Element),
+		coverExists:  make(map[[32]byte]struct{})}
+	c.RefreshCoverCache()
+	return c
 }
 
 type guardedTransport struct {

@@ -2388,7 +2388,7 @@ func TestDisableLocalAuth(t *testing.T) {
 		t.Fatalf("POST /login = %d, want 403", rec.Code)
 	}
 
-	// Landing hides /register CTA and nav "Create account", keeps Sign in + OAuth.
+	// Landing is a pure marketing page: hides /register CTA, nav "Create account", and OAuth forms.
 	landing := env.get("/")
 	if landing.Code != http.StatusOK {
 		t.Fatalf("GET / = %d", landing.Code)
@@ -2397,8 +2397,11 @@ func TestDisableLocalAuth(t *testing.T) {
 	if strings.Contains(landingBody, `href="/register"`) || strings.Contains(landingBody, "Start your shelf") || strings.Contains(landingBody, "Create account") {
 		t.Fatalf("landing should hide register links when DisableLocalAuth is true")
 	}
-	if !strings.Contains(landingBody, `href="/login"`) || !strings.Contains(landingBody, "GitHub") {
-		t.Fatalf("landing should keep Sign in and OAuth provider button")
+	if !strings.Contains(landingBody, `href="/login"`) {
+		t.Fatalf("landing should keep Sign in link")
+	}
+	if strings.Contains(landingBody, `action="/auth/`) || strings.Contains(landingBody, `name="csrf"`) {
+		t.Fatalf("landing should not render OAuth or CSRF forms")
 	}
 
 	// /login hides password form and register link, keeps OAuth button.

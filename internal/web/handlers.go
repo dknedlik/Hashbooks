@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"hashbooks/internal/catalog"
@@ -79,23 +80,51 @@ var (
 type ratingStep struct {
 	Value    int
 	Label    string
+	Class    string
 	IsWhole  bool
 	HalfOnly bool
+	Selected bool
 }
 
-func quarterRatingSteps() []ratingStep {
-	// Reverse order (20 down to 1) works naturally with CSS flex-direction: row-reverse for :has() star hover/fill.
-	steps := make([]ratingStep, 0, 20)
-	for v := 20; v >= 1; v-- {
-		r := model.Rating(v)
-		steps = append(steps, ratingStep{
+// precomputedRatingSteps stores the 20 quarter-star rating steps (20 down to 1,
+// matching CSS flex-direction: row-reverse for :has() star hover/fill) for each
+// possible current rating 0..20 so GET /book/{id} renders with zero allocations
+// and zero template printf calls.
+var precomputedRatingSteps = func() [21][20]ratingStep {
+	var base [20]ratingStep
+	for i := range 20 {
+		v := 20 - i
+		isWhole := v%4 == 0
+		halfOnly := v%2 == 0
+		cls := "quarter-step"
+		if isWhole {
+			cls = "whole-star"
+		} else if halfOnly {
+			cls = ""
+		}
+		base[i] = ratingStep{
 			Value:    v,
-			Label:    r.String() + " stars",
-			IsWhole:  v%4 == 0,
-			HalfOnly: v%2 == 0,
-		})
+			Label:    model.Rating(v).String() + " stars",
+			Class:    cls,
+			IsWhole:  isWhole,
+			HalfOnly: halfOnly,
+		}
 	}
-	return steps
+	var table [21][20]ratingStep
+	for r := range 21 {
+		table[r] = base
+		if r >= 1 && r <= 20 {
+			table[r][20-r].Selected = true
+		}
+	}
+	return table
+}()
+
+func ratingStepsFor(r model.Rating) []ratingStep {
+	if int(r) >= len(precomputedRatingSteps) {
+		return precomputedRatingSteps[0][:]
+	}
+	return precomputedRatingSteps[r][:]
 }
 
 func formatLabel(f model.Format) string {
@@ -498,23 +527,31 @@ func (s *Server) handleCoverPreview(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/" {
+		if !s.hasSessionCookie(r) && !s.hasFlashCookie(r) {
+			s.serveStatic404(w, r)
+			return
+		}
 		s.renderError(w, r, http.StatusNotFound, "We could not find that page.")
 		return
 	}
-	if _, _, ok := s.currentSession(r); ok {
-		http.Redirect(w, r, "/shelf", http.StatusSeeOther)
+	if s.hasSessionCookie(r) {
+		if _, _, ok := s.currentSession(r); ok {
+			http.Redirect(w, r, "/shelf", http.StatusSeeOther)
+			return
+		}
+	}
+	if s.hasFlashCookie(r) {
+		withGzip(w, r, func(w http.ResponseWriter, r *http.Request) {
+			data := struct {
+				pageBase
+			}{
+				pageBase: s.baseData(w, r, "HashBooks — Quiet Reading Tracker", "", nil, nil),
+			}
+			s.render(w, "landing.html", http.StatusOK, data)
+		})
 		return
 	}
-	data := struct {
-		pageBase
-		Providers []oauthProviderButton
-		AnonCSRF  string
-	}{
-		pageBase:  s.baseData(w, r, "HashBooks — Quiet Reading Tracker", "", nil, nil),
-		Providers: s.enabledProviders(),
-		AnonCSRF:  s.ensureAnonCSRF(w, r),
-	}
-	s.render(w, "landing.html", http.StatusOK, data)
+	s.serveStaticLanding(w, r)
 }
 
 type authViewData struct {
@@ -1312,12 +1349,17 @@ func (s *Server) handleSmartShelfDelete(w http.ResponseWriter, r *http.Request) 
 	http.Redirect(w, r, "/shelf", http.StatusSeeOther)
 }
 
+func formatCoverPath(sha [32]byte) string {
+	var buf [76]byte
+	copy(buf[:8], "/covers/")
+	hex.Encode(buf[8:72], sha[:])
+	copy(buf[72:], ".jpg")
+	return string(buf[:])
+}
+
 func (s *Server) coverURL(ed model.Edition) string {
-	if ed.CoverSHA256 != [32]byte{} {
-		h := hex.EncodeToString(ed.CoverSHA256[:])
-		if _, ok := s.cat.CoverFilePath(h); ok {
-			return "/covers/" + h + ".jpg"
-		}
+	if ed.CoverSHA256 != [32]byte{} && s.cat.HasCover(ed.CoverSHA256) {
+		return formatCoverPath(ed.CoverSHA256)
 	}
 	if ed.ID != 0 {
 		return "/covers/edition/" + strconv.FormatUint(uint64(ed.ID), 10)
@@ -1326,11 +1368,8 @@ func (s *Server) coverURL(ed model.Edition) string {
 }
 
 func (s *Server) coverURLLocalOnly(ed model.Edition) string {
-	if ed.CoverSHA256 != [32]byte{} {
-		h := hex.EncodeToString(ed.CoverSHA256[:])
-		if _, ok := s.cat.CoverFilePath(h); ok {
-			return "/covers/" + h + ".jpg"
-		}
+	if ed.CoverSHA256 != [32]byte{} && s.cat.HasCover(ed.CoverSHA256) {
+		return formatCoverPath(ed.CoverSHA256)
 	}
 	if ed.ID != 0 {
 		return "/covers/edition/" + strconv.FormatUint(uint64(ed.ID), 10) + "?local=1"
@@ -1350,9 +1389,17 @@ func firstUint32(vals ...uint32) uint32 {
 // ---------- Book Detail & Mutations ----------
 
 type similarCard struct {
-	Work     model.Work
-	CoverURL string
-	Score    int
+	WorkID      uint32
+	Title       string
+	AuthorsText string
+	CoverURL    string
+	Score       int
+}
+
+type ownedOptionView struct {
+	Name    string
+	Label   string
+	Checked bool
 }
 
 func isOLKey(key, prefix string, suffix byte) bool {
@@ -1438,24 +1485,44 @@ func (s *Server) handleBookGet(w http.ResponseWriter, r *http.Request) {
 			ed = eds[0]
 		}
 		simCards = append(simCards, similarCard{
-			Work:     sw.Work,
-			CoverURL: s.coverURL(ed),
-			Score:    sw.Score,
+			WorkID:      sw.Work.ID,
+			Title:       sw.Work.Title,
+			AuthorsText: strings.Join(sw.Work.Authors, ", "),
+			CoverURL:    s.coverURL(ed),
+			Score:       sw.Score,
 		})
 	}
 
-	actions := []string{
-		"logout",
-		fmt.Sprintf("add:%d", workID),
-		fmt.Sprintf("book:%d:status", workID),
-		fmt.Sprintf("book:%d:progress", workID),
-		fmt.Sprintf("book:%d:reread", workID),
-		fmt.Sprintf("book:%d:finish", workID),
-		fmt.Sprintf("book:%d:dnf", workID),
-		fmt.Sprintf("book:%d:review", workID),
-		fmt.Sprintf("book:%d:overrides", workID),
-		fmt.Sprintf("book:%d:shelves", workID),
-		fmt.Sprintf("book:%d:edition", workID),
+	var (
+		csrfAdd       string
+		csrfStatus    string
+		csrfProgress  string
+		csrfReread    string
+		csrfFinish    string
+		csrfDNF       string
+		csrfReview    string
+		csrfOverrides string
+		csrfShelves   string
+		csrfEdition   string
+	)
+	if detail.HasUserBook {
+		prefix := "book:" + strconv.FormatUint(uint64(workID), 10) + ":"
+		csrfStatus = service.SignCSRF(sess.CSRFSecret, prefix+"status")
+		csrfProgress = service.SignCSRF(sess.CSRFSecret, prefix+"progress")
+		if hasActiveRead {
+			csrfFinish = service.SignCSRF(sess.CSRFSecret, prefix+"finish")
+		} else {
+			csrfReread = service.SignCSRF(sess.CSRFSecret, prefix+"reread")
+		}
+		csrfDNF = service.SignCSRF(sess.CSRFSecret, prefix+"dnf")
+		csrfReview = service.SignCSRF(sess.CSRFSecret, prefix+"review")
+		csrfOverrides = service.SignCSRF(sess.CSRFSecret, prefix+"overrides")
+		csrfShelves = service.SignCSRF(sess.CSRFSecret, prefix+"shelves")
+		if len(detail.Editions) > 0 || len(remoteEditions) > 0 {
+			csrfEdition = service.SignCSRF(sess.CSRFSecret, prefix+"edition")
+		}
+	} else {
+		csrfAdd = service.SignCSRF(sess.CSRFSecret, "add")
 	}
 
 	data := struct {
@@ -1479,13 +1546,19 @@ func (s *Server) handleBookGet(w http.ResponseWriter, r *http.Request) {
 		ShowRemoteEditions bool
 		RemoteEditions     []catalog.RemoteEdition
 		RemoteEditionsErr  string
-		OwnedOptions       []struct {
-			Bit   model.OwnedFormats
-			Name  string
-			Label string
-		}
+		OwnedOptions       [5]ownedOptionView
+		CSRFAdd            string
+		CSRFStatus         string
+		CSRFProgress       string
+		CSRFReread         string
+		CSRFFinish         string
+		CSRFDNF            string
+		CSRFReview         string
+		CSRFOverrides      string
+		CSRFShelves        string
+		CSRFEdition        string
 	}{
-		pageBase:           s.baseData(w, r, detail.Work.Title+" — HashBooks", "shelf", &user, &sess, actions...),
+		pageBase:           s.baseData(w, r, detail.Work.Title+" — HashBooks", "shelf", &user, &sess, "logout"),
 		Detail:             detail,
 		CurrentEdition:     currentEd,
 		CoverURL:           s.coverURL(currentEd),
@@ -1496,7 +1569,7 @@ func (s *Server) handleBookGet(w http.ResponseWriter, r *http.Request) {
 		Moods:              allMoodNames,
 		Paces:              allPaceOptions,
 		Focuses:            allFocusOptions,
-		RatingSteps:        quarterRatingSteps(),
+		RatingSteps:        ratingStepsFor(detail.UserBook.Rating),
 		Today:              s.now().Format("2006-01-02"),
 		Similar:            simCards,
 		EffectivePaceK:     strings.ToLower(paceLabel(detail.EffectivePace)),
@@ -1505,17 +1578,23 @@ func (s *Server) handleBookGet(w http.ResponseWriter, r *http.Request) {
 		ShowRemoteEditions: showRemoteEditions,
 		RemoteEditions:     remoteEditions,
 		RemoteEditionsErr:  remoteEditionsErr,
-		OwnedOptions: []struct {
-			Bit   model.OwnedFormats
-			Name  string
-			Label string
-		}{
-			{model.OwnPrint, "print", "Print"},
-			{model.OwnHardcover, "hardcover", "Hardcover"},
-			{model.OwnPaperback, "paperback", "Paperback"},
-			{model.OwnEbook, "ebook", "Ebook"},
-			{model.OwnAudiobook, "audiobook", "Audiobook"},
+		OwnedOptions: [5]ownedOptionView{
+			{Name: "print", Label: "Print", Checked: detail.UserBook.OwnedFormats&model.OwnPrint != 0},
+			{Name: "hardcover", Label: "Hardcover", Checked: detail.UserBook.OwnedFormats&model.OwnHardcover != 0},
+			{Name: "paperback", Label: "Paperback", Checked: detail.UserBook.OwnedFormats&model.OwnPaperback != 0},
+			{Name: "ebook", Label: "Ebook", Checked: detail.UserBook.OwnedFormats&model.OwnEbook != 0},
+			{Name: "audiobook", Label: "Audiobook", Checked: detail.UserBook.OwnedFormats&model.OwnAudiobook != 0},
 		},
+		CSRFAdd:       csrfAdd,
+		CSRFStatus:    csrfStatus,
+		CSRFProgress:  csrfProgress,
+		CSRFReread:    csrfReread,
+		CSRFFinish:    csrfFinish,
+		CSRFDNF:       csrfDNF,
+		CSRFReview:    csrfReview,
+		CSRFOverrides: csrfOverrides,
+		CSRFShelves:   csrfShelves,
+		CSRFEdition:   csrfEdition,
 	}
 	s.render(w, "book.html", http.StatusOK, data)
 }
@@ -1962,10 +2041,52 @@ func (s *Server) handleBookEdition(w http.ResponseWriter, r *http.Request) {
 // ---------- Add / Search ----------
 
 type addHitView struct {
-	catalog.SearchHit
+	WorkID      uint32
+	WorkKey     string
+	Title       string
+	AuthorsText string
+	YearText    string
+	EditionID   uint32
+	EditionKey  string
+	ISBN        string
+	HasRemoteEd bool
+	InLibrary   bool
 	StatusLabel string
 	CoverURL    string
 	IsRemote    bool
+}
+
+var liveAddBufPool = sync.Pool{
+	New: func() any {
+		b := new(bytes.Buffer)
+		b.Grow(16 << 10)
+		return b
+	},
+}
+
+func makeAddHitView(work model.Work, ed model.Edition, inLibrary bool, userStatus model.Status, hasRemoteEd bool) addHitView {
+	var yearText string
+	if work.Year != 0 {
+		yearText = strconv.Itoa(int(work.Year))
+	}
+	isbn := ed.ISBN13
+	if isbn == "" {
+		isbn = ed.ISBN10
+	}
+	return addHitView{
+		WorkID:      work.ID,
+		WorkKey:     work.Key,
+		Title:       work.Title,
+		AuthorsText: strings.Join(work.Authors, ", "),
+		YearText:    yearText,
+		EditionID:   ed.ID,
+		EditionKey:  ed.OpenLibraryKey,
+		ISBN:        isbn,
+		HasRemoteEd: hasRemoteEd,
+		InLibrary:   inLibrary,
+		StatusLabel: statusLabel(userStatus),
+		IsRemote:    work.ID == 0 || hasRemoteEd,
+	}
 }
 
 func (s *Server) handleAddGet(w http.ResponseWriter, r *http.Request) {
@@ -1974,9 +2095,10 @@ func (s *Server) handleAddGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	isLive := r.Header.Get("X-HB-Live") == "1"
-	query := strings.TrimSpace(r.URL.Query().Get("q"))
+	q := r.URL.Query()
+	query := strings.TrimSpace(q.Get("q"))
 	// Enforce L1 RAM only on live type-ahead keystrokes.
-	includeRemote := r.URL.Query().Get("remote") == "1" && !isLive
+	includeRemote := !isLive && q.Get("remote") == "1"
 
 	var hits []addHitView
 	var searchErr string
@@ -1993,68 +2115,102 @@ func (s *Server) handleAddGet(w http.ResponseWriter, r *http.Request) {
 				}
 				searchErr = "Remote Open Library search had an error; showing available matches."
 			}
-			hits = s.toAddHitViews(res.Hits, isLive)
+			hits = s.toAddHitViews(res.Hits, isLive, false)
 		} else {
 			// L1-first local search (<10 µs, never touches network).
-			var raw []catalog.SearchHit
 			if isbn := model.ValidISBN(query); isbn != "" {
 				if ed, found := s.st.FindEditionByISBN(isbn); found {
 					if work, ok := s.st.GetWork(ed.WorkID); ok {
-						hit := catalog.SearchHit{Work: work, Edition: ed}
+						var inLib bool
+						var status model.Status
 						if err := s.st.ViewLibrary(user.ID, func(v store.LibraryView) error {
-							if ub, inLib := v.GetBook(work.ID); inLib {
-								hit.InLibrary = true
-								hit.UserStatus = ub.Status
+							if ub, ok := v.GetBook(work.ID); ok {
+								inLib = true
+								status = ub.Status
 							}
 							return nil
 						}); err != nil {
 							s.renderError(w, r, http.StatusInternalServerError, "Unable to load library.")
 							return
 						}
-						raw = append(raw, hit)
+						hit := makeAddHitView(work, ed, inLib, status, false)
+						if isLive {
+							hit.CoverURL = s.coverURLLocalOnly(ed)
+						} else {
+							hit.CoverURL = s.coverURL(ed)
+						}
+						hits = []addHitView{hit}
 					}
 				}
 			} else {
 				works := s.st.SearchWorks(query, 24)
-				raw = make([]catalog.SearchHit, 0, len(works))
-				if err := s.st.ViewLibrary(user.ID, func(v store.LibraryView) error {
-					for _, work := range works {
-						eds := s.st.ListEditions(work.ID)
-						var ed model.Edition
-						if len(eds) > 0 {
-							ed = eds[0]
+				if len(works) > 0 {
+					hits = make([]addHitView, len(works))
+					var coverHashes [][32]byte
+					if err := s.st.ViewLibrary(user.ID, func(v store.LibraryView) error {
+						for i, work := range works {
+							var ed model.Edition
+							if eds := s.st.ListEditions(work.ID); len(eds) > 0 {
+								ed = eds[0]
+							}
+							var inLib bool
+							var status model.Status
+							if ub, found := v.GetBook(work.ID); found {
+								inLib = true
+								status = ub.Status
+							}
+							hits[i] = makeAddHitView(work, ed, inLib, status, false)
+							if ed.CoverSHA256 != ([32]byte{}) {
+								if coverHashes == nil {
+									coverHashes = make([][32]byte, len(works))
+								}
+								coverHashes[i] = ed.CoverSHA256
+							}
 						}
-						hit := catalog.SearchHit{Work: work, Edition: ed}
-						if ub, found := v.GetBook(work.ID); found {
-							hit.InLibrary = true
-							hit.UserStatus = ub.Status
-						}
-						raw = append(raw, hit)
+						return nil
+					}); err != nil {
+						s.renderError(w, r, http.StatusInternalServerError, "Unable to load library.")
+						return
 					}
-					return nil
-				}); err != nil {
-					s.renderError(w, r, http.StatusInternalServerError, "Unable to load library.")
-					return
+					for i := range hits {
+						var hash [32]byte
+						if coverHashes != nil {
+							hash = coverHashes[i]
+						}
+						ed := model.Edition{ID: hits[i].EditionID, CoverSHA256: hash}
+						if isLive {
+							hits[i].CoverURL = s.coverURLLocalOnly(ed)
+						} else {
+							hits[i].CoverURL = s.coverURL(ed)
+						}
+					}
 				}
 			}
-			hits = s.toAddHitViews(raw, isLive)
 		}
 	}
 
+	addCSRF := service.SignCSRF(sess.CSRFSecret, "add")
 	if isLive {
 		liveData := struct {
-			CSRF      map[string]string
+			AddCSRF   string
 			Query     string
 			Hits      []addHitView
 			SearchErr string
 		}{
-			CSRF:      map[string]string{"add": service.SignCSRF(sess.CSRFSecret, "add")},
+			AddCSRF:   addCSRF,
 			Query:     query,
 			Hits:      hits,
 			SearchErr: searchErr,
 		}
-		var buf bytes.Buffer
-		if err := s.pages["add.html"].ExecuteTemplate(&buf, "add_results", liveData); err != nil {
+		buf := liveAddBufPool.Get().(*bytes.Buffer)
+		buf.Reset()
+		defer func() {
+			buf.Reset()
+			if buf.Cap() <= 256<<10 {
+				liveAddBufPool.Put(buf)
+			}
+		}()
+		if err := s.pages["add.html"].ExecuteTemplate(buf, "add_results", liveData); err != nil {
 			http.Error(w, "template render error", http.StatusInternalServerError)
 			return
 		}
@@ -2066,6 +2222,7 @@ func (s *Server) handleAddGet(w http.ResponseWriter, r *http.Request) {
 
 	data := struct {
 		pageBase
+		AddCSRF       string
 		Query         string
 		IncludeRemote bool
 		Hits          []addHitView
@@ -2073,7 +2230,8 @@ func (s *Server) handleAddGet(w http.ResponseWriter, r *http.Request) {
 		Formats       []optionItem
 		Statuses      []optionItem
 	}{
-		pageBase:      s.baseData(w, r, "Add Books — HashBooks", "add", &user, &sess, "logout", "add", "add_manual"),
+		pageBase:      s.baseData(w, r, "Add Books — HashBooks", "add", &user, &sess, "logout", "add_manual"),
+		AddCSRF:       addCSRF,
 		Query:         query,
 		IncludeRemote: includeRemote,
 		Hits:          hits,
@@ -2084,30 +2242,27 @@ func (s *Server) handleAddGet(w http.ResponseWriter, r *http.Request) {
 	s.render(w, "add.html", http.StatusOK, data)
 }
 
-func (s *Server) toAddHitViews(raw []catalog.SearchHit, localOnly bool) []addHitView {
+func (s *Server) toAddHitViews(raw []catalog.SearchHit, localOnly, editionsResolved bool) []addHitView {
 	out := make([]addHitView, 0, len(raw))
 	for _, h := range raw {
 		hasRemoteEd := h.Work.ID != 0 && h.Edition.ID == 0 &&
 			(h.Edition.OpenLibraryKey != "" || h.Edition.ISBN13 != "" || h.Edition.ISBN10 != "")
-		v := addHitView{
-			SearchHit:   h,
-			StatusLabel: statusLabel(h.UserStatus),
-			IsRemote:    h.Work.ID == 0 || hasRemoteEd,
-		}
+		ed := h.Edition
+		var coverURL string
 		if h.Work.ID != 0 && !hasRemoteEd {
-			ed := h.Edition
-			if ed.ID == 0 {
+			if ed.ID == 0 && !editionsResolved {
 				if eds := s.st.ListEditions(h.Work.ID); len(eds) > 0 {
 					ed = eds[0]
 				}
 			}
 			if localOnly {
-				v.CoverURL = s.coverURLLocalOnly(ed)
+				coverURL = s.coverURLLocalOnly(ed)
 			} else {
-				v.CoverURL = s.coverURL(ed)
+				coverURL = s.coverURL(ed)
 			}
-			v.Edition = ed
 		}
+		v := makeAddHitView(h.Work, ed, h.InLibrary, h.UserStatus, hasRemoteEd)
+		v.CoverURL = coverURL
 		out = append(out, v)
 	}
 	return out
@@ -2771,30 +2926,51 @@ type statsFilterMenu struct {
 	Links       []statsFilterLink
 }
 
+func appendStatsQueryParam(b *strings.Builder, sep byte, key, val string) byte {
+	if val == "" {
+		return sep
+	}
+	b.WriteByte(sep)
+	b.WriteString(key)
+	b.WriteByte('=')
+	b.WriteString(url.QueryEscape(val))
+	return '&'
+}
+
 func buildStatsHref(year, format, mood, pace, focus, shelf string) string {
-	vals := url.Values{}
-	if year != "" {
-		vals.Set("year", year)
+	if focus == "" && format == "" && mood == "" && pace == "" && shelf == "" && year == "" {
+		return "/stats"
+	}
+	n := len("/stats")
+	if focus != "" {
+		n += 1 + len("focus=") + len(focus)
 	}
 	if format != "" {
-		vals.Set("format", format)
+		n += 1 + len("format=") + len(format)
 	}
 	if mood != "" {
-		vals.Set("mood", mood)
+		n += 1 + len("mood=") + len(mood)
 	}
 	if pace != "" {
-		vals.Set("pace", pace)
-	}
-	if focus != "" {
-		vals.Set("focus", focus)
+		n += 1 + len("pace=") + len(pace)
 	}
 	if shelf != "" {
-		vals.Set("shelf", shelf)
+		n += 1 + len("shelf=") + len(shelf)
 	}
-	if enc := vals.Encode(); enc != "" {
-		return "/stats?" + enc
+	if year != "" {
+		n += 1 + len("year=") + len(year)
 	}
-	return "/stats"
+	var b strings.Builder
+	b.Grow(n)
+	b.WriteString("/stats")
+	sep := byte('?')
+	sep = appendStatsQueryParam(&b, sep, "focus", focus)
+	sep = appendStatsQueryParam(&b, sep, "format", format)
+	sep = appendStatsQueryParam(&b, sep, "mood", mood)
+	sep = appendStatsQueryParam(&b, sep, "pace", pace)
+	sep = appendStatsQueryParam(&b, sep, "shelf", shelf)
+	_ = appendStatsQueryParam(&b, sep, "year", year)
+	return b.String()
 }
 
 func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
