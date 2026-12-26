@@ -679,10 +679,13 @@ func InspectDir(dir string) (DirReport, error) {
 	if _, err := checkRealDir(filepath.Join(dir, "users")); err != nil {
 		return report, err
 	}
-	if _, err := os.Lstat(filepath.Join(dir, backupIncompleteMarker)); err == nil {
-		report.IncompleteBackup = true
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return report, err
+	for _, name := range []string{backupIncompleteMarker, "wal.tmp"} {
+		if _, err := os.Lstat(filepath.Join(dir, name)); err == nil {
+			report.IncompleteBackup = true
+			break
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return report, err
+		}
 	}
 
 	cur, err := inspectSnapshot(dir, "snapshot.bin")
@@ -854,6 +857,14 @@ func SalvageDir(srcDir, destDir string) (SalvageReport, error) {
 		case prevErr == nil:
 			report.UsedPrevSnapshot = true
 		case errors.Is(prevErr, os.ErrNotExist) && errors.Is(currentErr, os.ErrNotExist):
+			// WAL-only salvage: never fabricate an empty LSN=0 store from an interrupted backup.
+			for _, marker := range []string{backupIncompleteMarker, "wal.tmp"} {
+				if _, merr := os.Lstat(filepath.Join(srcDir, marker)); merr == nil {
+					return report, fmt.Errorf("%w: incomplete backup marker %q present without valid snapshot", ErrCorrupt, marker)
+				} else if !errors.Is(merr, os.ErrNotExist) {
+					return report, merr
+				}
+			}
 			// WAL-only salvage: fail closed if users/ is populated without a complete WAL starting at LSN 1 (B9).
 			hasUsers, uerr := hasUsersDirFiles(srcDir)
 			if uerr != nil {

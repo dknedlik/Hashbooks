@@ -617,6 +617,183 @@ func TestUserGenCorruptionMatrix(t *testing.T) {
 	}), 1, 1, 0, 0, 0, 0, nil)
 }
 
+func assertDecodedUserLibConsistent(t *testing.T, lib *userLibrary, desc userGenDesc, expUser uint32, expGen uint64, fileSize uint64) {
+	t.Helper()
+	if lib == nil || len(lib.books) < 1 || len(lib.reads) < 1 || len(lib.logs) < 1 {
+		t.Fatalf("decoded invalid library sentinels")
+	}
+	if desc.userID != expUser || desc.gen != expGen || desc.byteLen != fileSize {
+		t.Fatalf("descriptor mismatch: got (%d,%d,%d), want (%d,%d,%d)",
+			desc.userID, desc.gen, desc.byteLen, expUser, expGen, fileSize)
+	}
+	if desc.bookCount != uint32(len(lib.books)-1) ||
+		desc.readCount != uint32(len(lib.reads)-1) ||
+		desc.logCount != uint32(len(lib.logs)-1) ||
+		desc.jobCount != uint32(len(lib.jobs)) {
+		t.Fatalf("descriptor counts mismatch library slices: desc=%+v books=%d reads=%d logs=%d jobs=%d",
+			desc, len(lib.books)-1, len(lib.reads)-1, len(lib.logs)-1, len(lib.jobs))
+	}
+
+	var prevID uint32
+	seenWork := make(map[uint32]uint32, len(lib.books)-1)
+	for i := 1; i < len(lib.books); i++ {
+		b := lib.books[i]
+		if b.UserID != expUser || b.ID == 0 || b.ID <= prevID {
+			t.Fatalf("book slot %d invalid user/ID order: %+v (prev=%d)", i, b, prevID)
+		}
+		if err := b.Validate(); err != nil {
+			t.Fatalf("book %d failed Validate: %v", b.ID, err)
+		}
+		if _, dup := seenWork[b.WorkID]; dup {
+			t.Fatalf("duplicate WorkID %d in books", b.WorkID)
+		}
+		seenWork[b.WorkID] = uint32(i)
+		prevID = b.ID
+	}
+	if len(lib.byWork) != len(seenWork) {
+		t.Fatalf("byWork len %d != books %d", len(lib.byWork), len(seenWork))
+	}
+	for w, idx := range seenWork {
+		if lib.byWork[w] != idx {
+			t.Fatalf("byWork[%d]=%d, want %d", w, lib.byWork[w], idx)
+		}
+	}
+
+	prevID = 0
+	for i := 1; i < len(lib.reads); i++ {
+		r := lib.reads[i]
+		if r.UserID != expUser || r.ID == 0 || r.ID <= prevID {
+			t.Fatalf("read slot %d invalid user/ID order: %+v (prev=%d)", i, r, prevID)
+		}
+		if err := r.Validate(); err != nil {
+			t.Fatalf("read %d failed Validate: %v", r.ID, err)
+		}
+		pIdx, ok := lib.bookIndex(r.UserBookID)
+		if !ok || lib.books[pIdx].WorkID != r.WorkID {
+			t.Fatalf("orphan or mismatched read %d -> book %d", r.ID, r.UserBookID)
+		}
+		prevID = r.ID
+	}
+	if err := lib.bookReads.verify("book reads", len(lib.books), len(lib.reads), func(p, c uint32) bool {
+		return lib.reads[c].UserBookID == lib.books[p].ID
+	}); err != nil {
+		t.Fatalf("bookReads link error: %v", err)
+	}
+
+	prevID = 0
+	for i := 1; i < len(lib.logs); i++ {
+		l := lib.logs[i]
+		if l.ID == 0 || l.ID <= prevID {
+			t.Fatalf("log slot %d invalid ID order: %+v (prev=%d)", i, l, prevID)
+		}
+		if err := l.Validate(); err != nil {
+			t.Fatalf("log %d failed Validate: %v", l.ID, err)
+		}
+		if _, ok := lib.readIndex(l.ReadThroughID); !ok {
+			t.Fatalf("orphan log %d -> read %d", l.ID, l.ReadThroughID)
+		}
+		prevID = l.ID
+	}
+	if err := lib.readLogs.verify("read logs", len(lib.reads), len(lib.logs), func(p, c uint32) bool {
+		return lib.logs[c].ReadThroughID == lib.reads[p].ID
+	}); err != nil {
+		t.Fatalf("readLogs link error: %v", err)
+	}
+
+	for id, txt := range lib.bookText {
+		if txt.UserBookID != id || !hasBookText(txt) {
+			t.Fatalf("invalid bookText[%d]=%+v", id, txt)
+		}
+		if _, ok := lib.bookIndex(id); !ok {
+			t.Fatalf("orphan bookText %d", id)
+		}
+	}
+	for id, txt := range lib.reasons {
+		if txt == "" {
+			t.Fatalf("empty reason[%d]", id)
+		}
+		if _, ok := lib.readIndex(id); !ok {
+			t.Fatalf("orphan reason %d", id)
+		}
+	}
+	for id, txt := range lib.notes {
+		if txt == "" {
+			t.Fatalf("empty note[%d]", id)
+		}
+		if _, ok := lib.logIndex(id); !ok {
+			t.Fatalf("orphan note %d", id)
+		}
+	}
+
+	seenShelfNames := make(map[string]bool, len(lib.shelves))
+	for slot, sh := range lib.shelves {
+		if sh.Slot != slot || slot >= 64 {
+			t.Fatalf("invalid shelf slot %d: %+v", slot, sh)
+		}
+		if err := sh.Validate(); err != nil {
+			t.Fatalf("shelf %d failed Validate: %v", slot, err)
+		}
+		norm := normalizeName(sh.Name)
+		if seenShelfNames[norm] {
+			t.Fatalf("duplicate shelf name %q", sh.Name)
+		}
+		seenShelfNames[norm] = true
+	}
+
+	if len(lib.smartShelves) > model.MaxSmartShelves {
+		t.Fatalf("too many smart shelves: %d", len(lib.smartShelves))
+	}
+	prevID = 0
+	seenSmartNames := make(map[string]bool, len(lib.smartShelves))
+	for _, sh := range lib.smartShelves {
+		if sh.ID == 0 || sh.ID <= prevID || sh.ID > lib.nextSmartShelf {
+			t.Fatalf("invalid smart shelf ID order %+v (prev=%d next=%d)", sh, prevID, lib.nextSmartShelf)
+		}
+		if err := sh.Validate(); err != nil {
+			t.Fatalf("smart shelf %d failed Validate: %v", sh.ID, err)
+		}
+		norm := normalizeName(sh.Name)
+		if seenSmartNames[norm] {
+			t.Fatalf("duplicate smart shelf name %q", sh.Name)
+		}
+		seenSmartNames[norm] = true
+		prevID = sh.ID
+	}
+
+	prevID = 0
+	var activeImports uint32
+	for i := range lib.jobs {
+		j := lib.jobs[i]
+		if j.UserID != expUser || j.ID == 0 || j.ID <= prevID {
+			t.Fatalf("job slot %d invalid user/ID order: %+v (prev=%d)", i, j, prevID)
+		}
+		if err := j.Validate(); err != nil {
+			t.Fatalf("job %d failed Validate: %v", j.ID, err)
+		}
+		if isActiveImportStatus(j.Status) {
+			activeImports++
+		}
+		prevID = j.ID
+	}
+	if activeImports != desc.activeImportCount {
+		t.Fatalf("activeImportCount mismatch: got %d, desc %d", activeImports, desc.activeImportCount)
+	}
+
+	for jid, rm := range lib.rows {
+		if _, ok := lib.jobIndex(jid); !ok || len(rm) == 0 {
+			t.Fatalf("orphan or empty import row map for job %d", jid)
+		}
+		for ri, row := range rm {
+			if row.JobID != jid || row.RowIndex != ri || row.UserID != expUser {
+				t.Fatalf("import row key mismatch: jid=%d ri=%d row=%+v", jid, ri, row)
+			}
+			if err := row.Validate(); err != nil {
+				t.Fatalf("import row (%d,%d) failed Validate: %v", jid, ri, err)
+			}
+		}
+	}
+}
+
 func FuzzUserLibraryFileLoad(f *testing.F) {
 	seedDir := f.TempDir()
 	rich := buildRichUserLibrary(1)
@@ -631,17 +808,147 @@ func FuzzUserLibraryFileLoad(f *testing.F) {
 	check(f, writeUserGenFile(seedDir, 1, 2, 0, emptyLib, true))
 	emptyData := capture(os.ReadFile(userGenPath(seedDir, 1, 2))).must(f)
 
-	forged := slices.Clone(valid)
-	byteOrder.PutUint32(forged[28:32], math.MaxUint32)
-	forged = repairUserFileCRC(forged)
+	seqOnly := &userLibrary{
+		books:          make([]model.UserBook, 1),
+		reads:          make([]model.ReadThrough, 1),
+		logs:           make([]model.ProgressLog, 1),
+		nextSmartShelf: 42,
+	}
+	check(f, writeUserGenFile(seedDir, 1, 3, 7, seqOnly, true))
+	seqOnlyData := capture(os.ReadFile(userGenPath(seedDir, 1, 3))).must(f)
 
+	largeLib := buildLargeUserLibrary(7, 20)
+	check(f, writeUserGenFile(seedDir, 7, 4, 100, largeLib, true))
+	largeData := capture(os.ReadFile(userGenPath(seedDir, 7, 4))).must(f)
+
+	// Real Store -> deleted manual/smart shelves (tombstone gaps) + BCE work + active imports -> Compact().
+	realDir := f.TempDir()
+	rs := capture(Open(realDir, Options{DisableSync: true})).must(f)
+	rw := capture(rs.PutWork(model.Work{Title: "Odyssey", Year: -720, Moods: model.MoodAdventurous, Pace: model.PaceSlow, Focus: model.FocusCharacter})).must(f)
+	ru := capture(rs.CreateUser(model.User{Key: "fuzz-u", Handle: "fuzzu"})).must(f)
+	rb := capture(rs.PutUserBook(ru.ID, model.UserBook{WorkID: rw.ID, Status: model.StatusReading, Rating: 19, Shelves: 1 << 2, AddedAt: -10, UpdatedAt: 10})).must(f)
+	rr := capture(rs.PutReadThrough(ru.ID, model.ReadThrough{UserBookID: rb.ID, WorkID: rw.ID, Outcome: model.OutcomeDNF, StartedDate: 20240101, EndedDate: 20240102, DNFPercent: 15, DNFPages: 50})).must(f)
+	rl := capture(rs.AppendProgress(ru.ID, model.ProgressLog{ReadThroughID: rr.ID, LoggedAt: 100, Unit: model.UnitPages, Value: 50})).must(f)
+	check(f, rs.PutUserBookText(ru.ID, model.UserBookText{UserBookID: rb.ID, ReviewText: "r", PrivateNotes: "p", ContentWarningNote: "c"}))
+	check(f, rs.PutReadThroughReason(ru.ID, rr.ID, "why"))
+	check(f, rs.PutProgressNote(ru.ID, rl.ID, "n"))
+	check(f, rs.PutUserShelf(ru.ID, model.UserShelf{Slot: 1, Name: "Gone"}))
+	check(f, rs.DeleteUserShelf(ru.ID, 1))
+	check(f, rs.PutUserShelf(ru.ID, model.UserShelf{Slot: 2, Name: "Kept"}))
+	rsh := capture(rs.PutSmartShelf(ru.ID, model.SmartShelf{Name: "GoneSmart", ShelfSlot: -1})).must(f)
+	check(f, rs.DeleteSmartShelf(ru.ID, rsh.ID))
+	capture(rs.PutSmartShelf(ru.ID, model.SmartShelf{Name: "KeptSmart", ShelfSlot: 2})).must(f)
+	rj := capture(rs.PutImportJob(ru.ID, model.ImportJob{Source: model.ImportGoodreadsCSV, Status: model.ImportPending, TotalRows: 1, CreatedAt: 1})).must(f)
+	check(f, rs.PutImportRow(ru.ID, model.ImportRow{JobID: rj.ID, RowIndex: 0, UserID: ru.ID, Status: model.ImportRowPending, RawTitle: "Odyssey", RawJSON: `{"a":1}`}))
+	check(f, rs.Compact())
+	rs.genMu.Lock()
+	rDesc := rs.currentGens[ru.ID]
+	rs.genMu.Unlock()
+	check(f, rs.Close())
+	realUserData := capture(os.ReadFile(userGenPath(realDir, rDesc.userID, rDesc.gen))).must(f)
+
+	// Valid multi-entity seeds.
 	f.Add(valid, false)
 	f.Add(valid, true)
 	f.Add(emptyData, false)
+	f.Add(seqOnlyData, false)
+	f.Add(largeData, false)
+	f.Add(realUserData, false)
+
+	// Boundary & hostile header/framing seeds.
+	f.Add([]byte{}, false)
 	f.Add(valid[:userFileHeader-1], false)
 	f.Add(valid[:len(valid)-1], false)
-	f.Add(forged, true)
-	f.Add([]byte{}, false)
+	f.Add(append(slices.Clone(valid), 0x42), false)
+
+	badMagic := slices.Clone(valid)
+	copy(badMagic[0:4], "BAD!")
+	f.Add(repairUserFileCRC(badMagic), true)
+
+	badVer := slices.Clone(valid)
+	byteOrder.PutUint16(badVer[4:6], 2)
+	f.Add(repairUserFileCRC(badVer), true)
+
+	badFlags := slices.Clone(valid)
+	byteOrder.PutUint16(badFlags[6:8], 1)
+	f.Add(repairUserFileCRC(badFlags), true)
+
+	badReserved := slices.Clone(valid)
+	badReserved[52] = 1
+	badReserved[63] = 0x80
+	f.Add(repairUserFileCRC(badReserved), true)
+
+	for _, off := range []int{28, 32, 36, 40} {
+		forged := slices.Clone(valid)
+		byteOrder.PutUint32(forged[off:off+4], math.MaxUint32)
+		f.Add(repairUserFileCRC(forged), true)
+	}
+
+	badActive := slices.Clone(valid)
+	byteOrder.PutUint32(badActive[48:52], 99)
+	f.Add(repairUserFileCRC(badActive), true)
+
+	// Semantic & TLV hostility seeds.
+	rawPZU := func(books, reads, logs, jobs, smartNext, active uint32, recs []struct {
+		op      byte
+		payload []byte
+	}) []byte {
+		var buf bytes.Buffer
+		var hdr [userFileHeader]byte
+		copy(hdr[0:4], userFileMagic)
+		byteOrder.PutUint16(hdr[4:6], userFileVersion)
+		byteOrder.PutUint32(hdr[8:12], 1)
+		byteOrder.PutUint64(hdr[12:20], 1)
+		byteOrder.PutUint64(hdr[20:28], 10)
+		byteOrder.PutUint32(hdr[28:32], books)
+		byteOrder.PutUint32(hdr[32:36], reads)
+		byteOrder.PutUint32(hdr[36:40], logs)
+		byteOrder.PutUint32(hdr[40:44], jobs)
+		byteOrder.PutUint32(hdr[44:48], smartNext)
+		byteOrder.PutUint32(hdr[48:52], active)
+		buf.Write(hdr[:])
+		for _, r := range recs {
+			var rh [recHeader]byte
+			rh[0] = r.op
+			byteOrder.PutUint32(rh[1:], uint32(len(r.payload)))
+			buf.Write(rh[:])
+			buf.Write(r.payload)
+		}
+		var tr [crcSize]byte
+		byteOrder.PutUint32(tr[:], crc32.ChecksumIEEE(buf.Bytes()))
+		buf.Write(tr[:])
+		return buf.Bytes()
+	}
+	type rawRec = struct {
+		op      byte
+		payload []byte
+	}
+	mustEnc := func(v any) []byte { return capture(encode(nil, v)).must(f) }
+	b1 := model.UserBook{ID: 1, UserID: 1, WorkID: 10, Status: model.StatusReading}
+	b2 := model.UserBook{ID: 2, UserID: 1, WorkID: 20, Status: model.StatusReading}
+	r1 := model.ReadThrough{ID: 1, UserBookID: 1, UserID: 1, WorkID: 10, Outcome: model.OutcomeFinished}
+	l1 := model.ProgressLog{ID: 1, ReadThroughID: 1, Unit: model.UnitPages, Value: 10}
+
+	// Duplicate TLV tag, unknown TLV tag, truncated varint.
+	dupBook := append(mustEnc(&b1), 1, 1, 1)
+	f.Add(rawPZU(1, 0, 0, 0, 0, 0, []rawRec{{opBook, dupBook}}), true)
+	unkBook := append(mustEnc(&b1), 200, 1, 0x7f)
+	f.Add(rawPZU(1, 0, 0, 0, 0, 0, []rawRec{{opBook, unkBook}}), true)
+	f.Add(rawPZU(1, 0, 0, 0, 0, 0, []rawRec{{opBook, []byte{1, 0x80}}}), true)
+	// Invalid opcodes (catalog/account/snapshot-only/tombstone).
+	for _, badOp := range []byte{opWork, opAuthIdentity, opSmartShelfSeq, opDeleteUserShelf, opDeleteSmartShelf, recGlobalSeq, recUserGen} {
+		f.Add(rawPZU(0, 0, 0, 0, 0, 0, []rawRec{{badOp, []byte{1, 1, 1}}}), true)
+	}
+	// Unsorted IDs & missing parent refs & opLog tag 6.
+	f.Add(rawPZU(2, 0, 0, 0, 0, 0, []rawRec{{opBook, mustEnc(&b2)}, {opBook, mustEnc(&b1)}}), true)
+	f.Add(rawPZU(0, 1, 0, 0, 0, 0, []rawRec{{opRead, mustEnc(&r1)}}), true)
+	f.Add(rawPZU(1, 1, 1, 0, 0, 0, []rawRec{
+		{opBook, mustEnc(&b1)}, {opRead, mustEnc(&r1)},
+		{opLog, mustEnc(&logRecord{ProgressLog: l1, user: 1})},
+	}), true)
+	f.Add(rawPZU(0, 0, 0, 0, 0, 0, []rawRec{{opUserBookText, mustEnc(&bookTextRecord{user: 1, UserBookText: model.UserBookText{UserBookID: 99, ReviewText: "orphan"}})}}), true)
+	f.Add(rawPZU(0, 0, 0, 0, 0, 0, []rawRec{{opReadThroughReason, mustEnc(&libraryNote{user: 1, id: 99, text: "orphan"})}}), true)
+	f.Add(rawPZU(0, 0, 0, 0, 0, 0, []rawRec{{opProgressNote, mustEnc(&libraryNote{user: 1, id: 99, text: "orphan"})}}), true)
 
 	f.Fuzz(func(t *testing.T, data []byte, repairCRC bool) {
 		var expUser uint32 = 1
@@ -661,21 +968,42 @@ func FuzzUserLibraryFileLoad(f *testing.F) {
 		if end := len(data) - crcSize; end >= userFileHeader {
 			validCRC = byteOrder.Uint32(data[end:]) == crc32.ChecksumIEEE(data[:end])
 		}
-		p := filepath.Join(t.TempDir(), "u.bin")
-		check(t, os.WriteFile(p, data, 0600))
-		lib, _, err := readUserGenFile(p, expUser, expGen, 0, 0, 0, 0, nil)
+		lib, desc, err := decodeUserGenReader(bytes.NewReader(data), int64(len(data)), expUser, expGen, nil, false, 0, 0, 0, 0, nil)
 		if !validCRC || err != nil {
 			expect(t, err, ErrCorrupt)
 			return
 		}
-		if lib == nil || len(lib.books) < 1 || len(lib.reads) < 1 || len(lib.logs) < 1 {
-			t.Fatalf("decoded invalid library sentinels")
+		assertDecodedUserLibConsistent(t, lib, desc, expUser, expGen, uint64(len(data)))
+
+		// Descriptor mismatch checks must reject any tampered identity/size/CRC/count.
+		for _, bad := range []userGenDesc{
+			func() userGenDesc { d := desc; d.byteLen++; return d }(),
+			func() userGenDesc { d := desc; d.crc32 ^= 1; return d }(),
+			func() userGenDesc { d := desc; d.includedLSN++; return d }(),
+			func() userGenDesc { d := desc; d.activeImportCount++; return d }(),
+		} {
+			if _, _, derr := decodeUserGenReader(bytes.NewReader(data), int64(len(data)), expUser, expGen, &bad, false, 0, 0, 0, 0, nil); !errors.Is(derr, ErrCorrupt) {
+				t.Fatalf("expected ErrCorrupt for mismatched descriptor %+v, got %v", bad, derr)
+			}
 		}
-		// Any accepted library must re-encode cleanly.
+
+		// Any accepted library must re-encode cleanly and round-trip identically.
 		var out bytes.Buffer
-		if _, err := encodeUserGenStream(&out, expUser, expGen, 0, lib); err != nil {
+		reDesc, err := encodeUserGenStream(&out, expUser, expGen, desc.includedLSN, lib)
+		if err != nil {
 			t.Fatalf("re-encoding decoded fuzzed library failed: %v", err)
 		}
+		if reDesc.bookCount != desc.bookCount || reDesc.readCount != desc.readCount ||
+			reDesc.logCount != desc.logCount || reDesc.jobCount != desc.jobCount ||
+			reDesc.activeImportCount != desc.activeImportCount {
+			t.Fatalf("re-encoded descriptor counts mismatch: got %+v, want %+v", reDesc, desc)
+		}
+		reBytes := out.Bytes()
+		lib2, _, err := decodeUserGenReader(bytes.NewReader(reBytes), int64(len(reBytes)), expUser, expGen, &reDesc, false, 0, 0, 0, 0, nil)
+		if err != nil {
+			t.Fatalf("re-decoding re-encoded library failed: %v", err)
+		}
+		assertUserLibsEqual(t, lib2, lib)
 	})
 }
 

@@ -201,10 +201,12 @@ func Open(dir string, opts Options) (*Store, error) {
 		}
 	}()
 	// Reject interrupted backups BEFORE any temp cleanup.
-	if _, err := os.Lstat(filepath.Join(dir, backupIncompleteMarker)); err == nil {
-		return nil, fmt.Errorf("%w: incomplete backup marker %q present", ErrCorrupt, backupIncompleteMarker)
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return nil, err
+	for _, name := range []string{backupIncompleteMarker, "wal.tmp"} {
+		if _, err := os.Lstat(filepath.Join(dir, name)); err == nil {
+			return nil, fmt.Errorf("%w: incomplete backup marker %q present", ErrCorrupt, name)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
 	}
 	// Reject symlinked users/ root BEFORE any cleanup or traversal (B12).
 	if _, err := checkRealDir(filepath.Join(dir, "users")); err != nil {

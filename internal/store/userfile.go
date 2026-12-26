@@ -3,6 +3,7 @@ package store
 import (
 	"bufio"
 	"cmp"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash"
@@ -752,6 +753,7 @@ func verifyUserGenFileStructural(path string, expected userGenDesc) error {
 		jobCount:          byteOrder.Uint32(hdr[40:44]),
 		activeImportCount: byteOrder.Uint32(hdr[48:52]),
 	}
+	smartShelfNext := byteOrder.Uint32(hdr[44:48])
 	want := expected
 	want.crc32 = 0
 	if got != want {
@@ -762,13 +764,15 @@ func verifyUserGenFileStructural(path string, expected userGenDesc) error {
 	}
 
 	var (
-		recHdr         [recHeader]byte
-		payload        []byte
-		currentSection uint8
-		seenBooks      uint32
-		seenReads      uint32
-		seenLogs       uint32
-		seenJobs       uint32
+		recHdr            [recHeader]byte
+		payload           []byte
+		currentSection    uint8
+		seenBooks         uint32
+		seenReads         uint32
+		seenLogs          uint32
+		seenJobs          uint32
+		seenActiveImports uint32
+		lastSmartID       uint32
 	)
 	for limited.N != 0 {
 		if _, err := io.ReadFull(tr, recHdr[:]); err != nil {
@@ -788,8 +792,8 @@ func verifyUserGenFileStructural(path string, expected userGenDesc) error {
 		if _, err := io.ReadFull(tr, payload); err != nil {
 			return fmt.Errorf("%w: PZU1 record body: %v", ErrCorrupt, err)
 		}
-		if !validateTLVFraming(payload) {
-			return fmt.Errorf("%w: PZU1 record type %d TLV framing", ErrCorrupt, op)
+		if !validatePZU1RecordStructural(op, payload, smartShelfNext, &lastSmartID, &seenActiveImports) {
+			return fmt.Errorf("%w: PZU1 record type %d structural TLV validation", ErrCorrupt, op)
 		}
 		switch op {
 		case opBook:
@@ -814,7 +818,7 @@ func verifyUserGenFileStructural(path string, expected userGenDesc) error {
 			}
 		}
 	}
-	if seenBooks != got.bookCount || seenReads != got.readCount || seenLogs != got.logCount || seenJobs != got.jobCount {
+	if seenBooks != got.bookCount || seenReads != got.readCount || seenLogs != got.logCount || seenJobs != got.jobCount || seenActiveImports != got.activeImportCount {
 		return fmt.Errorf("%w: PZU1 count mismatch", ErrCorrupt)
 	}
 	var trailer [crcSize]byte
@@ -826,6 +830,85 @@ func verifyUserGenFileStructural(path string, expected userGenDesc) error {
 		return fmt.Errorf("%w: PZU1 checksum mismatch", ErrCorrupt)
 	}
 	return nil
+}
+
+func pzu1KnownTagLimit(op byte) int {
+	switch op {
+	case opBook:
+		return 18
+	case opRead:
+		return 10
+	case opLog:
+		return 5
+	case opUserBookText:
+		return 5
+	case opReadThroughReason, opProgressNote, opUserShelf:
+		return 3
+	case opSmartShelf:
+		return 23
+	case opImportJob:
+		return 11
+	case opImportRow:
+		return 12
+	default:
+		return 0
+	}
+}
+
+// validatePZU1RecordStructural validates TLV framing, rejects duplicate known tags
+// (using a zero-allocation uint64 bitmask), rejects WAL-only opLog tag 6, checks
+// smartShelf ID ordering against smartShelfNext, and tallies active import jobs —
+// all in O(1) RAM with zero heap allocations.
+func validatePZU1RecordStructural(op byte, src []byte, smartShelfNext uint32, lastSmartID, seenActiveImports *uint32) bool {
+	knownMax := pzu1KnownTagLimit(op)
+	var (
+		seen      uint64
+		smartID   uint32
+		jobStatus model.ImportJobStatus
+	)
+	for len(src) != 0 {
+		tag := int(src[0])
+		value, rest, ok := lengthValue(src[1:])
+		if !ok || tag == 0 {
+			return false
+		}
+		src = rest
+		if op == opLog && tag == 6 {
+			return false
+		}
+		if tag <= knownMax {
+			bit := uint64(1) << (tag - 1)
+			if seen&bit != 0 {
+				return false
+			}
+			seen |= bit
+		}
+		if op == opSmartShelf && tag == 2 {
+			num, n := binary.Uvarint(value)
+			if n <= 0 || n != len(value) || num > math.MaxUint32 {
+				return false
+			}
+			smartID = uint32(num)
+		} else if op == opImportJob && tag == 4 {
+			num, n := binary.Uvarint(value)
+			if n <= 0 || n != len(value) || num > uint64(model.ImportFailed) {
+				return false
+			}
+			jobStatus = model.ImportJobStatus(num)
+		}
+	}
+	switch op {
+	case opSmartShelf:
+		if smartID == 0 || smartID <= *lastSmartID || smartID > smartShelfNext {
+			return false
+		}
+		*lastSmartID = smartID
+	case opImportJob:
+		if jobStatus == model.ImportPending || jobStatus == model.ImportRunning {
+			*seenActiveImports++
+		}
+	}
+	return true
 }
 
 // readUserGenFile loads and strictly validates an immutable PZU1 generation file

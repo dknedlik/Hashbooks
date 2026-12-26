@@ -504,27 +504,90 @@ func (s *Store) maxConcurrentFlushes() int {
 
 func (s *Store) preflushDirtyUsers(forceSync bool) (map[userGenKey]struct{}, error) {
 	ids := s.snapshotDirtyUserIDs()
-	var flushed map[userGenKey]struct{}
-	for _, uid := range ids {
-		s.libsMu.RLock()
-		var slot *userSlot
-		if exists(uid, len(s.libs)) {
-			slot = s.libs[uid]
-		}
-		s.libsMu.RUnlock()
-		if slot == nil {
-			continue
-		}
-		desc, err := s.flushSlot(slot, false, false, true, forceSync)
-		if err != nil {
-			return nil, err
-		}
-		if desc.gen != 0 {
-			if flushed == nil {
-				flushed = make(map[userGenKey]struct{}, len(ids))
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	workers := min(len(ids), s.maxConcurrentFlushes())
+	if workers <= 1 {
+		var flushed map[userGenKey]struct{}
+		for _, uid := range ids {
+			s.libsMu.RLock()
+			var slot *userSlot
+			if exists(uid, len(s.libs)) {
+				slot = s.libs[uid]
 			}
-			flushed[userGenKey{userID: desc.userID, gen: desc.gen}] = struct{}{}
+			s.libsMu.RUnlock()
+			if slot == nil {
+				continue
+			}
+			desc, err := s.flushSlot(slot, false, false, true, forceSync)
+			if err != nil {
+				return nil, err
+			}
+			if desc.gen != 0 {
+				if flushed == nil {
+					flushed = make(map[userGenKey]struct{}, len(ids))
+				}
+				flushed[userGenKey{userID: desc.userID, gen: desc.gen}] = struct{}{}
+			}
 		}
+		return flushed, nil
+	}
+
+	var (
+		nextIdx  atomic.Int64
+		failed   atomic.Bool
+		mu       sync.Mutex
+		firstErr error
+		flushed  map[userGenKey]struct{}
+		wg       sync.WaitGroup
+	)
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				if failed.Load() {
+					return
+				}
+				i := int(nextIdx.Add(1) - 1)
+				if i >= len(ids) {
+					return
+				}
+				uid := ids[i]
+				s.libsMu.RLock()
+				var slot *userSlot
+				if exists(uid, len(s.libs)) {
+					slot = s.libs[uid]
+				}
+				s.libsMu.RUnlock()
+				if slot == nil {
+					continue
+				}
+				desc, err := s.flushSlot(slot, false, false, true, forceSync)
+				if err != nil {
+					failed.Store(true)
+					mu.Lock()
+					if firstErr == nil {
+						firstErr = err
+					}
+					mu.Unlock()
+					return
+				}
+				if desc.gen != 0 {
+					mu.Lock()
+					if flushed == nil {
+						flushed = make(map[userGenKey]struct{}, len(ids))
+					}
+					flushed[userGenKey{userID: desc.userID, gen: desc.gen}] = struct{}{}
+					mu.Unlock()
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
 	}
 	return flushed, nil
 }

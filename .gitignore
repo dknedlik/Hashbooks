@@ -24,6 +24,10 @@ covers/
 *.wal
 *.bin
 !/internal/store/testdata/v1_golden/snapshot.bin
+!/internal/store/testdata/v2_golden/snapshot.bin
+!/internal/store/testdata/v2_golden/users/
+!/internal/store/testdata/v2_golden/users/*/
+!/internal/store/testdata/v2_golden/users/*/*.bin
 !/internal/olarchive/testdata/v1_golden/*.bin
 *.tmp
 
