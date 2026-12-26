@@ -72,7 +72,7 @@ const (
 	csrfHiddenInputMarker   = `name="csrf" value="`
 	maxLogoutCSRFFormSearch = 512
 	maxReserveCandidates    = 64
-	maxMCPReadBodyBytes     = 64 << 10
+	maxMCPReadBodyBytes     = 512 << 10
 	defaultProgressNote     = "load-test"
 	defaultReviewText       = "Solid read with crisp pacing and memorable characters."
 	upperHexDigits          = "0123456789ABCDEF"
@@ -1210,14 +1210,28 @@ func (w *WorkloadImpl) buildWriteBookShelves(vu *VUState, userIdx int, secret [3
 	if workID == 0 {
 		return w.fallbackOwnedWrite(vu, userIdx, secret, cookie, baseURL, spec)
 	}
-	slot := uint64(vu.RNG.IntN(4)) // 0..3
+	var slot int
+	hasShelf := false
+	switch w.corpus.Users[userIdx].Bucket {
+	case BucketAvid:
+		slot = vu.RNG.IntN(2)
+		hasShelf = true
+	case BucketPower:
+		slot = vu.RNG.IntN(4)
+		hasShelf = true
+	case BucketWhale:
+		slot = vu.RNG.IntN(6)
+		hasShelf = true
+	}
 	owned := ownedFormats[vu.RNG.IntN(len(ownedFormats))]
 	action := bookCSRFAction(workID, "shelves")
 	csrf := service.SignCSRF(secret, action)
 
 	buf := vu.Scratch[:0]
 	buf = appendFormField(buf, true, "csrf", csrf)
-	buf = appendFormFieldUint(buf, false, "shelf", slot)
+	if hasShelf {
+		buf = appendFormFieldUint(buf, false, "shelf", uint64(slot))
+	}
 	buf = appendFormField(buf, false, "owned", owned)
 	vu.Scratch = buf
 
@@ -1390,7 +1404,7 @@ func (w *WorkloadImpl) buildMCP(vu *VUState, userIdx int, spec *RequestSpec) err
 		case 1:
 			buf = append(buf, `list_books","arguments":{"limit":25}}}`...)
 		default:
-			workID := w.pickUserOrPopularWork(mcpUserIdx, rng)
+			workID := w.pickOwnedWork(mcpUserIdx, rng)
 			if workID == 0 {
 				buf = append(buf, `list_books","arguments":{"limit":25}}}`...)
 			} else {
