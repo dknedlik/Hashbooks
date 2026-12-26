@@ -43,8 +43,13 @@ const (
 	// WAL-only atomic user-library batch record (never valid in snapshots or PZU1).
 	opBatch
 
-	maxPayload  = 16 << 20
-	maxBatchOps = 8
+	maxPayload = 16 << 20
+	// maxBatchOps bounds the sub-operation count in a single WAL opBatch frame.
+	// Compatibility note (H3): readers at this version accept older WALs whose
+	// opBatch frames contain <= 8 sub-ops, whereas older readers and salvage
+	// utilities built with maxBatchOps == 8 reject opBatch frames with > 8 sub-ops.
+	maxBatchOps    = 256
+	inlineBatchOps = 8
 )
 
 var byteOrder = binary.LittleEndian
@@ -97,7 +102,11 @@ func decodeBatchPayload(payload []byte, dst []rawBatchSubOp) ([]rawBatchSubOp, e
 		return nil, ErrCorrupt
 	}
 	rest := payload[n:]
-	dst = dst[:0]
+	if cap(dst) < int(count) {
+		dst = make([]rawBatchSubOp, 0, count)
+	} else {
+		dst = dst[:0]
+	}
 	for range count {
 		if len(rest) == 0 {
 			return nil, ErrCorrupt
@@ -120,7 +129,7 @@ func decodeBatchPayload(payload []byte, dst []rawBatchSubOp) ([]rawBatchSubOp, e
 }
 
 func validateBatchPayloadTLV(payload []byte) error {
-	var subsBuf [maxBatchOps]rawBatchSubOp
+	var subsBuf [inlineBatchOps]rawBatchSubOp
 	subs, err := decodeBatchPayload(payload, subsBuf[:0])
 	if err != nil {
 		return fmt.Errorf("batch framing: %w", err)
@@ -712,7 +721,7 @@ func (s *Store) applyPayloadLSN(op byte, payload []byte, snapshot bool, sparseLa
 				return err
 			}
 		}
-		return s.putBook(op, &v, mutation{mode: recovery, lsn: lsn})
+		return s.putBook(op, &v, mutation{mode: recovery, lsn: lsn}, nil)
 	case opRead:
 		var v model.ReadThrough
 		c.read(&v)
@@ -724,7 +733,7 @@ func (s *Store) applyPayloadLSN(op byte, payload []byte, snapshot bool, sparseLa
 				return err
 			}
 		}
-		return s.putRead(op, &v, mutation{mode: recovery, lsn: lsn})
+		return s.putRead(op, &v, mutation{mode: recovery, lsn: lsn}, nil)
 	case opLog:
 		v, seenUser, err := decodeLogRecord(payload)
 		if err != nil || (snapshot && (seenUser || uint64(v.ID) != uint64(s.maxLogID)+1)) {
@@ -735,7 +744,7 @@ func (s *Store) applyPayloadLSN(op byte, payload []byte, snapshot bool, sparseLa
 				return err
 			}
 		}
-		return s.putLogValue(&v.ProgressLog, v.user, seenUser, nil, mutation{mode: recovery, lsn: lsn})
+		return s.putLogValue(&v.ProgressLog, v.user, seenUser, nil, mutation{mode: recovery, lsn: lsn}, nil)
 	case opWorkMeta:
 		var v model.WorkMeta
 		c.record(&v)
@@ -773,7 +782,7 @@ func (s *Store) applyPayloadLSN(op byte, payload []byte, snapshot bool, sparseLa
 // WAL frame BEFORE applying any mutation to Store state, ensuring strict
 // all-or-nothing recovery and salvage semantics (B1).
 func (s *Store) applyBatchPayloadLSN(payload []byte, lsn uint64) error {
-	var subsBuf [maxBatchOps]rawBatchSubOp
+	var subsBuf [inlineBatchOps]rawBatchSubOp
 	subs, err := decodeBatchPayload(payload, subsBuf[:0])
 	if err != nil {
 		return err
@@ -782,9 +791,13 @@ func (s *Store) applyBatchPayloadLSN(payload []byte, lsn uint64) error {
 		op  byte
 		rec any
 	}
-	var decoded [maxBatchOps]decodedSub
+	var decodedBuf [inlineBatchOps]decodedSub
+	decoded := decodedBuf[:0]
+	if len(subs) > len(decodedBuf) {
+		decoded = make([]decodedSub, 0, len(subs))
+	}
 	var batchUser uint32
-	for i, sub := range subs {
+	for _, sub := range subs {
 		rec, u, derr := decodeBatchSubRecord(sub.op, sub.payload)
 		if derr != nil {
 			return derr
@@ -794,7 +807,7 @@ func (s *Store) applyBatchPayloadLSN(payload []byte, lsn uint64) error {
 		} else if u != batchUser {
 			return ErrCorrupt
 		}
-		decoded[i] = decodedSub{op: sub.op, rec: rec}
+		decoded = append(decoded, decodedSub{op: sub.op, rec: rec})
 	}
 	if batchUser == 0 || !exists(batchUser, len(s.libs)) {
 		return ErrCorrupt
@@ -823,8 +836,8 @@ func (s *Store) applyBatchPayloadLSN(payload []byte, lsn uint64) error {
 		case opImportJob:
 			added = addedJob
 		}
-		m := mutation{mode: staging, user: batchUser, added: added, slot: slot, stage: &stage}
-		if err := s.mutate(sub.op, sub.rec, m); err != nil {
+		m := mutation{mode: staging, user: batchUser, added: added, slot: slot}
+		if err := s.mutateStaged(sub.op, sub.rec, m, &stage); err != nil {
 			return err
 		}
 		switch v := sub.rec.(type) {

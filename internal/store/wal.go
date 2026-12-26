@@ -54,17 +54,34 @@ const (
 )
 
 type batchSubOp struct {
-	op         byte
-	record     any
-	linkParent uint8
-	staged     bool
-	allocated  bool
-	linkedID   bool
+	op                   byte
+	record               any
+	linkParent           uint8
+	requireCommittedBook bool
+	staged               bool
+	allocated            bool
+	linkedID             bool
 }
 
 type batchCommit struct {
-	ops [maxBatchOps]batchSubOp
-	n   uint8
+	inline   [inlineBatchOps]batchSubOp
+	inlineN  int
+	overflow []batchSubOp
+}
+
+func (bc *batchCommit) init(ops []batchSubOp) {
+	if len(ops) <= len(bc.inline) {
+		bc.inlineN = copy(bc.inline[:], ops)
+		return
+	}
+	bc.overflow = slices.Clone(ops)
+}
+
+func (bc *batchCommit) ops() []batchSubOp {
+	if bc.overflow != nil {
+		return bc.overflow
+	}
+	return bc.inline[:bc.inlineN]
 }
 
 type commitReq struct {
@@ -93,48 +110,83 @@ type stagedRowKey struct {
 // batchStage tracks intra-batch staged entities during live M6 staging and
 // opBatch recovery pre-validation so multi-op batches validate completely
 // before any WAL append or in-memory mutation.
+//
+// Small inline backing arrays + counts keep 1-4 op live commits stack-allocated
+// (zero self-referential slices) while overflow slices support up to
+// maxBatchOps (256) without dropping any validation checks.
 type batchStage struct {
 	recoveryCheck bool
-	books         [maxBatchOps]model.UserBook
-	bookN         int
-	reads         [maxBatchOps]model.ReadThrough
-	readN         int
-	logs          [maxBatchOps]logRecord
-	logN          int
-	jobs          [maxBatchOps]model.ImportJob
-	jobN          int
-	shelves       [maxBatchOps]stagedShelf
-	shelfN        int
-	smartInit     bool
-	smartShelves  []model.SmartShelf
-	nextSmart     uint32
-	rows          map[stagedRowKey]model.ImportRow
+
+	booksInline   [4]model.UserBook
+	booksInlineN  int
+	booksOverflow []model.UserBook
+
+	readsInline   [4]model.ReadThrough
+	readsInlineN  int
+	readsOverflow []model.ReadThrough
+
+	logsInline   [4]logRecord
+	logsInlineN  int
+	logsOverflow []logRecord
+
+	jobsInline   [2]model.ImportJob
+	jobsInlineN  int
+	jobsOverflow []model.ImportJob
+
+	shelvesInline   [4]stagedShelf
+	shelvesInlineN  int
+	shelvesOverflow []stagedShelf
+
+	smartInit    bool
+	smartShelves []model.SmartShelf
+	nextSmart    uint32
+	rows         map[stagedRowKey]model.ImportRow
 }
 
 func (st *batchStage) addBook(b model.UserBook) {
-	if st.bookN < len(st.books) {
-		st.books[st.bookN] = b
-		st.bookN++
+	if st.booksInlineN < len(st.booksInline) {
+		st.booksInline[st.booksInlineN] = b
+		st.booksInlineN++
+		return
 	}
+	st.booksOverflow = append(st.booksOverflow, b)
+}
+
+func (st *batchStage) bookCount() int {
+	return st.booksInlineN + len(st.booksOverflow)
+}
+
+func (st *batchStage) bookAt(i int) model.UserBook {
+	if i < st.booksInlineN {
+		return st.booksInline[i]
+	}
+	return st.booksOverflow[i-st.booksInlineN]
 }
 
 func (st *batchStage) findBook(id uint32) (model.UserBook, bool) {
-	for i := st.bookN - 1; i >= 0; i-- {
-		if st.books[i].ID == id {
-			return st.books[i], true
+	for i := len(st.booksOverflow) - 1; i >= 0; i-- {
+		if st.booksOverflow[i].ID == id {
+			return st.booksOverflow[i], true
+		}
+	}
+	for i := st.booksInlineN - 1; i >= 0; i-- {
+		if st.booksInline[i].ID == id {
+			return st.booksInline[i], true
 		}
 	}
 	return model.UserBook{}, false
 }
 
 func (st *batchStage) bookWorkConflict(workID, selfID uint32, lib *userLibrary) bool {
-	// Check latest staged version of every book in the batch.
-	for i := st.bookN - 1; i >= 0; i-- {
-		id := st.books[i].ID
+	// Check latest staged version of every book in the batch across inline + overflow.
+	total := st.bookCount()
+	for i := total - 1; i >= 0; i-- {
+		b := st.bookAt(i)
+		id := b.ID
 		// Only inspect the most recent staged entry for this book ID.
 		latest := true
-		for k := i + 1; k < st.bookN; k++ {
-			if st.books[k].ID == id {
+		for k := i + 1; k < total; k++ {
+			if st.bookAt(k).ID == id {
 				latest = false
 				break
 			}
@@ -142,7 +194,7 @@ func (st *batchStage) bookWorkConflict(workID, selfID uint32, lib *userLibrary) 
 		if !latest {
 			continue
 		}
-		if st.books[i].WorkID == workID && id != selfID {
+		if b.WorkID == workID && id != selfID {
 			return true
 		}
 	}
@@ -159,24 +211,36 @@ func (st *batchStage) bookWorkConflict(workID, selfID uint32, lib *userLibrary) 
 }
 
 func (st *batchStage) addRead(r model.ReadThrough) {
-	if st.readN < len(st.reads) {
-		st.reads[st.readN] = r
-		st.readN++
+	if st.readsInlineN < len(st.readsInline) {
+		st.readsInline[st.readsInlineN] = r
+		st.readsInlineN++
+		return
 	}
+	st.readsOverflow = append(st.readsOverflow, r)
 }
 
 func (st *batchStage) findRead(id uint32) (model.ReadThrough, bool) {
-	for i := st.readN - 1; i >= 0; i-- {
-		if st.reads[i].ID == id {
-			return st.reads[i], true
+	for i := len(st.readsOverflow) - 1; i >= 0; i-- {
+		if st.readsOverflow[i].ID == id {
+			return st.readsOverflow[i], true
+		}
+	}
+	for i := st.readsInlineN - 1; i >= 0; i-- {
+		if st.readsInline[i].ID == id {
+			return st.readsInline[i], true
 		}
 	}
 	return model.ReadThrough{}, false
 }
 
 func (st *batchStage) hasReadForBook(bookID uint32) bool {
-	for i := range st.readN {
-		if st.reads[i].UserBookID == bookID {
+	for i := range st.readsInlineN {
+		if st.readsInline[i].UserBookID == bookID {
+			return true
+		}
+	}
+	for i := range st.readsOverflow {
+		if st.readsOverflow[i].UserBookID == bookID {
 			return true
 		}
 	}
@@ -184,50 +248,79 @@ func (st *batchStage) hasReadForBook(bookID uint32) bool {
 }
 
 func (st *batchStage) addLog(l logRecord) {
-	if st.logN < len(st.logs) {
-		st.logs[st.logN] = l
-		st.logN++
+	if st.logsInlineN < len(st.logsInline) {
+		st.logsInline[st.logsInlineN] = l
+		st.logsInlineN++
+		return
 	}
+	st.logsOverflow = append(st.logsOverflow, l)
 }
 
 func (st *batchStage) findLog(id uint32) (logRecord, bool) {
-	for i := st.logN - 1; i >= 0; i-- {
-		if st.logs[i].ID == id {
-			return st.logs[i], true
+	for i := len(st.logsOverflow) - 1; i >= 0; i-- {
+		if st.logsOverflow[i].ID == id {
+			return st.logsOverflow[i], true
+		}
+	}
+	for i := st.logsInlineN - 1; i >= 0; i-- {
+		if st.logsInline[i].ID == id {
+			return st.logsInline[i], true
 		}
 	}
 	return logRecord{}, false
 }
 
 func (st *batchStage) addJob(j model.ImportJob) {
-	if st.jobN < len(st.jobs) {
-		st.jobs[st.jobN] = j
-		st.jobN++
+	if st.jobsInlineN < len(st.jobsInline) {
+		st.jobsInline[st.jobsInlineN] = j
+		st.jobsInlineN++
+		return
 	}
+	st.jobsOverflow = append(st.jobsOverflow, j)
 }
 
 func (st *batchStage) findJob(id uint32) (model.ImportJob, bool) {
-	for i := st.jobN - 1; i >= 0; i-- {
-		if st.jobs[i].ID == id {
-			return st.jobs[i], true
+	for i := len(st.jobsOverflow) - 1; i >= 0; i-- {
+		if st.jobsOverflow[i].ID == id {
+			return st.jobsOverflow[i], true
+		}
+	}
+	for i := st.jobsInlineN - 1; i >= 0; i-- {
+		if st.jobsInline[i].ID == id {
+			return st.jobsInline[i], true
 		}
 	}
 	return model.ImportJob{}, false
 }
 
 func (st *batchStage) addShelf(slot uint8, name string, keep bool) {
-	if st.shelfN < len(st.shelves) {
-		st.shelves[st.shelfN] = stagedShelf{slot: slot, name: name, keep: keep}
-		st.shelfN++
+	sh := stagedShelf{slot: slot, name: name, keep: keep}
+	if st.shelvesInlineN < len(st.shelvesInline) {
+		st.shelvesInline[st.shelvesInlineN] = sh
+		st.shelvesInlineN++
+		return
 	}
+	st.shelvesOverflow = append(st.shelvesOverflow, sh)
+}
+
+func (st *batchStage) shelfCount() int {
+	return st.shelvesInlineN + len(st.shelvesOverflow)
+}
+
+func (st *batchStage) shelfAt(i int) stagedShelf {
+	if i < st.shelvesInlineN {
+		return st.shelvesInline[i]
+	}
+	return st.shelvesOverflow[i-st.shelvesInlineN]
 }
 
 func (st *batchStage) shelfNameConflict(slot uint8, normName string, lib *userLibrary) bool {
-	for i := st.shelfN - 1; i >= 0; i-- {
-		s := st.shelves[i]
+	total := st.shelfCount()
+	for i := total - 1; i >= 0; i-- {
+		s := st.shelfAt(i)
 		latest := true
-		for k := i + 1; k < st.shelfN; k++ {
-			if st.shelves[k].slot == s.slot {
+		for k := i + 1; k < total; k++ {
+			if st.shelfAt(k).slot == s.slot {
 				latest = false
 				break
 			}
@@ -244,8 +337,8 @@ func (st *batchStage) shelfNameConflict(slot uint8, normName string, lib *userLi
 			continue
 		}
 		overridden := false
-		for i := range st.shelfN {
-			if st.shelves[i].slot == sSlot {
+		for i := range total {
+			if st.shelfAt(i).slot == sSlot {
 				overridden = true
 				break
 			}
@@ -333,21 +426,20 @@ func (s *Store) groupCommit(op byte, record any, user uint32, slot *userSlot) er
 }
 
 func (s *Store) groupCommitBatch(user uint32, slot *userSlot, ops []batchSubOp) error {
-	bc := &batchCommit{n: uint8(len(ops))}
-	copy(bc.ops[:], ops)
+	bc := new(batchCommit)
+	bc.init(ops)
 	req := &commitReq{user: user, slot: slot, done: make(chan bool, 1), batch: bc}
 	return s.submitGroupReq(req, slot)
 }
 
 func (s *Store) directCommitBatch(user uint32, slot *userSlot, ops []batchSubOp) error {
 	var bc batchCommit
-	bc.n = uint8(len(ops))
-	copy(bc.ops[:], ops)
-	req := commitReq{user: user, slot: slot, batch: &bc}
+	bc.init(ops)
+	req := commitReq{user: user, slot: slot}
 	batch := [1]*commitReq{&req}
 	s.walMu.Lock()
 	defer s.walMu.Unlock()
-	s.flushGroupLocked(batch[:])
+	s.flushGroupLocked(batch[:], &bc)
 	return req.err
 }
 
@@ -422,7 +514,7 @@ func (s *Store) submitGroupReq(req *commitReq, slot *userSlot) error {
 func (s *Store) flushGroup(batch []*commitReq) int {
 	s.walMu.Lock()
 	defer s.walMu.Unlock()
-	return s.flushGroupLocked(batch)
+	return s.flushGroupLocked(batch, nil)
 }
 
 func unlinkSubOpParent(sub *batchSubOp) {
@@ -438,12 +530,13 @@ func unlinkSubOpParent(sub *batchSubOp) {
 	}
 }
 
-func rollbackBatchReq(r *commitReq) {
-	if r.batch == nil {
+func rollbackBatchReq(r *commitReq, bc *batchCommit) {
+	if bc == nil {
 		return
 	}
-	for j := range int(r.batch.n) {
-		sub := &r.batch.ops[j]
+	ops := bc.ops()
+	for j := range ops {
+		sub := &ops[j]
 		if sub.allocated {
 			if id := recordAllocationID(sub.op, sub.record); id != nil {
 				*id = 0
@@ -539,7 +632,7 @@ func encodeBatchFrame(buf []byte, ops []batchSubOp, user uint32, lsn uint64) ([]
 	return byteOrder.AppendUint32(buf, crc32.ChecksumIEEE(frame)), nil
 }
 
-func (s *Store) flushGroupLocked(batch []*commitReq) int {
+func (s *Store) flushGroupLocked(batch []*commitReq, directBatch *batchCommit) int {
 	if err := s.writable(); err != nil {
 		for _, r := range batch {
 			r.err = err
@@ -552,7 +645,7 @@ func (s *Store) flushGroupLocked(batch []*commitReq) int {
 	buf, lsn := s.scratch[:0], s.lsn.Load()
 	guard := make(map[groupKey]bool)
 	type tempPin struct {
-		req  *commitReq
+		idx  int
 		slot *userSlot
 	}
 	var tempPinned []tempPin
@@ -560,7 +653,7 @@ func (s *Store) flushGroupLocked(batch []*commitReq) int {
 		for _, tp := range tempPinned {
 			// Clear borrowed slot pointer BEFORE releasing the temporary pin so a
 			// requeued request after a batch split can NEVER retain an unpinned slot (B2).
-			tp.req.slot = nil
+			batch[tp.idx].slot = nil
 			s.unpinLibrary(tp.slot)
 		}
 	}()
@@ -569,12 +662,17 @@ func (s *Store) flushGroupLocked(batch []*commitReq) int {
 			done = i
 			break
 		}
-		if r.batch != nil {
+		reqBatch := r.batch
+		if reqBatch == nil && i == 0 {
+			reqBatch = directBatch
+		}
+		if reqBatch != nil {
 			if r.user == 0 {
 				r.err = ErrNotFound
 				continue
 			}
-			if r.batch.n == 0 || int(r.batch.n) > maxBatchOps {
+			batchOps := reqBatch.ops()
+			if len(batchOps) == 0 || len(batchOps) > maxBatchOps {
 				r.err = ErrInvalid
 				continue
 			}
@@ -585,7 +683,7 @@ func (s *Store) flushGroupLocked(batch []*commitReq) int {
 					slot.pins++
 					slot.pinsAtomic.Store(slot.pins)
 					r.slot = slot
-					tempPinned = append(tempPinned, tempPin{req: r, slot: slot})
+					tempPinned = append(tempPinned, tempPin{idx: i, slot: slot})
 				}
 				slot.stateMu.Unlock()
 				if r.slot == nil {
@@ -596,8 +694,8 @@ func (s *Store) flushGroupLocked(batch []*commitReq) int {
 			invalidBatch := false
 			var batchKeys [64]groupAccess
 			accesses := batchKeys[:0]
-			for j := range int(r.batch.n) {
-				sub := &r.batch.ops[j]
+			for j := range batchOps {
+				sub := &batchOps[j]
 				if !validBatchSubOp(sub.op) {
 					r.err = ErrInvalid
 					invalidBatch = true
@@ -622,29 +720,35 @@ func (s *Store) flushGroupLocked(batch []*commitReq) int {
 			}
 
 			var (
-				stagedBook  *model.UserBook
-				stagedRead  *model.ReadThrough
-				stagedLog   *logRecord
-				stage       batchStage
-				localAdded  [maxBatchOps]byte
-				localAddedN int
-				newKeys     [maxBatchOps]groupKey
-				newKeysN    int
-				stagedCount int
+				stagedBook    *model.UserBook
+				stagedRead    *model.ReadThrough
+				stagedLog     *logRecord
+				stage         batchStage
+				localAddedBuf [inlineBatchOps]byte
+				localAdded    = localAddedBuf[:0]
+				newKeysBuf    [inlineBatchOps]groupKey
+				newKeys       = newKeysBuf[:0]
+				stagedCount   int
 			)
 			localAddedCount := func(op byte) int {
 				c := added[op]
-				for j := range localAddedN {
-					if localAdded[j] == op {
+				for _, aop := range localAdded {
+					if aop == op {
 						c++
 					}
 				}
 				return c
 			}
 
-			for j := range int(r.batch.n) {
-				sub := &r.batch.ops[j]
-				m := mutation{mode: staging, user: r.user, added: localAddedCount(sub.op), slot: r.slot, stage: &stage}
+			for j := range batchOps {
+				sub := &batchOps[j]
+				m := mutation{
+					mode:                 staging,
+					user:                 r.user,
+					added:                localAddedCount(sub.op),
+					slot:                 r.slot,
+					requireCommittedBook: sub.requireCommittedBook,
+				}
 				switch sub.linkParent {
 				case linkBookToRead:
 					if stagedBook != nil {
@@ -690,7 +794,7 @@ func (s *Store) flushGroupLocked(batch []*commitReq) int {
 
 				id := recordAllocationID(sub.op, sub.record)
 				newID := id != nil && *id == 0
-				subErr := s.mutate(sub.op, sub.record, m)
+				subErr := s.mutateStaged(sub.op, sub.record, m, &stage)
 				if subErr == errNoChange {
 					switch v := sub.record.(type) {
 					case *model.UserBook:
@@ -709,17 +813,15 @@ func (s *Store) flushGroupLocked(batch []*commitReq) int {
 					if newID && *id != 0 {
 						*id = 0
 					}
-					rollbackBatchReq(r)
+					rollbackBatchReq(r, reqBatch)
 					r.err = subErr
 					break
 				}
 				if newID {
 					sub.allocated = true
 					if sub.op != opSmartShelf {
-						localAdded[localAddedN] = sub.op
-						localAddedN++
-						newKeys[newKeysN] = groupKey{op: sub.op, id: *id}
-						newKeysN++
+						localAdded = append(localAdded, sub.op)
+						newKeys = append(newKeys, groupKey{op: sub.op, id: *id})
 					}
 				}
 				sub.staged = true
@@ -764,27 +866,27 @@ func (s *Store) flushGroupLocked(batch []*commitReq) int {
 			}
 
 			// Encode all staged sub-ops into ONE single WAL frame with ONE LSN and ONE CRC32 (B1).
-			next, encErr := encodeBatchFrame(buf, r.batch.ops[:r.batch.n], r.user, lsn+uint64(n))
+			next, encErr := encodeBatchFrame(buf, batchOps, r.user, lsn+uint64(n))
 			if encErr == nil && n != 0 && len(next) > maxGroupBytes {
-				rollbackBatchReq(r)
+				rollbackBatchReq(r, reqBatch)
 				done = i
 				break
 			}
 			if encErr != nil {
-				rollbackBatchReq(r)
+				rollbackBatchReq(r, reqBatch)
 				r.err = encErr
 				continue
 			}
 			buf = next
 			n++
-			for j := range localAddedN {
-				added[localAdded[j]]++
+			for _, aop := range localAdded {
+				added[aop]++
 			}
 			for _, a := range accesses {
 				guard[a.key] = guard[a.key] || a.write
 			}
-			for j := range newKeysN {
-				guard[newKeys[j]] = true
+			for _, k := range newKeys {
+				guard[k] = true
 			}
 			r.staged = true
 			continue
@@ -809,7 +911,7 @@ func (s *Store) flushGroupLocked(batch []*commitReq) int {
 					slot.pins++
 					slot.pinsAtomic.Store(slot.pins)
 					r.slot = slot
-					tempPinned = append(tempPinned, tempPin{req: r, slot: slot})
+					tempPinned = append(tempPinned, tempPin{idx: i, slot: slot})
 				}
 				slot.stateMu.Unlock()
 				if r.slot == nil {
@@ -889,15 +991,19 @@ func (s *Store) flushGroupLocked(batch []*commitReq) int {
 	s.keepScratch(buf)
 	if n != 0 {
 		err := s.flushWAL(buf)
-		for _, r := range batch[:done] {
+		for i, r := range batch[:done] {
 			if !r.staged {
 				continue
+			}
+			reqBatch := r.batch
+			if reqBatch == nil && i == 0 {
+				reqBatch = directBatch
 			}
 			r.err = err
 			if err != nil {
 				// L1: roll back speculative IDs & parent links on flushWAL I/O failure.
-				if r.batch != nil {
-					rollbackBatchReq(r)
+				if reqBatch != nil {
+					rollbackBatchReq(r, reqBatch)
 				} else if r.allocated {
 					if id := allocationID(r); id != nil {
 						*id = 0
@@ -906,15 +1012,16 @@ func (s *Store) flushGroupLocked(batch []*commitReq) int {
 				}
 				continue
 			}
-			if r.batch != nil {
+			if reqBatch != nil {
 				// H1: hold slot.mu.Lock() ONCE across ALL sub-ops in the batch so
 				// concurrent ViewLibrary readers never observe an intermediate state.
 				slot := r.slot
 				slot.mu.Lock()
 				var totalActiveDelta int32
 				publishedSubs := 0
-				for j := range int(r.batch.n) {
-					sub := &r.batch.ops[j]
+				batchOps := reqBatch.ops()
+				for j := range batchOps {
+					sub := &batchOps[j]
 					if !sub.staged {
 						continue
 					}

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"cmp"
 	"context"
+	"encoding/binary"
 	"encoding/csv"
 	"encoding/json"
 	"errors"
@@ -26,12 +27,15 @@ import (
 )
 
 const (
-	maxCSV            = 25 << 20
-	maxCSVColumns     = 128
-	maxCSVRecordBytes = 256 << 10
-	maxImportRows     = 25_000
-	maxImportedReads  = 100
-	importWorkers     = 8
+	maxCSV                   = 25 << 20
+	maxCSVColumns            = 128
+	maxCSVRecordBytes        = 256 << 10
+	maxImportRows            = 25_000
+	maxImportedReads         = 100
+	importWorkers            = 8
+	importParseBatchMaxRows  = 64
+	importParseBatchMaxBytes = 256 << 10
+	importCommitMaxItems     = 64
 )
 
 var (
@@ -180,6 +184,7 @@ func (c *Catalog) RunImportForJob(ctx context.Context, userID, jobID uint32, r i
 	}()
 
 	var job model.ImportJob
+	var hasExistingRows bool
 	err := c.st.ViewLibrary(userID, func(v store.LibraryView) error {
 		v.ImportJobs(func(j model.ImportJob) bool {
 			if j.ID == jobID {
@@ -191,13 +196,18 @@ func (c *Catalog) RunImportForJob(ctx context.Context, userID, jobID uint32, r i
 		if job.ID == 0 {
 			return store.ErrNotFound
 		}
+		v.ImportRows(jobID, func(model.ImportRow) bool {
+			hasExistingRows = true
+			return false
+		})
 		return nil
 	})
 	if err != nil {
 		lock.Unlock()
 		return model.ImportJob{}, err
 	}
-	if job.Status != model.ImportPending && job.Status != model.ImportRunning {
+	if (job.Status != model.ImportPending && job.Status != model.ImportRunning) ||
+		job.TotalRows > 0 || hasExistingRows {
 		lock.Unlock()
 		return model.ImportJob{}, store.ErrConflict
 	}
@@ -287,22 +297,70 @@ type parsedImportRow struct {
 	data importData
 }
 
+type importMatchResult struct {
+	work   model.Work
+	ed     model.Edition
+	status model.ImportRowStatus
+	done   bool
+}
+
 func (c *Catalog) importRows(ctx context.Context, reader *csv.Reader, record *recordLimitReader, bounded *io.LimitedReader, input *bufio.Reader,
 	columns map[string]int, job *model.ImportJob, onProgress func(ImportProgress)) error {
-	var items []parsedImportRow
-	for {
+	var (
+		items      []parsedImportRow
+		buf        = make([]model.ImportRow, 0, importParseBatchMaxRows)
+		bufItems   = make([]parsedImportRow, 0, importParseBatchMaxRows)
+		bufBytes   = uint64(binary.MaxVarintLen64)
+		parsedRows uint32
+	)
+	flushBuf := func() error {
+		if len(buf) == 0 {
+			return nil
+		}
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if err := c.st.PutImportRows(job.UserID, buf); err != nil {
+			return err
+		}
+		job.TotalRows += uint32(len(buf))
+		items = append(items, bufItems...)
+		buf = buf[:0]
+		bufItems = bufItems[:0]
+		bufBytes = uint64(binary.MaxVarintLen64)
+		return nil
+	}
+	finishErr := func(err error) error {
+		if recountErr := c.recountImportJob(job.UserID, job); recountErr != nil {
+			return errors.Join(err, recountErr)
+		}
+		return err
+	}
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return finishErr(err)
 		}
 		fields, err := readCSV(reader, record, bounded, input)
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
-			return err
+			if ctx.Err() == nil {
+				if flushErr := flushBuf(); flushErr != nil {
+					err = errors.Join(err, flushErr)
+				}
+			}
+			return finishErr(err)
 		}
-		if job.TotalRows >= maxImportRows {
-			return errTooManyImportRows
+		if parsedRows >= maxImportRows {
+			limitErr := errTooManyImportRows
+			if ctx.Err() == nil {
+				if flushErr := flushBuf(); flushErr != nil {
+					limitErr = errors.Join(limitErr, flushErr)
+				}
+			}
+			return finishErr(limitErr)
 		}
 		get := func(name string) string {
 			if i, ok := columns[name]; ok && i < len(fields) {
@@ -313,27 +371,58 @@ func (c *Catalog) importRows(ctx context.Context, reader *csv.Reader, record *re
 		data := normalizeImport(job.Source, get)
 		raw, err := json.Marshal(data)
 		if err != nil {
-			return err
+			if ctx.Err() == nil {
+				if flushErr := flushBuf(); flushErr != nil {
+					err = errors.Join(err, flushErr)
+				}
+			}
+			return finishErr(err)
 		}
-		row := model.ImportRow{JobID: job.ID, UserID: job.UserID, RowIndex: job.TotalRows + 1,
+		parsedRows++
+		row := model.ImportRow{JobID: job.ID, UserID: job.UserID, RowIndex: parsedRows,
 			RawTitle: data.Work.Title, RawAuthor: strings.Join(data.Work.Authors, ", "),
 			RawISBN: data.RawISBN, RawFormat: data.RawFormat, RawStatus: data.RawStatus, RawJSON: string(raw)}
-		if err := c.st.PutImportRow(job.UserID, row); err != nil {
-			return err
+		rowBytes := store.EstimateImportRowWALBytes(row)
+		if uint64(binary.MaxVarintLen64)+rowBytes > store.ImportBatchMaxPayload {
+			rowErr := fmt.Errorf("import row %d exceeds WAL batch payload limit (%d bytes): %w",
+				row.RowIndex, rowBytes, store.ErrInvalid)
+			if ctx.Err() == nil {
+				if flushErr := flushBuf(); flushErr != nil {
+					rowErr = errors.Join(rowErr, flushErr)
+				}
+			}
+			return finishErr(rowErr)
 		}
-		job.TotalRows++
-		items = append(items, parsedImportRow{row: row, data: data})
-	}
-	err := c.processImportItems(ctx, job, items, false, onProgress)
-	if err != nil {
-		if recountErr := c.recountImportJob(job.UserID, job); recountErr != nil {
-			return errors.Join(err, recountErr)
+		if len(buf) > 0 && (len(buf) >= importParseBatchMaxRows || bufBytes+rowBytes > importParseBatchMaxBytes) {
+			if err := flushBuf(); err != nil {
+				return finishErr(err)
+			}
+		}
+		buf = append(buf, row)
+		bufItems = append(bufItems, parsedImportRow{row: row, data: data})
+		bufBytes += rowBytes
+		if len(buf) >= importParseBatchMaxRows || bufBytes >= importParseBatchMaxBytes {
+			if err := flushBuf(); err != nil {
+				return finishErr(err)
+			}
 		}
 	}
-	return err
+	if err := ctx.Err(); err != nil {
+		return finishErr(err)
+	}
+	if err := flushBuf(); err != nil {
+		return finishErr(err)
+	}
+	if err := c.processImportItems(ctx, job, items, false, onProgress); err != nil {
+		return finishErr(err)
+	}
+	return nil
 }
 
 func (c *Catalog) processImportItems(ctx context.Context, job *model.ImportJob, items []parsedImportRow, rematch bool, onProgress func(ImportProgress)) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if len(items) == 0 {
 		return nil
 	}
@@ -341,18 +430,13 @@ func (c *Catalog) processImportItems(ctx context.Context, job *model.ImportJob, 
 		idx  int
 		item parsedImportRow
 	}
-	type matchResult struct {
-		work   model.Work
-		ed     model.Edition
-		status model.ImportRowStatus
-		done   bool
-	}
 
 	workerCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	results := make([]matchResult, len(items))
+	results := make([]importMatchResult, len(items))
 	nextCommit := 0
+	committing := false
 	var mu sync.Mutex
 	var firstErr error
 	setErr := func(err error) {
@@ -364,35 +448,121 @@ func (c *Catalog) processImportItems(ctx context.Context, job *model.ImportJob, 
 		mu.Unlock()
 	}
 
-	commitRow := func(ci int, res matchResult) error {
-		item := items[ci]
-		if res.work.ID != 0 {
-			if err := c.mergeImport(workerCtx, job.UserID, res.work, res.ed, item.data); err != nil {
-				return err
-			}
-		}
-		row := item.row
-		prevStatus := row.Status
-		row.Status, row.ResolvedWorkID, row.ResolvedEditionID = res.status, res.work.ID, res.ed.ID
-		if res.status == model.ImportRowMatched && (res.ed.ID != 0 || !hasEditionIdentifier(item.data.Edition)) {
-			row.RawJSON = ""
-		}
-		if err := c.st.PutImportRow(job.UserID, row); err != nil {
-			return err
-		}
+	// Shared chunk-commit helper for both the local contiguous prefix and the
+	// concurrent remote-result drain. Commits contiguous ready items in
+	// ascending CSV order via CommitImportedChunk and advances counters and
+	// progress callbacks strictly after each chunk succeeds.
+	drainReady := func() error {
 		mu.Lock()
-		if rematch {
-			if prevStatus != model.ImportRowMatched && prevStatus != model.ImportRowSkipped && job.NeedsReviewRows > 0 {
-				job.NeedsReviewRows--
+		if committing {
+			mu.Unlock()
+			return nil
+		}
+		committing = true
+		mu.Unlock()
+		defer func() {
+			mu.Lock()
+			committing = false
+			mu.Unlock()
+		}()
+
+		for {
+			var (
+				start        int
+				batchLen     int
+				commits      []service.ImportedRowCommit
+				statuses     []model.ImportRowStatus
+				prevStatuses []model.ImportRowStatus
+				rowIndices   []uint32
+				retErr       error
+				hasBatch     bool
+			)
+			mu.Lock()
+			if nextCommit < len(items) && results[nextCommit].done && firstErr == nil {
+				if err := workerCtx.Err(); err != nil {
+					if firstErr == nil {
+						firstErr = err
+						cancel()
+					}
+					retErr = firstErr
+				} else {
+					start = nextCommit
+					end := start
+					for end < len(items) && results[end].done && end-start < importCommitMaxItems {
+						end++
+					}
+					batchLen = end - start
+					commits = make([]service.ImportedRowCommit, batchLen)
+					statuses = make([]model.ImportRowStatus, batchLen)
+					prevStatuses = make([]model.ImportRowStatus, batchLen)
+					rowIndices = make([]uint32, batchLen)
+					for i := range batchLen {
+						idx := start + i
+						res := results[idx]
+						item := items[idx]
+						commits[i] = buildImportedRowCommit(job.UserID, item, res)
+						statuses[i] = res.status
+						prevStatuses[i] = item.row.Status
+						rowIndices[i] = item.row.RowIndex
+					}
+					hasBatch = true
+				}
+			} else {
+				retErr = firstErr
+			}
+			mu.Unlock()
+
+			if !hasBatch {
+				return retErr
+			}
+
+			committed, err := c.svc.CommitImportedChunk(workerCtx, job.UserID, commits)
+
+			var progressBatch []ImportProgress
+			mu.Lock()
+			if err != nil {
+				if firstErr == nil {
+					firstErr = err
+					cancel()
+				}
+				retErr = firstErr
+			} else if committed <= 0 || committed > batchLen {
+				countErr := fmt.Errorf("unexpected import chunk commit count %d for %d items", committed, batchLen)
+				if firstErr == nil {
+					firstErr = countErr
+					cancel()
+				}
+				retErr = firstErr
+			} else {
+				if onProgress != nil {
+					progressBatch = make([]ImportProgress, committed)
+				}
+				for i := range committed {
+					if rematch {
+						if prevStatuses[i] != model.ImportRowMatched && prevStatuses[i] != model.ImportRowSkipped && job.NeedsReviewRows > 0 {
+							job.NeedsReviewRows--
+						}
+					}
+					countImportRow(job, statuses[i])
+					if onProgress != nil {
+						progressBatch[i] = ImportProgress{
+							ImportJob: *job,
+							RowIndex:  rowIndices[i],
+							RowStatus: statuses[i],
+						}
+					}
+				}
+				nextCommit = start + committed
+			}
+			mu.Unlock()
+
+			if retErr != nil {
+				return retErr
+			}
+			for _, p := range progressBatch {
+				onProgress(p)
 			}
 		}
-		countImportRow(job, res.status)
-		snap := *job
-		mu.Unlock()
-		if onProgress != nil {
-			onProgress(ImportProgress{snap, row.RowIndex, res.status})
-		}
-		return nil
 	}
 
 	// Step A: Fast L1 local pass (zero network calls).
@@ -402,7 +572,7 @@ func (c *Catalog) processImportItems(ctx context.Context, job *model.ImportJob, 
 			return err
 		}
 		if w, ed, status, ok := c.matchLocalImport(item.data); ok {
-			results[i] = matchResult{work: w, ed: ed, status: status, done: true}
+			results[i] = importMatchResult{work: w, ed: ed, status: status, done: true}
 			continue
 		}
 		l2Pending = append(l2Pending, indexedItem{idx: i, item: item})
@@ -422,12 +592,12 @@ func (c *Catalog) processImportItems(ctx context.Context, job *model.ImportJob, 
 				return err
 			}
 			if ok {
-				results[entry.idx] = matchResult{work: w, ed: ed, status: status, done: true}
+				results[entry.idx] = importMatchResult{work: w, ed: ed, status: status, done: true}
 				continue
 			}
 		}
 		if c.opts.DisableRemote {
-			results[entry.idx] = matchResult{status: model.ImportRowUnmatched, done: true}
+			results[entry.idx] = importMatchResult{status: model.ImportRowUnmatched, done: true}
 			continue
 		}
 		unresolved = append(unresolved, entry)
@@ -437,15 +607,12 @@ func (c *Catalog) processImportItems(ctx context.Context, job *model.ImportJob, 
 		}
 	}
 
-	// Commit any contiguous leading locally-resolved rows immediately.
-	for nextCommit < len(items) && results[nextCommit].done {
-		if err := commitRow(nextCommit, results[nextCommit]); err != nil {
-			return err
-		}
-		nextCommit++
+	// Commit any contiguous leading locally-resolved rows immediately via the shared chunk drainer.
+	if err := drainReady(); err != nil {
+		return err
 	}
 	if len(unresolved) == 0 {
-		return nil
+		return workerCtx.Err()
 	}
 
 	// Step B: Batch ISBN prefetch via /api/books when there are 2+ unique ISBNs.
@@ -458,9 +625,8 @@ func (c *Catalog) processImportItems(ctx context.Context, job *model.ImportJob, 
 		}
 	}
 
-	// Step C: Concurrent remote workers with deterministic ascending-index commits.
+	// Step C: Concurrent remote workers with deterministic ascending-index batched commits.
 	jobsCh := make(chan indexedItem)
-	committing := false
 
 	workerCount := min(importWorkers, len(unresolved))
 	var wg sync.WaitGroup
@@ -477,27 +643,9 @@ func (c *Catalog) processImportItems(ctx context.Context, job *model.ImportJob, 
 					continue
 				}
 				mu.Lock()
-				results[workItem.idx] = matchResult{work: work, ed: ed, status: status, done: true}
-				if committing {
-					mu.Unlock()
-					continue
-				}
-				committing = true
-				for nextCommit < len(items) && results[nextCommit].done && firstErr == nil {
-					ci := nextCommit
-					res := results[ci]
-					nextCommit++
-					mu.Unlock()
-
-					if err := commitRow(ci, res); err != nil {
-						setErr(err)
-						mu.Lock()
-						break
-					}
-					mu.Lock()
-				}
-				committing = false
+				results[workItem.idx] = importMatchResult{work: work, ed: ed, status: status, done: true}
 				mu.Unlock()
+				_ = drainReady()
 			}
 		})
 	}
@@ -512,7 +660,16 @@ feed:
 	}
 	close(jobsCh)
 	wg.Wait()
-	return firstErr
+	if firstErr != nil {
+		return firstErr
+	}
+	if err := workerCtx.Err(); err != nil {
+		return err
+	}
+	if err := drainReady(); err != nil {
+		return err
+	}
+	return workerCtx.Err()
 }
 
 func (c *Catalog) recountImportJob(userID uint32, job *model.ImportJob) error {
@@ -1146,14 +1303,33 @@ func (c *Catalog) pickEdition(workID uint32, format model.Format) model.Edition 
 	return model.Edition{}
 }
 
-func (c *Catalog) mergeImport(ctx context.Context, userID uint32, work model.Work, ed model.Edition, data importData) error {
+func buildImportedBook(work model.Work, ed model.Edition, data importData) service.ImportedBook {
 	in := data.Reading
 	in.Book.WorkID, in.Book.EditionID = work.ID, ed.ID
 	in.KeepUnresolvedEdition = ed.ID == 0 && hasEditionIdentifier(data.Edition)
 	if ed.Format != model.FormatUnknown && data.Edition.Format == model.FormatUnknown && in.Book.OwnedFormats != 0 {
 		in.Book.OwnedFormats = ownership(ed.Format)
 	}
-	return c.svc.MergeImportedBook(ctx, userID, in)
+	return in
+}
+
+func buildImportedRowCommit(userID uint32, item parsedImportRow, res importMatchResult) service.ImportedRowCommit {
+	row := item.row
+	row.UserID = userID
+	row.Status, row.ResolvedWorkID, row.ResolvedEditionID = res.status, res.work.ID, res.ed.ID
+	if res.status == model.ImportRowMatched && (res.ed.ID != 0 || !hasEditionIdentifier(item.data.Edition)) {
+		row.RawJSON = ""
+	}
+	rc := service.ImportedRowCommit{Row: row}
+	if res.work.ID != 0 {
+		rc.HasMerge = true
+		rc.Merge = buildImportedBook(res.work, res.ed, item.data)
+	}
+	return rc
+}
+
+func (c *Catalog) mergeImport(ctx context.Context, userID uint32, work model.Work, ed model.Edition, data importData) error {
+	return c.svc.MergeImportedBook(ctx, userID, buildImportedBook(work, ed, data))
 }
 
 func (c *Catalog) ResolveImportRow(ctx context.Context, userID, jobID, rowIndex uint32, action ResolveAction) error {

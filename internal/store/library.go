@@ -2,10 +2,21 @@ package store
 
 import (
 	"cmp"
+	"encoding/binary"
 	"os"
 	"slices"
 
 	"hashbooks/internal/model"
+)
+
+const (
+	// ImportBatchMaxOps is the maximum number of sub-operations accepted in a
+	// single atomic PutImportRows or CommitImportBatch WAL opBatch frame.
+	ImportBatchMaxOps = maxBatchOps
+
+	// ImportBatchMaxPayload is the maximum encoded payload size (in bytes) of a
+	// single atomic WAL opBatch frame.
+	ImportBatchMaxPayload = maxPayload
 )
 
 type userLibrary struct {
@@ -394,6 +405,234 @@ func (s *Store) CommitUserBookReading(userID uint32, in UserBookReadingCommit) (
 	return book, read, nil
 }
 
+// ImportBookCommit groups one book's optional library writes in an opBatch.
+// If Book != nil && Book.ID == 0, Text and Reads with UserBookID == 0 link
+// to the newly allocated Book.ID. If Book == nil, every Text and Read must
+// carry its explicit existing UserBookID (> 0).
+type ImportBookCommit struct {
+	Book  *model.UserBook
+	Text  *model.UserBookText
+	Reads []model.ReadThrough
+}
+
+// ImportBatchCommit groups shelves, per-book library updates, and import rows
+// to commit atomically in a single opBatch WAL frame.
+type ImportBatchCommit struct {
+	Shelves []model.UserShelf
+	Books   []ImportBookCommit
+	Rows    []model.ImportRow
+}
+
+// OpCount returns the total number of WAL sub-operations represented by c.
+func (c ImportBatchCommit) OpCount() int {
+	n := len(c.Shelves) + len(c.Rows)
+	for _, g := range c.Books {
+		if g.Book != nil {
+			n++
+		}
+		if g.Text != nil {
+			n++
+		}
+		n += len(g.Reads)
+	}
+	return n
+}
+
+// EstimateImportBatchWALBytes returns a conservative upper bound (in bytes) on
+// the encoded WAL opBatch payload size for in, allowing callers to chunk large
+// imports below ImportBatchMaxPayload before calling CommitImportBatch.
+func EstimateImportBatchWALBytes(in ImportBatchCommit) uint64 {
+	// Outer opBatch sub-op count varint.
+	size := uint64(binary.MaxVarintLen64)
+	for _, sh := range in.Shelves {
+		// subOp + lenVarint + user/slot overhead + name tag/len/bytes.
+		size += 1 + binary.MaxVarintLen64 + 32 + uint64(len(sh.Name)) + 1 + binary.MaxVarintLen64
+	}
+	for _, g := range in.Books {
+		if g.Book != nil {
+			// UserBook contains only scalar/bitmask fields (<= 128 bytes encoded).
+			size += 1 + binary.MaxVarintLen64 + 256
+		}
+		if g.Text != nil {
+			size += 1 + binary.MaxVarintLen64 + 32 +
+				uint64(len(g.Text.ReviewText)) + 1 + binary.MaxVarintLen64 +
+				uint64(len(g.Text.PrivateNotes)) + 1 + binary.MaxVarintLen64 +
+				uint64(len(g.Text.ContentWarningNote)) + 1 + binary.MaxVarintLen64
+		}
+		if len(g.Reads) > 0 {
+			// ReadThrough contains only scalar fields (<= 64 bytes encoded).
+			size += uint64(len(g.Reads)) * (1 + binary.MaxVarintLen64 + 128)
+		}
+	}
+	for _, row := range in.Rows {
+		size += EstimateImportRowWALBytes(row)
+	}
+	return size
+}
+
+// CommitImportBatch atomically commits shelves, per-book library updates (books,
+// book text, read-throughs), and import row updates in a single opBatch WAL
+// frame, single fsync, and single slot.mu write lock hold. It rejects empty
+// batches, batches exceeding ImportBatchMaxOps or ImportBatchMaxPayload, and
+// any parent-linking mismatch without mutating store state or caller inputs.
+func (s *Store) CommitImportBatch(userID uint32, in ImportBatchCommit) error {
+	if userID == 0 {
+		return ErrNotFound
+	}
+	var bookCount, textCount, readCount int
+	totalOps := len(in.Shelves) + len(in.Rows)
+	if totalOps > maxBatchOps {
+		return ErrInvalid
+	}
+	for _, g := range in.Books {
+		if g.Book != nil {
+			bookCount++
+			totalOps++
+		}
+		if g.Text != nil {
+			textCount++
+			totalOps++
+		}
+		readCount += len(g.Reads)
+		totalOps += len(g.Reads)
+		if totalOps > maxBatchOps {
+			return ErrInvalid
+		}
+	}
+	if totalOps == 0 || totalOps > maxBatchOps {
+		return ErrInvalid
+	}
+
+	shelves := make([]shelfRecord, 0, len(in.Shelves))
+	books := make([]model.UserBook, 0, bookCount)
+	texts := make([]bookTextRecord, 0, textCount)
+	reads := make([]model.ReadThrough, 0, readCount)
+	rows := make([]model.ImportRow, 0, len(in.Rows))
+	ops := make([]batchSubOp, 0, totalOps)
+
+	// 1. Emit shelves first so new books in the same batch can reference them.
+	for _, sh := range in.Shelves {
+		if err := sh.Validate(); err != nil {
+			return invalid(err)
+		}
+		shelves = append(shelves, shelfRecord{user: userID, UserShelf: sh})
+		ops = append(ops, batchSubOp{op: opUserShelf, record: &shelves[len(shelves)-1]})
+	}
+
+	// 2. Emit per-book groups with strict H2 parent-linking enforcement.
+	for _, g := range in.Books {
+		if g.Book != nil {
+			if g.Book.UserID != 0 && g.Book.UserID != userID {
+				return ErrForbidden
+			}
+			book := *g.Book
+			book.UserID = userID
+			books = append(books, book)
+			ops = append(ops, batchSubOp{op: opBook, record: &books[len(books)-1]})
+
+			if book.ID == 0 {
+				// Creating a new book: all child Text/Reads must have UserBookID == 0
+				// and explicitly link to this book's allocated ID.
+				if g.Text != nil {
+					if g.Text.UserBookID != 0 {
+						return ErrInvalid
+					}
+					texts = append(texts, bookTextRecord{user: userID, UserBookText: *g.Text})
+					ops = append(ops, batchSubOp{op: opUserBookText, record: &texts[len(texts)-1], linkParent: linkBookToText})
+				}
+				for _, rd := range g.Reads {
+					if rd.UserID != 0 && rd.UserID != userID {
+						return ErrForbidden
+					}
+					if rd.UserBookID != 0 || rd.WorkID != book.WorkID {
+						return ErrInvalid
+					}
+					rd.UserID = userID
+					reads = append(reads, rd)
+					ops = append(ops, batchSubOp{op: opRead, record: &reads[len(reads)-1], linkParent: linkBookToRead})
+				}
+			} else {
+				// Updating an existing book: all child Text/Reads must carry the exact
+				// matching existing Book.ID and never consult stagedBook (linkNone).
+				if g.Text != nil {
+					if g.Text.UserBookID != book.ID {
+						return ErrInvalid
+					}
+					texts = append(texts, bookTextRecord{user: userID, UserBookText: *g.Text})
+					ops = append(ops, batchSubOp{op: opUserBookText, record: &texts[len(texts)-1], linkParent: linkNone})
+				}
+				for _, rd := range g.Reads {
+					if rd.UserID != 0 && rd.UserID != userID {
+						return ErrForbidden
+					}
+					if rd.UserBookID != book.ID || rd.WorkID != book.WorkID {
+						return ErrInvalid
+					}
+					rd.UserID = userID
+					reads = append(reads, rd)
+					ops = append(ops, batchSubOp{op: opRead, record: &reads[len(reads)-1], linkParent: linkNone})
+				}
+			}
+			continue
+		}
+
+		// g.Book == nil: every Text and Read MUST carry an explicit existing
+		// UserBookID > 0, use linkNone, and require the parent book to exist in
+		// committed library state so a prior newly staged book can never be
+		// targeted implicitly (H1/H2).
+		var expectedBookID uint32
+		if g.Text != nil {
+			if g.Text.UserBookID == 0 {
+				return ErrInvalid
+			}
+			expectedBookID = g.Text.UserBookID
+			texts = append(texts, bookTextRecord{user: userID, UserBookText: *g.Text})
+			ops = append(ops, batchSubOp{
+				op:                   opUserBookText,
+				record:               &texts[len(texts)-1],
+				linkParent:           linkNone,
+				requireCommittedBook: true,
+			})
+		}
+		for _, rd := range g.Reads {
+			if rd.UserID != 0 && rd.UserID != userID {
+				return ErrForbidden
+			}
+			if rd.UserBookID == 0 {
+				return ErrInvalid
+			}
+			if expectedBookID == 0 {
+				expectedBookID = rd.UserBookID
+			} else if rd.UserBookID != expectedBookID {
+				return ErrInvalid
+			}
+			rd.UserID = userID
+			reads = append(reads, rd)
+			ops = append(ops, batchSubOp{
+				op:                   opRead,
+				record:               &reads[len(reads)-1],
+				linkParent:           linkNone,
+				requireCommittedBook: true,
+			})
+		}
+	}
+
+	// 3. Emit import row updates last.
+	for _, row := range in.Rows {
+		if row.UserID != 0 && row.UserID != userID {
+			return ErrForbidden
+		}
+		row.UserID = userID
+		if err := row.Validate(); err != nil {
+			return invalid(err)
+		}
+		rows = append(rows, row)
+		ops = append(ops, batchSubOp{op: opImportRow, record: &rows[len(rows)-1]})
+	}
+
+	return s.putBatchForUser(userID, ops)
+}
+
 func (s *Store) slotFor(user uint32, m mutation) *userSlot {
 	if m.slot != nil {
 		return m.slot
@@ -437,12 +676,12 @@ func (s *Store) checkWorkEdition(work, edition uint32) error {
 	return nil
 }
 
-func (s *Store) putBook(op byte, b *model.UserBook, m mutation) error {
+func (s *Store) putBook(op byte, b *model.UserBook, m mutation, stage *batchStage) error {
 	slot := s.slotFor(b.UserID, m)
 	if slot == nil {
 		return ErrNotFound
 	}
-	if err := m.assignGlobalID(&b.ID, s.maxBookID); err != nil {
+	if err := m.assignGlobalID(&b.ID, s.maxBookID, stage != nil && stage.recoveryCheck); err != nil {
 		return err
 	}
 	lib := slot.lib
@@ -456,19 +695,19 @@ func (s *Store) putBook(op byte, b *model.UserBook, m mutation) error {
 			return ErrForbidden
 		}
 		oldWorkID = lib.books[i].WorkID
-		if m.mode == staging && m.stage != nil {
-			if sb, ok := m.stage.findBook(b.ID); ok {
+		if m.mode == staging && stage != nil {
+			if sb, ok := stage.findBook(b.ID); ok {
 				oldWorkID = sb.WorkID
 			}
 		}
-	} else if m.mode == staging && m.stage != nil {
-		if sb, ok := m.stage.findBook(b.ID); ok {
+	} else if m.mode == staging && stage != nil {
+		if sb, ok := stage.findBook(b.ID); ok {
 			if sb.UserID != b.UserID {
 				return ErrForbidden
 			}
 			existingInStage = true
 			oldWorkID = sb.WorkID
-		} else if m.stage.recoveryCheck && uint64(b.ID) != uint64(s.maxBookID)+uint64(m.added)+1 {
+		} else if stage.recoveryCheck && uint64(b.ID) != uint64(s.maxBookID)+uint64(m.added)+1 {
 			return ErrInvalid
 		}
 	}
@@ -478,17 +717,17 @@ func (s *Store) putBook(op byte, b *model.UserBook, m mutation) error {
 	if err := s.checkWorkEdition(b.WorkID, b.EditionID); err != nil {
 		return err
 	}
-	if m.mode == staging && m.stage != nil {
-		if m.stage.bookWorkConflict(b.WorkID, b.ID, lib) {
+	if m.mode == staging && stage != nil {
+		if stage.bookWorkConflict(b.WorkID, b.ID, lib) {
 			return ErrConflict
 		}
 	} else if other := lib.byWork[b.WorkID]; other != 0 && other != i {
 		return ErrConflict
 	}
-	if i != 0 && oldWorkID != b.WorkID && (lib.bookReads.ends[i].first != 0 || (m.stage != nil && m.stage.hasReadForBook(b.ID))) {
+	if i != 0 && oldWorkID != b.WorkID && (lib.bookReads.ends[i].first != 0 || (stage != nil && stage.hasReadForBook(b.ID))) {
 		return ErrConflict
 	}
-	if existingInStage && oldWorkID != b.WorkID && m.stage.hasReadForBook(b.ID) {
+	if existingInStage && oldWorkID != b.WorkID && stage.hasReadForBook(b.ID) {
 		return ErrConflict
 	}
 	if err := s.commit(op, b, m); err != nil || m.mode == staging {
@@ -515,12 +754,12 @@ func (s *Store) putBook(op byte, b *model.UserBook, m mutation) error {
 	return nil
 }
 
-func (s *Store) putRead(op byte, r *model.ReadThrough, m mutation) error {
+func (s *Store) putRead(op byte, r *model.ReadThrough, m mutation, stage *batchStage) error {
 	slot := s.slotFor(r.UserID, m)
 	if slot == nil {
 		return ErrNotFound
 	}
-	if err := m.assignGlobalID(&r.ID, s.maxReadID); err != nil {
+	if err := m.assignGlobalID(&r.ID, s.maxReadID, stage != nil && stage.recoveryCheck); err != nil {
 		return err
 	}
 	lib := slot.lib
@@ -534,19 +773,19 @@ func (s *Store) putRead(op byte, r *model.ReadThrough, m mutation) error {
 			return ErrForbidden
 		}
 		prevUserBookID, prevWorkID = lib.reads[i].UserBookID, lib.reads[i].WorkID
-		if m.mode == staging && m.stage != nil {
-			if sr, ok := m.stage.findRead(r.ID); ok {
+		if m.mode == staging && stage != nil {
+			if sr, ok := stage.findRead(r.ID); ok {
 				prevUserBookID, prevWorkID = sr.UserBookID, sr.WorkID
 			}
 		}
-	} else if m.mode == staging && m.stage != nil {
-		if sr, ok := m.stage.findRead(r.ID); ok {
+	} else if m.mode == staging && stage != nil {
+		if sr, ok := stage.findRead(r.ID); ok {
 			if sr.UserID != r.UserID {
 				return ErrForbidden
 			}
 			existingInStage = true
 			prevUserBookID, prevWorkID = sr.UserBookID, sr.WorkID
-		} else if m.stage.recoveryCheck && uint64(r.ID) != uint64(s.maxReadID)+uint64(m.added)+1 {
+		} else if stage.recoveryCheck && uint64(r.ID) != uint64(s.maxReadID)+uint64(m.added)+1 {
 			return ErrInvalid
 		}
 	}
@@ -558,8 +797,8 @@ func (s *Store) putRead(op byte, r *model.ReadThrough, m mutation) error {
 	}
 	var parent uint32
 	var parentWorkID uint32
-	if m.mode == staging && m.stage != nil {
-		if sb, ok := m.stage.findBook(r.UserBookID); ok {
+	if m.mode == staging && stage != nil && !m.requireCommittedBook {
+		if sb, ok := stage.findBook(r.UserBookID); ok {
 			if r.UserID != sb.UserID {
 				return ErrForbidden
 			}
@@ -579,6 +818,11 @@ func (s *Store) putRead(op byte, r *model.ReadThrough, m mutation) error {
 			return err
 		}
 		parentWorkID = lib.books[parent].WorkID
+		if m.mode == staging && stage != nil {
+			if sb, ok := stage.findBook(r.UserBookID); ok {
+				parentWorkID = sb.WorkID
+			}
+		}
 	}
 	if parentWorkID != r.WorkID {
 		return ErrInvalid
@@ -611,7 +855,7 @@ func (s *Store) putRead(op byte, r *model.ReadThrough, m mutation) error {
 	return nil
 }
 
-func (s *Store) putLogValue(p *model.ProgressLog, user uint32, hasUser bool, existing *logRecord, m mutation) error {
+func (s *Store) putLogValue(p *model.ProgressLog, user uint32, hasUser bool, existing *logRecord, m mutation, stage *batchStage) error {
 	if m.mode == recovery {
 		if hasUser {
 			if user == 0 {
@@ -633,7 +877,7 @@ func (s *Store) putLogValue(p *model.ProgressLog, user uint32, hasUser bool, exi
 	if slot == nil {
 		return ErrNotFound
 	}
-	if err := m.assignGlobalID(&p.ID, s.maxLogID); err != nil {
+	if err := m.assignGlobalID(&p.ID, s.maxLogID, stage != nil && stage.recoveryCheck); err != nil {
 		return err
 	}
 	lib := slot.lib
@@ -647,19 +891,19 @@ func (s *Store) putLogValue(p *model.ProgressLog, user uint32, hasUser bool, exi
 			return ErrForbidden
 		}
 		prevReadID = lib.logs[i].ReadThroughID
-		if m.mode == staging && m.stage != nil {
-			if sl, ok := m.stage.findLog(p.ID); ok {
+		if m.mode == staging && stage != nil {
+			if sl, ok := stage.findLog(p.ID); ok {
 				prevReadID = sl.ReadThroughID
 			}
 		}
-	} else if m.mode == staging && m.stage != nil {
-		if sl, ok := m.stage.findLog(p.ID); ok {
+	} else if m.mode == staging && stage != nil {
+		if sl, ok := stage.findLog(p.ID); ok {
 			if sl.user != user {
 				return ErrForbidden
 			}
 			existingInStage = true
 			prevReadID = sl.ReadThroughID
-		} else if m.stage.recoveryCheck && uint64(p.ID) != uint64(s.maxLogID)+uint64(m.added)+1 {
+		} else if stage.recoveryCheck && uint64(p.ID) != uint64(s.maxLogID)+uint64(m.added)+1 {
 			return ErrInvalid
 		}
 	}
@@ -670,8 +914,8 @@ func (s *Store) putLogValue(p *model.ProgressLog, user uint32, hasUser bool, exi
 		return ErrInvalid
 	}
 	var parent uint32
-	if m.mode == staging && m.stage != nil {
-		if sr, ok := m.stage.findRead(p.ReadThroughID); ok {
+	if m.mode == staging && stage != nil {
+		if sr, ok := stage.findRead(p.ReadThroughID); ok {
 			if sr.UserID != user {
 				return ErrForbidden
 			}

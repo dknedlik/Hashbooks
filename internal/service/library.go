@@ -3,6 +3,9 @@ package service
 import (
 	"cmp"
 	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
 	"math"
 	"math/bits"
 	"slices"
@@ -1511,7 +1514,11 @@ func (s *Service) SimilarWorks(workID uint32, limit int) []SimilarWork {
 	return result
 }
 
-const maxImportedReads = 100
+const (
+	maxImportedReads    = 100
+	importChunkMaxOps   = 64
+	importChunkMaxBytes = 256 << 10
+)
 
 // ImportedBook is the normalized personal data for one imported catalog match.
 type ImportedBook struct {
@@ -1521,6 +1528,14 @@ type ImportedBook struct {
 	Shelves               []string
 	UndatedFinishes       uint32
 	KeepUnresolvedEdition bool
+}
+
+// ImportedRowCommit represents one resolved import row and its optional
+// personal library merge to commit atomically inside CommitImportedChunk.
+type ImportedRowCommit struct {
+	Row      model.ImportRow
+	HasMerge bool
+	Merge    ImportedBook
 }
 
 func importStatusRank(s model.Status) int {
@@ -1540,46 +1555,74 @@ func importStatusRank(s model.Status) int {
 	}
 }
 
-// MergeImportedBook serializes the merge with ordinary reading and shelf edits.
-// Every write can be replayed if a later write fails.
-func (s *Service) MergeImportedBook(ctx context.Context, userID uint32, in ImportedBook) error {
-	defer s.lockUser(userID)()
-	if err := ctx.Err(); err != nil {
-		return err
+func normalizeImportShelf(name string) (cleaned, key string) {
+	cleaned = model.NormalizeWhitespace(name)
+	return cleaned, strings.ToLower(cleaned)
+}
+
+type importShelfPlanner struct {
+	byNorm map[string]uint8
+	taken  uint64
+}
+
+func newImportShelfPlanner(existing []model.UserShelf) importShelfPlanner {
+	byNorm := make(map[string]uint8, len(existing))
+	var taken uint64
+	for _, sh := range existing {
+		_, key := normalizeImportShelf(sh.Name)
+		byNorm[key] = sh.Slot
+		taken |= uint64(1) << sh.Slot
 	}
-	var old model.UserBook
-	var text model.UserBookText
-	var shelves []model.UserShelf
+	return importShelfPlanner{byNorm: byNorm, taken: taken}
+}
+
+func (p *importShelfPlanner) apply(newShelves []model.UserShelf, nextTaken uint64) {
+	p.taken = nextTaken
+	for _, sh := range newShelves {
+		_, key := normalizeImportShelf(sh.Name)
+		p.byNorm[key] = sh.Slot
+	}
+}
+
+type importBookSnapshot struct {
+	book  model.UserBook
+	text  model.UserBookText
+	reads []model.ReadThrough
+}
+
+type plannedBookMerge struct {
+	commit     store.ImportBookCommit
+	hasOps     bool
+	newShelves []model.UserShelf
+	nextTaken  uint64
+}
+
+func planImportedBookMerge(
+	userID uint32,
+	nowUnix int64,
+	in ImportedBook,
+	snap importBookSnapshot,
+	shelves *importShelfPlanner,
+) (plannedBookMerge, error) {
+	old := snap.book
+	oldText := snap.text
+	existingReads := slices.Clone(snap.reads)
+
 	type readKey struct {
 		outcome    model.Outcome
 		start, end model.Date
 	}
 	key := func(r model.ReadThrough) readKey { return readKey{r.Outcome, r.StartedDate, r.EndedDate} }
-	var existingReads []model.ReadThrough
+
 	var activeIdx []int
 	var totalExistingFinished uint32
-	err := s.st.ViewLibrary(userID, func(v store.LibraryView) error {
-		old, _ = v.GetBook(in.Book.WorkID)
-		text, _ = v.BookText(old.ID)
-		shelves = v.Shelves()
-		v.ReadThroughs(old.ID, func(r model.ReadThrough) bool {
-			idx := len(existingReads)
-			existingReads = append(existingReads, r)
-			if r.Outcome == model.OutcomeInProgress {
-				activeIdx = append(activeIdx, idx)
-			}
-			if r.Outcome == model.OutcomeFinished {
-				totalExistingFinished++
-			}
-			return true
-		})
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-	if _, _, err := s.catalog(in.Book.WorkID, in.Book.EditionID); err != nil {
-		return err
+	for idx, r := range existingReads {
+		if r.Outcome == model.OutcomeInProgress {
+			activeIdx = append(activeIdx, idx)
+		}
+		if r.Outcome == model.OutcomeFinished {
+			totalExistingFinished++
+		}
 	}
 
 	b := old
@@ -1593,7 +1636,7 @@ func (s *Service) MergeImportedBook(ctx context.Context, userID uint32, in Impor
 	if b.ID == 0 {
 		b.AddedAt = in.Book.AddedAt
 		if b.AddedAt == 0 {
-			b.AddedAt = s.now().Unix()
+			b.AddedAt = nowUnix
 		}
 	} else if in.Book.AddedAt > 0 && (b.AddedAt == 0 || in.Book.AddedAt < b.AddedAt) {
 		b.AddedAt = in.Book.AddedAt
@@ -1626,57 +1669,95 @@ func (s *Service) MergeImportedBook(ctx context.Context, userID uint32, in Impor
 		}
 	}
 
-	nextText := text
-	if text.ReviewText == "" {
+	nextText := oldText
+	if oldText.ReviewText == "" {
 		nextText.ReviewText = in.Text.ReviewText
 		b.ReviewHasSpoilers = b.ReviewHasSpoilers || in.Book.ReviewHasSpoilers
 	}
-	if text.PrivateNotes == "" {
+	if oldText.PrivateNotes == "" {
 		nextText.PrivateNotes = in.Text.PrivateNotes
 	}
-	if text.ContentWarningNote == "" {
+	if oldText.ContentWarningNote == "" {
 		nextText.ContentWarningNote = in.Text.ContentWarningNote
 	}
-	taken := shelfMask(shelves)
+
+	candTaken := shelves.taken
+	var candNewShelves []model.UserShelf
+	var candByNorm map[string]uint8
 	for _, name := range in.Shelves {
-		i := slices.IndexFunc(shelves, func(shelf model.UserShelf) bool { return strings.EqualFold(shelf.Name, name) })
-		if i >= 0 {
-			b.Shelves |= uint64(1) << shelves[i].Slot
+		cleaned, norm := normalizeImportShelf(name)
+		if cleaned == "" {
+			return plannedBookMerge{}, ErrInvalid
+		}
+		if slot, ok := shelves.byNorm[norm]; ok {
+			b.Shelves |= uint64(1) << slot
 			continue
 		}
-		slot := bits.TrailingZeros64(^taken)
+		if slot, ok := candByNorm[norm]; ok {
+			b.Shelves |= uint64(1) << slot
+			continue
+		}
+		slot := bits.TrailingZeros64(^candTaken)
 		if slot == 64 {
 			continue
 		}
-		shelf, err := s.saveShelf(userID, uint8(slot), name)
-		if err != nil {
-			return err
+		sh := model.UserShelf{Slot: uint8(slot), Name: cleaned}
+		if err := sh.Validate(); err != nil {
+			return plannedBookMerge{}, ErrInvalid
 		}
-		shelves = append(shelves, shelf)
-		taken |= uint64(1) << slot
+		candNewShelves = append(candNewShelves, sh)
+		if candByNorm == nil {
+			candByNorm = make(map[string]uint8)
+		}
+		candByNorm[norm] = uint8(slot)
+		candTaken |= uint64(1) << slot
 		b.Shelves |= uint64(1) << slot
 	}
-	if b != old && nextText != text {
-		b.UpdatedAt = s.now().Unix()
-		nextText.UserBookID = b.ID
-		b, err = s.st.CommitUserBookAndText(userID, b, nextText)
-		if err != nil {
-			return err
+
+	var bookPtr *model.UserBook
+	if b.ID == 0 || b != old {
+		b.UpdatedAt = nowUnix
+		if err := b.Validate(); err != nil {
+			return plannedBookMerge{}, ErrInvalid
 		}
-	} else {
-		if b != old {
-			b.UpdatedAt = s.now().Unix()
-			b, err = s.st.PutUserBook(userID, b)
-			if err != nil {
-				return err
-			}
+		bCopy := b
+		bookPtr = &bCopy
+	}
+
+	var textPtr *model.UserBookText
+	if nextText != oldText {
+		tCopy := nextText
+		tCopy.UserBookID = b.ID
+		textPtr = &tCopy
+	}
+
+	var plannedReads []model.ReadThrough
+	stageRead := func(editionID uint32, keepUnresolved bool, r model.ReadThrough) error {
+		if r.UserBookID != 0 && r.UserBookID != b.ID {
+			return ErrInvalid
 		}
-		if nextText != text {
-			nextText.UserBookID = b.ID
-			if err := s.st.PutUserBookText(userID, nextText); err != nil {
-				return err
-			}
+		if r.WorkID != 0 && r.WorkID != b.WorkID {
+			return ErrInvalid
 		}
+		if editionID == 0 && !keepUnresolved {
+			editionID = b.EditionID
+		}
+		r.UserID, r.EditionID = b.UserID, editionID
+		if r.UserBookID == 0 {
+			r.UserBookID = b.ID
+		}
+		if r.WorkID == 0 {
+			r.WorkID = b.WorkID
+		}
+		check := r
+		if check.UserBookID == 0 {
+			check.UserBookID = 1
+		}
+		if err := check.Validate(); err != nil {
+			return ErrInvalid
+		}
+		plannedReads = append(plannedReads, r)
+		return nil
 	}
 
 	undatedFinishes := min(in.UndatedFinishes, maxImportedReads)
@@ -1684,6 +1765,12 @@ func (s *Service) MergeImportedBook(ctx context.Context, userID uint32, in Impor
 	filtered := make([]model.ReadThrough, 0, len(in.Reads))
 	var datedFinishedInTotal uint32
 	for _, r := range in.Reads {
+		if r.UserBookID != 0 && r.UserBookID != b.ID {
+			return plannedBookMerge{}, ErrInvalid
+		}
+		if r.WorkID != 0 && r.WorkID != b.WorkID {
+			return plannedBookMerge{}, ErrInvalid
+		}
 		k := key(r)
 		if k == (readKey{outcome: model.OutcomeFinished}) {
 			if undatedFinishes < maxImportedReads {
@@ -1734,8 +1821,8 @@ func (s *Service) MergeImportedBook(ctx context.Context, userID uint32, in Impor
 						if ex.EditionID == 0 && !in.KeepUnresolvedEdition {
 							ex.EditionID = firstID(in.Book.EditionID, b.EditionID)
 						}
-						if err := s.saveImportedRead(ctx, b, ex.EditionID, in.KeepUnresolvedEdition, ex); err != nil {
-							return err
+						if err := stageRead(ex.EditionID, in.KeepUnresolvedEdition, ex); err != nil {
+							return plannedBookMerge{}, err
 						}
 						existingReads[i] = ex
 						matched[i] = true
@@ -1787,8 +1874,8 @@ func (s *Service) MergeImportedBook(ctx context.Context, userID uint32, in Impor
 					if ex.EditionID == 0 && !in.KeepUnresolvedEdition {
 						ex.EditionID = firstID(in.Book.EditionID, b.EditionID)
 					}
-					if err := s.saveImportedRead(ctx, b, ex.EditionID, in.KeepUnresolvedEdition, ex); err != nil {
-						return err
+					if err := stageRead(ex.EditionID, in.KeepUnresolvedEdition, ex); err != nil {
+						return plannedBookMerge{}, err
 					}
 					existingReads[i] = ex
 					matched[i] = true
@@ -1813,8 +1900,8 @@ func (s *Service) MergeImportedBook(ctx context.Context, userID uint32, in Impor
 				if ar.EditionID == 0 && !in.KeepUnresolvedEdition {
 					ar.EditionID = firstID(in.Book.EditionID, b.EditionID)
 				}
-				if err := s.saveImportedRead(ctx, b, ar.EditionID, in.KeepUnresolvedEdition, ar); err != nil {
-					return err
+				if err := stageRead(ar.EditionID, in.KeepUnresolvedEdition, ar); err != nil {
+					return plannedBookMerge{}, err
 				}
 				existingReads[ai] = ar
 				matched[ai] = true
@@ -1827,8 +1914,8 @@ func (s *Service) MergeImportedBook(ctx context.Context, userID uint32, in Impor
 				continue
 			}
 		}
-		if err := s.saveImportedRead(ctx, b, in.Book.EditionID, in.KeepUnresolvedEdition, r); err != nil {
-			return err
+		if err := stageRead(in.Book.EditionID, in.KeepUnresolvedEdition, r); err != nil {
+			return plannedBookMerge{}, err
 		}
 		if r.Outcome == model.OutcomeFinished {
 			totalExistingFinished++
@@ -1843,8 +1930,8 @@ func (s *Service) MergeImportedBook(ctx context.Context, userID uint32, in Impor
 			if ar.EditionID == 0 && !in.KeepUnresolvedEdition {
 				ar.EditionID = firstID(in.Book.EditionID, b.EditionID)
 			}
-			if err := s.saveImportedRead(ctx, b, ar.EditionID, in.KeepUnresolvedEdition, ar); err != nil {
-				return err
+			if err := stageRead(ar.EditionID, in.KeepUnresolvedEdition, ar); err != nil {
+				return plannedBookMerge{}, err
 			}
 			existingReads[ai] = ar
 			matched[ai] = true
@@ -1858,23 +1945,241 @@ func (s *Service) MergeImportedBook(ctx context.Context, userID uint32, in Impor
 	// Avoid double-counting when existing dated finishes already satisfy the desired total.
 	totalDesiredFinishes := min(totalIncomingFinishes, maxImportedReads)
 	for totalExistingFinished < totalDesiredFinishes && merged < maxImportedReads {
-		if err := s.saveImportedRead(ctx, b, in.Book.EditionID, in.KeepUnresolvedEdition, model.ReadThrough{Outcome: model.OutcomeFinished}); err != nil {
-			return err
+		if err := stageRead(in.Book.EditionID, in.KeepUnresolvedEdition, model.ReadThrough{Outcome: model.OutcomeFinished}); err != nil {
+			return plannedBookMerge{}, err
 		}
 		totalExistingFinished++
 		merged++
 	}
-	return nil
+
+	commit := store.ImportBookCommit{
+		Book:  bookPtr,
+		Text:  textPtr,
+		Reads: plannedReads,
+	}
+	return plannedBookMerge{
+		commit:     commit,
+		hasOps:     bookPtr != nil || textPtr != nil || len(plannedReads) > 0,
+		newShelves: candNewShelves,
+		nextTaken:  candTaken,
+	}, nil
 }
 
-func (s *Service) saveImportedRead(ctx context.Context, b model.UserBook, editionID uint32, keepUnresolved bool, r model.ReadThrough) error {
+// MergeImportedBook serializes the merge with ordinary reading and shelf edits
+// and commits all resulting shelves, book, text, and read-through mutations in
+// at most one atomic opBatch WAL frame.
+func (s *Service) MergeImportedBook(ctx context.Context, userID uint32, in ImportedBook) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if editionID == 0 && !keepUnresolved {
-		editionID = b.EditionID
+	defer s.lockUser(userID)()
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	r.UserID, r.UserBookID, r.WorkID, r.EditionID = b.UserID, b.ID, b.WorkID, editionID
-	_, err := s.st.PutReadThrough(b.UserID, r)
-	return err
+	if _, _, err := s.catalog(in.Book.WorkID, in.Book.EditionID); err != nil {
+		return err
+	}
+	var snap importBookSnapshot
+	var existingShelves []model.UserShelf
+	err := s.st.ViewLibrary(userID, func(v store.LibraryView) error {
+		snap.book, _ = v.GetBook(in.Book.WorkID)
+		if snap.book.ID != 0 {
+			snap.text, _ = v.BookText(snap.book.ID)
+			v.ReadThroughs(snap.book.ID, func(r model.ReadThrough) bool {
+				snap.reads = append(snap.reads, r)
+				return true
+			})
+		}
+		existingShelves = v.Shelves()
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	shelfPlanner := newImportShelfPlanner(existingShelves)
+	planned, err := planImportedBookMerge(userID, s.now().Unix(), in, snap, &shelfPlanner)
+	if err != nil {
+		return err
+	}
+	var batch store.ImportBatchCommit
+	batch.Shelves = planned.newShelves
+	if planned.hasOps {
+		batch.Books = []store.ImportBookCommit{planned.commit}
+	}
+	if batch.OpCount() == 0 {
+		return nil
+	}
+	if ops := batch.OpCount(); ops > store.ImportBatchMaxOps {
+		return fmt.Errorf("imported book merge exceeds atomic batch op limit (%d > %d): %w", ops, store.ImportBatchMaxOps, ErrInvalid)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.st.CommitImportBatch(userID, batch)
+}
+
+// CommitImportedChunk commits the largest admissible prefix of items for userID
+// in at most one atomic CommitImportBatch WAL frame. For nonempty items, on
+// err == nil it guarantees committed >= 1; on err != nil it guarantees
+// committed == 0 with zero library mutation.
+func (s *Service) CommitImportedChunk(ctx context.Context, userID uint32, items []ImportedRowCommit) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if len(items) == 0 {
+		return 0, nil
+	}
+	defer s.lockUser(userID)()
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+
+	// Determine the candidate prefix window: at most importChunkMaxOps items
+	// (every item contributes at least 1 ImportRow op) and stopping before any
+	// duplicate nonzero WorkID so the next chunk replans against fresh state.
+	windowLen := min(len(items), importChunkMaxOps)
+	seenWorks := make(map[uint32]bool, windowLen)
+	var workIDs []uint32
+	for i := range windowLen {
+		if !items[i].HasMerge {
+			continue
+		}
+		wid := items[i].Merge.Book.WorkID
+		rwid := items[i].Row.ResolvedWorkID
+		if (wid != 0 && seenWorks[wid]) || (rwid != 0 && seenWorks[rwid]) {
+			windowLen = i
+			break
+		}
+		if wid != 0 {
+			seenWorks[wid] = true
+			workIDs = append(workIDs, wid)
+		}
+		if rwid != 0 && rwid != wid {
+			seenWorks[rwid] = true
+		}
+	}
+
+	// Snapshot existing shelves and per-work library state under ViewLibrary,
+	// releasing the library read lock before any catalog checks or WAL commit.
+	var existingShelves []model.UserShelf
+	snaps := make(map[uint32]importBookSnapshot, len(workIDs))
+	err := s.st.ViewLibrary(userID, func(v store.LibraryView) error {
+		existingShelves = v.Shelves()
+		for _, wid := range workIDs {
+			var snap importBookSnapshot
+			snap.book, _ = v.GetBook(wid)
+			if snap.book.ID != 0 {
+				snap.text, _ = v.BookText(snap.book.ID)
+				v.ReadThroughs(snap.book.ID, func(r model.ReadThrough) bool {
+					snap.reads = append(snap.reads, r)
+					return true
+				})
+			}
+			snaps[wid] = snap
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+
+	nowUnix := s.now().Unix()
+	shelfPlanner := newImportShelfPlanner(existingShelves)
+	var batch store.ImportBatchCommit
+	batchOps := 0
+	batchBytes := uint64(binary.MaxVarintLen64)
+	committed := 0
+
+	for i := range windowLen {
+		item := items[i]
+		row := item.Row
+		if row.UserID != 0 && row.UserID != userID {
+			if committed > 0 {
+				break
+			}
+			return 0, ErrForbidden
+		}
+		row.UserID = userID
+		if err := row.Validate(); err != nil {
+			if committed > 0 {
+				break
+			}
+			return 0, ErrInvalid
+		}
+
+		var planned plannedBookMerge
+		if item.HasMerge {
+			if item.Merge.Book.WorkID == 0 ||
+				(row.ResolvedWorkID != 0 && row.ResolvedWorkID != item.Merge.Book.WorkID) ||
+				(row.ResolvedEditionID != 0 && item.Merge.Book.EditionID != 0 && row.ResolvedEditionID != item.Merge.Book.EditionID) {
+				if committed > 0 {
+					break
+				}
+				return 0, ErrInvalid
+			}
+			if _, _, err := s.catalog(item.Merge.Book.WorkID, item.Merge.Book.EditionID); err != nil {
+				if committed > 0 {
+					break
+				}
+				return 0, err
+			}
+			var planErr error
+			planned, planErr = planImportedBookMerge(userID, nowUnix, item.Merge, snaps[item.Merge.Book.WorkID], &shelfPlanner)
+			if planErr != nil {
+				if committed > 0 {
+					break
+				}
+				return 0, planErr
+			}
+		}
+
+		itemBatch := store.ImportBatchCommit{
+			Shelves: planned.newShelves,
+			Rows:    []model.ImportRow{row},
+		}
+		if planned.hasOps {
+			itemBatch.Books = []store.ImportBookCommit{planned.commit}
+		}
+		itemOps := itemBatch.OpCount()
+		itemBytes := store.EstimateImportBatchWALBytes(itemBatch) - uint64(binary.MaxVarintLen64)
+		candOps := batchOps + itemOps
+		candBytes := batchBytes + itemBytes
+
+		if committed > 0 {
+			if candOps > importChunkMaxOps || candBytes > importChunkMaxBytes ||
+				candOps > store.ImportBatchMaxOps || candBytes > store.ImportBatchMaxPayload {
+				break
+			}
+		} else {
+			if candOps > store.ImportBatchMaxOps {
+				return 0, fmt.Errorf("import row %d exceeds atomic batch op limit (%d > %d): %w",
+					row.RowIndex, candOps, store.ImportBatchMaxOps, ErrInvalid)
+			}
+		}
+
+		// Item accepted: apply speculative shelf allocations and append to batch.
+		if len(planned.newShelves) > 0 {
+			shelfPlanner.apply(planned.newShelves, planned.nextTaken)
+			batch.Shelves = append(batch.Shelves, planned.newShelves...)
+		}
+		if planned.hasOps {
+			batch.Books = append(batch.Books, planned.commit)
+		}
+		batch.Rows = append(batch.Rows, row)
+		batchOps = candOps
+		batchBytes = candBytes
+		committed++
+	}
+
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if err := s.st.CommitImportBatch(userID, batch); err != nil {
+		if committed == 1 && errors.Is(err, ErrInvalid) && batchBytes > store.ImportBatchMaxPayload {
+			return 0, fmt.Errorf("import row %d exceeds atomic batch payload limit (estimated %d bytes, max %d): %w",
+				batch.Rows[0].RowIndex, batchBytes, store.ImportBatchMaxPayload, err)
+		}
+		return 0, err
+	}
+	return committed, nil
 }

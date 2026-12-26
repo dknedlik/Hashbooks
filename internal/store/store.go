@@ -582,17 +582,21 @@ const (
 )
 
 type mutation struct {
-	mode        mutationMode
-	user        uint32
-	added       int
-	slot        *userSlot
-	lsn         uint64
-	stage       *batchStage
-	batchLocked bool
-	activeDelta *int32
+	mode                 mutationMode
+	user                 uint32
+	added                int
+	slot                 *userSlot
+	lsn                  uint64
+	requireCommittedBook bool
+	batchLocked          bool
+	activeDelta          *int32
 }
 
 func (s *Store) mutate(op byte, record any, m mutation) error {
+	return s.mutateStaged(op, record, m, nil)
+}
+
+func (s *Store) mutateStaged(op byte, record any, m mutation, stage *batchStage) error {
 	switch v := record.(type) {
 	case *model.Work:
 		return s.putWork(op, v, m)
@@ -615,30 +619,30 @@ func (s *Store) mutate(op byte, record any, m mutation) error {
 	case *tokenRevocation:
 		return s.revokeToken(v, m)
 	case *bookTextRecord:
-		return s.putBookText(v, m)
+		return s.putBookText(v, m, stage)
 	case *libraryNote:
-		return s.putLibraryNote(op, v, m)
+		return s.putLibraryNote(op, v, m, stage)
 	case *shelfRecord:
-		return s.putShelf(op, v, m)
+		return s.putShelf(op, v, m, stage)
 	case *smartShelfRecord:
-		return s.putSmartShelf(v, m)
+		return s.putSmartShelf(v, m, stage)
 	case *smartShelfDelete:
-		return s.deleteSmartShelf(v, m)
+		return s.deleteSmartShelf(v, m, stage)
 	case *smartShelfSeq:
 		return s.putSmartShelfSeq(v, m)
 	case *model.ImportJob:
-		return s.putImportJob(v, m)
+		return s.putImportJob(v, m, stage)
 	case *model.ImportRow:
-		return s.putImportRow(v, m)
+		return s.putImportRow(v, m, stage)
 	case *model.UserBook:
-		return s.putBook(op, v, m)
+		return s.putBook(op, v, m, stage)
 	case *model.ReadThrough:
-		return s.putRead(op, v, m)
+		return s.putRead(op, v, m, stage)
 	case *logRecord:
 		u, _ := recordUser(op, v, m.user)
-		return s.putLogValue(&v.ProgressLog, u, u != 0, v, m)
+		return s.putLogValue(&v.ProgressLog, u, u != 0, v, m, stage)
 	case *model.ProgressLog:
-		return s.putLogValue(v, m.user, m.user != 0, nil, m)
+		return s.putLogValue(v, m.user, m.user != 0, nil, m, stage)
 	default:
 		return ErrInvalid
 	}
@@ -717,14 +721,14 @@ func (m mutation) assignID(id *uint32, n int) error {
 	return nil
 }
 
-func (m mutation) assignGlobalID(id *uint32, committedMax uint32) error {
+func (m mutation) assignGlobalID(id *uint32, committedMax uint32, recoveryCheck bool) error {
 	if m.mode == recovery || m.mode == publishing {
 		if *id == 0 || uint64(*id) > uint64(committedMax)+1 {
 			return ErrInvalid
 		}
 		return nil
 	}
-	if m.mode == staging && m.stage != nil && m.stage.recoveryCheck {
+	if m.mode == staging && recoveryCheck {
 		if *id == 0 {
 			return ErrInvalid
 		}

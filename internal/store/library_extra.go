@@ -88,6 +88,46 @@ func (s *Store) PutImportRow(userID uint32, row model.ImportRow) error {
 	return s.put(opImportRow, &row)
 }
 
+// PutImportRows atomically commits 1..ImportBatchMaxOps import rows for userID
+// in a single WAL frame (opBatch when len(rows) > 1). It rejects empty slices,
+// slices larger than ImportBatchMaxOps, and batches exceeding ImportBatchMaxPayload
+// cleanly without splitting or mutating state.
+func (s *Store) PutImportRows(userID uint32, rows []model.ImportRow) error {
+	if userID == 0 {
+		return ErrNotFound
+	}
+	if len(rows) == 0 || len(rows) > maxBatchOps {
+		return ErrInvalid
+	}
+	copied := make([]model.ImportRow, len(rows))
+	ops := make([]batchSubOp, len(rows))
+	for i, row := range rows {
+		if row.UserID != 0 && row.UserID != userID {
+			return ErrForbidden
+		}
+		row.UserID = userID
+		if err := row.Validate(); err != nil {
+			return invalid(err)
+		}
+		copied[i] = row
+		ops[i] = batchSubOp{op: opImportRow, record: &copied[i]}
+	}
+	return s.putBatchForUser(userID, ops)
+}
+
+// EstimateImportRowWALBytes returns a conservative upper bound (in bytes) on
+// the space one ImportRow sub-op occupies inside a WAL opBatch payload.
+func EstimateImportRowWALBytes(row model.ImportRow) uint64 {
+	body := importRowSize(row)
+	if row.UserID == 0 {
+		// Account for UserID populated by PutImportRows/CommitImportBatch.
+		body += 2 + binary.MaxVarintLen32
+	}
+	var buf [binary.MaxVarintLen64]byte
+	// 1-byte sub-op tag + length uvarint + encoded TLV body.
+	return 1 + uint64(binary.PutUvarint(buf[:], body)) + body
+}
+
 func saveSparse[K comparable, V any](table *map[K]V, key K, v V, keep bool) {
 	if !keep {
 		delete(*table, key)
@@ -106,9 +146,9 @@ func hasBookText(v model.UserBookText) bool {
 	return v.ReviewText != "" || v.PrivateNotes != "" || v.ContentWarningNote != ""
 }
 
-func (s *Store) putBookText(v *bookTextRecord, m mutation) error {
-	if m.mode == staging && m.stage != nil {
-		if sb, ok := m.stage.findBook(v.UserBookID); ok {
+func (s *Store) putBookText(v *bookTextRecord, m mutation, stage *batchStage) error {
+	if m.mode == staging && stage != nil && !m.requireCommittedBook {
+		if sb, ok := stage.findBook(v.UserBookID); ok {
 			if sb.UserID != v.user {
 				return ErrForbidden
 			}
@@ -133,10 +173,10 @@ func (s *Store) putBookText(v *bookTextRecord, m mutation) error {
 	return nil
 }
 
-func (s *Store) putLibraryNote(op byte, v *libraryNote, m mutation) error {
-	if m.mode == staging && m.stage != nil {
+func (s *Store) putLibraryNote(op byte, v *libraryNote, m mutation, stage *batchStage) error {
+	if m.mode == staging && stage != nil {
 		if op == opReadThroughReason {
-			if sr, ok := m.stage.findRead(v.id); ok {
+			if sr, ok := stage.findRead(v.id); ok {
 				if sr.UserID != v.user {
 					return ErrForbidden
 				}
@@ -144,7 +184,7 @@ func (s *Store) putLibraryNote(op byte, v *libraryNote, m mutation) error {
 				return err
 			}
 		} else {
-			if sl, ok := m.stage.findLog(v.id); ok {
+			if sl, ok := stage.findLog(v.id); ok {
 				if sl.user != v.user {
 					return ErrForbidden
 				}
@@ -203,7 +243,7 @@ func (lib *userLibrary) listSmartShelves() []model.SmartShelf {
 	return out
 }
 
-func (s *Store) putSmartShelf(v *smartShelfRecord, m mutation) error {
+func (s *Store) putSmartShelf(v *smartShelfRecord, m mutation, stage *batchStage) error {
 	slot := s.slotFor(v.user, m)
 	if slot == nil {
 		return ErrNotFound
@@ -215,16 +255,16 @@ func (s *Store) putSmartShelf(v *smartShelfRecord, m mutation) error {
 	lib := slot.lib
 	shelves := lib.smartShelves
 	nextSmart := lib.nextSmartShelf
-	if m.mode == staging && m.stage != nil && m.stage.smartInit {
-		shelves = m.stage.smartShelves
-		nextSmart = m.stage.nextSmart
+	if m.mode == staging && stage != nil && stage.smartInit {
+		shelves = stage.smartShelves
+		nextSmart = stage.nextSmart
 	}
 	name := normalizeName(v.shelf.Name)
-	if m.mode == recovery || m.mode == publishing || (m.mode == staging && m.stage != nil && m.stage.recoveryCheck) {
+	if m.mode == recovery || m.mode == publishing || (m.mode == staging && stage != nil && stage.recoveryCheck) {
 		if v.shelf.ID == 0 {
 			return ErrInvalid
 		}
-		if m.mode == staging && m.stage != nil && m.stage.recoveryCheck {
+		if m.mode == staging && stage != nil && stage.recoveryCheck {
 			found := false
 			for _, sh := range shelves {
 				if sh.ID == v.shelf.ID {
@@ -288,15 +328,15 @@ func (s *Store) putSmartShelf(v *smartShelfRecord, m mutation) error {
 	return nil
 }
 
-func (s *Store) deleteSmartShelf(v *smartShelfDelete, m mutation) error {
+func (s *Store) deleteSmartShelf(v *smartShelfDelete, m mutation, stage *batchStage) error {
 	slot := s.slotFor(v.user, m)
 	if slot == nil {
 		return ErrNotFound
 	}
 	lib := slot.lib
 	shelves := lib.smartShelves
-	if m.mode == staging && m.stage != nil && m.stage.smartInit {
-		shelves = m.stage.smartShelves
+	if m.mode == staging && stage != nil && stage.smartInit {
+		shelves = stage.smartShelves
 	}
 	idx := -1
 	for i := range shelves {
@@ -351,7 +391,7 @@ func (s *Store) putSmartShelfSeq(v *smartShelfSeq, m mutation) error {
 	return nil
 }
 
-func (s *Store) putShelf(op byte, v *shelfRecord, m mutation) error {
+func (s *Store) putShelf(op byte, v *shelfRecord, m mutation, stage *batchStage) error {
 	slot := s.slotFor(v.user, m)
 	if slot == nil {
 		return ErrNotFound
@@ -366,8 +406,8 @@ func (s *Store) putShelf(op byte, v *shelfRecord, m mutation) error {
 			return invalid(err)
 		}
 		name := normalizeName(v.Name)
-		if m.mode == staging && m.stage != nil {
-			if m.stage.shelfNameConflict(v.Slot, name, lib) {
+		if m.mode == staging && stage != nil {
+			if stage.shelfNameConflict(v.Slot, name, lib) {
 				return ErrConflict
 			}
 		} else {
@@ -403,7 +443,7 @@ func (s *Store) putShelf(op byte, v *shelfRecord, m mutation) error {
 	return nil
 }
 
-func (s *Store) putImportJob(v *model.ImportJob, m mutation) error {
+func (s *Store) putImportJob(v *model.ImportJob, m mutation, stage *batchStage) error {
 	slot := s.slotFor(v.UserID, m)
 	if slot == nil {
 		return ErrNotFound
@@ -411,7 +451,7 @@ func (s *Store) putImportJob(v *model.ImportJob, m mutation) error {
 	if err := v.Validate(); err != nil {
 		return invalid(err)
 	}
-	if err := m.assignGlobalID(&v.ID, s.maxJobID); err != nil {
+	if err := m.assignGlobalID(&v.ID, s.maxJobID, stage != nil && stage.recoveryCheck); err != nil {
 		return err
 	}
 	lib := slot.lib
@@ -423,12 +463,12 @@ func (s *Store) putImportJob(v *model.ImportJob, m mutation) error {
 		if !found {
 			return ErrForbidden
 		}
-	} else if m.mode == staging && m.stage != nil {
-		if sj, ok := m.stage.findJob(v.ID); ok {
+	} else if m.mode == staging && stage != nil {
+		if sj, ok := stage.findJob(v.ID); ok {
 			if sj.UserID != v.UserID {
 				return ErrForbidden
 			}
-		} else if m.stage.recoveryCheck && uint64(v.ID) != uint64(s.maxJobID)+uint64(m.added)+1 {
+		} else if stage.recoveryCheck && uint64(v.ID) != uint64(s.maxJobID)+uint64(m.added)+1 {
 			return ErrInvalid
 		}
 	}
@@ -477,9 +517,9 @@ func (lib *userLibrary) importRows(jobID uint32, fn func(model.ImportRow) bool) 
 	}
 }
 
-func (s *Store) putImportRow(v *model.ImportRow, m mutation) error {
-	if m.mode == staging && m.stage != nil {
-		if sj, ok := m.stage.findJob(v.JobID); ok {
+func (s *Store) putImportRow(v *model.ImportRow, m mutation, stage *batchStage) error {
+	if m.mode == staging && stage != nil {
+		if sj, ok := stage.findJob(v.JobID); ok {
 			if sj.UserID != v.UserID {
 				return ErrForbidden
 			}
@@ -503,8 +543,8 @@ func (s *Store) putImportRow(v *model.ImportRow, m mutation) error {
 	next := *v
 	var old model.ImportRow
 	var hasOld bool
-	if m.mode == staging && m.stage != nil {
-		old, hasOld = m.stage.findRow(lib, v.JobID, v.RowIndex)
+	if m.mode == staging && stage != nil {
+		old, hasOld = stage.findRow(lib, v.JobID, v.RowIndex)
 	} else {
 		old, hasOld = rows[v.RowIndex]
 	}

@@ -316,8 +316,12 @@ func (q *importQueue) runTask(task importTask) {
 		}
 		return
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, store.ErrConflict) {
-		// Job never started before shutdown, was canceled, or is owned by another worker; preserve staged CSV.
+	if errors.Is(err, context.Canceled) {
+		// Job never started before shutdown or was canceled; preserve staged CSV.
+		return
+	}
+	if errors.Is(err, store.ErrConflict) {
+		q.handleConflict(task, csvPath)
 		return
 	}
 	if job.ID == 0 {
@@ -385,6 +389,58 @@ func (q *importQueue) failJob(userID, jobID uint32, msg string) error {
 	return err
 }
 
+func (q *importQueue) interruptJob(userID uint32, job model.ImportJob, csvPath string, hasCSV bool) error {
+	isInterruptedRematch := !hasCSV && job.TotalRows > 0 && job.NeedsReviewRows > 0
+	if isInterruptedRematch {
+		job.Status = model.ImportNeedsReview
+		job.ErrorText = rematchInterruptedMsg
+	} else {
+		job.Status = model.ImportFailed
+		job.ErrorText = restartInterruptedMsg
+	}
+	job.CompletedAt = q.now().Unix()
+	if _, err := q.st.PutImportJob(userID, job); err != nil {
+		return err
+	}
+	if hasCSV {
+		_ = os.Remove(csvPath)
+	}
+	return nil
+}
+
+func (q *importQueue) handleConflict(task importTask, csvPath string) {
+	var job model.ImportJob
+	var hasRows bool
+	err := q.st.ViewLibrary(task.userID, func(v store.LibraryView) error {
+		v.ImportJobs(func(j model.ImportJob) bool {
+			if j.ID == task.jobID {
+				job = j
+				return false
+			}
+			return true
+		})
+		if job.ID == 0 {
+			return nil
+		}
+		v.ImportRows(task.jobID, func(model.ImportRow) bool {
+			hasRows = true
+			return false
+		})
+		return nil
+	})
+	if err != nil || job.ID == 0 {
+		// Store/lookup error or missing job; preserve staged CSV.
+		return
+	}
+	if job.Status == model.ImportPending && (job.TotalRows > 0 || hasRows) {
+		if q.recountJob(task.userID, &job) != nil {
+			return
+		}
+		_ = q.interruptJob(task.userID, job, csvPath, true)
+	}
+	// Otherwise the job is actively running under another worker or already terminal; preserve staged CSV.
+}
+
 func (q *importQueue) recoverPendingImports() error {
 	var pendingTasks []importTask
 	for _, userID := range q.st.ActiveImportUsers() {
@@ -411,34 +467,16 @@ func (q *importQueue) recoverPendingImports() error {
 				if err := q.recountJob(userID, &job); err != nil {
 					return fmt.Errorf("recount running import %d for user %d: %w", job.ID, userID, err)
 				}
-				isInterruptedRematch := !hasCSV && job.TotalRows > 0 && job.NeedsReviewRows > 0
-				if isInterruptedRematch {
-					job.Status = model.ImportNeedsReview
-					job.ErrorText = rematchInterruptedMsg
-				} else {
-					job.Status = model.ImportFailed
-					job.ErrorText = restartInterruptedMsg
-				}
-				job.CompletedAt = q.now().Unix()
-				if _, err := q.st.PutImportJob(userID, job); err != nil {
+				if err := q.interruptJob(userID, job, csvPath, hasCSV); err != nil {
 					return fmt.Errorf("update running import %d for user %d: %w", job.ID, userID, err)
 				}
-				_ = os.Remove(csvPath)
 			case model.ImportPending:
-				if !hasCSV {
-					if err := q.recountJob(userID, &job); err != nil {
-						return fmt.Errorf("recount pending import %d for user %d: %w", job.ID, userID, err)
-					}
-					isInterruptedRematch := job.TotalRows > 0 && job.NeedsReviewRows > 0
-					if isInterruptedRematch {
-						job.Status = model.ImportNeedsReview
-						job.ErrorText = rematchInterruptedMsg
-					} else {
-						job.Status = model.ImportFailed
-						job.ErrorText = restartInterruptedMsg
-					}
-					job.CompletedAt = q.now().Unix()
-					if _, err := q.st.PutImportJob(userID, job); err != nil {
+				prevTotal := job.TotalRows
+				if err := q.recountJob(userID, &job); err != nil {
+					return fmt.Errorf("recount pending import %d for user %d: %w", job.ID, userID, err)
+				}
+				if !hasCSV || prevTotal > 0 || job.TotalRows > 0 {
+					if err := q.interruptJob(userID, job, csvPath, hasCSV); err != nil {
 						return fmt.Errorf("update pending import %d for user %d: %w", job.ID, userID, err)
 					}
 					continue

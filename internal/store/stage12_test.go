@@ -317,17 +317,17 @@ func TestGlobalIDRoutingAndErrorPrecedence(t *testing.T) {
 
 	// Overflow past math.MaxUint32 is rejected cleanly.
 	var zero uint32
-	expect(t, (mutation{mode: direct}).assignGlobalID(&zero, math.MaxUint32), ErrInvalid)
+	expect(t, (mutation{mode: direct}).assignGlobalID(&zero, math.MaxUint32, false), ErrInvalid)
 	equal(t, zero, uint32(0))
-	expect(t, (mutation{mode: staging, added: 1}).assignGlobalID(&zero, math.MaxUint32-1), ErrInvalid)
+	expect(t, (mutation{mode: staging, added: 1}).assignGlobalID(&zero, math.MaxUint32-1, false), ErrInvalid)
 
 	// Recovery rejects encoded ID > maxID + 1.
 	badBook := model.UserBook{ID: s.maxBookID + 2, UserID: f.user.ID, WorkID: f.work.ID}
-	expect(t, s.putBook(opBook, &badBook, mutation{mode: recovery}), ErrInvalid)
+	expect(t, s.putBook(opBook, &badBook, mutation{mode: recovery}, nil), ErrInvalid)
 	badRead := model.ReadThrough{ID: s.maxReadID + 2, UserID: f.user.ID, UserBookID: f.book.ID, WorkID: f.work.ID}
-	expect(t, s.putRead(opRead, &badRead, mutation{mode: recovery}), ErrInvalid)
+	expect(t, s.putRead(opRead, &badRead, mutation{mode: recovery}, nil), ErrInvalid)
 	badLog := logRecord{ProgressLog: model.ProgressLog{ID: s.maxLogID + 2, ReadThroughID: f.read.ID}, user: f.user.ID}
-	expect(t, s.putLogValue(&badLog.ProgressLog, badLog.user, true, nil, mutation{mode: recovery}), ErrInvalid)
+	expect(t, s.putLogValue(&badLog.ProgressLog, badLog.user, true, nil, mutation{mode: recovery}, nil), ErrInvalid)
 
 	// Mismatched explicit user vs logRecord.user must fail closed (never fall back to v.user).
 	mismatch := logRecord{ProgressLog: model.ProgressLog{ReadThroughID: f.read.ID, LoggedAt: 1, Unit: model.UnitPages, Value: 5}, user: f.user.ID}
@@ -337,7 +337,7 @@ func TestGlobalIDRoutingAndErrorPrecedence(t *testing.T) {
 	expect(t, req.err, ErrNotFound)
 	expect(t, s.mutate(opLog, &mismatch, mutation{mode: direct, user: bob.ID}), ErrNotFound)
 	badJob := model.ImportJob{ID: s.maxJobID + 2, UserID: f.user.ID, Source: model.ImportGoodreadsCSV}
-	expect(t, s.putImportJob(&badJob, mutation{mode: recovery}), ErrInvalid)
+	expect(t, s.putImportJob(&badJob, mutation{mode: recovery}, nil), ErrInvalid)
 }
 
 func TestRecordUserExhaustive(t *testing.T) {
