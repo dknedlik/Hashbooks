@@ -73,8 +73,8 @@ type Store struct {
 	emails           map[string]uint32
 	identities       map[identityKey]model.AuthIdentity
 	identitiesByUser map[uint32][]identityKey
-	sessions         map[[32]byte]sessionState
-	tokens           []accessTokenState
+	sessions         map[[32]byte]*sessionState
+	tokens           []*accessTokenState
 	tokensByUser     map[uint32][]uint32
 	tokenIDs         map[[32]byte]uint32
 
@@ -154,14 +154,17 @@ type Store struct {
 	// Monotonic generation counter for immutable PZU1 per-user files (0 = none).
 	lastGen atomic.Uint64
 
-	// genMu is a pure leaf lock owning generation descriptors, unsynced flags, and retention pins.
+	// genMu is a pure leaf lock owning generation descriptors, unsynced flags,
+	// verified file stamps, and retention pins.
 	// Never acquire any other lock or perform I/O while holding genMu.
-	genMu        sync.Mutex
-	currentGens  map[uint32]userGenDesc
-	prevGens     map[uint32]userGenDesc
-	activeGens   map[uint32]userGenDesc
-	unsyncedGens map[userGenKey]struct{}
-	genPins      map[userGenKey]uint32
+	genMu               sync.Mutex
+	currentGens         map[uint32]userGenDesc
+	prevGens            map[uint32]userGenDesc
+	activeGens          map[uint32]userGenDesc
+	unsyncedGens        map[userGenKey]struct{}
+	verifiedGens        map[userGenKey]userGenFileStamp
+	genPins             map[userGenKey]uint32
+	onFullUserGenVerify func(userID uint32, gen uint64) // Test hook; nil in production.
 
 	// gcMu serializes generation GC sweeps.
 	gcMu sync.Mutex
@@ -368,9 +371,9 @@ func newStore(dir string) *Store {
 		works:     make([]workSlot, 1), authors: make([]textSpan, 1), editions: make([]editionSlot, 1),
 		workEdHead: make([]uint32, 1), edNext: make([]uint32, 1),
 		users: make([]model.User, 1), libs: make([]*userSlot, 1),
-		tokens: make([]accessTokenState, 1),
+		tokens: make([]*accessTokenState, 1),
 		emails: make(map[string]uint32), identities: make(map[identityKey]model.AuthIdentity), identitiesByUser: make(map[uint32][]identityKey),
-		sessions: make(map[[32]byte]sessionState), tokenIDs: make(map[[32]byte]uint32),
+		sessions: make(map[[32]byte]*sessionState), tokenIDs: make(map[[32]byte]uint32),
 		tokensByUser: make(map[uint32][]uint32),
 		userKeys:     make(map[string]uint32), handles: make(map[string]uint32),
 	}

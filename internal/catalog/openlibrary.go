@@ -23,6 +23,12 @@ import (
 type SearchOptions struct {
 	Limit         int
 	IncludeRemote bool
+	LocalOnly     bool
+}
+
+// HasOLArchive reports whether a local L2 Open Library archive is attached.
+func (c *Catalog) HasOLArchive() bool {
+	return c != nil && c.opts.OLArchive != nil
 }
 
 type SearchHit struct {
@@ -67,15 +73,15 @@ func (c *Catalog) SearchCombined(ctx context.Context, userID uint32, query strin
 	}
 	var l2Hits []SearchHit
 	var l2Err error
-	if isbn == "" && opts.IncludeRemote && query != "" && c.opts.OLArchive != nil {
+	if isbn == "" && query != "" && c.opts.OLArchive != nil && (opts.IncludeRemote || len(local) < min(limit, 8)) {
 		l2Hits, l2Err = c.archiveColdSearch(query, limit)
 	}
 	var remote []SearchHit
 	var remoteErr error
-	if !c.opts.DisableRemote && query != "" {
+	if !opts.LocalOnly && !c.opts.DisableRemote && query != "" {
 		needRemote := isbn != "" ||
 			(opts.IncludeRemote && (c.opts.OLArchive == nil || len(l2Hits) < min(limit, 5))) ||
-			(!opts.IncludeRemote && len(local) < 5)
+			(!opts.IncludeRemote && len(local)+len(l2Hits) < 5)
 		if needRemote {
 			remote, remoteErr = c.remoteSearch(ctx, query, isbn, limit)
 		}

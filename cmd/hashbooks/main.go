@@ -349,7 +349,9 @@ func runServeContext(ctx context.Context, args []string, stdout, stderr io.Write
 		Addr:              *addr,
 		Handler:           webSrv,
 		ReadHeaderTimeout: 5 * time.Second,
-		IdleTimeout:       60 * time.Second,
+		// Exceed Caddy's default 2m upstream keepalive to prevent dead-connection 502s on POST
+		// (also recommend `transport http { keepalive 45s }` in production Caddyfile).
+		IdleTimeout: 150 * time.Second,
 	}
 
 	httpLn, err := net.Listen("tcp", *addr)

@@ -723,18 +723,26 @@ func (s *Store) flushSlot(slot *userSlot, prePinned bool, evictIfClean bool, use
 
 	// Perform Sync, Close, Rename, and dir-sync OUTSIDE every lock.
 	durable := forceSync || !s.opts.DisableSync
+	var verifiedStamp userGenFileStamp
 	if !empty {
+		finalPath := userGenPath(s.dir, slot.id, gen)
 		if s.fault != nil {
 			err = s.fault("user.flush")
 		}
+		var tmpStamp userGenFileStamp
 		if err == nil && durable {
 			err = tmp.Sync()
+			if err == nil {
+				if fi, serr := tmp.Stat(); serr == nil {
+					tmpStamp = extractUserGenStamp(fi)
+				}
+			}
 		}
 		if err = errors.Join(err, tmp.Close()); err != nil {
 			s.unpinGen(slot.id, gen)
 			return userGenDesc{}, err
 		}
-		if err = os.Rename(tmpName, userGenPath(s.dir, slot.id, gen)); err != nil {
+		if err = os.Rename(tmpName, finalPath); err != nil {
 			s.unpinGen(slot.id, gen)
 			return userGenDesc{}, err
 		}
@@ -743,6 +751,14 @@ func (s *Store) flushSlot(slot *userSlot, prePinned bool, evictIfClean bool, use
 			if err = s.syncUserDirAncestry(slot.id); err != nil {
 				s.unpinGen(slot.id, gen)
 				return userGenDesc{}, err
+			}
+			if tmpStamp.valid {
+				if stamp, ok, lerr := lstatUserGenStamp(finalPath); lerr == nil && ok &&
+					uint64(stamp.size) == desc.byteLen &&
+					stamp.sameInodeAndMtime(tmpStamp) &&
+					stamp.nlink == tmpStamp.nlink {
+					verifiedStamp = stamp
+				}
 			}
 		}
 	}
@@ -784,6 +800,9 @@ func (s *Store) flushSlot(slot *userSlot, prePinned bool, evictIfClean bool, use
 		s.unpinGen(slot.id, gen)
 		_ = os.Remove(userGenPath(s.dir, slot.id, gen))
 		return userGenDesc{}, nil
+	}
+	if !empty && verifiedStamp.valid {
+		s.recordVerifiedGen(slot.id, gen, verifiedStamp)
 	}
 	return publishedDesc, nil
 }

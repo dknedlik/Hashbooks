@@ -2146,13 +2146,15 @@ func TestOLArchiveOfflineCatalogOperations(t *testing.T) {
 	})
 	ctx := t.Context()
 
-	// 1. Live search (IncludeRemote=false) MUST stay strictly L1-only (not touching L2 cold index).
-	liveRes := checked(c.SearchCombined(ctx, alice, "Earthsea", SearchOptions{IncludeRemote: false}))(t)
-	if len(liveRes.Hits) != 0 {
-		t.Fatalf("live search touched L2 archive: %+v", liveRes.Hits)
+	// 1. LocalOnly search (no L3 HTTP) falls back to local L2 archive when L1 has <8 hits.
+	localOnlyRes := checked(c.SearchCombined(ctx, alice, "Earthsea", SearchOptions{LocalOnly: true}))(t)
+	if len(localOnlyRes.Hits) != 1 || localOnlyRes.Hits[0].Work.Key != "/works/OL305W" ||
+		localOnlyRes.Hits[0].Edition.OpenLibraryKey != "/books/OL405M" ||
+		localOnlyRes.Hits[0].Work.SeedPopularity != 820 || localOnlyRes.Hits[0].Work.ID != 0 {
+		t.Fatalf("local-only search hit = %+v", localOnlyRes.Hits)
 	}
 
-	// 2. Enter-key cold search (IncludeRemote=true) finds L2 works cleanly with materializable keys.
+	// 2. IncludeRemote=true search also finds L2 works cleanly with materializable keys.
 	coldRes := checked(c.SearchCombined(ctx, alice, "Earthsea", SearchOptions{IncludeRemote: true}))(t)
 	if len(coldRes.Hits) != 1 || coldRes.Hits[0].Work.Key != "/works/OL305W" ||
 		coldRes.Hits[0].Edition.OpenLibraryKey != "/books/OL405M" ||

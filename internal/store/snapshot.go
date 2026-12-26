@@ -80,7 +80,7 @@ func (s *Store) Compact() error {
 				if err := s.ensureGenDurable(d.userID, d.gen); err != nil {
 					return err
 				}
-				if err := verifyUserGenFileStructural(userGenPath(s.dir, d.userID, d.gen), d); err != nil {
+				if err := s.verifyUserGenFastOrFull(userGenPath(s.dir, d.userID, d.gen), d); err != nil {
 					return err
 				}
 				verified[key] = struct{}{}
@@ -153,7 +153,7 @@ func (s *Store) compactLocked(now int64, verified map[userGenKey]struct{}) (snap
 		if err = s.ensureGenDurable(d.userID, d.gen); err != nil {
 			return 0, 0, 0, 0, 0, 0, searchIndex{}, false, err
 		}
-		if err = verifyUserGenFileStructural(userGenPath(s.dir, d.userID, d.gen), d); err != nil {
+		if err = s.verifyUserGenFastOrFull(userGenPath(s.dir, d.userID, d.gen), d); err != nil {
 			return 0, 0, 0, 0, 0, 0, searchIndex{}, false, err
 		}
 	}

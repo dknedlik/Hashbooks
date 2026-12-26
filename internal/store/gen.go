@@ -7,8 +7,94 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
+	"syscall"
 )
+
+// userGenFileStamp captures immutable file identity and metadata from Lstat(2)
+// so Compact() and Backup() can avoid re-reading already-verified PZU1 files
+// while still failing closed on missing, replaced, symlinked, or modified files (M2).
+type userGenFileStamp struct {
+	dev       uint64
+	ino       uint64
+	nlink     uint64
+	size      int64
+	mtimeSec  int64
+	mtimeNsec int64
+	ctimeSec  int64
+	ctimeNsec int64
+	valid     bool
+}
+
+func (a userGenFileStamp) sameInodeAndMtime(b userGenFileStamp) bool {
+	return a.valid && b.valid &&
+		a.dev == b.dev &&
+		a.ino == b.ino &&
+		a.size == b.size &&
+		a.mtimeSec == b.mtimeSec &&
+		a.mtimeNsec == b.mtimeNsec
+}
+
+var statCtimeIdx []int
+
+func init() {
+	t := reflect.TypeOf(syscall.Stat_t{})
+	for _, name := range []string{"Ctimespec", "Ctim"} {
+		if f, ok := t.FieldByName(name); ok && f.Type == reflect.TypeOf(syscall.Timespec{}) {
+			statCtimeIdx = f.Index
+			break
+		}
+	}
+}
+
+func extractUserGenStamp(info os.FileInfo) userGenFileStamp {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || st == nil || len(statCtimeIdx) == 0 {
+		return userGenFileStamp{}
+	}
+	ct, ok := reflect.ValueOf(st).Elem().FieldByIndex(statCtimeIdx).Interface().(syscall.Timespec)
+	if !ok {
+		return userGenFileStamp{}
+	}
+	mt := info.ModTime()
+	return userGenFileStamp{
+		dev:       uint64(st.Dev),
+		ino:       uint64(st.Ino),
+		nlink:     uint64(st.Nlink),
+		size:      info.Size(),
+		mtimeSec:  mt.Unix(),
+		mtimeNsec: int64(mt.Nanosecond()),
+		ctimeSec:  int64(ct.Sec),
+		ctimeNsec: int64(ct.Nsec),
+		valid:     true,
+	}
+}
+
+// lstatUserGenStamp checks that path's shard directory is a real directory and
+// path itself is a regular file (never following symlinks), returning its file stamp
+// without opening or reading the file.
+func lstatUserGenStamp(path string) (userGenFileStamp, bool, error) {
+	shardOK, err := checkRealDir(filepath.Dir(path))
+	if err != nil {
+		return userGenFileStamp{}, false, err
+	}
+	if !shardOK {
+		return userGenFileStamp{}, false, fmt.Errorf("%w %q", errMissingUserGen, path)
+	}
+	linfo, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return userGenFileStamp{}, false, fmt.Errorf("%w %q", errMissingUserGen, path)
+		}
+		return userGenFileStamp{}, false, err
+	}
+	if !linfo.Mode().IsRegular() {
+		return userGenFileStamp{}, false, fmt.Errorf("%w: user generation path %q is not a regular file", ErrCorrupt, path)
+	}
+	stamp := extractUserGenStamp(linfo)
+	return stamp, stamp.valid, nil
+}
 
 // enterOp admits a filesystem- or state-touching Store operation under opWG.
 // Returns false if Close() has begun; callers must return os.ErrClosed.
@@ -127,6 +213,107 @@ func (s *Store) markGenSynced(userID uint32, gen uint64) {
 	s.genMu.Lock()
 	delete(s.unsyncedGens, userGenKey{userID: userID, gen: gen})
 	s.genMu.Unlock()
+}
+
+func (s *Store) forgetDeletedGen(userID uint32, gen uint64) {
+	key := userGenKey{userID: userID, gen: gen}
+	s.genMu.Lock()
+	delete(s.unsyncedGens, key)
+	delete(s.verifiedGens, key)
+	s.genMu.Unlock()
+}
+
+func (s *Store) recordVerifiedGen(userID uint32, gen uint64, stamp userGenFileStamp) {
+	if gen == 0 || !stamp.valid {
+		return
+	}
+	key := userGenKey{userID: userID, gen: gen}
+	s.genMu.Lock()
+	if s.verifiedGens == nil {
+		s.verifiedGens = make(map[userGenKey]userGenFileStamp)
+	}
+	s.verifiedGens[key] = stamp
+	s.genMu.Unlock()
+}
+
+func (s *Store) isVerifiedGenStamp(key userGenKey, stamp userGenFileStamp) bool {
+	if key.gen == 0 || !stamp.valid {
+		return false
+	}
+	s.genMu.Lock()
+	cached, ok := s.verifiedGens[key]
+	s.genMu.Unlock()
+	return ok && cached == stamp
+}
+
+// refreshVerifiedGenAfterLink updates a cached stamp's ctime/nlink after Backup()
+// hardlinks path (link(2) increments nlink and advances ctime without changing
+// file bytes). Only called when os.Link succeeded (never on copy fallback), and
+// only updates when (dev, ino, size, mtime) are unchanged and nlink incremented
+// from preLink; otherwise invalidates the cache entry.
+func (s *Store) refreshVerifiedGenAfterLink(userID uint32, gen uint64, path string, preLink userGenFileStamp) {
+	if gen == 0 || !preLink.valid {
+		return
+	}
+	after, ok, err := lstatUserGenStamp(path)
+	key := userGenKey{userID: userID, gen: gen}
+	s.genMu.Lock()
+	if err == nil && ok {
+		if cur, exists := s.verifiedGens[key]; exists &&
+			cur == preLink &&
+			cur.sameInodeAndMtime(after) &&
+			after.nlink == preLink.nlink+1 {
+			s.verifiedGens[key] = after
+		} else {
+			delete(s.verifiedGens, key)
+		}
+	} else {
+		delete(s.verifiedGens, key)
+	}
+	s.genMu.Unlock()
+}
+
+// verifyUserGenFastOrFull skips re-reading an immutable PZU1 file whose Lstat
+// identity and timestamps match a previously verified stamp for (userID, gen),
+// and falls back to full structural + CRC32 verification on cache miss or change (M2).
+// If the file changes concurrently during full verification, fails closed with ErrCorrupt.
+func (s *Store) verifyUserGenFastOrFull(path string, desc userGenDesc) error {
+	stamp, ok, err := lstatUserGenStamp(path)
+	if err != nil {
+		return err
+	}
+	if ok {
+		if stamp.size < userFileMinSize {
+			return fmt.Errorf("%w: short PZU1 file (%d bytes)", ErrCorrupt, stamp.size)
+		}
+		if uint64(stamp.size) != desc.byteLen {
+			return fmt.Errorf("%w: PZU1 size mismatch: got %d, want %d", ErrCorrupt, stamp.size, desc.byteLen)
+		}
+		if s.isVerifiedGenStamp(userGenKey{userID: desc.userID, gen: desc.gen}, stamp) {
+			return nil
+		}
+	}
+	if s.onFullUserGenVerify != nil {
+		s.onFullUserGenVerify(desc.userID, desc.gen)
+	}
+	if err := verifyUserGenFileStructural(path, desc); err != nil {
+		return err
+	}
+	after, afterOK, afterErr := lstatUserGenStamp(path)
+	if afterErr != nil {
+		return afterErr
+	}
+	if ok && afterOK {
+		if after != stamp {
+			key := userGenKey{userID: desc.userID, gen: desc.gen}
+			s.genMu.Lock()
+			delete(s.verifiedGens, key)
+			s.genMu.Unlock()
+			return fmt.Errorf("%w: PZU1 file changed during verification", ErrCorrupt)
+		}
+		s.recordVerifiedGen(desc.userID, desc.gen, after)
+	}
+	return nil
 }
 
 // syncUserDirAncestry durably syncs shard dir (always), users/ (once per shard
@@ -386,7 +573,7 @@ func (s *Store) gcUserGenerations() (deleted int, err error) {
 			continue
 		}
 		deleted++
-		s.markGenSynced(c.key.userID, c.key.gen)
+		s.forgetDeletedGen(c.key.userID, c.key.gen)
 		if !s.opts.DisableSync {
 			if touchedShards == nil {
 				touchedShards = make(map[string]struct{})

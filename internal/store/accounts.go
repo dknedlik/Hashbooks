@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 
 	"hashbooks/internal/model"
 )
@@ -268,7 +269,7 @@ func (s *Store) putIdentity(id *model.AuthIdentity, m mutation) error {
 // Keep touch timestamps separate from the durable record used in snapshots.
 type sessionState struct {
 	model.Session
-	lastSeen int64
+	lastSeen atomic.Int64
 }
 
 type sessionDelete struct {
@@ -281,28 +282,45 @@ func (s *Store) PutSession(session model.Session) error {
 }
 
 func (s *Store) GetSession(tokenHash [32]byte, now int64) (model.Session, bool) {
-	v, ok := s.session(tokenHash)
-	if !ok || now >= v.ExpiresAt {
+	s.accountsMu.RLock()
+	st := s.sessions[tokenHash]
+	if st == nil || now >= st.ExpiresAt {
+		s.accountsMu.RUnlock()
 		return model.Session{}, false
 	}
-	v.LastSeenAt = v.lastSeen
-	return v.Session, true
+	sess := st.Session
+	sess.LastSeenAt = max(sess.LastSeenAt, st.lastSeen.Load())
+	s.accountsMu.RUnlock()
+	return sess, true
 }
 
-func (s *Store) session(hash [32]byte) (sessionState, bool) {
+func (s *Store) session(hash [32]byte) (model.Session, int64, bool) {
 	s.accountsMu.RLock()
-	defer s.accountsMu.RUnlock()
-	v, ok := s.sessions[hash]
-	return v, ok
+	st := s.sessions[hash]
+	if st == nil {
+		s.accountsMu.RUnlock()
+		return model.Session{}, 0, false
+	}
+	sess := st.Session
+	lastSeen := st.lastSeen.Load()
+	s.accountsMu.RUnlock()
+	return sess, lastSeen, true
 }
 
 func (s *Store) TouchSession(tokenHash [32]byte, now int64) {
-	s.accountsMu.Lock()
-	defer s.accountsMu.Unlock()
-	if v, ok := s.sessions[tokenHash]; ok && now < v.ExpiresAt && now > v.lastSeen {
-		v.lastSeen = now
-		s.sessions[tokenHash] = v
+	s.accountsMu.RLock()
+	if st := s.sessions[tokenHash]; st != nil && now < st.ExpiresAt {
+		for {
+			cur := st.lastSeen.Load()
+			if now <= cur {
+				break
+			}
+			if st.lastSeen.CompareAndSwap(cur, now) {
+				break
+			}
+		}
 	}
+	s.accountsMu.RUnlock()
 }
 
 func (s *Store) DeleteSession(tokenHash [32]byte) error {
@@ -323,7 +341,7 @@ func (s *Store) putSession(v *model.Session, m mutation) error {
 	if err := v.Validate(); err != nil {
 		return invalid(err)
 	}
-	if old, ok := s.session(v.TokenHash); ok {
+	if old, _, ok := s.session(v.TokenHash); ok {
 		if old.UserID != v.UserID {
 			return ErrConflict
 		}
@@ -334,10 +352,12 @@ func (s *Store) putSession(v *model.Session, m mutation) error {
 	}
 	s.accountsMu.Lock()
 	defer s.accountsMu.Unlock()
-	next := sessionState{Session: *v, lastSeen: v.LastSeenAt}
-	if old, ok := s.sessions[v.TokenHash]; ok {
-		next.lastSeen = max(next.lastSeen, old.lastSeen)
+	next := &sessionState{Session: *v}
+	lastSeen := v.LastSeenAt
+	if old := s.sessions[v.TokenHash]; old != nil {
+		lastSeen = max(lastSeen, old.lastSeen.Load())
 	}
+	next.lastSeen.Store(lastSeen)
 	s.sessions[v.TokenHash] = next
 	s.applied(m)
 	return nil
@@ -348,7 +368,7 @@ func (s *Store) deleteSessions(op byte, v *sessionDelete, m mutation) error {
 		if !exists(v.user, len(s.users)) {
 			return ErrNotFound
 		}
-	} else if _, ok := s.session(v.hash); !ok {
+	} else if _, _, ok := s.session(v.hash); !ok {
 		if m.mode == staging {
 			return errNoChange
 		}
@@ -374,12 +394,13 @@ func (s *Store) deleteSessions(op byte, v *sessionDelete, m mutation) error {
 
 type accessTokenState struct {
 	model.AccessToken
-	lastUsed int64
+	lastUsed atomic.Int64
 }
 
-func (t accessTokenState) current() model.AccessToken {
-	t.LastUsedAt = max(t.LastUsedAt, t.lastUsed)
-	return t.AccessToken
+func (t *accessTokenState) current() model.AccessToken {
+	out := t.AccessToken
+	out.LastUsedAt = max(out.LastUsedAt, t.lastUsed.Load())
+	return out
 }
 
 type tokenRevocation struct {
@@ -396,9 +417,14 @@ func (s *Store) PutAccessToken(t model.AccessToken) (model.AccessToken, error) {
 
 func (s *Store) GetAccessToken(tokenHash [32]byte) (model.AccessToken, bool) {
 	s.accountsMu.RLock()
-	defer s.accountsMu.RUnlock()
 	id := s.tokenIDs[tokenHash]
-	return s.tokens[id].current(), id != 0
+	if !exists(id, len(s.tokens)) || s.tokens[id] == nil {
+		s.accountsMu.RUnlock()
+		return model.AccessToken{}, false
+	}
+	tok := s.tokens[id].current()
+	s.accountsMu.RUnlock()
+	return tok, true
 }
 
 func (s *Store) ListAccessTokens(userID uint32) []model.AccessToken {
@@ -406,7 +432,7 @@ func (s *Store) ListAccessTokens(userID uint32) []model.AccessToken {
 	defer s.accountsMu.RUnlock()
 	tokens := make([]model.AccessToken, 0, len(s.tokensByUser[userID]))
 	for _, id := range s.tokensByUser[userID] {
-		if exists(id, len(s.tokens)) {
+		if exists(id, len(s.tokens)) && s.tokens[id] != nil {
 			tokens = append(tokens, s.tokens[id].current())
 		}
 	}
@@ -414,11 +440,21 @@ func (s *Store) ListAccessTokens(userID uint32) []model.AccessToken {
 }
 
 func (s *Store) TouchAccessToken(tokenHash [32]byte, now int64) {
-	s.accountsMu.Lock()
-	defer s.accountsMu.Unlock()
-	if id := s.tokenIDs[tokenHash]; id != 0 && now > s.tokens[id].lastUsed {
-		s.tokens[id].lastUsed = now
+	s.accountsMu.RLock()
+	if id := s.tokenIDs[tokenHash]; exists(id, len(s.tokens)) {
+		if st := s.tokens[id]; st != nil {
+			for {
+				cur := st.lastUsed.Load()
+				if now <= cur {
+					break
+				}
+				if st.lastUsed.CompareAndSwap(cur, now) {
+					break
+				}
+			}
+		}
 	}
+	s.accountsMu.RUnlock()
 }
 
 func (s *Store) RevokeAccessToken(userID, tokenID uint32, revokedAt int64) error {
@@ -437,7 +473,7 @@ func (s *Store) putToken(v *model.AccessToken, m mutation) error {
 	}
 	updating := exists(v.ID, len(s.tokens))
 	if updating {
-		old := &s.tokens[v.ID]
+		old := s.tokens[v.ID]
 		if old.UserID != v.UserID {
 			return ErrForbidden
 		}
@@ -454,14 +490,16 @@ func (s *Store) putToken(v *model.AccessToken, m mutation) error {
 	}
 	s.accountsMu.Lock()
 	defer s.accountsMu.Unlock()
-	next := accessTokenState{AccessToken: *v, lastUsed: v.LastUsedAt}
+	next := &accessTokenState{AccessToken: *v}
+	lastUsed := v.LastUsedAt
 	if updating {
 		old := s.tokens[v.ID]
 		delete(s.tokenIDs, old.TokenHash)
-		next.lastUsed = max(next.lastUsed, old.lastUsed)
+		lastUsed = max(lastUsed, old.lastUsed.Load())
 	} else {
 		s.tokensByUser[v.UserID] = append(s.tokensByUser[v.UserID], v.ID)
 	}
+	next.lastUsed.Store(lastUsed)
 	saveValue(&s.tokens, v.ID, next)
 	*v = next.current()
 	s.tokenIDs[v.TokenHash] = v.ID
@@ -470,7 +508,7 @@ func (s *Store) putToken(v *model.AccessToken, m mutation) error {
 }
 
 func (s *Store) revokeToken(v *tokenRevocation, m mutation) error {
-	if !exists(v.id, len(s.tokens)) {
+	if !exists(v.id, len(s.tokens)) || s.tokens[v.id] == nil {
 		return ErrNotFound
 	}
 	if s.tokens[v.id].UserID != v.user {

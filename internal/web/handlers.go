@@ -2169,7 +2169,7 @@ func (s *Server) handleAddGet(w http.ResponseWriter, r *http.Request) {
 	isLive := r.Header.Get("X-HB-Live") == "1"
 	q := r.URL.Query()
 	query := strings.TrimSpace(q.Get("q"))
-	// Enforce L1 RAM only on live type-ahead keystrokes.
+	// Include L3 remote Open Library HTTP only on explicit submit with remote=1.
 	includeRemote := !isLive && q.Get("remote") == "1"
 
 	var hits []addHitView
@@ -2189,7 +2189,7 @@ func (s *Server) handleAddGet(w http.ResponseWriter, r *http.Request) {
 			}
 			hits = s.toAddHitViews(res.Hits, isLive, false)
 		} else {
-			// L1-first local search (<10 µs, never touches network).
+			// L1-first local search; falls back to local L2 archive (zero network) on ISBN miss or <8 L1 hits.
 			if isbn := model.ValidISBN(query); isbn != "" {
 				if ed, found := s.st.FindEditionByISBN(isbn); found {
 					if work, ok := s.st.GetWork(ed.WorkID); ok {
@@ -2213,10 +2213,36 @@ func (s *Server) handleAddGet(w http.ResponseWriter, r *http.Request) {
 						}
 						hits = []addHitView{hit}
 					}
+				} else if s.cat.HasOLArchive() {
+					res, err := s.cat.SearchCombined(r.Context(), user.ID, query, catalog.SearchOptions{
+						Limit:     24,
+						LocalOnly: true,
+					})
+					if err != nil {
+						if errors.Is(err, catalog.ErrLibraryLoad) || errors.Is(err, store.ErrCorrupt) || errors.Is(err, os.ErrClosed) {
+							s.renderError(w, r, http.StatusInternalServerError, "Unable to load library.")
+							return
+						}
+						searchErr = "Local archive search had an error; showing available matches."
+					}
+					hits = s.toAddHitViews(res.Hits, isLive, false)
 				}
 			} else {
 				works := s.st.SearchWorks(query, 24)
-				if len(works) > 0 {
+				if s.cat.HasOLArchive() && len(works) < 8 {
+					res, err := s.cat.SearchCombined(r.Context(), user.ID, query, catalog.SearchOptions{
+						Limit:     24,
+						LocalOnly: true,
+					})
+					if err != nil {
+						if errors.Is(err, catalog.ErrLibraryLoad) || errors.Is(err, store.ErrCorrupt) || errors.Is(err, os.ErrClosed) {
+							s.renderError(w, r, http.StatusInternalServerError, "Unable to load library.")
+							return
+						}
+						searchErr = "Local archive search had an error; showing available matches."
+					}
+					hits = s.toAddHitViews(res.Hits, isLive, false)
+				} else if len(works) > 0 {
 					// Read library membership without nesting catalogMu.RLock() inside slot.mu.RLock().
 					var inLibArr [24]bool
 					var statusArr [24]model.Status

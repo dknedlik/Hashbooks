@@ -234,7 +234,7 @@ func (s *Store) Backup(destDir string) error {
 				return err
 			}
 			if _, fresh := flushed[userGenKey{userID: desc.userID, gen: desc.gen}]; !fresh {
-				if err := verifyUserGenFileStructural(srcPath, desc); err != nil {
+				if err := s.verifyUserGenFastOrFull(srcPath, desc); err != nil {
 					return err
 				}
 			}
@@ -246,11 +246,16 @@ func (s *Store) Backup(destDir string) error {
 				syncedShards[shardDir] = struct{}{}
 			}
 			dstPath := userGenPath(dest, desc.userID, desc.gen)
-			if err := linkOrCopySyncedFile(srcPath, dstPath); err != nil {
+			preLinkStamp, preLinkOK, _ := lstatUserGenStamp(srcPath)
+			linked, err := linkOrCopySyncedFile(srcPath, dstPath)
+			if err != nil {
 				if errors.Is(err, os.ErrNotExist) {
 					return fmt.Errorf("%w %q", errMissingUserGen, srcPath)
 				}
 				return err
+			}
+			if linked && preLinkOK {
+				s.refreshVerifiedGenAfterLink(desc.userID, desc.gen, srcPath, preLinkStamp)
 			}
 		}
 		for shardDir := range syncedShards {
@@ -333,15 +338,15 @@ func copyValidatedTOTPKey(srcDir, destKeyPath string, required bool) (copied boo
 
 var linkUserGenFile = os.Link
 
-func linkOrCopySyncedFile(src, dst string) error {
+func linkOrCopySyncedFile(src, dst string) (bool, error) {
 	err := linkUserGenFile(src, dst)
 	if err == nil {
-		return nil
+		return true, nil
 	}
 	if errors.Is(err, syscall.EXDEV) || errors.Is(err, syscall.ENOSYS) || errors.Is(err, syscall.ENOTSUP) || errors.Is(err, syscall.EPERM) {
-		return copySyncedFile(src, dst)
+		return false, copySyncedFile(src, dst)
 	}
-	return err
+	return false, err
 }
 
 func checkBackupIncompleteMarkers(dir string) error {

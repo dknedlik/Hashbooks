@@ -47,7 +47,7 @@ type commitReq struct {
 	record any
 	user   uint32
 	slot   *userSlot
-	done   chan error
+	done   chan bool // false = commit finished (read err); true = leadership baton handoff
 	err    error
 	staged bool
 }
@@ -59,35 +59,66 @@ func (s *Store) groupCommit(op byte, record any, user uint32, slot *userSlot) er
 			s.unpinLibrary(pinned)
 		}
 	}()
-	req := &commitReq{op: op, record: record, user: user, slot: slot, done: make(chan error, 1)}
+	req := &commitReq{op: op, record: record, user: user, slot: slot, done: make(chan bool, 1)}
 	s.groupMu.Lock()
 	s.pending = append(s.pending, req)
 	if s.groupActive {
 		s.groupMu.Unlock()
-		return <-req.done
+		if becameLeader := <-req.done; !becameLeader {
+			return req.err
+		}
+		// Inherited leadership via baton handoff; groupActive remains true.
+		s.groupMu.Lock()
+	} else {
+		s.groupActive = true
 	}
-	s.groupActive = true
+
 	var batch [maxGroupBatch]*commitReq
-	for len(s.pending) != 0 {
+	ownDone := false
+	for {
+		if len(s.pending) == 0 {
+			s.groupActive = false
+			s.groupMu.Unlock()
+			break
+		}
 		n := copy(batch[:], s.pending)
 		s.pending = slices.Delete(s.pending, 0, n)
 		s.groupMu.Unlock()
+
 		done := s.flushGroup(batch[:n])
 		for _, r := range batch[:done] {
-			if r == req && pinned != nil {
-				// Release the leader's own pin immediately so subsequent drained
-				// batches do not keep earlier callers' libraries pinned.
-				s.unpinLibrary(pinned)
-				pinned = nil
+			if r == req {
+				ownDone = true
+				if pinned != nil {
+					// Release the leader's own pin immediately so subsequent drained
+					// batches do not keep earlier callers' libraries pinned.
+					s.unpinLibrary(pinned)
+					pinned = nil
+				}
+			} else {
+				r.done <- false
 			}
-			r.done <- r.err
 		}
+
 		s.groupMu.Lock()
-		s.pending = slices.Insert(s.pending, 0, batch[done:n]...)
+		if done < n {
+			s.pending = slices.Insert(s.pending, 0, batch[done:n]...)
+		}
+		if len(s.pending) == 0 {
+			s.groupActive = false
+			s.groupMu.Unlock()
+			break
+		}
+		if ownDone {
+			// Bounded leader tenure (M5): hand leadership baton to the next queued
+			// writer instead of remaining trapped draining unbounded subsequent batches.
+			next := s.pending[0]
+			next.done <- true
+			s.groupMu.Unlock()
+			break
+		}
 	}
-	s.groupActive = false
-	s.groupMu.Unlock()
-	return <-req.done
+	return req.err
 }
 
 func (s *Store) flushGroup(batch []*commitReq) int {
@@ -336,7 +367,7 @@ func (s *Store) groupAccesses(r *commitReq, keys []groupAccess) []groupAccess {
 			addID(opDeleteUserSessions, v.user, true)
 		} else {
 			add(groupKey{op: opSessionPut, hash: v.hash}, true)
-			if old, ok := s.session(v.hash); ok {
+			if old, _, ok := s.session(v.hash); ok {
 				addID(opDeleteUserSessions, old.UserID, false)
 			}
 		}

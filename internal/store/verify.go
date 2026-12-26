@@ -245,15 +245,18 @@ func (s *Store) verifyAccounts() error {
 		return err
 	}
 	for i, token := range s.tokens[1:] {
+		if token == nil {
+			return invariant("token slot %d is nil", i+1)
+		}
 		if token.ID != uint32(i+1) {
 			return invariant("token slot %d contains ID %d", i+1, token.ID)
 		}
 	}
-	if err := verifyIndex("token ID", s.tokens, s.tokenIDs, func(t accessTokenState) [32]byte { return t.TokenHash }, false); err != nil {
+	if err := verifyIndex("token ID", s.tokens, s.tokenIDs, func(t *accessTokenState) [32]byte { return t.TokenHash }, false); err != nil {
 		return err
 	}
 	return verifyOwners("token", s.tokensByUser, len(s.users), len(s.tokens)-1, func(id uint32) uint32 {
-		if !exists(id, len(s.tokens)) {
+		if !exists(id, len(s.tokens)) || s.tokens[id] == nil {
 			return 0
 		}
 		return s.tokens[id].UserID
