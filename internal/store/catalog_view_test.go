@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"hashbooks/internal/model"
 )
@@ -65,6 +66,13 @@ func TestCatalogViewFoldParity(t *testing.T) {
 		"prefix-longer",
 		"PREFIX-LONGER",
 		"mix\x80\x81end",
+		"Ⱥ",
+		"aȺb",
+		"ⱥ",
+		strings.Repeat("a", 300) + "b",
+		strings.Repeat("A", 300) + "B",
+		strings.Repeat("a", 256),
+		strings.Repeat("A", 255) + "Z",
 	}
 
 	needles := []string{
@@ -105,6 +113,12 @@ func TestCatalogViewFoldParity(t *testing.T) {
 		"prefix-longer",
 		"nonexistent",
 		"Z",
+		"ⱥ",
+		"Ⱥ",
+		strings.Repeat("a", 256),
+		strings.Repeat("a", 300) + "b",
+		strings.Repeat("a", 300) + "c",
+		strings.Repeat("a", 400),
 	}
 
 	// containsFoldBytes vs strings.Contains(strings.ToLower(h), needle)
@@ -523,4 +537,247 @@ func TestCatalogViewAndSearchWorkIDsRace(t *testing.T) {
 	}()
 
 	wg.Wait()
+}
+
+func TestContainsFoldBytesLinearWorstCase(t *testing.T) {
+	// UTF-8 byte-length expansion edge cases where len(haystack) < len(lowerNeedle).
+	expansionCases := []struct {
+		haystack string
+		needle   string
+		want     bool
+	}{
+		{"Ⱥ", "ⱥ", true},        // 2 bytes (0xC8 0xBA) -> 3 bytes (0xE2 0xB1 0xA5)
+		{"İ", "i", true},        // Go strings.ToLower("İ") == "i" (2 bytes -> 1 byte)
+		{"İ", "i\u0307", false}, // matches Go stdlib strings.Contains(strings.ToLower("İ"), "i\u0307")
+		{"Ⱥ", "abc", false},     // non-ASCII haystack shorter than pure-ASCII needle
+		{"İ", "abc", false},     // non-ASCII haystack shorter than pure-ASCII needle
+		{"a", "abc", false},     // pure-ASCII haystack shorter than pure-ASCII needle
+		{strings.Repeat("a", 300), strings.Repeat("a", 301), false},
+	}
+	for _, tc := range expansionCases {
+		got := containsFoldBytes([]byte(tc.haystack), tc.needle)
+		want := strings.Contains(strings.ToLower(tc.haystack), tc.needle)
+		if got != tc.want || got != want {
+			t.Errorf("containsFoldBytes(%q, %q) = %v, want %v (stdlib=%v)", tc.haystack, tc.needle, got, tc.want, want)
+		}
+	}
+
+	// Exhaustive Two-Way parity check across small alphabet patterns.
+	twoWayPatterns := []string{
+		"a", "aa", "ab", "ba", "aaa", "aab", "aba", "abb", "abc",
+		"abca", "abcab", "ababa", "aabaa", "aabaab", "aababab",
+		"aaac", "baac", "aabc", "abaa", "ababac", "abaababa",
+		"abcdabce", "xyzabcxyzab", "aaaaaaab", "abracadabra",
+	}
+	for _, pat := range twoWayPatterns {
+		hay := []byte(strings.Repeat("ab", 160) + pat + strings.Repeat("ba", 40))
+		if !containsFoldASCIITwoWay(hay, pat) {
+			t.Errorf("containsFoldASCIITwoWay missed embedded %q", pat)
+		}
+		hayUpper := []byte(strings.ToUpper(string(hay)))
+		if !containsFoldASCIITwoWay(hayUpper, pat) {
+			t.Errorf("containsFoldASCIITwoWay missed uppercase embedded %q", pat)
+		}
+		miss := []byte(strings.Repeat("a", 300) + "z")
+		if got, want := containsFoldASCIITwoWay(miss, pat), strings.Contains(string(miss), pat); got != want {
+			t.Errorf("containsFoldASCIITwoWay(miss, %q) = %v, want %v", pat, got, want)
+		}
+	}
+	// Exhaustive binary strings of length 1..5 against all binary haystacks of length 6.
+	for patLen := 1; patLen <= 5; patLen++ {
+		for pBits := 0; pBits < (1 << patLen); pBits++ {
+			var pb strings.Builder
+			for b := range patLen {
+				if (pBits>>b)&1 == 1 {
+					pb.WriteByte('b')
+				} else {
+					pb.WriteByte('a')
+				}
+			}
+			pat := pb.String()
+			for hBits := 0; hBits < (1 << 6); hBits++ {
+				var hb [6]byte
+				for b := range 6 {
+					if (hBits>>b)&1 == 1 {
+						hb[b] = 'b'
+					} else {
+						hb[b] = 'a'
+					}
+				}
+				got := containsFoldASCIITwoWay(hb[:], pat)
+				want := strings.Contains(string(hb[:]), pat)
+				if got != want {
+					t.Fatalf("containsFoldASCIITwoWay(%q, %q) = %v, want %v", hb[:], pat, got, want)
+				}
+			}
+		}
+	}
+
+	// Pathological quadratic inputs for naive nested loops.
+	haystack := []byte(strings.Repeat("a", 4096) + "b")
+	haystackUpper := []byte(strings.Repeat("A", 4096) + "B")
+	missNeedle := strings.Repeat("a", 1024) + "c"
+	hitNeedle := strings.Repeat("a", 1024) + "b"
+
+	if containsFoldBytes(haystack, missNeedle) {
+		t.Fatal("expected missNeedle not to match haystack")
+	}
+	if !containsFoldBytes(haystack, hitNeedle) {
+		t.Fatal("expected hitNeedle to match haystack")
+	}
+	if containsFoldBytes(haystackUpper, missNeedle) {
+		t.Fatal("expected missNeedle not to match haystackUpper")
+	}
+	if !containsFoldBytes(haystackUpper, hitNeedle) {
+		t.Fatal("expected hitNeedle to match haystackUpper")
+	}
+
+	// Fast-path boundary (<= 256 bytes) pathological inputs.
+	shortHay := []byte(strings.Repeat("a", 255) + "b")
+	shortMiss := strings.Repeat("a", 128) + "c"
+	shortHit := strings.Repeat("a", 128) + "b"
+	if containsFoldBytes(shortHay, shortMiss) {
+		t.Fatal("expected shortMiss not to match shortHay")
+	}
+	if !containsFoldBytes(shortHay, shortHit) {
+		t.Fatal("expected shortHit to match shortHay")
+	}
+
+	// Periodic memory == ell edge cases (e.g. "abcab": m=5, ell=2, per=3, memory=2).
+	periodicHays := []string{
+		strings.Repeat("x", 260) + "zbcabcab",
+		strings.Repeat("x", 260) + "abcazcab" + strings.Repeat("z", 10) + "abcab",
+		strings.Repeat("ab", 150) + "c" + strings.Repeat("ab", 20),
+	}
+	for _, pat := range []string{"abcab", "abcabc", "ababab", "aabaab", "ababa"} {
+		for _, h := range periodicHays {
+			got := containsFoldBytes([]byte(h), pat)
+			want := strings.Contains(strings.ToLower(h), pat)
+			if got != want {
+				t.Errorf("containsFoldBytes(len=%d, %q) = %v, want %v", len(h), pat, got, want)
+			}
+		}
+	}
+
+	const iters = 1000
+	smallHay := []byte(strings.Repeat("a", 1024) + "b")
+	smallMiss := strings.Repeat("a", 256) + "c"
+	smallStart := time.Now()
+	for range iters {
+		if containsFoldBytes(smallHay, smallMiss) {
+			t.Fatal("unexpected match")
+		}
+	}
+	smallElapsed := time.Since(smallStart)
+
+	start := time.Now()
+	for range iters {
+		if containsFoldBytes(haystack, missNeedle) {
+			t.Fatal("unexpected match")
+		}
+	}
+	elapsed := time.Since(start)
+	t.Logf("%d iterations: (1025, 257)=%v, (4097, 1025)=%v", iters, smallElapsed, elapsed)
+
+	if allocs := testing.AllocsPerRun(20, func() {
+		if containsFoldBytes(haystack, missNeedle) {
+			t.Fatal("unexpected match")
+		}
+	}); allocs != 0 {
+		t.Errorf("containsFoldBytes(4097, 1025) allocated %v times per run, want 0", allocs)
+	}
+	if allocs := testing.AllocsPerRun(20, func() {
+		if containsFoldBytes(shortHay, shortMiss) {
+			t.Fatal("unexpected match")
+		}
+	}); allocs != 0 {
+		t.Errorf("containsFoldBytes(256, 129) allocated %v times per run, want 0", allocs)
+	}
+
+	// Guard against quadratic regression in both normal and -race runs.
+	if elapsed > 250*time.Millisecond {
+		t.Errorf("containsFoldBytes took %v for %d pathological iterations, want <= 250ms", elapsed, iters)
+	}
+	if smallElapsed > 2*time.Millisecond && elapsed > 8*smallElapsed {
+		t.Errorf("non-linear scaling detected: (1025,257)=%v, (4097,1025)=%v (ratio %.1fx, want < 8x)",
+			smallElapsed, elapsed, float64(elapsed)/float64(smallElapsed))
+	}
+
+	// Exhaustive binary parity check for containsExactTwoWay.
+	for patLen := 0; patLen <= 5; patLen++ {
+		for pBits := 0; pBits < (1 << patLen); pBits++ {
+			var pb strings.Builder
+			for b := range patLen {
+				if (pBits>>b)&1 == 1 {
+					pb.WriteByte('b')
+				} else {
+					pb.WriteByte('a')
+				}
+			}
+			pat := pb.String()
+			for hBits := 0; hBits < (1 << 6); hBits++ {
+				var hb [6]byte
+				for b := range 6 {
+					if (hBits>>b)&1 == 1 {
+						hb[b] = 'b'
+					} else {
+						hb[b] = 'a'
+					}
+				}
+				hs := string(hb[:])
+				if got, want := containsExactTwoWay(hs, pat), strings.Contains(hs, pat); got != want {
+					t.Fatalf("containsExactTwoWay(%q, %q) = %v, want %v", hs, pat, got, want)
+				}
+			}
+		}
+	}
+
+	// Final-byte-present cases that bypass the last-byte prefilter and directly
+	// exercise Two-Way (both ASCII and Unicode fallback paths).
+	aaabHay := []byte(strings.Repeat("aaab", 1024))
+	aaabNeedle := strings.Repeat("a", 512) + "b"
+	unicodeHay := []byte("é" + strings.Repeat("aaab", 1024))
+	unicodeNeedleHay := []byte(strings.Repeat("aaab", 1024) + "é")
+	unicodeNeedle := strings.Repeat("a", 512) + "é"
+
+	if containsFoldBytes(aaabHay, aaabNeedle) {
+		t.Fatal("expected aaabNeedle not to match aaabHay")
+	}
+	if containsFoldBytes(unicodeHay, aaabNeedle) {
+		t.Fatal("expected aaabNeedle not to match unicodeHay")
+	}
+	if containsFoldBytes(unicodeNeedleHay, unicodeNeedle) {
+		t.Fatal("expected unicodeNeedle not to match unicodeNeedleHay")
+	}
+
+	asciiTWStart := time.Now()
+	for range iters {
+		if containsFoldBytes(aaabHay, aaabNeedle) {
+			t.Fatal("unexpected match")
+		}
+	}
+	asciiTWElapsed := time.Since(asciiTWStart)
+
+	unicodeTWStart := time.Now()
+	for range iters {
+		if containsFoldBytes(unicodeHay, aaabNeedle) {
+			t.Fatal("unexpected match")
+		}
+	}
+	unicodeTWElapsed := time.Since(unicodeTWStart)
+	t.Logf("%d Two-Way direct iterations: ascii(4096,513)=%v, unicode(4098,513)=%v", iters, asciiTWElapsed, unicodeTWElapsed)
+
+	if asciiTWElapsed > 250*time.Millisecond {
+		t.Errorf("containsFoldBytes ASCII Two-Way took %v for %d iterations, want <= 250ms", asciiTWElapsed, iters)
+	}
+	if unicodeTWElapsed > 500*time.Millisecond {
+		t.Errorf("containsFoldBytes Unicode Two-Way took %v for %d iterations, want <= 500ms", unicodeTWElapsed, iters)
+	}
+	if allocs := testing.AllocsPerRun(20, func() {
+		if containsFoldBytes(aaabHay, aaabNeedle) {
+			t.Fatal("unexpected match")
+		}
+	}); allocs != 0 {
+		t.Errorf("containsFoldBytes(aaabHay, aaabNeedle) allocated %v times per run, want 0", allocs)
+	}
 }

@@ -153,6 +153,9 @@ func (s *Store) lruRemove(slot *userSlot) {
 		s.lruMu.Unlock()
 		return
 	}
+	if s.lruCursor == slot {
+		s.lruCursor = slot.lruPrev
+	}
 	if slot.lruPrev != nil {
 		slot.lruPrev.lruNext = slot.lruNext
 	} else {
@@ -184,6 +187,9 @@ func (s *Store) lruTouch(slot *userSlot) {
 }
 
 func (s *Store) lruMoveToFrontLocked(slot *userSlot) {
+	if s.lruCursor == slot {
+		s.lruCursor = slot.lruPrev
+	}
 	if slot.lruPrev != nil {
 		slot.lruPrev.lruNext = slot.lruNext
 	}
@@ -822,28 +828,72 @@ func (s *Store) evictSweep() {
 		now := s.nowMono()
 		idleCutoff := now - int64(ttl)
 
-		// Bounded O(1)-memory LRU tail scan skipping pinned slots (P2 + P12).
+		// Bounded-lock-hold O(1)-memory LRU scan starting from s.lruTail on every pass
+		// (P2 + P12 + Astra M3 + M-A). s.lruCursor is used ONLY transiently between
+		// 256-hop lock chunks within the same pass when skipping pinned tail entries,
+		// and is always cleared before evicting or returning so strict LRU order is
+		// preserved across sweeps.
 		candidates := candBuf[:0]
-		s.lruMu.Lock()
-		excess := 0
-		if maxRes > 0 && s.residentCount > maxRes {
-			excess = s.residentCount - maxRes
-		}
-		scanned := 0
-		for cur := s.lruTail; cur != nil && len(candidates) < candBatchCap && scanned < maxTailScan; cur = cur.lruPrev {
-			scanned++
-			needForCap := excess > 0
-			needForTTL := ttl > 0 && cur.lastAccess.Load() <= idleCutoff
-			if !needForCap && !needForTTL {
+		var excess int
+		scanBudget := max(s.residentUsersCount(), maxTailScan) + maxTailScan
+		firstChunk := true
+		for len(candidates) < candBatchCap && scanBudget > 0 {
+			if s.closing.Load() {
+				s.lruMu.Lock()
+				s.lruCursor = nil
+				s.lruMu.Unlock()
+				return
+			}
+			s.lruMu.Lock()
+			excess = 0
+			if maxRes > 0 && s.residentCount > maxRes {
+				excess = s.residentCount - maxRes
+			}
+			var cur *userSlot
+			if firstChunk {
+				cur = s.lruTail
+				firstChunk = false
+			} else {
+				cur = s.lruCursor
+			}
+			target := candBatchCap
+			if ttl <= 0 {
+				if excess <= 0 {
+					target = 0
+				} else if excess+8 < target {
+					target = excess + 8
+				}
+			}
+			scanned := 0
+			stopEarly := false
+			for cur != nil && len(candidates) < target && scanned < maxTailScan {
+				scanned++
+				needForCap := excess > 0
+				needForTTL := ttl > 0 && cur.lastAccess.Load() <= idleCutoff
+				if !needForCap && !needForTTL {
+					stopEarly = true
+					break
+				}
+				next := cur.lruPrev
+				// Skip pinned slots without counting them against the candidate cap (P12).
+				if cur.pinsAtomic.Load() == 0 {
+					candidates = append(candidates, cur)
+				}
+				cur = next
+			}
+			scanBudget -= scanned
+			continuePass := cur != nil && !stopEarly && len(candidates) < target && scanBudget > 0 && scanned == maxTailScan
+			if continuePass {
+				s.lruCursor = cur
+			} else {
+				s.lruCursor = nil
+			}
+			s.lruMu.Unlock()
+
+			if !continuePass {
 				break
 			}
-			// Skip pinned slots without counting them against the candidate cap (P12).
-			if cur.pinsAtomic.Load() > 0 {
-				continue
-			}
-			candidates = append(candidates, cur)
 		}
-		s.lruMu.Unlock()
 
 		if len(candidates) == 0 {
 			return
@@ -857,6 +907,9 @@ func (s *Store) evictSweep() {
 				break
 			}
 			needCap := maxRes > 0 && remainingExcess > 0
+			if !needCap && ttl <= 0 {
+				break
+			}
 
 			slot.stateMu.Lock()
 			// Re-verify eligibility (state, pins, and fresh lastAccess) under stateMu (P12).

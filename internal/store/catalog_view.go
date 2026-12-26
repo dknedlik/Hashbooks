@@ -1,7 +1,9 @@
 package store
 
 import (
+	"bytes"
 	"cmp"
+	"encoding/binary"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -246,7 +248,7 @@ func asciiLowerByte(b byte) byte {
 }
 
 // containsFoldBytes matches strings.Contains(strings.ToLower(string(haystack)), lowerNeedle)
-// identically for all ASCII, Unicode, and invalid UTF-8 inputs.
+// identically for all ASCII, Unicode, and invalid UTF-8 inputs in O(n + m) time.
 func containsFoldBytes(haystack []byte, lowerNeedle string) bool {
 	n := len(lowerNeedle)
 	if n == 0 {
@@ -255,41 +257,307 @@ func containsFoldBytes(haystack []byte, lowerNeedle string) bool {
 	for i := 0; i < n; i++ {
 		c := lowerNeedle[i]
 		if c >= utf8.RuneSelf {
-			return strings.Contains(strings.ToLower(string(haystack)), lowerNeedle)
+			return containsExactTwoWay(strings.ToLower(string(haystack)), lowerNeedle)
 		}
 		if c >= 'A' && c <= 'Z' {
 			// strings.ToLower never emits ASCII uppercase bytes 'A'..'Z'.
 			return false
 		}
 	}
-	// Check haystack for any non-ASCII byte (e.g. 'İ' -> "i\u0307" can break
-	// naive byte-by-byte matching even when lowerNeedle is pure ASCII).
-	for _, b := range haystack {
-		if b >= utf8.RuneSelf {
-			return strings.Contains(strings.ToLower(string(haystack)), lowerNeedle)
-		}
-	}
 	if len(haystack) < n {
+		// Check haystack for non-ASCII bytes before rejecting by byte length,
+		// because Unicode lowercasing can expand UTF-8 byte length (e.g. 'Ⱥ' -> 'ⱥ').
+		if hasNonASCII(haystack) {
+			return containsExactTwoWay(strings.ToLower(string(haystack)), lowerNeedle)
+		}
 		return false
 	}
-	first := lowerNeedle[0]
-	limit := len(haystack) - n
-	for i := 0; i <= limit; i++ {
-		if asciiLowerByte(haystack[i]) != first {
+	if len(haystack) <= 256 {
+		var hBuf [256]byte
+		for i, b := range haystack {
+			if b >= utf8.RuneSelf {
+				return containsExactTwoWay(strings.ToLower(string(haystack)), lowerNeedle)
+			}
+			hBuf[i] = asciiLowerByte(b)
+		}
+		var nBuf [256]byte
+		copy(nBuf[:], lowerNeedle)
+		return bytes.Contains(hBuf[:len(haystack)], nBuf[:n])
+	}
+	// Fast SIMD prefilter on the last needle byte before running Two-Way.
+	last := lowerNeedle[n-1]
+	tail := haystack[n-1:]
+	if bytes.IndexByte(tail, last) < 0 && (last < 'a' || last > 'z' || bytes.IndexByte(tail, last-('a'-'A')) < 0) {
+		if hasNonASCII(haystack) {
+			return containsExactTwoWay(strings.ToLower(string(haystack)), lowerNeedle)
+		}
+		return false
+	}
+	if containsFoldASCIITwoWay(haystack, lowerNeedle) {
+		return true
+	}
+	if hasNonASCII(haystack) {
+		return containsExactTwoWay(strings.ToLower(string(haystack)), lowerNeedle)
+	}
+	return false
+}
+
+// containsExactTwoWay reports whether needle occurs in haystack using
+// Crochemore-Perrin Two-Way matching with SIMD strings.IndexByte anchor skips:
+// strictly O(n + m) worst-case time, O(1) extra space, zero allocations.
+func containsExactTwoWay(haystack, needle string) bool {
+	m := len(needle)
+	if m == 0 {
+		return true
+	}
+	if len(haystack) < m {
+		return false
+	}
+	if m == 1 {
+		return strings.IndexByte(haystack, needle[0]) >= 0
+	}
+	limit := len(haystack) - m
+
+	i1, p1 := maximalSuffix(needle, false)
+	i2, p2 := maximalSuffix(needle, true)
+	var ell, per int
+	if i1 > i2 {
+		ell, per = i1, p1
+	} else {
+		ell, per = i2, p2
+	}
+
+	anchor := needle[ell]
+	anchorEnd := limit + ell + 1
+	if per > ell && per+ell <= m && needle[:ell] == needle[per:per+ell] {
+		pos := 0
+		memory := 0
+		for pos <= limit {
+			i := max(ell, memory)
+			if i == ell {
+				idx := strings.IndexByte(haystack[pos+ell:anchorEnd], anchor)
+				if idx < 0 {
+					return false
+				}
+				if idx > 0 {
+					pos += idx
+					memory = 0
+				}
+				i++
+			}
+			for i < m && needle[i] == haystack[pos+i] {
+				i++
+			}
+			if i < m {
+				pos += i - ell + 1
+				memory = 0
+				continue
+			}
+			j := ell - 1
+			for j >= memory && needle[j] == haystack[pos+j] {
+				j--
+			}
+			if j < memory {
+				return true
+			}
+			pos += per
+			memory = m - per
+		}
+		return false
+	}
+
+	per = max(ell, m-ell) + 1
+	pos := 0
+	for pos <= limit {
+		idx := strings.IndexByte(haystack[pos+ell:anchorEnd], anchor)
+		if idx < 0 {
+			return false
+		}
+		pos += idx
+		i := ell + 1
+		for i < m && needle[i] == haystack[pos+i] {
+			i++
+		}
+		if i < m {
+			pos += i - ell + 1
 			continue
 		}
-		match := true
-		for j := 1; j < n; j++ {
-			if asciiLowerByte(haystack[i+j]) != lowerNeedle[j] {
-				match = false
-				break
-			}
+		j := ell - 1
+		for j >= 0 && needle[j] == haystack[pos+j] {
+			j--
 		}
-		if match {
+		if j < 0 {
+			return true
+		}
+		pos += per
+	}
+	return false
+}
+
+// hasNonASCII reports whether b contains any byte >= utf8.RuneSelf using
+// 8-byte SWAR word checks without unsafe.
+func hasNonASCII(b []byte) bool {
+	i := 0
+	for ; i+8 <= len(b); i += 8 {
+		if binary.LittleEndian.Uint64(b[i:])&0x8080808080808080 != 0 {
+			return true
+		}
+	}
+	for ; i < len(b); i++ {
+		if b[i] >= utf8.RuneSelf {
 			return true
 		}
 	}
 	return false
+}
+
+// containsFoldASCIITwoWay reports whether lowerNeedle (non-empty pure-ASCII
+// lowercase) occurs in haystack (len >= len(lowerNeedle)) matching ASCII bytes
+// case-insensitively and never matching bytes >= utf8.RuneSelf.
+// Uses Crochemore-Perrin Two-Way matching with a monotonic SIMD IndexByte
+// anchor skip: strictly O(n + m) worst-case time, O(1) extra space, zero allocs.
+func containsFoldASCIITwoWay(haystack []byte, lowerNeedle string) bool {
+	m := len(lowerNeedle)
+	limit := len(haystack) - m
+
+	i1, p1 := maximalSuffix(lowerNeedle, false)
+	i2, p2 := maximalSuffix(lowerNeedle, true)
+	var ell, per int
+	if i1 > i2 {
+		ell, per = i1, p1
+	} else {
+		ell, per = i2, p2
+	}
+
+	anchor := lowerNeedle[ell]
+	isAlpha := anchor >= 'a' && anchor <= 'z'
+	anchorUpper := anchor
+	if isAlpha {
+		anchorUpper = anchor - ('a' - 'A')
+	}
+	anchorEnd := limit + ell + 1
+	nextL, nextU := -1, len(haystack)
+	if isAlpha {
+		nextU = -1
+	}
+	advanceToAnchor := func(pos int) (int, bool) {
+		target := pos + ell
+		if nextL < target {
+			if idx := bytes.IndexByte(haystack[target:anchorEnd], anchor); idx >= 0 {
+				nextL = target + idx
+			} else {
+				nextL = len(haystack)
+			}
+		}
+		if isAlpha && nextU < target {
+			if idx := bytes.IndexByte(haystack[target:anchorEnd], anchorUpper); idx >= 0 {
+				nextU = target + idx
+			} else {
+				nextU = len(haystack)
+			}
+		}
+		next := min(nextL, nextU)
+		if next >= len(haystack) {
+			return 0, false
+		}
+		return next - ell, true
+	}
+
+	if per > ell && per+ell <= m && lowerNeedle[:ell] == lowerNeedle[per:per+ell] {
+		pos := 0
+		memory := 0
+		for pos <= limit {
+			i := max(ell, memory)
+			if i == ell {
+				newPos, ok := advanceToAnchor(pos)
+				if !ok {
+					return false
+				}
+				if newPos != pos {
+					pos = newPos
+					memory = 0
+				}
+				i++
+			}
+			for i < m && lowerNeedle[i] == asciiLowerByte(haystack[pos+i]) {
+				i++
+			}
+			if i < m {
+				pos += i - ell + 1
+				memory = 0
+				continue
+			}
+			j := ell - 1
+			for j >= memory && lowerNeedle[j] == asciiLowerByte(haystack[pos+j]) {
+				j--
+			}
+			if j < memory {
+				return true
+			}
+			pos += per
+			memory = m - per
+		}
+		return false
+	}
+
+	per = max(ell, m-ell) + 1
+	pos := 0
+	for pos <= limit {
+		var ok bool
+		pos, ok = advanceToAnchor(pos)
+		if !ok {
+			return false
+		}
+		i := ell + 1
+		for i < m && lowerNeedle[i] == asciiLowerByte(haystack[pos+i]) {
+			i++
+		}
+		if i < m {
+			pos += i - ell + 1
+			continue
+		}
+		j := ell - 1
+		for j >= 0 && lowerNeedle[j] == asciiLowerByte(haystack[pos+j]) {
+			j--
+		}
+		if j < 0 {
+			return true
+		}
+		pos += per
+	}
+	return false
+}
+
+// maximalSuffix returns the 0-based start index and period of the maximal
+// suffix of pat under '<' (ge=false) or '>' (ge=true).
+func maximalSuffix(pat string, ge bool) (int, int) {
+	n := len(pat)
+	ms := -1
+	j := 0
+	k := 1
+	p := 1
+	for j+k < n {
+		a := pat[j+k]
+		b := pat[ms+k]
+		if a == b {
+			if k == p {
+				j += p
+				k = 1
+			} else {
+				k++
+			}
+		} else if (a < b) != ge {
+			j += k
+			k = 1
+			p = j - ms
+		} else {
+			ms = j
+			j = ms + 1
+			k = 1
+			p = 1
+		}
+	}
+	return ms + 1, p
 }
 
 // compareFoldBytes matches cmp.Compare(strings.ToLower(string(a)), strings.ToLower(string(b)))

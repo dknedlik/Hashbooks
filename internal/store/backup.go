@@ -3,6 +3,7 @@ package store
 import (
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"os"
 	"path/filepath"
@@ -34,8 +35,36 @@ func (s *Store) Backup(destDir string) error {
 		return err
 	}
 
-	// Read-only pre-check BEFORE creating .backup.incomplete so a mistargeted Backup()
-	// killed mid-flight cannot poison an already-populated valid store (Minor 1).
+	// Read-only pre-check BEFORE acquiring LOCK or creating .backup.incomplete so a
+	// mistargeted Backup() cannot touch an already-populated valid store (Minor 1 + Astra M-B).
+	for _, name := range []string{
+		"LOCK", "snapshot.bin", "snapshot.prev.bin", "wal.log", "totp.key",
+		"users", backupIncompleteMarker, "snapshot.tmp", "snapshot.bin.tmp", "wal.tmp",
+	} {
+		path := filepath.Join(dest, name)
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			if err != nil {
+				return err
+			}
+			return fmt.Errorf("%w: %q exists", ErrConflict, path)
+		}
+	}
+
+	// Atomically create and lock LOCK (O_CREATE|O_EXCL + flock) so concurrent Open(dest)
+	// and Backup(dest) are mutually exclusive across the full backup lifecycle, and Backup
+	// can never take over or unlink a pre-existing LOCK file (Astra H4 + M-B).
+	destLock, err := acquireBackupDirLock(dest)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if destLock != nil {
+			_ = releaseBackupDirLock(dest, destLock, true)
+		}
+	}()
+
+	// Re-validate no pre-existing store artifacts exist under exclusive LOCK ownership
+	// BEFORE creating .backup.incomplete (B5 + Astra H4).
 	for _, name := range []string{
 		"snapshot.bin", "snapshot.prev.bin", "wal.log", "totp.key",
 		"users", backupIncompleteMarker, "snapshot.tmp", "snapshot.bin.tmp", "wal.tmp",
@@ -49,8 +78,7 @@ func (s *Store) Backup(destDir string) error {
 		}
 	}
 
-	// Acquire exclusive ownership of dest via O_CREATE|O_EXCL .backup.incomplete
-	// before writing any destination files, then re-verify emptiness under ownership (B5).
+	// Acquire crash-durable incomplete marker under LOCK ownership.
 	markerPath := filepath.Join(dest, backupIncompleteMarker)
 	mf, err := createBackupFile(markerPath)
 	if err != nil {
@@ -63,22 +91,6 @@ func (s *Store) Backup(destDir string) error {
 	if err := syncDir(dest); err != nil {
 		_ = os.Remove(markerPath)
 		return err
-	}
-
-	// Re-validate no pre-existing store artifacts exist under exclusive marker ownership (B5).
-	for _, name := range []string{
-		"snapshot.bin", "snapshot.prev.bin", "wal.log", "totp.key",
-		"users", "snapshot.tmp", "snapshot.bin.tmp", "wal.tmp",
-	} {
-		path := filepath.Join(dest, name)
-		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
-			_ = os.Remove(markerPath)
-			_ = syncDir(dest)
-			if err != nil {
-				return err
-			}
-			return fmt.Errorf("%w: %q exists", ErrConflict, path)
-		}
 	}
 
 	var (
@@ -281,7 +293,12 @@ func (s *Store) Backup(destDir string) error {
 		return err
 	}
 	published = true
-	return syncDir(dest)
+	if err := syncDir(dest); err != nil {
+		return err
+	}
+	lock := destLock
+	destLock = nil
+	return releaseBackupDirLock(dest, lock, true)
 }
 
 func (s *Store) hasTOTPUsersLocked() bool {
@@ -404,7 +421,7 @@ func verifyWALStartsAtLSN1(walPath string) error {
 	defer func() { _ = f.Close() }()
 	var hdr [walHeader]byte
 	if _, err := io.ReadFull(f, hdr[:]); err != nil {
-		return fmt.Errorf("%w: snapshot.bin missing while users/ is populated and wal.log is empty or truncated", ErrCorrupt)
+		return wrapReadCorrupt("snapshot.bin missing while users/ is populated and wal.log is empty or truncated", err)
 	}
 	if !validWALHeader(hdr[:]) || byteOrder.Uint64(hdr[8:16]) != 1 {
 		return fmt.Errorf("%w: snapshot.bin missing while users/ is populated and wal.log does not start at LSN 1", ErrCorrupt)
@@ -412,8 +429,126 @@ func verifyWALStartsAtLSN1(walPath string) error {
 	return nil
 }
 
+// acquireBackupDirLock atomically creates LOCK with O_CREATE|O_EXCL and acquires
+// an exclusive non-blocking flock so Backup() and SalvageDir() can never take over
+// or delete a pre-existing LOCK file while remaining mutually exclusive with Open()
+// (Astra H4 + M-B).
+func acquireBackupDirLock(dir string) (*os.File, error) {
+	lockPath := filepath.Join(dir, "LOCK")
+	lock, err := os.OpenFile(lockPath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return nil, fmt.Errorf("%w: %q exists", ErrConflict, lockPath)
+		}
+		return nil, err
+	}
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		// Another caller (e.g. concurrent Open()) won flock on this LOCK inode;
+		// never unlink it while they may hold the lock.
+		_ = lock.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, fmt.Errorf("%w: store directory %q is locked", ErrConflict, dir)
+		}
+		return nil, err
+	}
+	return lock, nil
+}
+
+// verifyUserGenFileCovered streams the entire PZU1 generation file in O(1) memory,
+// validates its trailing IEEE CRC32 and header against its canonical (uid, gen) path,
+// and verifies the replayed WAL covers all mutations up through includedLSN
+// (Astra H1 + H-C + L-A).
+func (s *Store) verifyUserGenFileCovered(path string, uid uint32, gen uint64) error {
+	linfo, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("%w: %q disappeared during coverage check", ErrCorrupt, path)
+		}
+		return err
+	}
+	if !linfo.Mode().IsRegular() {
+		return fmt.Errorf("%w: %q is not a regular file", ErrCorrupt, path)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+
+	fi, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	fileSize := fi.Size()
+	if !fi.Mode().IsRegular() || fileSize < userFileMinSize {
+		return fmt.Errorf("%w: %q invalid PZU1 file size %d", ErrCorrupt, path, fileSize)
+	}
+
+	br := getBufioReader(f)
+	defer putBufioReader(br)
+	sum := crc32.NewIEEE()
+
+	var hdr [userFileHeader]byte
+	if _, err := io.ReadFull(br, hdr[:]); err != nil {
+		return wrapReadCorrupt("PZU1 header", err)
+	}
+	_, _ = sum.Write(hdr[:])
+	if _, err := io.CopyN(sum, br, fileSize-userFileHeader-crcSize); err != nil {
+		return wrapReadCorrupt("PZU1 body", err)
+	}
+	var trailer [crcSize]byte
+	if _, err := io.ReadFull(br, trailer[:]); err != nil {
+		return wrapReadCorrupt("PZU1 checksum", err)
+	}
+	var extra [1]byte
+	if n, err := br.Read(extra[:]); n > 0 {
+		return fmt.Errorf("%w: %q trailing bytes after PZU1 checksum", ErrCorrupt, path)
+	} else if err != nil && !errors.Is(err, io.EOF) {
+		return fmt.Errorf("PZU1 trailer EOF: %w", err)
+	}
+	if byteOrder.Uint32(trailer[:]) != sum.Sum32() {
+		return fmt.Errorf("%w: %q PZU1 checksum mismatch", ErrCorrupt, path)
+	}
+
+	if string(hdr[0:4]) != userFileMagic ||
+		byteOrder.Uint16(hdr[4:6]) != userFileVersion ||
+		byteOrder.Uint16(hdr[6:8]) != 0 {
+		return fmt.Errorf("%w: %q invalid PZU1 header", ErrCorrupt, path)
+	}
+	for i := 52; i < userFileHeader; i++ {
+		if hdr[i] != 0 {
+			return fmt.Errorf("%w: %q nonzero PZU1 reserved header", ErrCorrupt, path)
+		}
+	}
+	hdrUID := byteOrder.Uint32(hdr[8:12])
+	hdrGen := byteOrder.Uint64(hdr[12:20])
+	includedLSN := byteOrder.Uint64(hdr[20:28])
+	bookCount := byteOrder.Uint32(hdr[28:32])
+	readCount := byteOrder.Uint32(hdr[32:36])
+	logCount := byteOrder.Uint32(hdr[36:40])
+	jobCount := byteOrder.Uint32(hdr[40:44])
+	smartShelfNext := byteOrder.Uint32(hdr[44:48])
+	activeImportCount := byteOrder.Uint32(hdr[48:52])
+	if hdrUID != uid || hdrGen != gen || activeImportCount > jobCount {
+		return fmt.Errorf("%w: %q PZU1 header identity or count mismatch", ErrCorrupt, path)
+	}
+	if includedLSN == 0 && (bookCount|readCount|logCount|jobCount|smartShelfNext|activeImportCount != 0 || fileSize != userFileMinSize) {
+		return fmt.Errorf("%w: %q PZU1 has persisted state with includedLSN 0", ErrCorrupt, path)
+	}
+	if !exists(uid, len(s.libs)) || s.libs[uid] == nil {
+		return fmt.Errorf("%w: %q user %d not covered by WAL history without snapshot.bin", ErrCorrupt, path, uid)
+	}
+	slot := s.libs[uid]
+	if includedLSN > s.LSN() || slot.lastMutLSN < includedLSN {
+		return fmt.Errorf("%w: %q includedLSN %d exceeds WAL coverage (store LSN %d, user lastMutLSN %d) without snapshot.bin",
+			ErrCorrupt, path, includedLSN, s.LSN(), slot.lastMutLSN)
+	}
+	return nil
+}
+
 // verifyUsersDirCoveredByStore checks that every canonical user generation file
-// under users/ belongs to a user reconstructed by WAL replay (B9).
+// under users/ has a valid PZU1 header whose includedLSN is fully covered by the
+// replayed WAL for that user (B9 + Astra H1).
 func (s *Store) verifyUsersDirCoveredByStore(dir string) error {
 	usersDir := filepath.Join(dir, "users")
 	ok, err := checkRealDir(usersDir)
@@ -454,10 +589,14 @@ func (s *Store) verifyUsersDirCoveredByStore(dir string) error {
 					if fe.Type().IsRegular() && isUserGenTempFilename(fe.Name()) {
 						continue
 					}
-					uid, _, ok := parseUserGenRelPath(se.Name(), fe.Name())
-					if !ok || !exists(uid, len(s.libs)) {
+					uid, gen, ok := parseUserGenRelPath(se.Name(), fe.Name())
+					if !ok {
 						_ = sf.Close()
-						return fmt.Errorf("%w: users/%s/%s not covered by WAL history without snapshot.bin", ErrCorrupt, se.Name(), fe.Name())
+						return fmt.Errorf("%w: users/%s/%s malformed generation path without snapshot.bin", ErrCorrupt, se.Name(), fe.Name())
+					}
+					if err := s.verifyUserGenFileCovered(filepath.Join(shardDir, fe.Name()), uid, gen); err != nil {
+						_ = sf.Close()
+						return err
 					}
 				}
 				if errors.Is(ferr, io.EOF) {
@@ -845,6 +984,14 @@ func SalvageDir(srcDir, destDir string) (SalvageReport, error) {
 	if err := checkDirectory(srcDir); err != nil {
 		return report, err
 	}
+	// Unconditionally reject interrupted backup directories (matching Open and InspectDir — Astra M2).
+	for _, marker := range []string{backupIncompleteMarker, "wal.tmp"} {
+		if _, merr := os.Lstat(filepath.Join(srcDir, marker)); merr == nil {
+			return report, fmt.Errorf("%w: incomplete backup marker %q present", ErrCorrupt, marker)
+		} else if !errors.Is(merr, os.ErrNotExist) {
+			return report, merr
+		}
+	}
 
 	s, scan, stoppedAt, dropped, currentErr := trySalvageCheckpoint(srcDir, "snapshot.bin")
 	if currentErr != nil {
@@ -857,14 +1004,6 @@ func SalvageDir(srcDir, destDir string) (SalvageReport, error) {
 		case prevErr == nil:
 			report.UsedPrevSnapshot = true
 		case errors.Is(prevErr, os.ErrNotExist) && errors.Is(currentErr, os.ErrNotExist):
-			// WAL-only salvage: never fabricate an empty LSN=0 store from an interrupted backup.
-			for _, marker := range []string{backupIncompleteMarker, "wal.tmp"} {
-				if _, merr := os.Lstat(filepath.Join(srcDir, marker)); merr == nil {
-					return report, fmt.Errorf("%w: incomplete backup marker %q present without valid snapshot", ErrCorrupt, marker)
-				} else if !errors.Is(merr, os.ErrNotExist) {
-					return report, merr
-				}
-			}
 			// WAL-only salvage: fail closed if users/ is populated without a complete WAL starting at LSN 1 (B9).
 			hasUsers, uerr := hasUsersDirFiles(srcDir)
 			if uerr != nil {
@@ -922,8 +1061,29 @@ func SalvageDir(srcDir, destDir string) (SalvageReport, error) {
 
 // writeSelfContainedV2 writes a complete, verified, self-contained v2 store
 // (snapshot.bin + freshly encoded PZU1 files + empty wal.log + validated totp.key)
-// into dest using the exclusive .backup.incomplete atomic completion protocol (B4, B5, M3).
+// into dest using LOCK + exclusive .backup.incomplete atomic completion protocol (B4, B5, M3, Astra H4).
 func (s *Store) writeSelfContainedV2(srcDir, dest string) error {
+	destLock, err := acquireBackupDirLock(dest)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if destLock != nil {
+			_ = releaseBackupDirLock(dest, destLock, true)
+		}
+	}()
+
+	// Re-verify under exclusive LOCK ownership that dest contains ONLY our LOCK
+	// file BEFORE creating .backup.incomplete, preventing concurrent Open() or
+	// SalvageDir() calls from racing and clobbering a sibling store (B5 + Astra H4 + M-B).
+	entries, err := os.ReadDir(dest)
+	if err != nil {
+		return err
+	}
+	if len(entries) != 1 || entries[0].Name() != "LOCK" {
+		return fmt.Errorf("%w: destination directory is not empty", ErrConflict)
+	}
+
 	markerPath := filepath.Join(dest, backupIncompleteMarker)
 	mf, err := createBackupFile(markerPath)
 	if err != nil {
@@ -936,20 +1096,6 @@ func (s *Store) writeSelfContainedV2(srcDir, dest string) error {
 	if err := syncDir(dest); err != nil {
 		_ = os.Remove(markerPath)
 		return err
-	}
-	// Re-verify under exclusive .backup.incomplete ownership that dest contains ONLY
-	// our marker, preventing concurrent SalvageDir calls from racing and clobbering
-	// a completed sibling salvage (B5).
-	entries, err := os.ReadDir(dest)
-	if err != nil {
-		_ = os.Remove(markerPath)
-		_ = syncDir(dest)
-		return err
-	}
-	if len(entries) != 1 || entries[0].Name() != backupIncompleteMarker {
-		_ = os.Remove(markerPath)
-		_ = syncDir(dest)
-		return fmt.Errorf("%w: destination directory is not empty", ErrConflict)
 	}
 
 	var (
@@ -1058,7 +1204,12 @@ func (s *Store) writeSelfContainedV2(srcDir, dest string) error {
 		return err
 	}
 	published = true
-	return syncDir(dest)
+	if err := syncDir(dest); err != nil {
+		return err
+	}
+	lock := destLock
+	destLock = nil
+	return releaseBackupDirLock(dest, lock, true)
 }
 
 func readDirectoryWAL(dir string, base uint64, s *Store) (walScan, error) {

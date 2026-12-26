@@ -8,11 +8,13 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 
 	"hashbooks/internal/model"
@@ -122,10 +124,8 @@ func TestCoverCacheBootScanAndSecurity(t *testing.T) {
 		if cat.HasCover(tc.sha) {
 			t.Errorf("%s: HasCover returned true, want false", tc.name)
 		}
-		if tc.name != "zero digest" {
-			if _, ok := cat.CoverFilePath(tc.hex); ok {
-				t.Errorf("%s: CoverFilePath accepted invalid/unsafe cover %q", tc.name, tc.hex)
-			}
+		if _, ok := cat.CoverFilePath(tc.hex); ok {
+			t.Errorf("%s: CoverFilePath accepted invalid/unsafe cover %q", tc.name, tc.hex)
 		}
 	}
 
@@ -247,6 +247,453 @@ func TestCoverCacheWriteThroughAndSelfHeal(t *testing.T) {
 	}
 	if !cat.HasCover(updated.CoverSHA256) {
 		t.Fatal("HasCover lost previously downloaded cover after RefreshCoverCache")
+	}
+}
+
+func TestCoverRefreshPreservesConcurrentWrite(t *testing.T) {
+	coverDir := t.TempDir()
+	initSHA, _, _ := writeTestCoverFile(t, coverDir, []byte("initial-cover"))
+
+	st := checked(store.Open(t.TempDir(), store.Options{}))(t)
+	t.Cleanup(func() { ok(t, st.Close()) })
+	svc := service.New(st, service.Options{PBKDF2Iterations: 2})
+	cat := New(st, svc, Options{CoverDir: coverDir, DisableRemote: true})
+
+	var concurrentSHA [32]byte
+	// Deterministically simulate a writer completing rememberCover after the
+	// directory scan finishes (gen > scanStartGen) and before the map swap.
+	cat.refreshCoverCache(func() {
+		concurrentSHA, _, _ = writeTestCoverFile(t, coverDir, []byte("concurrent-write"))
+		cat.rememberCover(concurrentSHA)
+	})
+	if !cat.HasCover(initSHA) {
+		t.Fatal("RefreshCoverCache lost pre-existing cover")
+	}
+	if !cat.HasCover(concurrentSHA) {
+		t.Fatal("RefreshCoverCache dropped cover registered concurrently during scan")
+	}
+
+	// Verify concurrent refresh + rememberCover with an even newer registration
+	// also survives when the second refresh runs after a generation bump.
+	var secondSHA [32]byte
+	cat.refreshCoverCache(func() {
+		secondSHA = sha256.Sum256([]byte("in-memory-concurrent-only"))
+		cat.rememberCover(secondSHA)
+	})
+	if !cat.HasCover(secondSHA) {
+		t.Fatal("RefreshCoverCache dropped newer rememberCover with gen > scanStartGen")
+	}
+}
+
+func TestCoverRefreshTransientErrorsAndConcurrentEviction(t *testing.T) {
+	coverDir := t.TempDir()
+	shaA, _, pathA := writeTestCoverFile(t, coverDir, []byte("shard-cover-a"))
+	var shaB [32]byte
+	var pathB string
+	for i := range 512 {
+		data := []byte(fmt.Sprintf("shard-cover-b-%d", i))
+		cand := sha256.Sum256(data)
+		if cand[0] != shaA[0] {
+			shaB, _, pathB = writeTestCoverFile(t, coverDir, data)
+			break
+		}
+	}
+	if shaB == [32]byte{} {
+		t.Fatal("failed to pick a second distinct shard")
+	}
+
+	st := checked(store.Open(t.TempDir(), store.Options{}))(t)
+	t.Cleanup(func() { ok(t, st.Close()) })
+	svc := service.New(st, service.Options{PBKDF2Iterations: 2})
+	cat := New(st, svc, Options{CoverDir: coverDir, DisableRemote: true})
+	if !cat.HasCover(shaA) || !cat.HasCover(shaB) {
+		t.Fatalf("expected both covers cached initially: A=%v B=%v", cat.HasCover(shaA), cat.HasCover(shaB))
+	}
+
+	// Concurrent eviction during refresh must NOT resurrect the deleted cover.
+	cat.refreshCoverCache(func() {
+		gen := cat.coverGenSnapshot()
+		cat.forgetCoverIfOlder(shaA, gen)
+	})
+	if cat.HasCover(shaA) {
+		t.Fatal("RefreshCoverCache resurrected cover evicted during scan")
+	}
+	if !cat.HasCover(shaB) {
+		t.Fatal("RefreshCoverCache unexpectedly dropped unrelated cover")
+	}
+
+	// Re-add shaA via refresh, then verify delete followed by newer rememberCover
+	// during the same scan keeps the newly added cover.
+	cat.RefreshCoverCache()
+	if !cat.HasCover(shaA) {
+		t.Fatal("expected shaA restored from disk")
+	}
+	cat.refreshCoverCache(func() {
+		gen := cat.coverGenSnapshot()
+		cat.forgetCoverIfOlder(shaA, gen)
+		cat.rememberCover(shaA)
+	})
+	if !cat.HasCover(shaA) {
+		t.Fatal("RefreshCoverCache dropped cover re-added after concurrent eviction")
+	}
+
+	if os.Geteuid() != 0 {
+		// Transient root ReadDir error must preserve existing coverExists.
+		ok(t, os.Chmod(coverDir, 0))
+		cat.RefreshCoverCache()
+		ok(t, os.Chmod(coverDir, 0755))
+		if !cat.HasCover(shaA) || !cat.HasCover(shaB) {
+			t.Fatalf("RefreshCoverCache cleared cache on transient root ReadDir error: A=%v B=%v", cat.HasCover(shaA), cat.HasCover(shaB))
+		}
+
+		// Transient shard ReadDir error preserves covers in that shard while
+		// still refreshing other shards (including picking up new files).
+		shardADir := filepath.Dir(pathA)
+		ok(t, os.Chmod(shardADir, 0))
+		t.Cleanup(func() { _ = os.Chmod(shardADir, 0755) })
+		ok(t, os.Remove(pathB))
+		var shaC [32]byte
+		for i := range 512 {
+			data := []byte(fmt.Sprintf("shard-cover-c-%d", i))
+			cand := sha256.Sum256(data)
+			if cand[0] != shaA[0] && cand[0] != shaB[0] {
+				shaC, _, _ = writeTestCoverFile(t, coverDir, data)
+				break
+			}
+		}
+		cat.RefreshCoverCache()
+		ok(t, os.Chmod(shardADir, 0755))
+		if !cat.HasCover(shaA) {
+			t.Fatal("RefreshCoverCache evicted cover from shard with transient ReadDir error")
+		}
+		if cat.HasCover(shaB) {
+			t.Fatal("RefreshCoverCache failed to evict removed cover from healthy shard")
+		}
+		if !cat.HasCover(shaC) {
+			t.Fatal("RefreshCoverCache failed to index new cover in healthy shard")
+		}
+	}
+}
+
+func TestCoverForgetIfOlderProtectsNewerWrite(t *testing.T) {
+	coverDir := t.TempDir()
+	sha, h, path := writeTestCoverFile(t, coverDir, []byte("gen-protected"))
+
+	st := checked(store.Open(t.TempDir(), store.Options{}))(t)
+	t.Cleanup(func() { ok(t, st.Close()) })
+	svc := service.New(st, service.Options{PBKDF2Iterations: 2})
+	cat := New(st, svc, Options{CoverDir: coverDir, DisableRemote: true})
+
+	// Capture an older generation before a newer rememberCover.
+	stalePreGen := cat.coverGenSnapshot()
+	cat.rememberCover(sha)
+	cat.forgetCoverIfOlder(sha, stalePreGen)
+	if !cat.HasCover(sha) {
+		t.Fatal("forgetCoverIfOlder evicted cover registered after preGen")
+	}
+
+	// Once preGen >= entry generation, eviction succeeds.
+	curGen := cat.coverGenSnapshot()
+	cat.forgetCoverIfOlder(sha, curGen)
+	if cat.HasCover(sha) {
+		t.Fatal("forgetCoverIfOlder failed to evict cover at or older than preGen")
+	}
+
+	// Transient permission error (not ENOENT/ELOOP/ENOTDIR) must NOT evict.
+	if os.Geteuid() != 0 {
+		cat.rememberCover(sha)
+		shardDir := filepath.Dir(path)
+		ok(t, os.Chmod(shardDir, 0))
+		t.Cleanup(func() { _ = os.Chmod(shardDir, 0755) })
+		if _, found := cat.CoverFilePath(h); found {
+			t.Fatal("CoverFilePath unexpectedly succeeded on unreadable shard dir")
+		}
+		if !cat.HasCover(sha) {
+			t.Fatal("CoverFilePath evicted cover on transient permission error")
+		}
+		if f, _, found := cat.OpenCoverFile(h); found {
+			_ = f.Close()
+			t.Fatal("OpenCoverFile unexpectedly succeeded on unreadable shard dir")
+		}
+		if !cat.HasCover(sha) {
+			t.Fatal("OpenCoverFile evicted cover on transient permission error")
+		}
+	}
+}
+
+func TestOpenCoverFileRootedAndSymlinkSafe(t *testing.T) {
+	coverDir := t.TempDir()
+	validData := []byte("valid-rooted-cover")
+	validSHA, validHex, validPath := writeTestCoverFile(t, coverDir, validData)
+
+	st := checked(store.Open(t.TempDir(), store.Options{}))(t)
+	t.Cleanup(func() { ok(t, st.Close()) })
+	svc := service.New(st, service.Options{PBKDF2Iterations: 2})
+	cat := New(st, svc, Options{CoverDir: coverDir, DisableRemote: true})
+
+	// Valid cover opens cleanly and returns matching bytes and regular FileInfo.
+	f, fi, found := cat.OpenCoverFile(validHex)
+	if !found || f == nil || fi == nil {
+		t.Fatalf("OpenCoverFile(%s) = (%v, %v, %v), want valid file", validHex, f, fi, found)
+	}
+	if !fi.Mode().IsRegular() {
+		_ = f.Close()
+		t.Fatalf("OpenCoverFile returned non-regular mode %v", fi.Mode())
+	}
+	got, err := io.ReadAll(f)
+	ok(t, f.Close())
+	ok(t, err)
+	if !bytes.Equal(got, validData) {
+		t.Fatalf("OpenCoverFile bytes = %q, want %q", got, validData)
+	}
+	if !cat.HasCover(validSHA) {
+		t.Fatal("HasCover returned false for valid cover")
+	}
+
+	// External cover added post-boot self-heals HasCover on OpenCoverFile.
+	extData := []byte("external-open-cover")
+	extSHA, extHex, extPath := writeTestCoverFile(t, coverDir, extData)
+	if cat.HasCover(extSHA) {
+		t.Fatal("HasCover unexpectedly true before OpenCoverFile")
+	}
+	f, _, found = cat.OpenCoverFile(extHex)
+	if !found || f == nil {
+		t.Fatalf("OpenCoverFile failed to open external cover %s", extHex)
+	}
+	ok(t, f.Close())
+	if !cat.HasCover(extSHA) {
+		t.Fatal("HasCover did not self-heal after OpenCoverFile succeeded")
+	}
+
+	// Pick distinct shard prefixes for symlink tests.
+	usedShards := map[string]bool{validHex[:2]: true, extHex[:2]: true}
+	pickDigest := func(label string) ([32]byte, string) {
+		for i := range 512 {
+			cand := sha256.Sum256([]byte(fmt.Sprintf("%s-%d", label, i)))
+			ch := hex.EncodeToString(cand[:])
+			if !usedShards[ch[:2]] {
+				usedShards[ch[:2]] = true
+				return cand, ch
+			}
+		}
+		t.Fatalf("failed to pick unique shard for %s", label)
+		return [32]byte{}, ""
+	}
+
+	// In-shard relative symlink pointing to another regular .jpg in the SAME shard -> must be rejected and evicted.
+	var sameShardSHA [32]byte
+	var sameShardHex string
+	for i := range 4096 {
+		cand := sha256.Sum256([]byte(fmt.Sprintf("same-shard-rel-sym-%d", i)))
+		ch := hex.EncodeToString(cand[:])
+		if ch[:2] == validHex[:2] && ch != validHex {
+			sameShardSHA = cand
+			sameShardHex = ch
+			break
+		}
+	}
+	if sameShardSHA == [32]byte{} {
+		t.Fatal("failed to pick digest in same shard as validHex")
+	}
+	ok(t, os.Symlink(filepath.Base(validPath), filepath.Join(filepath.Dir(validPath), sameShardHex+".jpg")))
+	cat.rememberCover(sameShardSHA)
+	if f, _, found := cat.OpenCoverFile(sameShardHex); found {
+		_ = f.Close()
+		t.Fatal("OpenCoverFile followed in-shard relative symlink file")
+	}
+	if cat.HasCover(sameShardSHA) {
+		t.Fatal("OpenCoverFile did not evict in-shard relative symlink file")
+	}
+
+	// In-root relative symlink file -> must be rejected and evicted.
+	relSymSHA, relSymHex := pickDigest("in-root-rel-sym-file")
+	relSymShard := filepath.Join(coverDir, relSymHex[:2])
+	ok(t, os.MkdirAll(relSymShard, 0755))
+	relTarget, err := filepath.Rel(relSymShard, validPath)
+	ok(t, err)
+	ok(t, os.Symlink(relTarget, filepath.Join(relSymShard, relSymHex+".jpg")))
+	cat.rememberCover(relSymSHA)
+	if f, _, found := cat.OpenCoverFile(relSymHex); found {
+		_ = f.Close()
+		t.Fatal("OpenCoverFile followed in-root relative symlink file")
+	}
+	if cat.HasCover(relSymSHA) {
+		t.Fatal("OpenCoverFile did not evict in-root relative symlink file")
+	}
+
+	// In-root absolute symlink file -> must be rejected and evicted.
+	absSymSHA, absSymHex := pickDigest("in-root-abs-sym-file")
+	absSymShard := filepath.Join(coverDir, absSymHex[:2])
+	ok(t, os.MkdirAll(absSymShard, 0755))
+	ok(t, os.Symlink(validPath, filepath.Join(absSymShard, absSymHex+".jpg")))
+	cat.rememberCover(absSymSHA)
+	if f, _, found := cat.OpenCoverFile(absSymHex); found {
+		_ = f.Close()
+		t.Fatal("OpenCoverFile followed in-root absolute symlink file")
+	}
+	if cat.HasCover(absSymSHA) {
+		t.Fatal("OpenCoverFile did not evict in-root absolute symlink file")
+	}
+
+	// Out-of-root symlink file -> must be rejected and evicted.
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "secret.jpg")
+	ok(t, os.WriteFile(outsideFile, []byte("outside"), 0644))
+	outFileSHA, outFileHex := pickDigest("out-root-sym-file")
+	outFileShard := filepath.Join(coverDir, outFileHex[:2])
+	ok(t, os.MkdirAll(outFileShard, 0755))
+	ok(t, os.Symlink(outsideFile, filepath.Join(outFileShard, outFileHex+".jpg")))
+	cat.rememberCover(outFileSHA)
+	if f, _, found := cat.OpenCoverFile(outFileHex); found {
+		_ = f.Close()
+		t.Fatal("OpenCoverFile followed out-of-root symlink file")
+	}
+	if cat.HasCover(outFileSHA) {
+		t.Fatal("OpenCoverFile did not evict out-of-root symlink file")
+	}
+
+	// Out-of-root symlink shard dir -> must be rejected and evicted.
+	outDirSHA, outDirHex := pickDigest("out-root-sym-dir")
+	ok(t, os.WriteFile(filepath.Join(outsideDir, outDirHex+".jpg"), []byte("outside-dir"), 0644))
+	ok(t, os.Symlink(outsideDir, filepath.Join(coverDir, outDirHex[:2])))
+	cat.rememberCover(outDirSHA)
+	if f, _, found := cat.OpenCoverFile(outDirHex); found {
+		_ = f.Close()
+		t.Fatal("OpenCoverFile traversed out-of-root symlink shard dir")
+	}
+	if cat.HasCover(outDirSHA) {
+		t.Fatal("OpenCoverFile did not evict out-of-root symlink shard dir")
+	}
+
+	// In-root relative symlink shard dir -> must be rejected and evicted.
+	inDirSHA, inDirHex := pickDigest("in-root-sym-dir")
+	ok(t, os.WriteFile(filepath.Join(coverDir, validHex[:2], inDirHex+".jpg"), []byte("in-root-dir"), 0644))
+	ok(t, os.Symlink(validHex[:2], filepath.Join(coverDir, inDirHex[:2])))
+	cat.rememberCover(inDirSHA)
+	if f, _, found := cat.OpenCoverFile(inDirHex); found {
+		_ = f.Close()
+		t.Fatal("OpenCoverFile traversed in-root symlink shard dir")
+	}
+	if cat.HasCover(inDirSHA) {
+		t.Fatal("OpenCoverFile did not evict in-root symlink shard dir")
+	}
+
+	// Directory disguised as .jpg -> rejected and evicted.
+	dirFileSHA, dirFileHex := pickDigest("dir-as-jpg")
+	ok(t, os.MkdirAll(filepath.Join(coverDir, dirFileHex[:2], dirFileHex+".jpg"), 0755))
+	cat.rememberCover(dirFileSHA)
+	if f, _, found := cat.OpenCoverFile(dirFileHex); found {
+		_ = f.Close()
+		t.Fatal("OpenCoverFile opened directory disguised as .jpg")
+	}
+	if cat.HasCover(dirFileSHA) {
+		t.Fatal("OpenCoverFile did not evict directory disguised as .jpg")
+	}
+
+	// Named pipe (FIFO) disguised as .jpg -> must not block, rejected and evicted.
+	fifoSHA, fifoHex := pickDigest("fifo-as-jpg")
+	fifoShard := filepath.Join(coverDir, fifoHex[:2])
+	ok(t, os.MkdirAll(fifoShard, 0755))
+	ok(t, syscall.Mkfifo(filepath.Join(fifoShard, fifoHex+".jpg"), 0644))
+	cat.rememberCover(fifoSHA)
+	if f, _, found := cat.OpenCoverFile(fifoHex); found {
+		_ = f.Close()
+		t.Fatal("OpenCoverFile opened FIFO disguised as .jpg")
+	}
+	if cat.HasCover(fifoSHA) {
+		t.Fatal("OpenCoverFile did not evict FIFO disguised as .jpg")
+	}
+
+	// Deleted file -> rejected and evicted.
+	ok(t, os.Remove(extPath))
+	if f, _, found := cat.OpenCoverFile(extHex); found {
+		_ = f.Close()
+		t.Fatal("OpenCoverFile succeeded after file deletion")
+	}
+	if cat.HasCover(extSHA) {
+		t.Fatal("OpenCoverFile did not evict deleted file")
+	}
+
+	// Invalid / traversal / zero digests and empty CoverDir.
+	for _, bad := range []string{
+		"",
+		strings.Repeat("0", 64),
+		"../" + validHex,
+		validHex + "/",
+		validHex[:63],
+		validHex + "0",
+		strings.ToUpper(validHex),
+		strings.ReplaceAll(validHex, "a", "g"),
+	} {
+		if f, _, found := cat.OpenCoverFile(bad); found {
+			_ = f.Close()
+			t.Errorf("OpenCoverFile accepted invalid digest %q", bad)
+		}
+	}
+	empty := &Catalog{}
+	if f, _, found := empty.OpenCoverFile(validHex); found {
+		_ = f.Close()
+		t.Fatal("OpenCoverFile succeeded on empty CoverDir")
+	}
+}
+
+func TestCoverStaleReaderCannotResurrectEviction(t *testing.T) {
+	coverDir := t.TempDir()
+	st, err := store.Open(t.TempDir(), store.Options{DisableSync: true})
+	ok(t, err)
+	defer func() { _ = st.Close() }()
+
+	cat := New(st, nil, Options{CoverDir: coverDir, DisableRemote: true})
+	sha := sha256.Sum256([]byte("stale-reader-cover"))
+	cat.rememberCover(sha)
+
+	// Reader snapshots preGen BEFORE deletion & refresh.
+	stalePreGen := cat.coverGenSnapshot()
+
+	// Eviction during active refresh (and then refresh completes).
+	cat.refreshCoverCache(func() {
+		evictPreGen := cat.coverGenSnapshot()
+		cat.forgetCoverIfOlder(sha, evictPreGen)
+		// Stale reader resuming during refresh must NOT resurrect sha.
+		cat.rememberCoverFromProbe(sha, stalePreGen)
+	})
+	if cat.HasCover(sha) {
+		t.Fatal("stale reader resurrected evicted cover during refresh")
+	}
+
+	// Stale reader resuming AFTER refresh also must NOT resurrect sha.
+	cat.rememberCoverFromProbe(sha, stalePreGen)
+	if cat.HasCover(sha) {
+		t.Fatal("stale reader resurrected evicted cover after refresh")
+	}
+
+	// Genuine new write (downloadCover -> rememberCover) still registers cleanly.
+	cat.rememberCover(sha)
+	if !cat.HasCover(sha) {
+		t.Fatal("genuine rememberCover failed after prior eviction")
+	}
+
+	// Non-refresh eviction also blocks stale reader from resurrecting sha.
+	stalePreGen2 := cat.coverGenSnapshot()
+	cat.forgetCoverIfOlder(sha, cat.coverGenSnapshot())
+	cat.rememberCoverFromProbe(sha, stalePreGen2)
+	if cat.HasCover(sha) {
+		t.Fatal("stale reader resurrected evicted cover outside refresh")
+	}
+
+	// Aborted refresh (transient ReadDir error) must preserve deletion tombstones so
+	// a stale reader still cannot resurrect an evicted cover.
+	if os.Geteuid() != 0 {
+		cat.rememberCover(sha)
+		stalePreGen3 := cat.coverGenSnapshot()
+		cat.forgetCoverIfOlder(sha, cat.coverGenSnapshot())
+		ok(t, os.Chmod(coverDir, 0o000))
+		cat.RefreshCoverCache()
+		ok(t, os.Chmod(coverDir, 0o755))
+		cat.rememberCoverFromProbe(sha, stalePreGen3)
+		if cat.HasCover(sha) {
+			t.Fatal("stale reader resurrected evicted cover after aborted refresh")
+		}
 	}
 }
 

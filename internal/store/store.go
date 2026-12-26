@@ -95,6 +95,7 @@ type Store struct {
 	lruMu         sync.Mutex
 	lruHead       *userSlot
 	lruTail       *userSlot
+	lruCursor     *userSlot
 	residentCount int
 	lruHeadPtr    atomic.Pointer[userSlot]
 
@@ -172,18 +173,56 @@ type Store struct {
 }
 
 func acquireDirLock(dir string) (*os.File, error) {
-	lock, err := os.OpenFile(filepath.Join(dir, "LOCK"), os.O_RDWR|os.O_CREATE, 0600)
-	if err != nil {
-		return nil, err
-	}
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		_ = lock.Close()
-		if errors.Is(err, syscall.EWOULDBLOCK) {
-			return nil, fmt.Errorf("%w: store directory %q is locked", ErrConflict, dir)
+	lockPath := filepath.Join(dir, "LOCK")
+	for range 8 {
+		lock, err := os.OpenFile(lockPath, os.O_RDWR|os.O_CREATE, 0600)
+		if err != nil {
+			return nil, err
 		}
-		return nil, err
+		if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+			_ = lock.Close()
+			if errors.Is(err, syscall.EWOULDBLOCK) {
+				return nil, fmt.Errorf("%w: store directory %q is locked", ErrConflict, dir)
+			}
+			return nil, err
+		}
+		// Verify the locked descriptor still refers to the live LOCK inode
+		// (guards against Backup/SalvageDir unlinking LOCK upon completion — Astra H4).
+		fdInfo, err := lock.Stat()
+		if err != nil {
+			_ = lock.Close()
+			return nil, err
+		}
+		pathInfo, err := os.Lstat(lockPath)
+		if err == nil && os.SameFile(fdInfo, pathInfo) {
+			return lock, nil
+		}
+		_ = lock.Close()
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
 	}
-	return lock, nil
+	return nil, fmt.Errorf("%w: store directory %q is locked", ErrConflict, dir)
+}
+
+func releaseBackupDirLock(dir string, lock *os.File, remove bool) error {
+	if lock == nil {
+		return nil
+	}
+	var rmErr error
+	if remove {
+		// Unlink LOCK while still holding flock so no concurrent locker can
+		// validate SameFile on our inode; any new locker creates a fresh inode
+		// strictly after this unlink.
+		if err := os.Remove(filepath.Join(dir, "LOCK")); err != nil && !errors.Is(err, os.ErrNotExist) {
+			rmErr = err
+		}
+	}
+	closeErr := lock.Close()
+	if remove && rmErr == nil {
+		rmErr = syncDir(dir)
+	}
+	return errors.Join(rmErr, closeErr)
 }
 
 func Open(dir string, opts Options) (*Store, error) {

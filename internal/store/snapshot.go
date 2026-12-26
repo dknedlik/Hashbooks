@@ -881,14 +881,50 @@ func (s *Store) readCurrentSnapshotMeta() (snapshotMeta, error) {
 	return snapshotMeta{}, err
 }
 
+var openPrevSnapshot = func(path string) (io.ReadCloser, int64, bool, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, 0, false, nil
+		}
+		return nil, 0, true, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, 0, true, err
+	}
+	return f, info.Size(), true, nil
+}
+
+// wrapReadCorrupt converts framing/truncation EOF errors into ErrCorrupt while
+// preserving operational OS/I/O errors (e.g. EIO, EACCES) unwrapped so callers
+// like loadPrevSnapshotGens fail closed instead of misclassifying them as
+// corrupt (Astra B2).
+func wrapReadCorrupt(what string, err error) error {
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return fmt.Errorf("%w: %s: %v", ErrCorrupt, what, err)
+	}
+	return fmt.Errorf("%s: %w", what, err)
+}
+
 // loadPrevSnapshotGens reads snapshot.prev.bin (if it exists and is a valid v2 manifest)
 // to populate s.prevGens for Generation GC and advance s.lastGen past preserved gens.
-// Operational I/O errors fail closed (returning err) so GC never deletes prevGens (B8).
+// Operational I/O errors fail closed (returning err) so GC never deletes prevGens (B8, Astra B2).
 func (s *Store) loadPrevSnapshotGens() error {
 	prevPath := filepath.Join(s.dir, "snapshot.prev.bin")
+	rc, size, existed, err := openPrevSnapshot(prevPath)
+	if err != nil {
+		return fmt.Errorf("read snapshot.prev.bin: %w", err)
+	}
+	if !existed {
+		return nil
+	}
+	defer func() { _ = rc.Close() }()
+
 	var prevGens map[uint32]userGenDesc
 	var maxGen uint64
-	meta, err := readSnapshotMeta(prevPath, snapshotReadOpts{
+	meta, err := readSnapshotMetaFromReader(rc, size, snapshotReadOpts{
 		onUserGen: func(desc userGenDesc) error {
 			if prevGens == nil {
 				prevGens = make(map[uint32]userGenDesc)
@@ -901,7 +937,7 @@ func (s *Store) loadPrevSnapshotGens() error {
 		},
 	})
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) || errors.Is(err, ErrCorrupt) {
+		if errors.Is(err, ErrCorrupt) {
 			return nil
 		}
 		return fmt.Errorf("read snapshot.prev.bin: %w", err)
@@ -941,27 +977,33 @@ func readSnapshotMeta(path string, opts snapshotReadOpts) (snapshotMeta, error) 
 	if err != nil {
 		return snapshotMeta{}, err
 	}
-	end := info.Size() - crcSize
+	return readSnapshotMetaFromReader(f, info.Size(), opts)
+}
+
+func readSnapshotMetaFromReader(r io.Reader, fileSize int64, opts snapshotReadOpts) (snapshotMeta, error) {
+	end := fileSize - crcSize
 	if end < snapHeader {
 		return snapshotMeta{}, fmt.Errorf("%w: short snapshot", ErrCorrupt)
 	}
-	buf := getBufioReader(f)
+	buf := getBufioReader(r)
 	defer putBufioReader(buf)
 	body := &io.LimitedReader{R: buf, N: end}
 	sum := crc32.NewIEEE()
 	reader := io.TeeReader(body, sum)
 	var header [snapHeader]byte
-	if _, err := io.ReadFull(reader, header[:]); err != nil ||
-		string(header[:4]) != snapMagic {
+	if _, err := io.ReadFull(reader, header[:]); err != nil {
+		return snapshotMeta{}, wrapReadCorrupt("snapshot header", err)
+	}
+	if string(header[:4]) != snapMagic {
 		return snapshotMeta{}, fmt.Errorf("%w: snapshot header", ErrCorrupt)
 	}
 	format := byteOrder.Uint32(header[4:8])
 	lsn := byteOrder.Uint64(header[8:])
 	switch format {
 	case snapVersionV1:
-		return readSnapshotBodyV1(reader, body, buf, sum, uint64(info.Size()), lsn, opts)
+		return readSnapshotBodyV1(reader, body, buf, sum, uint64(fileSize), lsn, opts)
 	case snapVersionV2:
-		return readSnapshotBodyV2(reader, body, buf, sum, uint64(info.Size()), lsn, opts)
+		return readSnapshotBodyV2(reader, body, buf, sum, uint64(fileSize), lsn, opts)
 	default:
 		return snapshotMeta{}, fmt.Errorf("%w: snapshot version %d", ErrCorrupt, format)
 	}
@@ -986,7 +1028,7 @@ func readSnapshotBodyV1(
 	var payload []byte
 	for body.N != 0 {
 		if _, err := io.ReadFull(reader, entry[:]); err != nil {
-			return snapshotMeta{}, fmt.Errorf("%w: snapshot record header: %v", ErrCorrupt, err)
+			return snapshotMeta{}, wrapReadCorrupt("snapshot record header", err)
 		}
 		size := int64(byteOrder.Uint32(entry[1:]))
 		if size > body.N || size > maxPayload {
@@ -994,7 +1036,7 @@ func readSnapshotBodyV1(
 		}
 		payload = resize(payload, int(size))
 		if _, err := io.ReadFull(reader, payload); err != nil {
-			return snapshotMeta{}, fmt.Errorf("%w: snapshot record: %v", ErrCorrupt, err)
+			return snapshotMeta{}, wrapReadCorrupt("snapshot record", err)
 		}
 		if entry[0] == recCounts {
 			c := codec{src: payload, decoding: true}
@@ -1043,7 +1085,7 @@ func readSnapshotBodyV1(
 		}
 		if op == opUser {
 			if _, err := io.ReadFull(reader, sizes[:]); err != nil {
-				return snapshotMeta{}, fmt.Errorf("%w: snapshot library counts: %v", ErrCorrupt, err)
+				return snapshotMeta{}, wrapReadCorrupt("snapshot library counts", err)
 			}
 			var n [3]int
 			for i := range n {
@@ -1064,7 +1106,10 @@ func readSnapshotBodyV1(
 	}
 	var trailer [crcSize]byte
 	crc := sum.Sum32()
-	if _, err := io.ReadFull(buf, trailer[:]); err != nil || crc != byteOrder.Uint32(trailer[:]) {
+	if _, err := io.ReadFull(buf, trailer[:]); err != nil {
+		return snapshotMeta{}, wrapReadCorrupt("snapshot checksum", err)
+	}
+	if crc != byteOrder.Uint32(trailer[:]) {
 		return snapshotMeta{}, fmt.Errorf("%w: snapshot checksum", ErrCorrupt)
 	}
 	if s != nil {
@@ -1127,7 +1172,7 @@ func readSnapshotBodyV2(
 
 	for body.N != 0 {
 		if _, err := io.ReadFull(reader, entry[:]); err != nil {
-			return snapshotMeta{}, fmt.Errorf("%w: snapshot record header: %v", ErrCorrupt, err)
+			return snapshotMeta{}, wrapReadCorrupt("snapshot record header", err)
 		}
 		size := int64(byteOrder.Uint32(entry[1:]))
 		if size > body.N || size > maxPayload {
@@ -1135,7 +1180,7 @@ func readSnapshotBodyV2(
 		}
 		payload = resize(payload, int(size))
 		if _, err := io.ReadFull(reader, payload); err != nil {
-			return snapshotMeta{}, fmt.Errorf("%w: snapshot record: %v", ErrCorrupt, err)
+			return snapshotMeta{}, wrapReadCorrupt("snapshot record", err)
 		}
 		op := entry[0]
 		switch op {
@@ -1268,7 +1313,10 @@ func readSnapshotBodyV2(
 	}
 	var trailer [crcSize]byte
 	crc := sum.Sum32()
-	if _, err := io.ReadFull(buf, trailer[:]); err != nil || crc != byteOrder.Uint32(trailer[:]) {
+	if _, err := io.ReadFull(buf, trailer[:]); err != nil {
+		return snapshotMeta{}, wrapReadCorrupt("snapshot checksum", err)
+	}
+	if crc != byteOrder.Uint32(trailer[:]) {
 		return snapshotMeta{}, fmt.Errorf("%w: snapshot checksum", ErrCorrupt)
 	}
 	if s != nil {
@@ -1333,30 +1381,52 @@ func checkSnapshotCountsV2(total counts, remaining int64) error {
 	return nil
 }
 
+// Cap initial slice/map preallocation capacities driven by untrusted header
+// counts so sparse files with huge logical sizes cannot trigger OOM before
+// real records and CRCs are read (Astra M1). Go grows slices as records arrive.
+const maxInitPrealloc = 4096
+
+func capPrealloc(n uint64) int {
+	if n > maxInitPrealloc {
+		return maxInitPrealloc
+	}
+	return int(n)
+}
+
 func (s *Store) reserveSnapshot(total counts) {
-	s.works = make([]workSlot, 1, int(total[0])+1)
-	s.editions = make([]editionSlot, 1, int(total[1])+1)
-	s.workEdHead = make([]uint32, 1, int(total[0])+1)
-	s.edNext = make([]uint32, 1, int(total[1])+1)
-	s.users = make([]model.User, 1, int(total[2])+1)
-	s.libs = make([]*userSlot, 1, int(total[2])+1)
-	s.legacyReadOwner = make([]uint32, 1, int(total[4])+1)
+	wCap := capPrealloc(uint64(total[0]) + 1)
+	eCap := capPrealloc(uint64(total[1]) + 1)
+	uCap := capPrealloc(uint64(total[2]) + 1)
+	rCap := capPrealloc(uint64(total[4]) + 1)
+	s.works = make([]workSlot, 1, wCap)
+	s.editions = make([]editionSlot, 1, eCap)
+	s.workEdHead = make([]uint32, 1, wCap)
+	s.edNext = make([]uint32, 1, eCap)
+	s.users = make([]model.User, 1, uCap)
+	s.libs = make([]*userSlot, 1, uCap)
+	s.legacyReadOwner = make([]uint32, 1, rCap)
 }
 
 func (s *Store) reserveSnapshotV2(total counts) {
-	s.works = make([]workSlot, 1, int(total[0])+1)
-	s.editions = make([]editionSlot, 1, int(total[1])+1)
-	s.workEdHead = make([]uint32, 1, int(total[0])+1)
-	s.edNext = make([]uint32, 1, int(total[1])+1)
-	s.users = make([]model.User, 1, int(total[2])+1)
-	s.libs = make([]*userSlot, 1, int(total[2])+1)
+	wCap := capPrealloc(uint64(total[0]) + 1)
+	eCap := capPrealloc(uint64(total[1]) + 1)
+	uCap := capPrealloc(uint64(total[2]) + 1)
+	s.works = make([]workSlot, 1, wCap)
+	s.editions = make([]editionSlot, 1, eCap)
+	s.workEdHead = make([]uint32, 1, wCap)
+	s.edNext = make([]uint32, 1, eCap)
+	s.users = make([]model.User, 1, uCap)
+	s.libs = make([]*userSlot, 1, uCap)
 	s.legacyReadOwner = nil
 }
 
 func (lib *userLibrary) reserveSnapshot(n [3]int) {
-	lib.books = make([]model.UserBook, 1, n[0])
-	lib.reads = make([]model.ReadThrough, 1, n[1])
-	lib.logs = make([]model.ProgressLog, 1, n[2])
-	lib.bookReads = children{ends: make([]childEnds, 1, n[0]), next: make([]uint32, 1, n[1])}
-	lib.readLogs = children{ends: make([]childEnds, 1, n[1]), next: make([]uint32, 1, n[2])}
+	bCap := capPrealloc(uint64(max(n[0], 1)))
+	rCap := capPrealloc(uint64(max(n[1], 1)))
+	lCap := capPrealloc(uint64(max(n[2], 1)))
+	lib.books = make([]model.UserBook, 1, bCap)
+	lib.reads = make([]model.ReadThrough, 1, rCap)
+	lib.logs = make([]model.ProgressLog, 1, lCap)
+	lib.bookReads = children{ends: make([]childEnds, 1, bCap), next: make([]uint32, 1, rCap)}
+	lib.readLogs = children{ends: make([]childEnds, 1, rCap), next: make([]uint32, 1, lCap)}
 }

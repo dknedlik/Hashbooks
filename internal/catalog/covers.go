@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 	"unicode"
 
@@ -187,18 +188,48 @@ func parseCoverDigest(digest string) ([32]byte, bool) {
 		}
 		out[i] = hi<<4 | lo
 	}
+	if out == [32]byte{} {
+		return [32]byte{}, false
+	}
 	return out, true
 }
 
 // RefreshCoverCache scans CoverDir once and rebuilds the in-memory set of
 // existing content-addressed cover files. Only regular, non-symlink
 // <CoverDir>/<xx>/<64-lowercase-hex>.jpg files inside non-symlink two-hex-char
-// shard directories are indexed.
+// shard directories are indexed. Concurrent refreshes are serialized, and any
+// cover registered via rememberCover after the scan begins is preserved.
 func (c *Catalog) RefreshCoverCache() {
-	found := make(map[[32]byte]struct{})
+	c.refreshCoverCache(nil)
+}
+
+func (c *Catalog) refreshCoverCache(afterScan func()) {
+	c.coverRefreshMu.Lock()
+	defer c.coverRefreshMu.Unlock()
+
+	c.coverMu.Lock()
+	scanStartGen := c.coverGen
+	c.coverRefreshActive = true
+	c.coverMu.Unlock()
+
+	published := false
+	defer func() {
+		if !published {
+			c.coverMu.Lock()
+			c.coverRefreshActive = false
+			c.coverMu.Unlock()
+		}
+	}()
+
+	fresh := make(map[[32]byte]uint64)
+	var failedShards [256]bool
 	if c.opts.CoverDir != "" {
 		shards, err := os.ReadDir(c.opts.CoverDir)
-		if err == nil {
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				return
+			}
+		} else {
 			for _, shard := range shards {
 				if shard.Type()&os.ModeType != os.ModeDir {
 					continue
@@ -209,6 +240,11 @@ func (c *Catalog) RefreshCoverCache() {
 				}
 				entries, err := os.ReadDir(filepath.Join(c.opts.CoverDir, shardName))
 				if err != nil {
+					if !errors.Is(err, os.ErrNotExist) {
+						hi, _ := fromLowerHex(shardName[0])
+						lo, _ := fromLowerHex(shardName[1])
+						failedShards[hi<<4|lo] = true
+					}
 					continue
 				}
 				for _, ent := range entries {
@@ -220,17 +256,37 @@ func (c *Catalog) RefreshCoverCache() {
 						continue
 					}
 					sha, ok := parseCoverDigest(digest)
-					if !ok || sha == [32]byte{} {
+					if !ok {
 						continue
 					}
-					found[sha] = struct{}{}
+					fresh[sha] = scanStartGen
 				}
 			}
 		}
 	}
+	if afterScan != nil {
+		afterScan()
+	}
 	c.coverMu.Lock()
-	c.coverExists = found
+	for sha, gen := range c.coverExists {
+		if failedShards[sha[0]] || gen > scanStartGen {
+			fresh[sha] = gen
+		}
+	}
+	for sha, delGen := range c.coverDeleted {
+		if delGen > scanStartGen {
+			if curGen, ok := fresh[sha]; ok && curGen < delGen {
+				delete(fresh, sha)
+			}
+		}
+	}
+	clear(c.coverDeleted)
+	c.coverGen++
+	c.coverLastRefreshGen = c.coverGen
+	c.coverRefreshActive = false
+	c.coverExists = fresh
 	c.coverMu.Unlock()
+	published = true
 }
 
 // HasCover reports whether a cover JPEG with the given SHA-256 digest is known
@@ -247,25 +303,162 @@ func (c *Catalog) HasCover(sha [32]byte) bool {
 	return ok
 }
 
+func (c *Catalog) coverGenSnapshot() uint64 {
+	c.coverMu.RLock()
+	gen := c.coverGen
+	c.coverMu.RUnlock()
+	return gen
+}
+
 func (c *Catalog) rememberCover(sha [32]byte) {
 	if sha == [32]byte{} || c.opts.CoverDir == "" {
 		return
 	}
 	c.coverMu.Lock()
 	if c.coverExists == nil {
-		c.coverExists = make(map[[32]byte]struct{})
+		c.coverExists = make(map[[32]byte]uint64)
 	}
-	c.coverExists[sha] = struct{}{}
+	c.coverGen++
+	c.coverExists[sha] = c.coverGen
+	delete(c.coverDeleted, sha)
 	c.coverMu.Unlock()
 }
 
-func (c *Catalog) forgetCover(sha [32]byte) {
+// rememberCoverFromProbe self-heals coverExists after a successful reader probe
+// started at preGen, refusing to resurrect entries evicted after preGen or
+// superseded by a completed RefreshCoverCache pass.
+func (c *Catalog) rememberCoverFromProbe(sha [32]byte, preGen uint64) {
+	if sha == [32]byte{} || c.opts.CoverDir == "" {
+		return
+	}
+	c.coverMu.Lock()
+	defer c.coverMu.Unlock()
+	if _, exists := c.coverExists[sha]; exists {
+		return
+	}
+	if preGen < c.coverLastRefreshGen {
+		return
+	}
+	if delGen, deleted := c.coverDeleted[sha]; deleted && delGen > preGen {
+		return
+	}
+	if c.coverExists == nil {
+		c.coverExists = make(map[[32]byte]uint64)
+	}
+	c.coverGen++
+	c.coverExists[sha] = c.coverGen
+	delete(c.coverDeleted, sha)
+}
+
+func (c *Catalog) forgetCoverIfOlder(sha [32]byte, preGen uint64) {
 	if sha == [32]byte{} {
 		return
 	}
 	c.coverMu.Lock()
-	delete(c.coverExists, sha)
+	if curGen, ok := c.coverExists[sha]; ok && curGen <= preGen {
+		delete(c.coverExists, sha)
+		c.coverGen++
+		if c.coverDeleted == nil {
+			c.coverDeleted = make(map[[32]byte]uint64)
+		}
+		if !c.coverRefreshActive && len(c.coverDeleted) >= 4096 {
+			clear(c.coverDeleted)
+			c.coverLastRefreshGen = c.coverGen
+		}
+		c.coverDeleted[sha] = c.coverGen
+	}
 	c.coverMu.Unlock()
+}
+
+func isPermanentCoverMiss(err error) bool {
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) {
+		return true
+	}
+	return strings.Contains(err.Error(), "path escapes from parent")
+}
+
+// OpenCoverFile opens a validated cover JPEG strictly inside CoverDir using
+// os.OpenRoot, rejecting any symlinked shard directory (relative or absolute,
+// in-root or out-of-root) and opening the leaf file with O_NOFOLLOW|O_NONBLOCK
+// so symlink and FIFO swaps cannot bypass validation or block.
+// On success, the caller owns closing the returned *os.File.
+func (c *Catalog) OpenCoverFile(digest string) (*os.File, os.FileInfo, bool) {
+	if c.opts.CoverDir == "" {
+		return nil, nil, false
+	}
+	sha, ok := parseCoverDigest(digest)
+	if !ok {
+		return nil, nil, false
+	}
+	preGen := c.coverGenSnapshot()
+	root, err := os.OpenRoot(c.opts.CoverDir)
+	if err != nil {
+		if isPermanentCoverMiss(err) {
+			c.forgetCoverIfOlder(sha, preGen)
+		}
+		return nil, nil, false
+	}
+	defer func() { _ = root.Close() }()
+
+	shard := digest[:2]
+	shardInfo, err := root.Lstat(shard)
+	if err != nil {
+		if isPermanentCoverMiss(err) {
+			c.forgetCoverIfOlder(sha, preGen)
+		}
+		return nil, nil, false
+	}
+	if !shardInfo.IsDir() {
+		c.forgetCoverIfOlder(sha, preGen)
+		return nil, nil, false
+	}
+	shardRoot, err := root.OpenRoot(shard)
+	if err != nil {
+		if isPermanentCoverMiss(err) {
+			c.forgetCoverIfOlder(sha, preGen)
+		}
+		return nil, nil, false
+	}
+	defer func() { _ = shardRoot.Close() }()
+
+	openedShardInfo, err := shardRoot.Stat(".")
+	if err != nil {
+		return nil, nil, false
+	}
+	if !os.SameFile(shardInfo, openedShardInfo) {
+		c.forgetCoverIfOlder(sha, preGen)
+		return nil, nil, false
+	}
+	filename := digest + ".jpg"
+	f, err := shardRoot.OpenFile(filename, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		if isPermanentCoverMiss(err) {
+			c.forgetCoverIfOlder(sha, preGen)
+		}
+		return nil, nil, false
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, false
+	}
+	if !fi.Mode().IsRegular() {
+		_ = f.Close()
+		c.forgetCoverIfOlder(sha, preGen)
+		return nil, nil, false
+	}
+	lfi, lerr := shardRoot.Lstat(filename)
+	if lerr != nil || !lfi.Mode().IsRegular() || !os.SameFile(lfi, fi) {
+		_ = f.Close()
+		if lerr == nil || isPermanentCoverMiss(lerr) {
+			c.forgetCoverIfOlder(sha, preGen)
+		}
+		return nil, nil, false
+	}
+	if !c.HasCover(sha) {
+		c.rememberCoverFromProbe(sha, preGen)
+	}
+	return f, fi, true
 }
 
 func (c *Catalog) CoverFilePath(digest string) (string, bool) {
@@ -276,24 +469,33 @@ func (c *Catalog) CoverFilePath(digest string) (string, bool) {
 	if !ok {
 		return "", false
 	}
+	preGen := c.coverGenSnapshot()
 	dir := filepath.Join(c.opts.CoverDir, digest[:2])
 	info, err := os.Lstat(dir)
-	if err != nil || !info.IsDir() {
-		if c.HasCover(sha) {
-			c.forgetCover(sha)
+	if err != nil {
+		if isPermanentCoverMiss(err) {
+			c.forgetCoverIfOlder(sha, preGen)
 		}
+		return "", false
+	}
+	if !info.IsDir() {
+		c.forgetCoverIfOlder(sha, preGen)
 		return "", false
 	}
 	path := filepath.Join(dir, digest+".jpg")
 	info, err = os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() {
-		if c.HasCover(sha) {
-			c.forgetCover(sha)
+	if err != nil {
+		if isPermanentCoverMiss(err) {
+			c.forgetCoverIfOlder(sha, preGen)
 		}
 		return "", false
 	}
+	if !info.Mode().IsRegular() {
+		c.forgetCoverIfOlder(sha, preGen)
+		return "", false
+	}
 	if !c.HasCover(sha) {
-		c.rememberCover(sha)
+		c.rememberCoverFromProbe(sha, preGen)
 	}
 	return path, true
 }

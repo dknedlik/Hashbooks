@@ -66,8 +66,13 @@ type Catalog struct {
 	previewCache map[uint32]*list.Element
 	previewLRU   list.List
 
-	coverMu     sync.RWMutex
-	coverExists map[[32]byte]struct{}
+	coverRefreshMu      sync.Mutex
+	coverMu             sync.RWMutex
+	coverGen            uint64
+	coverLastRefreshGen uint64
+	coverRefreshActive  bool
+	coverExists         map[[32]byte]uint64
+	coverDeleted        map[[32]byte]uint64
 
 	rateMu sync.Mutex
 	next   time.Time
@@ -162,7 +167,7 @@ func New(st *store.Store, svc *service.Service, opts Options) *Catalog {
 		authorNames:  make(map[string]*list.Element),
 		workCache:    make(map[string]*list.Element),
 		previewCache: make(map[uint32]*list.Element),
-		coverExists:  make(map[[32]byte]struct{})}
+		coverExists:  make(map[[32]byte]uint64)}
 	c.RefreshCoverCache()
 	return c
 }

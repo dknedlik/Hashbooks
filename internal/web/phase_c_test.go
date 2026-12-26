@@ -691,3 +691,88 @@ func TestShelfPaginationClampingAndAltEditionProgress(t *testing.T) {
 		t.Fatalf("expected 55 book cards on ?show=all, got %d", strings.Count(allRec.Body.String(), `class="book-card"`))
 	}
 }
+
+func TestHandleEditionCoverNeverReturnsEmptySVG(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("skipping chmod 000 cover test when running as root")
+	}
+	dir := t.TempDir()
+	dbDir := filepath.Join(dir, "db")
+	coverDir := filepath.Join(dir, "covers")
+	now := time.Now().UTC().Truncate(time.Second)
+
+	st, err := store.Open(dbDir, store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	w, err := st.PutWork(model.Work{Key: "w:svg-fallback", Title: "Fallback Book", Authors: []string{"Ada"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jpegBytes := []byte("\xff\xd8\xff\xe0dummy-jpeg")
+	digest := sha256.Sum256(jpegBytes)
+	digestHex := hex.EncodeToString(digest[:])
+	shardDir := filepath.Join(coverDir, digestHex[:2])
+	if err := os.MkdirAll(shardDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	coverPath := filepath.Join(shardDir, digestHex+".jpg")
+	if err := os.WriteFile(coverPath, jpegBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Make the regular file unreadable so CoverFilePath (Lstat) succeeds while OpenCoverFile fails.
+	if err := os.Chmod(coverPath, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(coverPath, 0o600) })
+
+	ed, err := st.PutEdition(model.Edition{
+		WorkID:      w.ID,
+		Title:       w.Title,
+		Format:      model.FormatPaperback,
+		CoverSHA256: digest,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	svc := service.New(st, service.Options{Now: func() time.Time { return now }, PBKDF2Iterations: 100})
+	cat := catalog.New(st, svc, catalog.Options{
+		CoverDir:      coverDir,
+		DisableRemote: true,
+		Now:           func() time.Time { return now },
+	})
+	srv, err := New(st, svc, cat, nil, Options{
+		InsecureHTTP:     true,
+		DisableRateLimit: true,
+		ImportDir:        filepath.Join(dir, "imports"),
+		Now:              func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	req := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/covers/edition/%d", ed.ID), nil)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /covers/edition/%d status = %d, want 200", ed.ID, rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "image/svg+xml") {
+		t.Fatalf("Content-Type = %q, want image/svg+xml", ct)
+	}
+	if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", cc)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "<svg") || len(body) == 0 {
+		t.Fatalf("expected non-empty fallback SVG body, got %q", body)
+	}
+	if !strings.Contains(body, "Fallback Book") {
+		t.Fatalf("expected fallback SVG to include title, got %q", body)
+	}
+}

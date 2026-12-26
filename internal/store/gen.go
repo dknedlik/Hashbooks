@@ -84,9 +84,11 @@ func (s *Store) publishActiveGen(desc userGenDesc, unpin bool) {
 
 func (s *Store) publishActiveGenOpts(desc userGenDesc, unpin bool, unsynced bool) {
 	s.genMu.Lock()
-	if old, existed := s.activeGens[desc.userID]; existed && old.gen != 0 && old.gen != desc.gen && s.unsyncedGens != nil {
-		delete(s.unsyncedGens, userGenKey{userID: desc.userID, gen: old.gen})
-	}
+	// Never remove a replaced active generation from s.unsyncedGens here: a
+	// concurrent Backup() may still hold a pin in s.genPins and rely on
+	// ensureGenDurable() to fsync it before hardlinking (Astra B1). Entries in
+	// s.unsyncedGens are cleared only when ensureGenDurable() syncs them or
+	// when gcUserGenerations() removes the unreferenced, unpinned file.
 	if desc.gen == 0 {
 		delete(s.activeGens, desc.userID)
 	} else {

@@ -2,6 +2,7 @@ package web
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"html"
 	"net/http"
@@ -197,6 +198,16 @@ func TestFastShelfRelativeURLsOnly(t *testing.T) {
 			cover = "https://evil.example/x.png" // external must be dropped
 		case 3:
 			cover = `/\evil.example/x.png` // backslash protocol-relative must be dropped
+		case 4:
+			cover = "/\t/evil.example/x.png" // tab control char protocol-relative must be dropped
+		case 5:
+			cover = "/\n/evil.example/x.png" // newline control char protocol-relative must be dropped
+		case 6:
+			cover = "/\r/evil.example/x.png" // CR control char must be dropped
+		case 7:
+			cover = "/covers/\x00bad.jpg" // NUL byte must be dropped
+		case 8:
+			cover = "/covers/\x7fbad.jpg" // DEL byte must be dropped
 		}
 		cards[i] = shelfCard{
 			Work: model.Work{
@@ -296,8 +307,77 @@ func TestFastShelfRelativeURLsOnly(t *testing.T) {
 					t.Fatalf("non-relative URL attribute in %s output: %s", tc.name, m[0])
 				}
 			}
-			if strings.Contains(body, `src="javascript:`) || strings.Contains(body, `src="https://evil.example`) || strings.Contains(body, `src="//evil.example`) {
+			if strings.Contains(body, `src="javascript:`) || strings.Contains(body, `src="https://evil.example`) || strings.Contains(body, `src="//evil.example`) || strings.Contains(body, "evil.example") {
 				t.Fatalf("hostile CoverURL was not rejected in %s output", tc.name)
+			}
+		})
+	}
+}
+
+type failingSpillWriter struct {
+	header http.Header
+	code   int
+	writes int
+	err    error
+}
+
+func (w *failingSpillWriter) Header() http.Header { return w.header }
+func (w *failingSpillWriter) WriteHeader(code int) {
+	w.code = code
+}
+func (w *failingSpillWriter) Write(p []byte) (int, error) {
+	w.writes++
+	return 0, w.err
+}
+
+func TestFastShelfStopsOnSpillWriteError(t *testing.T) {
+	cards := make([]shelfCard, 250)
+	for i := range cards {
+		cards[i] = shelfCard{
+			Work: model.Work{
+				ID:      uint32(i + 1),
+				Title:   fmt.Sprintf("Spill Book Volume %d — A Longer Title To Ensure Streaming Spill", i+1),
+				Authors: []string{"Author One", "Author Two"},
+			},
+			UserBook: model.UserBook{
+				Status: model.StatusReading,
+				Rating: model.Rating(16),
+			},
+			StatusKey:    "reading",
+			CoverURL:     fmt.Sprintf("/covers/%064x.jpg", i+1),
+			HasProgress:  true,
+			ProgressPct:  50,
+			ProgressText: "p. 150 / 300 (50%)",
+		}
+	}
+	data := &shelfPageData{
+		Cards:      cards,
+		Total:      len(cards),
+		ShownCount: len(cards),
+		Page:       1,
+		TotalPages: 1,
+		PageSize:   48,
+		ShowAll:    true,
+		Tabs:       []statusTab{{Key: "", Label: "All", Count: len(cards), Active: true}},
+		Formats:    allFormatOptions,
+		Paces:      allPaceOptions,
+		Focuses:    allFocusOptions,
+		Sorts:      allSortOptions,
+	}
+
+	sentinel := errors.New("broken pipe")
+	for _, tc := range []struct {
+		name   string
+		render func(http.ResponseWriter, *shelfPageData)
+	}{
+		{"full", renderShelfFast},
+		{"live", renderShelfLiveFast},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fw := &failingSpillWriter{header: make(http.Header), err: sentinel}
+			tc.render(fw, data)
+			if fw.writes != 1 {
+				t.Fatalf("%s made %d Write calls after spill error, want 1", tc.name, fw.writes)
 			}
 		})
 	}

@@ -3,6 +3,7 @@ package catalog
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -129,6 +130,9 @@ func (c *Catalog) SearchCombined(ctx context.Context, userID uint32, query strin
 	return result, l2Err
 }
 
+// ErrLibraryLoad wraps errors encountered while reading or hydrating a user's library.
+var ErrLibraryLoad = errors.New("library load failed")
+
 func (c *Catalog) annotate(userID uint32, hits []SearchHit) (SearchResults, error) {
 	if userID == 0 || len(hits) == 0 {
 		return SearchResults{Hits: hits}, nil
@@ -141,7 +145,10 @@ func (c *Catalog) annotate(userID uint32, hits []SearchHit) (SearchResults, erro
 		}
 		return nil
 	})
-	return SearchResults{Hits: hits}, err
+	if err != nil {
+		return SearchResults{Hits: hits}, fmt.Errorf("%w: %w", ErrLibraryLoad, err)
+	}
+	return SearchResults{Hits: hits}, nil
 }
 
 func searchLimit(limit, fallback int) int {

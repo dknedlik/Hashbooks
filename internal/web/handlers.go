@@ -424,14 +424,15 @@ func (s *Server) handleCoverFile(w http.ResponseWriter, r *http.Request) {
 		s.renderError(w, r, http.StatusNotFound, "Cover not found.")
 		return
 	}
-	fullPath, found := s.cat.CoverFilePath(digest)
+	f, fi, found := s.cat.OpenCoverFile(digest)
 	if !found {
 		s.renderError(w, r, http.StatusNotFound, "Cover not found.")
 		return
 	}
+	defer func() { _ = f.Close() }()
 	w.Header().Set("Content-Type", "image/jpeg")
 	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-	http.ServeFile(w, r, fullPath)
+	http.ServeContent(w, r, file, fi.ModTime(), f)
 }
 
 func (s *Server) handleEditionCover(w http.ResponseWriter, r *http.Request) {
@@ -448,10 +449,11 @@ func (s *Server) handleEditionCover(w http.ResponseWriter, r *http.Request) {
 		}
 		if ed.CoverSHA256 != [32]byte{} {
 			h := hex.EncodeToString(ed.CoverSHA256[:])
-			if fullPath, found := s.cat.CoverFilePath(h); found {
+			if f, fi, found := s.cat.OpenCoverFile(h); found {
+				defer func() { _ = f.Close() }()
 				w.Header().Set("Content-Type", "image/jpeg")
 				w.Header().Set("Cache-Control", "public, max-age=86400")
-				http.ServeFile(w, r, fullPath)
+				http.ServeContent(w, r, h+".jpg", fi.ModTime(), f)
 				return
 			}
 		}
@@ -491,15 +493,39 @@ func (s *Server) handleEditionCover(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if res.FilePath != "" {
-		w.Header().Set("Content-Type", "image/jpeg")
-		w.Header().Set("Cache-Control", "public, max-age=86400")
-		http.ServeFile(w, r, res.FilePath)
-		return
+		base := path.Base(res.FilePath)
+		if digest, ok := strings.CutSuffix(base, ".jpg"); ok {
+			if f, fi, found := s.cat.OpenCoverFile(digest); found {
+				defer func() { _ = f.Close() }()
+				w.Header().Set("Content-Type", "image/jpeg")
+				w.Header().Set("Cache-Control", "public, max-age=86400")
+				http.ServeContent(w, r, base, fi.ModTime(), f)
+				return
+			}
+		}
+	}
+	svg := res.SVGFallback
+	cacheControl := "public, max-age=300"
+	if res.FilePath != "" || len(svg) == 0 {
+		cacheControl = "no-store"
+	}
+	if len(svg) == 0 {
+		ed, edOK := s.st.GetEdition(editionID)
+		if !edOK {
+			s.renderError(w, r, http.StatusNotFound, "Cover not found.")
+			return
+		}
+		work, _ := s.st.GetWork(ed.WorkID)
+		title := ed.Title
+		if title == "" {
+			title = work.Title
+		}
+		svg = catalog.RenderFallbackSVG(title, work.Authors, work.ID, ed.Format)
 	}
 	w.Header().Set("Content-Type", "image/svg+xml; charset=utf-8")
-	w.Header().Set("Cache-Control", "public, max-age=300")
+	w.Header().Set("Cache-Control", cacheControl)
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(res.SVGFallback)
+	_, _ = w.Write(svg)
 }
 
 func (s *Server) handleCoverPreview(w http.ResponseWriter, r *http.Request) {
@@ -1032,17 +1058,20 @@ func (s *Server) handleShelf(w http.ResponseWriter, r *http.Request) {
 		showAllCapped = page.Total > maxShelfShowAll
 	} else {
 		totalPages = max(1, (page.Total+pageSize-1)/pageSize)
-		if curPage > totalPages {
-			curPage = totalPages
-			if page.Total > 0 {
-				filter.Offset = (curPage - 1) * pageSize
-				page, err = s.svc.ListBooks(user.ID, filter)
-				if err != nil {
-					s.renderError(w, r, http.StatusInternalServerError, "Unable to load library.")
-					return
-				}
+		for range 2 {
+			if curPage <= totalPages || page.Total == 0 {
+				break
 			}
+			curPage = totalPages
+			filter.Offset = (curPage - 1) * pageSize
+			page, err = s.svc.ListBooks(user.ID, filter)
+			if err != nil {
+				s.renderError(w, r, http.StatusInternalServerError, "Unable to load library.")
+				return
+			}
+			totalPages = max(1, (page.Total+pageSize-1)/pageSize)
 		}
+		curPage = min(curPage, totalPages)
 	}
 	visibleBooks := page.Books
 
@@ -1060,12 +1089,17 @@ func (s *Server) handleShelf(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Gather status counts, available years, and visible progress snapshots in a single read lock.
+	// Resolve alternate editions outside ViewLibrary so slot.mu and catalogMu are never nested.
+	type progressSnap struct {
+		visIdx     int
+		workID     uint32
+		log        model.ProgressLog
+		editionID  uint32
+		dnfPercent uint8
+	}
 	var statusCounts [5]int
 	yearsSeen := make(map[int]struct{}, 8)
-	progressMap := make(map[uint32]struct {
-		pct  int
-		text string
-	}, len(visibleNeedProgress))
+	var progSnaps []progressSnap
 	addYear := func(y int) {
 		if y > 0 && y <= 9999 {
 			yearsSeen[y] = struct{}{}
@@ -1092,48 +1126,14 @@ func (s *Server) handleShelf(w http.ResponseWriter, r *http.Request) {
 					}
 					return true
 				})
-				if latestLog.ID != 0 {
-					vis := &visibleBooks[visIdx]
-					edPages := vis.Edition.PageCount
-					edAudio := vis.Edition.AudioSeconds
-					if latestRead.EditionID != 0 && latestRead.EditionID != vis.UserBook.EditionID {
-						edPages, edAudio = 0, 0
-						if ed, ok := s.st.GetEdition(latestRead.EditionID); ok {
-							edPages = ed.PageCount
-							edAudio = ed.AudioSeconds
-						}
-					}
-					pages := firstUint32(edPages, vis.Work.MedianPages)
-					pct := 0
-					text := ""
-					switch latestLog.Unit {
-					case model.UnitPercent:
-						pct = min(100, int(latestLog.Value))
-						text = strconv.Itoa(pct) + "%"
-					case model.UnitPages:
-						if pages > 0 {
-							pct = min(100, int(latestLog.Value*100/pages))
-							text = "p. " + strconv.FormatUint(uint64(latestLog.Value), 10) + " / " + strconv.FormatUint(uint64(pages), 10) + " (" + strconv.Itoa(pct) + "%)"
-						} else {
-							text = "p. " + strconv.FormatUint(uint64(latestLog.Value), 10)
-						}
-					case model.UnitAudioSeconds:
-						if edAudio > 0 {
-							pct = min(100, int(latestLog.Value*100/edAudio))
-							text = formatAudioDuration(latestLog.Value) + " (" + strconv.Itoa(pct) + "%)"
-						} else {
-							text = formatAudioDuration(latestLog.Value)
-						}
-					}
-					progressMap[b.WorkID] = struct {
-						pct  int
-						text string
-					}{pct: pct, text: text}
-				} else if latestRead.DNFPercent > 0 {
-					progressMap[b.WorkID] = struct {
-						pct  int
-						text string
-					}{pct: int(latestRead.DNFPercent), text: "Stopped at " + strconv.Itoa(int(latestRead.DNFPercent)) + "%"}
+				if latestLog.ID != 0 || latestRead.DNFPercent > 0 {
+					progSnaps = append(progSnaps, progressSnap{
+						visIdx:     visIdx,
+						workID:     b.WorkID,
+						log:        latestLog,
+						editionID:  latestRead.EditionID,
+						dnfPercent: latestRead.DNFPercent,
+					})
 				}
 			}
 			return true
@@ -1142,6 +1142,56 @@ func (s *Server) handleShelf(w http.ResponseWriter, r *http.Request) {
 	}); err != nil {
 		s.renderError(w, r, http.StatusInternalServerError, "Unable to load library.")
 		return
+	}
+
+	progressMap := make(map[uint32]struct {
+		pct  int
+		text string
+	}, len(progSnaps))
+	for _, snap := range progSnaps {
+		if snap.log.ID != 0 {
+			vis := &visibleBooks[snap.visIdx]
+			edPages := vis.Edition.PageCount
+			edAudio := vis.Edition.AudioSeconds
+			if snap.editionID != 0 && snap.editionID != vis.UserBook.EditionID {
+				edPages, edAudio = 0, 0
+				if ed, ok := s.st.GetEdition(snap.editionID); ok {
+					edPages = ed.PageCount
+					edAudio = ed.AudioSeconds
+				}
+			}
+			pages := firstUint32(edPages, vis.Work.MedianPages)
+			pct := 0
+			text := ""
+			switch snap.log.Unit {
+			case model.UnitPercent:
+				pct = min(100, int(snap.log.Value))
+				text = strconv.Itoa(pct) + "%"
+			case model.UnitPages:
+				if pages > 0 {
+					pct = min(100, int(snap.log.Value*100/pages))
+					text = "p. " + strconv.FormatUint(uint64(snap.log.Value), 10) + " / " + strconv.FormatUint(uint64(pages), 10) + " (" + strconv.Itoa(pct) + "%)"
+				} else {
+					text = "p. " + strconv.FormatUint(uint64(snap.log.Value), 10)
+				}
+			case model.UnitAudioSeconds:
+				if edAudio > 0 {
+					pct = min(100, int(snap.log.Value*100/edAudio))
+					text = formatAudioDuration(snap.log.Value) + " (" + strconv.Itoa(pct) + "%)"
+				} else {
+					text = formatAudioDuration(snap.log.Value)
+				}
+			}
+			progressMap[snap.workID] = struct {
+				pct  int
+				text string
+			}{pct: pct, text: text}
+		} else if snap.dnfPercent > 0 {
+			progressMap[snap.workID] = struct {
+				pct  int
+				text string
+			}{pct: int(snap.dnfPercent), text: "Stopped at " + strconv.Itoa(int(snap.dnfPercent)) + "%"}
+		}
 	}
 
 	years := make([]int, 0, len(yearsSeen))
@@ -2131,7 +2181,7 @@ func (s *Server) handleAddGet(w http.ResponseWriter, r *http.Request) {
 				IncludeRemote: true,
 			})
 			if err != nil {
-				if errors.Is(err, store.ErrCorrupt) || errors.Is(err, os.ErrClosed) {
+				if errors.Is(err, catalog.ErrLibraryLoad) || errors.Is(err, store.ErrCorrupt) || errors.Is(err, os.ErrClosed) {
 					s.renderError(w, r, http.StatusInternalServerError, "Unable to load library.")
 					return
 				}
@@ -2167,26 +2217,23 @@ func (s *Server) handleAddGet(w http.ResponseWriter, r *http.Request) {
 			} else {
 				works := s.st.SearchWorks(query, 24)
 				if len(works) > 0 {
-					hits = make([]addHitView, len(works))
-					var coverHashes [][32]byte
+					// Read library membership without nesting catalogMu.RLock() inside slot.mu.RLock().
+					var inLibArr [24]bool
+					var statusArr [24]model.Status
+					var inLib []bool
+					var statuses []model.Status
+					if len(works) <= len(inLibArr) {
+						inLib = inLibArr[:len(works)]
+						statuses = statusArr[:len(works)]
+					} else {
+						inLib = make([]bool, len(works))
+						statuses = make([]model.Status, len(works))
+					}
 					if err := s.st.ViewLibrary(user.ID, func(v store.LibraryView) error {
 						for i, work := range works {
-							var ed model.Edition
-							if eds := s.st.ListEditions(work.ID); len(eds) > 0 {
-								ed = eds[0]
-							}
-							var inLib bool
-							var status model.Status
 							if ub, found := v.GetBook(work.ID); found {
-								inLib = true
-								status = ub.Status
-							}
-							hits[i] = makeAddHitView(work, ed, inLib, status, false)
-							if ed.CoverSHA256 != ([32]byte{}) {
-								if coverHashes == nil {
-									coverHashes = make([][32]byte, len(works))
-								}
-								coverHashes[i] = ed.CoverSHA256
+								inLib[i] = true
+								statuses[i] = ub.Status
 							}
 						}
 						return nil
@@ -2194,12 +2241,13 @@ func (s *Server) handleAddGet(w http.ResponseWriter, r *http.Request) {
 						s.renderError(w, r, http.StatusInternalServerError, "Unable to load library.")
 						return
 					}
-					for i := range hits {
-						var hash [32]byte
-						if coverHashes != nil {
-							hash = coverHashes[i]
+					hits = make([]addHitView, len(works))
+					for i, work := range works {
+						var ed model.Edition
+						if eds := s.st.ListEditions(work.ID); len(eds) > 0 {
+							ed = eds[0]
 						}
-						ed := model.Edition{ID: hits[i].EditionID, CoverSHA256: hash}
+						hits[i] = makeAddHitView(work, ed, inLib[i], statuses[i], false)
 						if isLive {
 							hits[i].CoverURL = s.coverURLLocalOnly(ed)
 						} else {
@@ -2616,11 +2664,7 @@ func (s *Server) handleImportPost(w http.ResponseWriter, r *http.Request) {
 		jobID:   job.ID,
 		csvPath: csvPath,
 	}); err != nil {
-		_ = os.Remove(csvPath)
-		job.Status = model.ImportFailed
-		job.ErrorText = "Import queue is full; please try again shortly."
-		job.CompletedAt = s.now().Unix()
-		_, _ = s.st.PutImportJob(user.ID, job)
+		_ = s.abortRejectedImport(user.ID, job, csvPath)
 		s.setFlash(w, "err", "Import queue is busy right now. Please try again shortly.")
 		http.Redirect(w, r, "/import", http.StatusSeeOther)
 		return
@@ -2628,6 +2672,17 @@ func (s *Server) handleImportPost(w http.ResponseWriter, r *http.Request) {
 
 	s.setFlash(w, "msg", "Import queued! This page refreshes automatically until complete.")
 	http.Redirect(w, r, fmt.Sprintf("/import/%d", job.ID), http.StatusSeeOther)
+}
+
+func (s *Server) abortRejectedImport(userID uint32, job model.ImportJob, csvPath string) error {
+	job.Status = model.ImportFailed
+	job.ErrorText = "Import queue is full; please try again shortly."
+	job.CompletedAt = s.now().Unix()
+	if _, err := s.st.PutImportJob(userID, job); err != nil {
+		return err
+	}
+	_ = os.Remove(csvPath)
+	return nil
 }
 
 type importRowView struct {

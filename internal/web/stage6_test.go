@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -22,7 +23,7 @@ import (
 	"hashbooks/internal/store"
 )
 
-func corruptUserGenFile(t *testing.T, dbDir string, userID uint32) string {
+func userGenFilePath(t *testing.T, dbDir string, userID uint32) string {
 	t.Helper()
 	shard := filepath.Join(dbDir, "users", fmt.Sprintf("%d", userID%256))
 	entries, err := os.ReadDir(shard)
@@ -32,23 +33,28 @@ func corruptUserGenFile(t *testing.T, dbDir string, userID uint32) string {
 	prefix := fmt.Sprintf("%d.", userID)
 	for _, e := range entries {
 		if strings.HasPrefix(e.Name(), prefix) && strings.HasSuffix(e.Name(), ".bin") {
-			full := filepath.Join(shard, e.Name())
-			b, err := os.ReadFile(full)
-			if err != nil {
-				t.Fatalf("read %q: %v", full, err)
-			}
-			if len(b) < 8 {
-				t.Fatalf("unexpected short user gen file %q (%d bytes)", full, len(b))
-			}
-			b[len(b)-1] ^= 0xff
-			if err := os.WriteFile(full, b, 0o600); err != nil {
-				t.Fatalf("corrupt %q: %v", full, err)
-			}
-			return full
+			return filepath.Join(shard, e.Name())
 		}
 	}
 	t.Fatalf("no generation file found for user %d in %q", userID, shard)
 	return ""
+}
+
+func corruptUserGenFile(t *testing.T, dbDir string, userID uint32) string {
+	t.Helper()
+	full := userGenFilePath(t, dbDir, userID)
+	b, err := os.ReadFile(full)
+	if err != nil {
+		t.Fatalf("read %q: %v", full, err)
+	}
+	if len(b) < 8 {
+		t.Fatalf("unexpected short user gen file %q (%d bytes)", full, len(b))
+	}
+	b[len(b)-1] ^= 0xff
+	if err := os.WriteFile(full, b, 0o600); err != nil {
+		t.Fatalf("corrupt %q: %v", full, err)
+	}
+	return full
 }
 
 func TestImportRecoveryUsesActiveImportUsersAndPreservesCSVsOnError(t *testing.T) {
@@ -377,4 +383,462 @@ func TestCorruptColdLibrarySurfaces500InWebHandlers(t *testing.T) {
 		t.Fatalf("catalog.SearchCombined = %v, want ErrCorrupt", err)
 	}
 	_ = fs.ErrNotExist
+}
+
+func TestImportWorkerPreservesCSVOnOperationalHydrationError(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("skipping chmod 000 permission test when running as root")
+	}
+	dir := t.TempDir()
+	dbDir := filepath.Join(dir, "db")
+	importDir := filepath.Join(dir, "imports")
+	if err := os.MkdirAll(importDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+
+	st, err := store.Open(dbDir, store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := st.CreateUser(model.User{Key: "u1", Handle: "permuser"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	job, err := st.PutImportJob(u.ID, model.ImportJob{
+		UserID: u.ID, Source: model.ImportGoodreadsCSV, Status: model.ImportPending, CreatedAt: now.Unix(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	csvPath := filepath.Join(importDir, fmt.Sprintf("job-%d.csv", job.ID))
+	csvBody := "Book Id,Title,Author,ISBN,ISBN13,My Rating,Binding,Exclusive Shelf\n1,Dune,Frank Herbert,,,5,Paperback,read\n"
+	if err := os.WriteFile(csvPath, []byte(csvBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Compact(); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	genFile := userGenFilePath(t, dbDir, u.ID)
+	if err := os.Chmod(genFile, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(genFile, 0o600) })
+
+	st, err = store.Open(dbDir, store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	svc := service.New(st, service.Options{Now: func() time.Time { return now }, PBKDF2Iterations: 100})
+	cat := catalog.New(st, svc, catalog.Options{
+		CoverDir:      filepath.Join(dir, "covers"),
+		DisableRemote: true,
+		Now:           func() time.Time { return now },
+	})
+	iq, err := newImportQueue(st, cat, importDir, 1, 4, func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer iq.close()
+
+	// Executing the worker task directly must preserve the staged CSV on raw EACCES hydration error.
+	iq.runTask(importTask{userID: u.ID, jobID: job.ID, csvPath: csvPath})
+	gotCSV, err := os.ReadFile(csvPath)
+	if err != nil {
+		t.Fatalf("staged CSV %q was discarded on operational hydration error: %v", csvPath, err)
+	}
+	if string(gotCSV) != csvBody {
+		t.Fatalf("staged CSV contents mutated: got %q", gotCSV)
+	}
+	// failJob must return a non-nil error while hydration fails.
+	if err := iq.failJob(u.ID, job.ID, "boom"); err == nil {
+		t.Fatalf("expected failJob to return error on unreadable user file")
+	}
+
+	// Restore permissions and verify recovery succeeds cleanly with the preserved CSV.
+	if err := os.Chmod(genFile, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	iq.start()
+	if err := iq.recoverPendingImports(); err != nil {
+		t.Fatalf("recoverPendingImports after chmod restore: %v", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var status model.ImportJobStatus
+		_ = st.ViewLibrary(u.ID, func(v store.LibraryView) error {
+			v.ImportJobs(func(j model.ImportJob) bool {
+				if j.ID == job.ID {
+					status = j.Status
+				}
+				return true
+			})
+			return nil
+		})
+		if status == model.ImportCompleted || status == model.ImportNeedsReview {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for recovered import after restoring permissions; status=%v", status)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestImportRecoveryHandlesOverflowWithoutFailingPendingJobs(t *testing.T) {
+	dir := t.TempDir()
+	dbDir := filepath.Join(dir, "db")
+	importDir := filepath.Join(dir, "imports")
+	if err := os.MkdirAll(importDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+
+	const (
+		queueSize = 4
+		jobCount  = queueSize + 10
+	)
+
+	st, err := store.Open(dbDir, store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.PutWork(model.Work{Key: "w:dune", Title: "Dune", Authors: []string{"Frank Herbert"}}); err != nil {
+		t.Fatal(err)
+	}
+	csvBody := "Book Id,Title,Author,ISBN,ISBN13,My Rating,Binding,Exclusive Shelf\n1,Dune,Frank Herbert,,,5,Paperback,read\n"
+
+	type seeded struct {
+		userID uint32
+		jobID  uint32
+	}
+	var jobs []seeded
+	// Mix multiple users AND multiple pending jobs on a single user to verify both overflow and per-user recovery.
+	for i := range jobCount {
+		var u model.User
+		if i < 4 {
+			if i == 0 {
+				u, err = st.CreateUser(model.User{Key: "u-multi", Handle: "multi"})
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				u.ID = jobs[0].userID
+			}
+		} else {
+			u, err = st.CreateUser(model.User{Key: fmt.Sprintf("u-%d", i), Handle: fmt.Sprintf("user%d", i)})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		j, err := st.PutImportJob(u.ID, model.ImportJob{
+			UserID: u.ID, Source: model.ImportGoodreadsCSV, Status: model.ImportPending, CreatedAt: now.Unix(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(importDir, fmt.Sprintf("job-%d.csv", j.ID)), []byte(csvBody), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		jobs = append(jobs, seeded{userID: u.ID, jobID: j.ID})
+	}
+	if err := st.Compact(); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err = store.Open(dbDir, store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	svc := service.New(st, service.Options{Now: func() time.Time { return now }, PBKDF2Iterations: 100})
+	cat := catalog.New(st, svc, catalog.Options{
+		CoverDir:      filepath.Join(dir, "covers"),
+		DisableRemote: true,
+		Now:           func() time.Time { return now },
+	})
+	srv, err := New(st, svc, cat, mcp.New(svc, cat), Options{
+		InsecureHTTP:     true,
+		DisableRateLimit: true,
+		ImportDir:        importDir,
+		ImportWorkers:    2,
+		ImportQueueSize:  queueSize,
+		Now:              func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("web.New: %v", err)
+	}
+	defer srv.Close()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		done := 0
+		for _, sj := range jobs {
+			var status model.ImportJobStatus
+			_ = st.ViewLibrary(sj.userID, func(v store.LibraryView) error {
+				v.ImportJobs(func(j model.ImportJob) bool {
+					if j.ID == sj.jobID {
+						status = j.Status
+					}
+					return true
+				})
+				return nil
+			})
+			if status == model.ImportFailed {
+				t.Fatalf("recovered job %d (user %d) permanently failed on overflow", sj.jobID, sj.userID)
+			}
+			if status == model.ImportCompleted || status == model.ImportNeedsReview {
+				done++
+			}
+		}
+		if done == len(jobs) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %d recovered imports; only %d completed", len(jobs), done)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+}
+
+func TestRemoteSearchSurfacesErrLibraryLoadAs500(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("skipping chmod 000 permission test when running as root")
+	}
+	dir := t.TempDir()
+	dbDir := filepath.Join(dir, "db")
+	now := time.Now().UTC().Truncate(time.Second)
+
+	st, err := store.Open(dbDir, store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := st.PutWork(model.Work{Key: "w:dune", Title: "Dune", Authors: []string{"Frank Herbert"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := service.New(st, service.Options{Now: func() time.Time { return now }, PBKDF2Iterations: 100})
+	u, err := svc.RegisterLocal(service.RegisterInput{Handle: "reader", Email: "reader@example.com", Password: "password123"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, _, err := svc.CreateSession(u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.PutUserBook(u.ID, model.UserBook{WorkID: w.ID, Status: model.StatusReading}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Compact(); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	genFile := userGenFilePath(t, dbDir, u.ID)
+	if err := os.Chmod(genFile, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(genFile, 0o600) })
+
+	st, err = store.Open(dbDir, store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	svc = service.New(st, service.Options{Now: func() time.Time { return now }, PBKDF2Iterations: 100})
+	cat := catalog.New(st, svc, catalog.Options{
+		CoverDir:      filepath.Join(dir, "covers"),
+		DisableRemote: true,
+		Now:           func() time.Time { return now },
+	})
+	srv, err := New(st, svc, cat, mcp.New(svc, cat), Options{
+		InsecureHTTP:     true,
+		DisableRateLimit: true,
+		Now:              func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	if _, err := cat.SearchCombined(t.Context(), u.ID, "Dune", catalog.SearchOptions{Limit: 10, IncludeRemote: true}); !errors.Is(err, catalog.ErrLibraryLoad) {
+		t.Fatalf("SearchCombined err = %v, want errors.Is(catalog.ErrLibraryLoad)", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/add?q=Dune&remote=1", nil)
+	req.AddCookie(&http.Cookie{Name: srv.sessionCookieName(), Value: tok})
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("GET /add?q=Dune&remote=1 = HTTP %d, want 500 (body=%q)", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "Unable to load library.") {
+		t.Fatalf("expected library load error message, got %q", rec.Body.String())
+	}
+}
+
+func TestImportQueueRejectionPreservesCSVUntilFailurePersisted(t *testing.T) {
+	dir := t.TempDir()
+	dbDir := filepath.Join(dir, "db")
+	importDir := filepath.Join(dir, "imports")
+	now := time.Now().UTC().Truncate(time.Second)
+
+	st, err := store.Open(dbDir, store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := service.New(st, service.Options{Now: func() time.Time { return now }, PBKDF2Iterations: 100})
+	u, err := svc.RegisterLocal(service.RegisterInput{Handle: "reader", Email: "reader@example.com", Password: "password123"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, _, err := svc.CreateSession(u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cat := catalog.New(st, svc, catalog.Options{
+		CoverDir:      filepath.Join(dir, "covers"),
+		DisableRemote: true,
+		Now:           func() time.Time { return now },
+	})
+	srv, err := New(st, svc, cat, mcp.New(svc, cat), Options{
+		InsecureHTTP:     true,
+		DisableRateLimit: true,
+		ImportDir:        importDir,
+		ImportWorkers:    1,
+		ImportQueueSize:  1,
+		Now:              func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Grab CSRF token from GET /import before blocking the queue.
+	getReq := httptest.NewRequest(http.MethodGet, "/import", nil)
+	getReq.AddCookie(&http.Cookie{Name: srv.sessionCookieName(), Value: tok})
+	getRec := httptest.NewRecorder()
+	srv.ServeHTTP(getRec, getReq)
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET /import = %d, want 200", getRec.Code)
+	}
+	csrf := extractCSRFForAction(t, getRec.Body.String(), "/import")
+
+	// Fill the import queue buffer and prevent workers from draining by replacing
+	// the queue with an unstarted queue of capacity 1 pre-filled with a sentinel task.
+	blockedIQ, err := newImportQueue(st, cat, importDir, 1, 1, func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	blockedIQ.tasks <- importTask{userID: 99999, jobID: 99999}
+	origIQ := srv.imports
+	srv.imports = blockedIQ
+	t.Cleanup(func() {
+		blockedIQ.cancel()
+		srv.imports = origIQ
+		srv.Close()
+	})
+
+	csvBody := "Book Id,Title,Author,ISBN,ISBN13,My Rating,Binding,Exclusive Shelf\n1,Dune,Frank Herbert,,,5,Paperback,read\n"
+	var mp bytes.Buffer
+	mw := multipart.NewWriter(&mp)
+	_ = mw.WriteField("csrf", csrf)
+	_ = mw.WriteField("source", "goodreads")
+	fw, err := mw.CreateFormFile("file", "books.csv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fw.Write([]byte(csvBody)); err != nil {
+		t.Fatal(err)
+	}
+	if err := mw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Part 1: healthy store + full queue -> persists ImportFailed and removes staged CSV.
+	postReq := httptest.NewRequest(http.MethodPost, "/import", &mp)
+	postReq.Header.Set("Content-Type", mw.FormDataContentType())
+	postReq.AddCookie(&http.Cookie{Name: srv.sessionCookieName(), Value: tok})
+	postRec := httptest.NewRecorder()
+	srv.ServeHTTP(postRec, postReq)
+	if postRec.Code != http.StatusSeeOther || postRec.Header().Get("Location") != "/import" {
+		t.Fatalf("POST /import on full queue = %d loc=%q, want 303 /import", postRec.Code, postRec.Header().Get("Location"))
+	}
+	var failedJob model.ImportJob
+	if err := st.ViewLibrary(u.ID, func(v store.LibraryView) error {
+		v.ImportJobs(func(j model.ImportJob) bool {
+			failedJob = j
+			return true
+		})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if failedJob.ID == 0 || failedJob.Status != model.ImportFailed {
+		t.Fatalf("expected persisted ImportFailed job, got %+v", failedJob)
+	}
+	if _, err := os.Stat(filepath.Join(importDir, fmt.Sprintf("job-%d.csv", failedJob.ID))); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected staged CSV for persisted ImportFailed job %d to be removed, stat err=%v", failedJob.ID, err)
+	}
+
+	// Part 2: PutImportJob persistence failure -> staged CSV must be preserved on disk.
+	pendingJob, err := st.PutImportJob(u.ID, model.ImportJob{
+		UserID:    u.ID,
+		Source:    model.ImportGoodreadsCSV,
+		Status:    model.ImportPending,
+		CreatedAt: now.Unix(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pendingCSV := filepath.Join(importDir, fmt.Sprintf("job-%d.csv", pendingJob.ID))
+	if err := os.WriteFile(pendingCSV, []byte(csvBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.abortRejectedImport(u.ID, pendingJob, pendingCSV); err == nil {
+		t.Fatal("expected abortRejectedImport to fail on closed store")
+	}
+	gotCSV, err := os.ReadFile(pendingCSV)
+	if err != nil {
+		t.Fatalf("staged CSV %q was removed despite PutImportJob failure: %v", pendingCSV, err)
+	}
+	if string(gotCSV) != csvBody {
+		t.Fatalf("staged CSV contents mutated: got %q, want %q", gotCSV, csvBody)
+	}
+
+	// Reopen store and confirm the job is still pending for restart recovery.
+	reopened, err := store.Open(dbDir, store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reopened.Close() }()
+	var reopenedStatus model.ImportJobStatus
+	if err := reopened.ViewLibrary(u.ID, func(v store.LibraryView) error {
+		v.ImportJobs(func(j model.ImportJob) bool {
+			if j.ID == pendingJob.ID {
+				reopenedStatus = j.Status
+			}
+			return true
+		})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if reopenedStatus != model.ImportPending {
+		t.Fatalf("job %d status after reopen = %v, want ImportPending", pendingJob.ID, reopenedStatus)
+	}
 }

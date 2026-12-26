@@ -260,25 +260,65 @@ func (s *Store) verifyAccounts() error {
 	})
 }
 
-// idBitset tracks seen 1-based uint32 IDs in compact pointer-free []uint64 words.
+const (
+	idBitsetDenseLimit = 1 << 20 // 1,048,576 IDs -> at most 128 KiB dense
+	idBitsetInitWords  = 4096    // 32 KiB initial dense slice
+)
+
+// idBitset tracks seen 1-based uint32 IDs in compact pointer-free []uint64 words
+// (grown on demand up to idBitsetDenseLimit) and falls back to on-demand 4096-bit
+// chunks for larger maxID so forged sparse files with huge maxID cannot trigger
+// OOM preallocation before real records are decoded (Astra M1).
 type idBitset struct {
-	words []uint64
-	count uint64
-	maxID uint32
+	words  []uint64
+	chunks map[uint32]*[64]uint64
+	count  uint64
+	maxID  uint32
 }
 
 func newIDBitset(maxID uint32) idBitset {
 	if maxID == 0 {
 		return idBitset{}
 	}
-	return idBitset{words: make([]uint64, (uint64(maxID)+64)/64), maxID: maxID}
+	if maxID > idBitsetDenseLimit {
+		return idBitset{maxID: maxID}
+	}
+	wantWords := int((uint64(maxID) + 64) / 64)
+	return idBitset{words: make([]uint64, min(wantWords, idBitsetInitWords)), maxID: maxID}
 }
 
 func (b *idBitset) add(id uint32) bool {
 	if id == 0 || id > b.maxID {
 		return false
 	}
-	w := id >> 6
+	if b.maxID > idBitsetDenseLimit {
+		chunkIdx := id >> 12
+		wordIdx := (id >> 6) & 63
+		mask := uint64(1) << (id & 63)
+		if b.chunks == nil {
+			b.chunks = make(map[uint32]*[64]uint64)
+		}
+		ch := b.chunks[chunkIdx]
+		if ch == nil {
+			ch = new([64]uint64)
+			b.chunks[chunkIdx] = ch
+		}
+		if ch[wordIdx]&mask != 0 {
+			return false
+		}
+		ch[wordIdx] |= mask
+		b.count++
+		return true
+	}
+	w := int(id >> 6)
+	if w >= len(b.words) {
+		maxWords := int((uint64(b.maxID) + 64) / 64)
+		need := w + 1
+		newLen := min(max(len(b.words)*2, need), maxWords)
+		grown := make([]uint64, newLen)
+		copy(grown, b.words)
+		b.words = grown
+	}
 	mask := uint64(1) << (id & 63)
 	if b.words[w]&mask != 0 {
 		return false

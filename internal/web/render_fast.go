@@ -462,7 +462,9 @@ func renderShelfFast(w http.ResponseWriter, data *shelfPageData) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 
-	writeShelfResults(w, buf, data)
+	if err := writeShelfResults(w, buf, data); err != nil {
+		return
+	}
 
 	buf.WriteString(`
     </div>
@@ -500,7 +502,9 @@ func renderShelfLiveFast(w http.ResponseWriter, data *shelfPageData) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 
-	writeShelfResults(w, buf, data)
+	if err := writeShelfResults(w, buf, data); err != nil {
+		return
+	}
 	if buf.Len() > 0 {
 		_, _ = w.Write(buf.Bytes())
 	}
@@ -658,7 +662,23 @@ func writeShelfCount(buf *bytes.Buffer, data *shelfPageData) {
 	buf.WriteString(` books</span>`)
 }
 
-func writeShelfResults(w http.ResponseWriter, buf *bytes.Buffer, data *shelfPageData) {
+func isSafeRelativeURL(s string) bool {
+	if len(s) == 0 || s[0] != '/' {
+		return false
+	}
+	if len(s) > 1 && (s[1] == '/' || s[1] == '\\') {
+		return false
+	}
+	for i := range len(s) {
+		b := s[i]
+		if b < 0x20 || b == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func writeShelfResults(w http.ResponseWriter, buf *bytes.Buffer, data *shelfPageData) error {
 	p := data.Params
 	buf.WriteString(`<div id="shelf-results" aria-live="polite">`)
 	if len(data.Cards) > 0 {
@@ -668,7 +688,7 @@ func writeShelfResults(w http.ResponseWriter, buf *bytes.Buffer, data *shelfPage
 			buf.WriteString(`<a class="book-card" href="/book/`)
 			writeUint(buf, uint64(card.Work.ID))
 			buf.WriteString(`"><div class="book-cover-frame">`)
-			if len(card.CoverURL) > 0 && card.CoverURL[0] == '/' && (len(card.CoverURL) == 1 || (card.CoverURL[1] != '/' && card.CoverURL[1] != '\\')) {
+			if isSafeRelativeURL(card.CoverURL) {
 				buf.WriteString(`<img src="`)
 				writeEscapedHTML(buf, card.CoverURL)
 				buf.WriteString(`" alt="Cover of `)
@@ -708,7 +728,10 @@ func writeShelfResults(w http.ResponseWriter, buf *bytes.Buffer, data *shelfPage
 			}
 			buf.WriteString(`</a>`)
 			if w != nil && buf.Len() > shelfSpillThreshold {
-				_, _ = w.Write(buf.Bytes())
+				if _, err := w.Write(buf.Bytes()); err != nil {
+					buf.Reset()
+					return err
+				}
 				buf.Reset()
 			}
 		}
@@ -772,4 +795,5 @@ func writeShelfResults(w http.ResponseWriter, buf *bytes.Buffer, data *shelfPage
 </div>`)
 	}
 	buf.WriteString(`</div>`)
+	return nil
 }

@@ -725,7 +725,7 @@ func verifyUserGenFileStructural(path string, expected userGenDesc) error {
 
 	var hdr [userFileHeader]byte
 	if _, err := io.ReadFull(tr, hdr[:]); err != nil {
-		return fmt.Errorf("%w: PZU1 header: %v", ErrCorrupt, err)
+		return wrapReadCorrupt("PZU1 header", err)
 	}
 	if string(hdr[0:4]) != userFileMagic {
 		return fmt.Errorf("%w: PZU1 bad magic", ErrCorrupt)
@@ -776,7 +776,7 @@ func verifyUserGenFileStructural(path string, expected userGenDesc) error {
 	)
 	for limited.N != 0 {
 		if _, err := io.ReadFull(tr, recHdr[:]); err != nil {
-			return fmt.Errorf("%w: PZU1 record header: %v", ErrCorrupt, err)
+			return wrapReadCorrupt("PZU1 record header", err)
 		}
 		op := recHdr[0]
 		sec := userFileSection(op)
@@ -790,7 +790,7 @@ func verifyUserGenFileStructural(path string, expected userGenDesc) error {
 		}
 		payload = resize(payload, int(size))
 		if _, err := io.ReadFull(tr, payload); err != nil {
-			return fmt.Errorf("%w: PZU1 record body: %v", ErrCorrupt, err)
+			return wrapReadCorrupt("PZU1 record body", err)
 		}
 		if !validatePZU1RecordStructural(op, payload, smartShelfNext, &lastSmartID, &seenActiveImports) {
 			return fmt.Errorf("%w: PZU1 record type %d structural TLV validation", ErrCorrupt, op)
@@ -823,7 +823,7 @@ func verifyUserGenFileStructural(path string, expected userGenDesc) error {
 	}
 	var trailer [crcSize]byte
 	if _, err := io.ReadFull(br, trailer[:]); err != nil {
-		return fmt.Errorf("%w: PZU1 checksum trailer: %v", ErrCorrupt, err)
+		return wrapReadCorrupt("PZU1 checksum trailer", err)
 	}
 	gotCRC := sum.Sum32()
 	if gotCRC != byteOrder.Uint32(trailer[:]) || gotCRC != expected.crc32 {
@@ -1014,7 +1014,7 @@ func decodeUserGenReader(
 
 	var hdr [userFileHeader]byte
 	if _, err := io.ReadFull(tr, hdr[:]); err != nil {
-		return nil, userGenDesc{}, fmt.Errorf("%w: PZU1 header: %v", ErrCorrupt, err)
+		return nil, userGenDesc{}, wrapReadCorrupt("PZU1 header", err)
 	}
 	if string(hdr[0:4]) != userFileMagic {
 		return nil, userGenDesc{}, fmt.Errorf("%w: PZU1 bad magic", ErrCorrupt)
@@ -1080,23 +1080,26 @@ func decodeUserGenReader(
 		return nil, userGenDesc{}, fmt.Errorf("%w: PZU1 activeImportCount exceeds jobCount", ErrCorrupt)
 	}
 
+	bCap := capPrealloc(uint64(bookCount) + 1)
+	rCap := capPrealloc(uint64(readCount) + 1)
+	lCap := capPrealloc(uint64(logCount) + 1)
 	lib := &userLibrary{
-		books:          make([]model.UserBook, 1, int(bookCount)+1),
-		reads:          make([]model.ReadThrough, 1, int(readCount)+1),
-		logs:           make([]model.ProgressLog, 1, int(logCount)+1),
-		byWork:         make(map[uint32]uint32, int(bookCount)),
+		books:          make([]model.UserBook, 1, bCap),
+		reads:          make([]model.ReadThrough, 1, rCap),
+		logs:           make([]model.ProgressLog, 1, lCap),
+		byWork:         make(map[uint32]uint32, capPrealloc(uint64(bookCount))),
 		nextSmartShelf: smartShelfNext,
 		bookReads: children{
-			ends: make([]childEnds, 1, int(bookCount)+1),
-			next: make([]uint32, 1, int(readCount)+1),
+			ends: make([]childEnds, 1, bCap),
+			next: make([]uint32, 1, rCap),
 		},
 		readLogs: children{
-			ends: make([]childEnds, 1, int(readCount)+1),
-			next: make([]uint32, 1, int(logCount)+1),
+			ends: make([]childEnds, 1, rCap),
+			next: make([]uint32, 1, lCap),
 		},
 	}
 	if jobCount > 0 {
-		lib.jobs = make([]model.ImportJob, 0, int(jobCount))
+		lib.jobs = make([]model.ImportJob, 0, capPrealloc(uint64(jobCount)))
 	}
 
 	var (
@@ -1126,7 +1129,7 @@ func decodeUserGenReader(
 
 	for limited.N != 0 {
 		if _, err := io.ReadFull(tr, recHdr[:]); err != nil {
-			return nil, userGenDesc{}, fmt.Errorf("%w: PZU1 record header: %v", ErrCorrupt, err)
+			return nil, userGenDesc{}, wrapReadCorrupt("PZU1 record header", err)
 		}
 		op := recHdr[0]
 		sec := userFileSection(op)
@@ -1141,7 +1144,7 @@ func decodeUserGenReader(
 		}
 		payload = resize(payload, int(size))
 		if _, err := io.ReadFull(tr, payload); err != nil {
-			return nil, userGenDesc{}, fmt.Errorf("%w: PZU1 record body: %v", ErrCorrupt, err)
+			return nil, userGenDesc{}, wrapReadCorrupt("PZU1 record body", err)
 		}
 
 		c := codec{src: payload, decoding: true}
@@ -1391,7 +1394,7 @@ func decodeUserGenReader(
 
 	var trailer [crcSize]byte
 	if _, err := io.ReadFull(br, trailer[:]); err != nil {
-		return nil, userGenDesc{}, fmt.Errorf("%w: PZU1 checksum trailer: %v", ErrCorrupt, err)
+		return nil, userGenDesc{}, wrapReadCorrupt("PZU1 checksum trailer", err)
 	}
 	gotCRC := sum.Sum32()
 	wantCRC := byteOrder.Uint32(trailer[:])
