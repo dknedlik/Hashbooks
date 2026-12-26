@@ -276,44 +276,55 @@ func (s *Store) refreshVerifiedGenAfterLink(userID uint32, gen uint64, path stri
 // verifyUserGenFastOrFull skips re-reading an immutable PZU1 file whose Lstat
 // identity and timestamps match a previously verified stamp for (userID, gen),
 // and falls back to full structural + CRC32 verification on cache miss or change (M2).
-// If the file changes concurrently during full verification, fails closed with ErrCorrupt.
+// If only nlink/ctime changed during full verification (the signature of a concurrent
+// Backup() hardlink while dev, ino, size, and mtime are identical), it retries up to
+// 3 attempts instead of returning spurious ErrCorrupt (M6). Any change to dev, ino,
+// size, or mtime fails closed immediately with ErrCorrupt.
 func (s *Store) verifyUserGenFastOrFull(path string, desc userGenDesc) error {
-	stamp, ok, err := lstatUserGenStamp(path)
-	if err != nil {
-		return err
-	}
-	if ok {
-		if stamp.size < userFileMinSize {
-			return fmt.Errorf("%w: short PZU1 file (%d bytes)", ErrCorrupt, stamp.size)
+	const maxLinkRetries = 3
+	for attempt := range maxLinkRetries {
+		stamp, ok, err := lstatUserGenStamp(path)
+		if err != nil {
+			return err
 		}
-		if uint64(stamp.size) != desc.byteLen {
-			return fmt.Errorf("%w: PZU1 size mismatch: got %d, want %d", ErrCorrupt, stamp.size, desc.byteLen)
+		if ok {
+			if stamp.size < userFileMinSize {
+				return fmt.Errorf("%w: short PZU1 file (%d bytes)", ErrCorrupt, stamp.size)
+			}
+			if uint64(stamp.size) != desc.byteLen {
+				return fmt.Errorf("%w: PZU1 size mismatch: got %d, want %d", ErrCorrupt, stamp.size, desc.byteLen)
+			}
+			if s.isVerifiedGenStamp(userGenKey{userID: desc.userID, gen: desc.gen}, stamp) {
+				return nil
+			}
 		}
-		if s.isVerifiedGenStamp(userGenKey{userID: desc.userID, gen: desc.gen}, stamp) {
-			return nil
+		if s.onFullUserGenVerify != nil {
+			s.onFullUserGenVerify(desc.userID, desc.gen)
 		}
-	}
-	if s.onFullUserGenVerify != nil {
-		s.onFullUserGenVerify(desc.userID, desc.gen)
-	}
-	if err := verifyUserGenFileStructural(path, desc); err != nil {
-		return err
-	}
-	after, afterOK, afterErr := lstatUserGenStamp(path)
-	if afterErr != nil {
-		return afterErr
-	}
-	if ok && afterOK {
-		if after != stamp {
+		if err := verifyUserGenFileStructural(path, desc); err != nil {
+			return err
+		}
+		after, afterOK, afterErr := lstatUserGenStamp(path)
+		if afterErr != nil {
+			return afterErr
+		}
+		if ok && afterOK {
+			if after == stamp {
+				s.recordVerifiedGen(desc.userID, desc.gen, after)
+				return nil
+			}
 			key := userGenKey{userID: desc.userID, gen: desc.gen}
 			s.genMu.Lock()
 			delete(s.verifiedGens, key)
 			s.genMu.Unlock()
+			if stamp.sameInodeAndMtime(after) && attempt+1 < maxLinkRetries {
+				continue
+			}
 			return fmt.Errorf("%w: PZU1 file changed during verification", ErrCorrupt)
 		}
-		s.recordVerifiedGen(desc.userID, desc.gen, after)
+		return nil
 	}
-	return nil
+	return fmt.Errorf("%w: PZU1 file changed during verification", ErrCorrupt)
 }
 
 // syncUserDirAncestry durably syncs shard dir (always), users/ (once per shard

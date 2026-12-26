@@ -30,10 +30,12 @@ var (
 	ErrCorrupt   = errors.New("corrupt store")
 )
 
-// A directory is owned by one open Store. Writers acquire walMu first, then
-// take the domain lock needed to publish the record. Account creation takes
-// accountsMu before libsMu. View callbacks may hold a library read lock while
-// reading catalog or accounts; writers never wait on a library under those locks.
+// A directory is owned by one open Store. Canonical lock hierarchy:
+// compactMu -> metaSnapMu -> walMu -> {searchMu -> catalogMu, accountsMu -> libsMu, slot.mu -> stateMu -> leaf locks}.
+// repackMu precedes searchMu (and is never acquired under walMu).
+// Account creation takes accountsMu before libsMu. View callbacks may hold a
+// library read lock while reading catalog or accounts; writers never wait on a
+// library under those locks.
 type Store struct {
 	catalogMu          sync.RWMutex
 	works              []workSlot
@@ -59,10 +61,23 @@ type Store struct {
 	searchMu         sync.RWMutex
 	search           searchIndex
 	searchIdxMu      sync.Mutex
+	repackMu         sync.Mutex // Serializes search repacks (acquired BEFORE searchMu, never inside walMu).
+	repackCapturing  bool       // Protected by searchMu.
+	repackTouched    map[uint32]struct{}
 	sidecarWG        sync.WaitGroup
+	repackRunning    atomic.Bool
 	replayDirty      map[uint32]struct{}
 	replayOverflow   bool
 	searchArenaLimit uint64 // Test override; 0 means math.MaxUint32.
+
+	// Lock-free atomic telemetry counters read by Store.Stats() (M12).
+	worksCount              atomic.Int64
+	editionsCount           atomic.Int64
+	usersCount              atomic.Int64
+	residentUsersAtomic     atomic.Int64
+	dirtyUsersAtomic        atomic.Int64
+	activeImportUsersAtomic atomic.Int64
+	bgErrsAtomic            atomic.Uint64
 
 	totpMu           sync.Mutex
 	totpKeySynced    bool
@@ -116,6 +131,15 @@ type Store struct {
 	// True only while decoding opUser records inside a PZS1 v2 snapshot manifest
 	// (single-threaded Open/VerifyBackup/SalvageDir) so slots initialize in stateCold.
 	loadingSnapshotV2 bool
+
+	// compactMu serializes Compact() outside walMu (acquired BEFORE metaSnapMu and walMu).
+	compactMu  sync.Mutex
+	compacting atomic.Bool
+
+	// metaSnapMu freezes catalog/account writers during Compact() Phase B1+B2
+	// BEFORE they touch walMu so unrelated user-library writes never stall behind
+	// queued catalog/account writers. Strict order: compactMu -> metaSnapMu -> walMu.
+	metaSnapMu sync.RWMutex
 
 	walMu    sync.Mutex
 	dir      string
@@ -254,7 +278,7 @@ func Open(dir string, opts Options) (*Store, error) {
 	if _, err := checkRealDir(filepath.Join(dir, "users")); err != nil {
 		return nil, err
 	}
-	for _, name := range []string{"snapshot.tmp", "snapshot.prev.tmp"} {
+	for _, name := range []string{"snapshot.tmp", "snapshot.prev.tmp", "wal.compact.tmp"} {
 		if err := os.Remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return nil, err
 		}
@@ -462,6 +486,12 @@ func (s *Store) putForUser(op byte, record any, user uint32) error {
 			return ErrNotFound
 		}
 		user = u
+	} else {
+		// Non-library mutations modify catalog or account state serialized into
+		// snapshot.bin. Acquire metaSnapMu.RLock() BEFORE entering groupCommit/walMu
+		// so Compact() Phase B2 freezes metadata writers without stalling library writes (M2).
+		s.metaSnapMu.RLock()
+		defer s.metaSnapMu.RUnlock()
 	}
 	for {
 		var slot *userSlot
@@ -480,6 +510,40 @@ func (s *Store) putForUser(op byte, record any, user uint32) error {
 			err = s.groupCommit(op, record, user, slot)
 		} else {
 			err = s.directCommit(op, record, user, isLib, slot)
+			if slot != nil {
+				s.unpinLibrary(slot)
+			}
+		}
+		if errors.Is(err, errRetryPin) {
+			continue
+		}
+		return err
+	}
+}
+
+func (s *Store) putBatchForUser(user uint32, ops []batchSubOp) error {
+	if !s.enterOp() {
+		return os.ErrClosed
+	}
+	defer s.leaveOp()
+	if user == 0 {
+		return ErrNotFound
+	}
+	if len(ops) == 0 || len(ops) > maxBatchOps {
+		return ErrInvalid
+	}
+	for {
+		slot, err := s.pinHotLibrary(user)
+		if err != nil {
+			if !errors.Is(err, ErrNotFound) {
+				return err
+			}
+			slot = nil
+		}
+		if !s.opts.DisableSync {
+			err = s.groupCommitBatch(user, slot, ops)
+		} else {
+			err = s.directCommitBatch(user, slot, ops)
 			if slot != nil {
 				s.unpinLibrary(slot)
 			}
@@ -513,11 +577,14 @@ const (
 )
 
 type mutation struct {
-	mode  mutationMode
-	user  uint32
-	added int
-	slot  *userSlot
-	lsn   uint64
+	mode        mutationMode
+	user        uint32
+	added       int
+	slot        *userSlot
+	lsn         uint64
+	stage       *batchStage
+	batchLocked bool
+	activeDelta *int32
 }
 
 func (s *Store) mutate(op byte, record any, m mutation) error {
@@ -648,6 +715,16 @@ func (m mutation) assignID(id *uint32, n int) error {
 func (m mutation) assignGlobalID(id *uint32, committedMax uint32) error {
 	if m.mode == recovery || m.mode == publishing {
 		if *id == 0 || uint64(*id) > uint64(committedMax)+1 {
+			return ErrInvalid
+		}
+		return nil
+	}
+	if m.mode == staging && m.stage != nil && m.stage.recoveryCheck {
+		if *id == 0 {
+			return ErrInvalid
+		}
+		next := uint64(committedMax) + uint64(m.added) + 1
+		if uint64(*id) > next {
 			return ErrInvalid
 		}
 		return nil

@@ -108,6 +108,7 @@ func (s *Store) recordBgErr(err error) {
 	}
 	s.bgErrMu.Lock()
 	s.bgErrs++
+	s.bgErrsAtomic.Store(s.bgErrs)
 	s.lastBgErr = err
 	s.bgErrMu.Unlock()
 }
@@ -143,6 +144,7 @@ func (s *Store) lruAdd(slot *userSlot) {
 	s.lruHead = slot
 	slot.lruIn = true
 	s.residentCount++
+	s.residentUsersAtomic.Store(int64(s.residentCount))
 	s.lruHeadPtr.Store(slot)
 	s.lruMu.Unlock()
 }
@@ -170,6 +172,7 @@ func (s *Store) lruRemove(slot *userSlot) {
 	slot.lruNext = nil
 	slot.lruIn = false
 	s.residentCount--
+	s.residentUsersAtomic.Store(int64(s.residentCount))
 	s.lruHeadPtr.Store(s.lruHead)
 	s.lruMu.Unlock()
 }
@@ -209,10 +212,7 @@ func (s *Store) lruMoveToFrontLocked(slot *userSlot) {
 }
 
 func (s *Store) residentUsersCount() int {
-	s.lruMu.Lock()
-	n := s.residentCount
-	s.lruMu.Unlock()
-	return n
+	return int(s.residentUsersAtomic.Load())
 }
 
 // --- Pre-Admission Pinning & Singleflight Cold Hydration ---
@@ -419,6 +419,7 @@ func (s *Store) setActiveImportIndex(userID uint32, active bool) {
 	} else {
 		delete(s.activeImports, userID)
 	}
+	s.activeImportUsersAtomic.Store(int64(len(s.activeImports)))
 	s.activeImportsMu.Unlock()
 }
 
@@ -456,6 +457,7 @@ func (s *Store) appliedUser(slot *userSlot, m mutation, activeImportDelta int32)
 			s.dirtyUsers = make(map[uint32]struct{})
 		}
 		s.dirtyUsers[slot.id] = struct{}{}
+		s.dirtyUsersAtomic.Store(int64(len(s.dirtyUsers)))
 		s.dirtyMu.Unlock()
 	}
 	slot.stateMu.Unlock()
@@ -602,6 +604,74 @@ func (s *Store) preflushDirtyUsers(forceSync bool) (map[userGenKey]struct{}, err
 // Always writes durably synced PZU1 files for checkpoints/backups (B3).
 func (s *Store) flushSlotLocked(slot *userSlot) (userGenDesc, error) {
 	return s.flushSlot(slot, false, false, false, true)
+}
+
+// flushDirtySlotsLocked flushes all given dirty user IDs while the caller holds s.walMu,
+// using bounded parallel workers when more than one user needs flushing.
+func (s *Store) flushDirtySlotsLocked(ids []uint32, verified map[userGenKey]struct{}) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	workers := min(len(ids), s.maxConcurrentFlushes())
+	if workers <= 1 {
+		for _, uid := range ids {
+			if !exists(uid, len(s.libs)) {
+				continue
+			}
+			desc, err := s.flushSlotLocked(s.libs[uid])
+			if err != nil {
+				return err
+			}
+			if desc.gen != 0 && verified != nil {
+				verified[userGenKey{userID: desc.userID, gen: desc.gen}] = struct{}{}
+			}
+		}
+		return nil
+	}
+
+	var (
+		nextIdx  atomic.Int64
+		failed   atomic.Bool
+		mu       sync.Mutex
+		firstErr error
+		wg       sync.WaitGroup
+	)
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				if failed.Load() {
+					return
+				}
+				i := int(nextIdx.Add(1) - 1)
+				if i >= len(ids) {
+					return
+				}
+				uid := ids[i]
+				if !exists(uid, len(s.libs)) {
+					continue
+				}
+				desc, err := s.flushSlotLocked(s.libs[uid])
+				if err != nil {
+					failed.Store(true)
+					mu.Lock()
+					if firstErr == nil {
+						firstErr = err
+					}
+					mu.Unlock()
+					return
+				}
+				if desc.gen != 0 && verified != nil {
+					mu.Lock()
+					verified[userGenKey{userID: desc.userID, gen: desc.gen}] = struct{}{}
+					mu.Unlock()
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	return firstErr
 }
 
 // flushSlot streams an immutable PZU1 generation for slot if dirty using O(64 KiB)
@@ -783,6 +853,7 @@ func (s *Store) flushSlot(slot *userSlot, prePinned bool, evictIfClean bool, use
 			slot.dirty = false
 			s.dirtyMu.Lock()
 			delete(s.dirtyUsers, slot.id)
+			s.dirtyUsersAtomic.Store(int64(len(s.dirtyUsers)))
 			s.dirtyMu.Unlock()
 		}
 		if evictIfClean && slot.pins == 0 && slot.state == stateHot {

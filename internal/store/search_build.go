@@ -158,7 +158,7 @@ func (x *searchIndex) buildVocabRouting() {
 	fill(1)
 }
 
-func (s *Store) buildHighDF(x, prev *searchIndex) error {
+func (s *Store) buildHighDF(x, prev *searchIndex, lockCatalog bool) error {
 	for i, e := range x.baseVocab {
 		if e.docCount > highDFThreshold {
 			off := uint64(len(x.baseHighDFIdx)) * highDFTopK
@@ -181,9 +181,42 @@ func (s *Store) buildHighDF(x, prev *searchIndex) error {
 			var matched [1]byte
 			var heap [highDFTopK]searchHit
 			hits := heap[:0]
+			var checkCached, cachedMiss bool
 			offer := func(id uint32) {
+				if id == 0 || !exists(id, len(s.works)) {
+					if checkCached {
+						cachedMiss = true
+					}
+					return
+				}
 				if hit, ok := s.scoreWork(id, phrase, terms[:], singleWord, title[:], author[:], matched[:]); ok {
 					hits = keepHit(hits, hit)
+				} else if checkCached {
+					cachedMiss = true
+				}
+			}
+			var chunk [64]uint32
+			chunkN := 0
+			flushChunk := func() {
+				if chunkN == 0 {
+					return
+				}
+				s.catalogMu.RLock()
+				for _, id := range chunk[:chunkN] {
+					offer(id)
+				}
+				s.catalogMu.RUnlock()
+				chunkN = 0
+			}
+			enqueue := func(id uint32) {
+				if !lockCatalog {
+					offer(id)
+					return
+				}
+				chunk[chunkN] = id
+				chunkN++
+				if chunkN == len(chunk) {
+					flushChunk()
 				}
 			}
 			var cached []uint32
@@ -192,26 +225,51 @@ func (s *Store) buildHighDF(x, prev *searchIndex) error {
 					cached = prev.highDFPosting(old)
 				}
 			}
-			if len(cached) != 0 {
+			useFastPath := false
+			if len(cached) == highDFTopK {
 				// In an append-only repack the old cutoff still bounds every
-				// omitted work. Only the old top hits and delta can improve it.
+				// omitted work only if every previous cached candidate still
+				// matches the live catalog. Score cached candidates first and
+				// fall back immediately to a full posting scan if any fail.
+				checkCached = true
 				for _, id := range cached {
-					offer(id)
+					enqueue(id)
 				}
-				for _, id := range prev.deltaAdd[terms[0].term] {
-					offer(id)
-				}
-			} else {
-				for p := (postIter{raw: x.posting(at)}); p.next(); {
-					offer(p.id)
+				flushChunk()
+				checkCached = false
+				if !cachedMiss && len(hits) == len(cached) {
+					useFastPath = true
+					for _, id := range prev.deltaAdd[terms[0].term] {
+						enqueue(id)
+					}
+					flushChunk()
+				} else {
+					hits = heap[:0]
 				}
 			}
+			if !useFastPath {
+				for p := (postIter{raw: x.posting(at)}); p.next(); {
+					enqueue(p.id)
+				}
+				flushChunk()
+			}
 			slices.SortFunc(hits, func(a, b searchHit) int { return compareHits(b, a) })
+			x.baseHighDFIdx[i].n = uint16(len(hits))
 			for j, hit := range hits {
 				x.baseHighDF[int(e.off)+j] = hit.id
 			}
 		}
 	})
+	kept := x.baseHighDFIdx[:0]
+	for _, e := range x.baseHighDFIdx {
+		if e.n > 0 {
+			kept = append(kept, e)
+		}
+	}
+	x.baseHighDFIdx = kept
+	if len(x.baseHighDFIdx) == 0 {
+		x.baseHighDF = nil
+	}
 	return nil
 }
 

@@ -235,6 +235,165 @@ func (s *Store) AppendProgress(userID uint32, p model.ProgressLog) (model.Progre
 	return rec.ProgressLog, nil
 }
 
+// UserProgressCommit describes a single-fsync atomic user progress write (M6).
+type UserProgressCommit struct {
+	Book *model.UserBook
+	Read *model.ReadThrough
+	Log  model.ProgressLog
+	Note string
+}
+
+// UserProgressResult returns the persisted records from CommitUserProgress.
+type UserProgressResult struct {
+	Book model.UserBook
+	Read model.ReadThrough
+	Log  model.ProgressLog
+}
+
+// CommitUserProgress atomically commits an optional book update/create, optional
+// read-through update/create, required progress log, and optional progress note
+// in a single WAL write & fsync (batched with concurrent writers in groupCommit).
+func (s *Store) CommitUserProgress(userID uint32, in UserProgressCommit) (UserProgressResult, error) {
+	var (
+		book    model.UserBook
+		read    model.ReadThrough
+		logRec  = logRecord{ProgressLog: in.Log, user: userID}
+		noteRec libraryNote
+		opsBuf  [4]batchSubOp
+		nOps    int
+	)
+	if in.Book != nil {
+		if in.Book.UserID != 0 && in.Book.UserID != userID {
+			return UserProgressResult{}, ErrForbidden
+		}
+		book = *in.Book
+		book.UserID = userID
+		opsBuf[nOps] = batchSubOp{op: opBook, record: &book}
+		nOps++
+	}
+	if in.Read != nil {
+		if in.Read.UserID != 0 && in.Read.UserID != userID {
+			return UserProgressResult{}, ErrForbidden
+		}
+		read = *in.Read
+		read.UserID = userID
+		link := linkNone
+		if in.Book != nil {
+			link = linkBookToRead
+		}
+		opsBuf[nOps] = batchSubOp{op: opRead, record: &read, linkParent: link}
+		nOps++
+	}
+	logLink := linkNone
+	if in.Read != nil {
+		logLink = linkReadToLog
+	}
+	opsBuf[nOps] = batchSubOp{op: opLog, record: &logRec, linkParent: logLink}
+	nOps++
+	if in.Note != "" {
+		noteRec = libraryNote{user: userID, text: in.Note}
+		opsBuf[nOps] = batchSubOp{op: opProgressNote, record: &noteRec, linkParent: linkLogToNote}
+		nOps++
+	}
+	if err := s.putBatchForUser(userID, opsBuf[:nOps]); err != nil {
+		return UserProgressResult{}, err
+	}
+	return UserProgressResult{Book: book, Read: read, Log: logRec.ProgressLog}, nil
+}
+
+// CommitUserBookAndText atomically commits a UserBook and its UserBookText in a
+// single WAL write & fsync (M6). If text.UserBookID is 0, it links to book.ID.
+func (s *Store) CommitUserBookAndText(userID uint32, book model.UserBook, text model.UserBookText) (model.UserBook, error) {
+	if book.UserID != 0 && book.UserID != userID {
+		return model.UserBook{}, ErrForbidden
+	}
+	book.UserID = userID
+	textRec := bookTextRecord{user: userID, UserBookText: text}
+	ops := [2]batchSubOp{
+		{op: opBook, record: &book},
+		{op: opUserBookText, record: &textRec, linkParent: linkBookToText},
+	}
+	if err := s.putBatchForUser(userID, ops[:]); err != nil {
+		return model.UserBook{}, err
+	}
+	return book, nil
+}
+
+// CommitUserBookAndRead atomically commits a UserBook and a ReadThrough in a
+// single WAL write & fsync (M6). If read.UserBookID is 0, it links to book.ID.
+func (s *Store) CommitUserBookAndRead(userID uint32, book model.UserBook, read model.ReadThrough) (model.UserBook, model.ReadThrough, error) {
+	if (book.UserID != 0 && book.UserID != userID) || (read.UserID != 0 && read.UserID != userID) {
+		return model.UserBook{}, model.ReadThrough{}, ErrForbidden
+	}
+	book.UserID = userID
+	read.UserID = userID
+	ops := [2]batchSubOp{
+		{op: opBook, record: &book},
+		{op: opRead, record: &read, linkParent: linkBookToRead},
+	}
+	if err := s.putBatchForUser(userID, ops[:]); err != nil {
+		return model.UserBook{}, model.ReadThrough{}, err
+	}
+	return book, read, nil
+}
+
+// UserBookReadingCommit describes a single-WAL-frame, single-fsync atomic
+// commit of a UserBook with optional ReadThrough, UserBookText, and DNFReason (M3/M6).
+type UserBookReadingCommit struct {
+	Book      model.UserBook
+	Read      *model.ReadThrough
+	Text      *model.UserBookText
+	DNFReason *string
+}
+
+// CommitUserBookReading atomically commits a UserBook together with an optional
+// ReadThrough, optional UserBookText, and optional DNFReason in one crash-atomic
+// opBatch WAL frame, one fsync, and one slot.mu write lock hold (M3/B1/H1).
+// Zero child parent IDs are linked intra-batch: book.ID -> read.UserBookID,
+// book.ID -> text.UserBookID, and read.ID -> reason.ReadThroughID.
+func (s *Store) CommitUserBookReading(userID uint32, in UserBookReadingCommit) (model.UserBook, model.ReadThrough, error) {
+	if in.Book.UserID != 0 && in.Book.UserID != userID {
+		return model.UserBook{}, model.ReadThrough{}, ErrForbidden
+	}
+	if in.DNFReason != nil && in.Read == nil {
+		return model.UserBook{}, model.ReadThrough{}, ErrInvalid
+	}
+	var (
+		book      = in.Book
+		read      model.ReadThrough
+		textRec   bookTextRecord
+		reasonRec libraryNote
+		opsBuf    [4]batchSubOp
+		nOps      int
+	)
+	book.UserID = userID
+	opsBuf[nOps] = batchSubOp{op: opBook, record: &book}
+	nOps++
+	if in.Read != nil {
+		if in.Read.UserID != 0 && in.Read.UserID != userID {
+			return model.UserBook{}, model.ReadThrough{}, ErrForbidden
+		}
+		read = *in.Read
+		read.UserID = userID
+		opsBuf[nOps] = batchSubOp{op: opRead, record: &read, linkParent: linkBookToRead}
+		nOps++
+	}
+	if in.Text != nil {
+		textRec = bookTextRecord{user: userID, UserBookText: *in.Text}
+		opsBuf[nOps] = batchSubOp{op: opUserBookText, record: &textRec, linkParent: linkBookToText}
+		nOps++
+	}
+	if in.DNFReason != nil {
+		reasonRec = libraryNote{user: userID, text: *in.DNFReason}
+		opsBuf[nOps] = batchSubOp{op: opReadThroughReason, record: &reasonRec, linkParent: linkReadToReason}
+		nOps++
+	}
+	if err := s.putBatchForUser(userID, opsBuf[:nOps]); err != nil {
+		return model.UserBook{}, model.ReadThrough{}, err
+	}
+	return book, read, nil
+}
+
 func (s *Store) slotFor(user uint32, m mutation) *userSlot {
 	if m.slot != nil {
 		return m.slot
@@ -288,11 +447,29 @@ func (s *Store) putBook(op byte, b *model.UserBook, m mutation) error {
 	}
 	lib := slot.lib
 	var i uint32
+	var oldWorkID uint32
+	var existingInStage bool
 	if b.ID <= s.maxBookID {
 		var found bool
 		i, found = lib.bookIndex(b.ID)
 		if !found {
 			return ErrForbidden
+		}
+		oldWorkID = lib.books[i].WorkID
+		if m.mode == staging && m.stage != nil {
+			if sb, ok := m.stage.findBook(b.ID); ok {
+				oldWorkID = sb.WorkID
+			}
+		}
+	} else if m.mode == staging && m.stage != nil {
+		if sb, ok := m.stage.findBook(b.ID); ok {
+			if sb.UserID != b.UserID {
+				return ErrForbidden
+			}
+			existingInStage = true
+			oldWorkID = sb.WorkID
+		} else if m.stage.recoveryCheck && uint64(b.ID) != uint64(s.maxBookID)+uint64(m.added)+1 {
+			return ErrInvalid
 		}
 	}
 	if err := b.Validate(); err != nil {
@@ -301,17 +478,26 @@ func (s *Store) putBook(op byte, b *model.UserBook, m mutation) error {
 	if err := s.checkWorkEdition(b.WorkID, b.EditionID); err != nil {
 		return err
 	}
-	if other := lib.byWork[b.WorkID]; other != 0 && other != i {
+	if m.mode == staging && m.stage != nil {
+		if m.stage.bookWorkConflict(b.WorkID, b.ID, lib) {
+			return ErrConflict
+		}
+	} else if other := lib.byWork[b.WorkID]; other != 0 && other != i {
 		return ErrConflict
 	}
-	if i != 0 && lib.books[i].WorkID != b.WorkID && lib.bookReads.ends[i].first != 0 {
+	if i != 0 && oldWorkID != b.WorkID && (lib.bookReads.ends[i].first != 0 || (m.stage != nil && m.stage.hasReadForBook(b.ID))) {
+		return ErrConflict
+	}
+	if existingInStage && oldWorkID != b.WorkID && m.stage.hasReadForBook(b.ID) {
 		return ErrConflict
 	}
 	if err := s.commit(op, b, m); err != nil || m.mode == staging {
 		return err
 	}
-	slot.mu.Lock()
-	defer slot.mu.Unlock()
+	if !m.batchLocked {
+		slot.mu.Lock()
+		defer slot.mu.Unlock()
+	}
 	if i == 0 {
 		i = uint32(len(lib.books))
 		if b.ID > s.maxBookID {
@@ -323,7 +509,9 @@ func (s *Store) putBook(op byte, b *model.UserBook, m mutation) error {
 	}
 	saveValue(&lib.books, i, *b)
 	lib.byWork[b.WorkID] = i
-	s.appliedUser(slot, m, 0)
+	if !m.batchLocked {
+		s.appliedUser(slot, m, 0)
+	}
 	return nil
 }
 
@@ -337,24 +525,62 @@ func (s *Store) putRead(op byte, r *model.ReadThrough, m mutation) error {
 	}
 	lib := slot.lib
 	var i uint32
+	var existingInStage bool
+	var prevUserBookID, prevWorkID uint32
 	if r.ID <= s.maxReadID {
 		var found bool
 		i, found = lib.readIndex(r.ID)
 		if !found {
 			return ErrForbidden
 		}
+		prevUserBookID, prevWorkID = lib.reads[i].UserBookID, lib.reads[i].WorkID
+		if m.mode == staging && m.stage != nil {
+			if sr, ok := m.stage.findRead(r.ID); ok {
+				prevUserBookID, prevWorkID = sr.UserBookID, sr.WorkID
+			}
+		}
+	} else if m.mode == staging && m.stage != nil {
+		if sr, ok := m.stage.findRead(r.ID); ok {
+			if sr.UserID != r.UserID {
+				return ErrForbidden
+			}
+			existingInStage = true
+			prevUserBookID, prevWorkID = sr.UserBookID, sr.WorkID
+		} else if m.stage.recoveryCheck && uint64(r.ID) != uint64(s.maxReadID)+uint64(m.added)+1 {
+			return ErrInvalid
+		}
 	}
 	if err := r.Validate(); err != nil {
 		return invalid(err)
 	}
-	if i != 0 && (lib.reads[i].UserBookID != r.UserBookID || lib.reads[i].WorkID != r.WorkID) {
+	if (i != 0 || existingInStage) && (prevUserBookID != r.UserBookID || prevWorkID != r.WorkID) {
 		return ErrInvalid
 	}
-	parent, err := s.checkOwned(r.UserID, r.UserBookID, s.maxBookID, m, (*userLibrary).bookIndex)
-	if err != nil {
-		return err
+	var parent uint32
+	var parentWorkID uint32
+	if m.mode == staging && m.stage != nil {
+		if sb, ok := m.stage.findBook(r.UserBookID); ok {
+			if r.UserID != sb.UserID {
+				return ErrForbidden
+			}
+			parentWorkID = sb.WorkID
+		} else {
+			var err error
+			parent, err = s.checkOwned(r.UserID, r.UserBookID, s.maxBookID, m, (*userLibrary).bookIndex)
+			if err != nil {
+				return err
+			}
+			parentWorkID = lib.books[parent].WorkID
+		}
+	} else {
+		var err error
+		parent, err = s.checkOwned(r.UserID, r.UserBookID, s.maxBookID, m, (*userLibrary).bookIndex)
+		if err != nil {
+			return err
+		}
+		parentWorkID = lib.books[parent].WorkID
 	}
-	if lib.books[parent].WorkID != r.WorkID {
+	if parentWorkID != r.WorkID {
 		return ErrInvalid
 	}
 	if err := s.checkWorkEdition(r.WorkID, r.EditionID); err != nil {
@@ -363,8 +589,10 @@ func (s *Store) putRead(op byte, r *model.ReadThrough, m mutation) error {
 	if err := s.commit(op, r, m); err != nil || m.mode == staging {
 		return err
 	}
-	slot.mu.Lock()
-	defer slot.mu.Unlock()
+	if !m.batchLocked {
+		slot.mu.Lock()
+		defer slot.mu.Unlock()
+	}
 	if i == 0 {
 		i = uint32(len(lib.reads))
 		if r.ID > s.maxReadID {
@@ -377,7 +605,9 @@ func (s *Store) putRead(op byte, r *model.ReadThrough, m mutation) error {
 		lib.readLogs.addParent()
 	}
 	saveValue(&lib.reads, i, *r)
-	s.appliedUser(slot, m, 0)
+	if !m.batchLocked {
+		s.appliedUser(slot, m, 0)
+	}
 	return nil
 }
 
@@ -408,22 +638,56 @@ func (s *Store) putLogValue(p *model.ProgressLog, user uint32, hasUser bool, exi
 	}
 	lib := slot.lib
 	var i uint32
+	var existingInStage bool
+	var prevReadID uint32
 	if p.ID <= s.maxLogID {
 		var found bool
 		i, found = lib.logIndex(p.ID)
 		if !found {
 			return ErrForbidden
 		}
+		prevReadID = lib.logs[i].ReadThroughID
+		if m.mode == staging && m.stage != nil {
+			if sl, ok := m.stage.findLog(p.ID); ok {
+				prevReadID = sl.ReadThroughID
+			}
+		}
+	} else if m.mode == staging && m.stage != nil {
+		if sl, ok := m.stage.findLog(p.ID); ok {
+			if sl.user != user {
+				return ErrForbidden
+			}
+			existingInStage = true
+			prevReadID = sl.ReadThroughID
+		} else if m.stage.recoveryCheck && uint64(p.ID) != uint64(s.maxLogID)+uint64(m.added)+1 {
+			return ErrInvalid
+		}
 	}
 	if err := p.Validate(); err != nil {
 		return invalid(err)
 	}
-	if i != 0 && lib.logs[i].ReadThroughID != p.ReadThroughID {
+	if (i != 0 || existingInStage) && prevReadID != p.ReadThroughID {
 		return ErrInvalid
 	}
-	parent, err := s.checkOwned(user, p.ReadThroughID, s.maxReadID, m, (*userLibrary).readIndex)
-	if err != nil {
-		return err
+	var parent uint32
+	if m.mode == staging && m.stage != nil {
+		if sr, ok := m.stage.findRead(p.ReadThroughID); ok {
+			if sr.UserID != user {
+				return ErrForbidden
+			}
+		} else {
+			var err error
+			parent, err = s.checkOwned(user, p.ReadThroughID, s.maxReadID, m, (*userLibrary).readIndex)
+			if err != nil {
+				return err
+			}
+		}
+	} else {
+		var err error
+		parent, err = s.checkOwned(user, p.ReadThroughID, s.maxReadID, m, (*userLibrary).readIndex)
+		if err != nil {
+			return err
+		}
 	}
 	switch m.mode {
 	case direct:
@@ -441,8 +705,10 @@ func (s *Store) putLogValue(p *model.ProgressLog, user uint32, hasUser bool, exi
 	case staging:
 		return nil
 	}
-	slot.mu.Lock()
-	defer slot.mu.Unlock()
+	if !m.batchLocked {
+		slot.mu.Lock()
+		defer slot.mu.Unlock()
+	}
 	if i == 0 {
 		i = uint32(len(lib.logs))
 		if p.ID > s.maxLogID {
@@ -451,6 +717,8 @@ func (s *Store) putLogValue(p *model.ProgressLog, user uint32, hasUser bool, exi
 		lib.readLogs.append(parent, i)
 	}
 	saveValue(&lib.logs, i, *p)
-	s.appliedUser(slot, m, 0)
+	if !m.batchLocked {
+		s.appliedUser(slot, m, 0)
+	}
 	return nil
 }

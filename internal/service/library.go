@@ -223,14 +223,30 @@ func (s *Service) FinishBook(userID, workID uint32, in FinishBookInput) (model.U
 	if in.ReviewHasSpoilers != nil {
 		b.ReviewHasSpoilers = *in.ReviewHasSpoilers
 	}
-	b, read, err := s.saveReadingBeforeBook(b, state.active, model.StatusFinished, in.EditionID, in.StartedDate, in.EndedDate, func(r model.ReadThrough) error {
-		if in.ReviewText == nil {
-			return nil
-		}
-		state.text.UserBookID, state.text.ReviewText = b.ID, *in.ReviewText
-		return s.st.PutUserBookText(userID, state.text)
+	if in.ReviewText == nil {
+		return s.saveReading(b, state.active, model.StatusFinished, in.EditionID, in.StartedDate, in.EndedDate)
+	}
+	b, read, readChanged, err := s.prepareReading(b, state.active, model.StatusFinished, in.EditionID, in.StartedDate, in.EndedDate)
+	if err != nil {
+		return model.UserBook{}, model.ReadThrough{}, err
+	}
+	state.text.UserBookID, state.text.ReviewText = b.ID, *in.ReviewText
+	var readPtr *model.ReadThrough
+	if readChanged {
+		readPtr = &read
+	}
+	committedBook, committedRead, err := s.st.CommitUserBookReading(userID, store.UserBookReadingCommit{
+		Book: b,
+		Read: readPtr,
+		Text: &state.text,
 	})
-	return b, read, err
+	if err != nil {
+		return model.UserBook{}, model.ReadThrough{}, err
+	}
+	if readChanged {
+		read = committedRead
+	}
+	return committedBook, read, nil
 }
 
 func (s *Service) MarkDNF(userID, workID uint32, in MarkDNFInput) (model.UserBook, model.ReadThrough, error) {
@@ -241,35 +257,38 @@ func (s *Service) MarkDNF(userID, workID uint32, in MarkDNFInput) (model.UserBoo
 	}
 	read := state.active
 	read.DNFPercent, read.DNFPages = in.DNFPercent, in.DNFPages
-	b, read, err := s.saveReadingBeforeBook(state.book, read, model.StatusDNF, in.EditionID, 0, in.EndedDate, func(r model.ReadThrough) error {
-		if in.DNFReason == "" {
-			return nil
-		}
-		return s.st.PutReadThroughReason(userID, r.ID, in.DNFReason)
+	if in.DNFReason == "" {
+		return s.saveReading(state.book, read, model.StatusDNF, in.EditionID, 0, in.EndedDate)
+	}
+	b, read, _, err := s.prepareReading(state.book, read, model.StatusDNF, in.EditionID, 0, in.EndedDate)
+	if err != nil {
+		return model.UserBook{}, model.ReadThrough{}, err
+	}
+	reason := in.DNFReason
+	return s.st.CommitUserBookReading(userID, store.UserBookReadingCommit{
+		Book:      b,
+		Read:      &read,
+		DNFReason: &reason,
 	})
-	return b, read, err
 }
 
-func (s *Service) saveReading(b model.UserBook, r model.ReadThrough, status model.Status, editionID uint32, started, ended model.Date) (model.UserBook, model.ReadThrough, error) {
-	return s.saveReadingBeforeBook(b, r, status, editionID, started, ended, nil)
-}
-
-func (s *Service) saveReadingBeforeBook(b model.UserBook, r model.ReadThrough, status model.Status, editionID uint32, started, ended model.Date, beforeBook func(model.ReadThrough) error) (model.UserBook, model.ReadThrough, error) {
+func (s *Service) prepareReading(b model.UserBook, r model.ReadThrough, status model.Status, editionID uint32, started, ended model.Date) (model.UserBook, model.ReadThrough, bool, error) {
 	previous := r
 	b.Status = status
 	r.UserID, r.WorkID, r.UserBookID = b.UserID, b.WorkID, b.ID
 	r.EditionID = firstID(editionID, r.EditionID, b.EditionID)
 	b.EditionID = r.EditionID
 	if _, _, err := s.catalog(b.WorkID, r.EditionID); err != nil {
-		return model.UserBook{}, model.ReadThrough{}, err
+		return model.UserBook{}, model.ReadThrough{}, false, err
 	}
 	if !started.Valid() || !ended.Valid() || r.DNFPercent > 100 || b.Validate() != nil {
-		return model.UserBook{}, model.ReadThrough{}, ErrInvalid
+		return model.UserBook{}, model.ReadThrough{}, false, ErrInvalid
 	}
 	if started != 0 && (r.ID == 0 || status != model.StatusReading) {
 		r.StartedDate = started
 	}
-	today := dateOf(s.now())
+	now := s.now()
+	today := dateOf(now)
 	if status == model.StatusReading {
 		if r.StartedDate == 0 && r.ID == 0 {
 			r.StartedDate = today
@@ -285,36 +304,25 @@ func (s *Service) saveReadingBeforeBook(b model.UserBook, r model.ReadThrough, s
 		r.EndedDate = ended
 	}
 	if r.StartedDate != 0 && r.EndedDate != 0 && r.EndedDate < r.StartedDate {
-		return model.UserBook{}, model.ReadThrough{}, ErrInvalid
+		return model.UserBook{}, model.ReadThrough{}, false, ErrInvalid
 	}
-	var err error
+	b.UpdatedAt = now.Unix()
 	if b.ID == 0 {
-		initial := b
-		if status == model.StatusFinished || status == model.StatusDNF {
-			initial.Status = model.StatusReading
-		}
-		b, err = s.saveBook(initial)
-		if err != nil {
-			return model.UserBook{}, model.ReadThrough{}, err
-		}
-		b.Status = status
+		b.AddedAt = b.UpdatedAt
 	}
-	r.UserBookID = b.ID
-	if r == previous && r.ID != 0 {
-		b, err = s.saveBook(b)
+	return b, r, r != previous || r.ID == 0, nil
+}
+
+func (s *Service) saveReading(b model.UserBook, r model.ReadThrough, status model.Status, editionID uint32, started, ended model.Date) (model.UserBook, model.ReadThrough, error) {
+	b, r, readChanged, err := s.prepareReading(b, r, status, editionID, started, ended)
+	if err != nil {
+		return model.UserBook{}, model.ReadThrough{}, err
+	}
+	if !readChanged {
+		b, err = s.st.PutUserBook(b.UserID, b)
 		return b, r, err
 	}
-	r, err = s.st.PutReadThrough(b.UserID, r)
-	if err != nil {
-		return b, model.ReadThrough{}, err
-	}
-	if beforeBook != nil {
-		if err := beforeBook(r); err != nil {
-			return b, r, err
-		}
-	}
-	b, err = s.saveBook(b)
-	return b, r, err
+	return s.st.CommitUserBookAndRead(b.UserID, b, r)
 }
 
 func firstID(ids ...uint32) uint32 {
@@ -368,8 +376,9 @@ func (s *Service) LogProgress(userID, workID uint32, in LogProgressInput) (Progr
 	if log.Validate() != nil {
 		return ProgressResult{}, ErrInvalid
 	}
+	now := s.now()
 	if log.LoggedAt == 0 {
-		log.LoggedAt = s.now().Unix()
+		log.LoggedAt = now.Unix()
 	}
 	work, edition, err := s.catalog(workID, firstID(in.EditionID, state.active.EditionID, state.book.EditionID))
 	if err != nil {
@@ -379,21 +388,22 @@ func (s *Service) LogProgress(userID, workID uint32, in LogProgressInput) (Progr
 	if in.LoggedAt != 0 && state.active.ID == 0 {
 		started = dateOf(time.Unix(log.LoggedAt, 0).UTC())
 	}
-	b, read, err := s.saveReading(state.book, state.active, model.StatusReading, in.EditionID, started, 0)
-	if err != nil {
-		return ProgressResult{}, err
+	b := state.book
+	previousRead := state.active
+	read := state.active
+	read.UserID, read.WorkID, read.UserBookID = b.UserID, b.WorkID, b.ID
+	read.EditionID = firstID(in.EditionID, read.EditionID, b.EditionID)
+	b.EditionID = read.EditionID
+	b.Status = model.StatusReading
+	if !started.Valid() || read.DNFPercent > 100 || b.Validate() != nil {
+		return ProgressResult{}, ErrInvalid
 	}
-	log.ReadThroughID = read.ID
-	log, err = s.st.AppendProgress(userID, log)
-	if err != nil {
-		return ProgressResult{}, err
+	if started != 0 && read.ID == 0 {
+		read.StartedDate = started
 	}
-	if in.Note != "" {
-		if err := s.st.PutProgressNote(userID, log.ID, in.Note); err != nil {
-			return ProgressResult{}, err
-		}
+	if read.StartedDate == 0 && read.ID == 0 {
+		read.StartedDate = dateOf(now)
 	}
-	res := progressView(log, in.Note, work, edition)
 	completed := (in.Unit == model.UnitPercent && in.Value >= 100) ||
 		(in.Unit == model.UnitPages && edition.PageCount > 0 && in.Value >= edition.PageCount) ||
 		(in.Unit == model.UnitAudioSeconds && edition.AudioSeconds > 0 && in.Value >= edition.AudioSeconds)
@@ -404,15 +414,35 @@ func (s *Service) LogProgress(userID, workID uint32, in LogProgressInput) (Progr
 		}
 		read.Outcome = model.OutcomeFinished
 		read.EndedDate = ended
-		if _, err := s.st.PutReadThrough(userID, read); err != nil {
-			return ProgressResult{}, err
-		}
 		b.Status = model.StatusFinished
-		if _, err := s.saveBook(b); err != nil {
-			return ProgressResult{}, err
-		}
-		res.AutoFinished = true
 	}
+	if !read.EndedDate.Valid() || (read.StartedDate != 0 && read.EndedDate != 0 && read.EndedDate < read.StartedDate) {
+		return ProgressResult{}, ErrInvalid
+	}
+	b.UpdatedAt = now.Unix()
+	if b.ID == 0 {
+		b.AddedAt = b.UpdatedAt
+	}
+	var bookPtr *model.UserBook
+	if b != state.book {
+		bookPtr = &b
+	}
+	var readPtr *model.ReadThrough
+	if read != previousRead || read.ID == 0 {
+		readPtr = &read
+	}
+	log.ReadThroughID = read.ID
+	committed, err := s.st.CommitUserProgress(userID, store.UserProgressCommit{
+		Book: bookPtr,
+		Read: readPtr,
+		Log:  log,
+		Note: in.Note,
+	})
+	if err != nil {
+		return ProgressResult{}, err
+	}
+	res := progressView(committed.Log, in.Note, work, edition)
+	res.AutoFinished = completed
 	return res, nil
 }
 
@@ -424,11 +454,11 @@ func (s *Service) RateAndReview(userID, workID uint32, in RateReviewInput) (mode
 	}
 	b := state.book
 	b.Rating, b.ReviewHasSpoilers, b.CharTraits = in.Rating, in.ReviewHasSpoilers, in.CharTraits
-	b, err = s.saveBook(b)
-	if err != nil {
-		return model.UserBook{}, err
+	b.UpdatedAt = s.now().Unix()
+	if b.ID == 0 {
+		b.AddedAt = b.UpdatedAt
 	}
-	return b, s.st.PutUserBookText(userID, model.UserBookText{
+	return s.st.CommitUserBookAndText(userID, b, model.UserBookText{
 		UserBookID: b.ID, ReviewText: in.ReviewText, PrivateNotes: in.PrivateNotes, ContentWarningNote: in.ContentWarningNote,
 	})
 }
@@ -506,6 +536,13 @@ func (s *Service) PatchRateReviewAndOverrides(userID, workID uint32, in PatchBoo
 	if touchBook && b.Validate() != nil {
 		return model.UserBook{}, ErrInvalid
 	}
+	if touchBook && touchText {
+		b.UpdatedAt = s.now().Unix()
+		if b.ID == 0 {
+			b.AddedAt = b.UpdatedAt
+		}
+		return s.st.CommitUserBookAndText(userID, b, text)
+	}
 	if touchBook {
 		if b, err = s.saveBook(b); err != nil {
 			return model.UserBook{}, err
@@ -543,9 +580,9 @@ func (s *Service) ChangeEdition(userID, workID, editionID uint32) (model.UserBoo
 	if state.active.ID != 0 {
 		rt := state.active
 		rt.EditionID = editionID
-		if _, err := s.st.PutReadThrough(userID, rt); err != nil {
-			return model.UserBook{}, err
-		}
+		b.UpdatedAt = s.now().Unix()
+		b, _, err = s.st.CommitUserBookAndRead(userID, b, rt)
+		return b, err
 	}
 	return s.saveBook(b)
 }
@@ -1619,17 +1656,26 @@ func (s *Service) MergeImportedBook(ctx context.Context, userID uint32, in Impor
 		taken |= uint64(1) << slot
 		b.Shelves |= uint64(1) << slot
 	}
-	if b != old {
+	if b != old && nextText != text {
 		b.UpdatedAt = s.now().Unix()
-		b, err = s.st.PutUserBook(userID, b)
+		nextText.UserBookID = b.ID
+		b, err = s.st.CommitUserBookAndText(userID, b, nextText)
 		if err != nil {
 			return err
 		}
-	}
-	if nextText != text {
-		nextText.UserBookID = b.ID
-		if err := s.st.PutUserBookText(userID, nextText); err != nil {
-			return err
+	} else {
+		if b != old {
+			b.UpdatedAt = s.now().Unix()
+			b, err = s.st.PutUserBook(userID, b)
+			if err != nil {
+				return err
+			}
+		}
+		if nextText != text {
+			nextText.UserBookID = b.ID
+			if err := s.st.PutUserBookText(userID, nextText); err != nil {
+				return err
+			}
 		}
 	}
 

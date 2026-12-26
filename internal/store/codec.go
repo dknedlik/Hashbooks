@@ -40,7 +40,11 @@ const (
 	recGlobalSeq
 	recUserGen
 
-	maxPayload = 16 << 20
+	// WAL-only atomic user-library batch record (never valid in snapshots or PZU1).
+	opBatch
+
+	maxPayload  = 16 << 20
+	maxBatchOps = 8
 )
 
 var byteOrder = binary.LittleEndian
@@ -63,7 +67,118 @@ type codec struct {
 }
 
 func validOp(op byte) bool {
-	return op >= opWork && op <= opSmartShelfSeq && op != recCounts
+	return (op >= opWork && op <= opSmartShelfSeq && op != recCounts) || op == opBatch
+}
+
+func validBatchSubOp(op byte) bool {
+	switch op {
+	case opBook, opRead, opLog,
+		opUserBookText, opReadThroughReason, opProgressNote,
+		opUserShelf, opDeleteUserShelf,
+		opSmartShelf, opDeleteSmartShelf, opSmartShelfSeq,
+		opImportJob, opImportRow:
+		return true
+	default:
+		return false
+	}
+}
+
+type rawBatchSubOp struct {
+	op      byte
+	payload []byte
+}
+
+func decodeBatchPayload(payload []byte, dst []rawBatchSubOp) ([]rawBatchSubOp, error) {
+	if len(payload) == 0 || len(payload) > maxPayload {
+		return nil, ErrCorrupt
+	}
+	count, n := binary.Uvarint(payload)
+	if n <= 0 || count < 1 || count > maxBatchOps {
+		return nil, ErrCorrupt
+	}
+	rest := payload[n:]
+	dst = dst[:0]
+	for range count {
+		if len(rest) == 0 {
+			return nil, ErrCorrupt
+		}
+		subOp := rest[0]
+		if !validBatchSubOp(subOp) {
+			return nil, ErrCorrupt
+		}
+		subPayload, next, ok := lengthValue(rest[1:])
+		if !ok || len(subPayload) > maxPayload {
+			return nil, ErrCorrupt
+		}
+		dst = append(dst, rawBatchSubOp{op: subOp, payload: subPayload})
+		rest = next
+	}
+	if len(rest) != 0 {
+		return nil, ErrCorrupt
+	}
+	return dst, nil
+}
+
+func validateBatchPayloadTLV(payload []byte) error {
+	var subsBuf [maxBatchOps]rawBatchSubOp
+	subs, err := decodeBatchPayload(payload, subsBuf[:0])
+	if err != nil {
+		return fmt.Errorf("batch framing: %w", err)
+	}
+	for _, sub := range subs {
+		if !validateTLVFraming(sub.payload) {
+			return fmt.Errorf("batch sub-record type %d TLV framing", sub.op)
+		}
+	}
+	return nil
+}
+
+func decodeBatchSubRecord(op byte, payload []byte) (any, uint32, error) {
+	if !validBatchSubOp(op) {
+		return nil, 0, ErrCorrupt
+	}
+	if op == opLog {
+		v, seenUser, err := decodeLogRecord(payload)
+		if err != nil || !seenUser || v.user == 0 {
+			return nil, 0, ErrCorrupt
+		}
+		return &v, v.user, nil
+	}
+	var rec any
+	switch op {
+	case opBook:
+		rec = new(model.UserBook)
+	case opRead:
+		rec = new(model.ReadThrough)
+	case opUserBookText:
+		rec = new(bookTextRecord)
+	case opReadThroughReason, opProgressNote:
+		rec = new(libraryNote)
+	case opUserShelf, opDeleteUserShelf:
+		rec = new(shelfRecord)
+	case opSmartShelf:
+		rec = new(smartShelfRecord)
+	case opDeleteSmartShelf:
+		rec = new(smartShelfDelete)
+	case opSmartShelfSeq:
+		rec = new(smartShelfSeq)
+	case opImportJob:
+		rec = new(model.ImportJob)
+	case opImportRow:
+		rec = new(model.ImportRow)
+	default:
+		return nil, 0, ErrCorrupt
+	}
+	c := codec{src: payload, decoding: true}
+	c.record(rec)
+	if c.bad {
+		return nil, 0, ErrCorrupt
+	}
+	u, isLib := recordUser(op, rec, 0)
+	if !isLib || u == 0 {
+		return nil, 0, ErrCorrupt
+	}
+	return rec, u, nil
 }
 
 func encode(dst []byte, record any) ([]byte, error) {
@@ -644,9 +759,129 @@ func (s *Store) applyPayloadLSN(op byte, payload []byte, snapshot bool, sparseLa
 			}
 		}
 		return s.putClassification(&v, mutation{mode: recovery, lsn: lsn})
+	case opBatch:
+		if snapshot {
+			return ErrCorrupt
+		}
+		return s.applyBatchPayloadLSN(payload, lsn)
 	default:
 		return s.applyColdPayload(op, &c, snapshot, lsn)
 	}
+}
+
+// applyBatchPayloadLSN decodes and validates ALL sub-operations in an opBatch
+// WAL frame BEFORE applying any mutation to Store state, ensuring strict
+// all-or-nothing recovery and salvage semantics (B1).
+func (s *Store) applyBatchPayloadLSN(payload []byte, lsn uint64) error {
+	var subsBuf [maxBatchOps]rawBatchSubOp
+	subs, err := decodeBatchPayload(payload, subsBuf[:0])
+	if err != nil {
+		return err
+	}
+	type decodedSub struct {
+		op  byte
+		rec any
+	}
+	var decoded [maxBatchOps]decodedSub
+	var batchUser uint32
+	for i, sub := range subs {
+		rec, u, derr := decodeBatchSubRecord(sub.op, sub.payload)
+		if derr != nil {
+			return derr
+		}
+		if batchUser == 0 {
+			batchUser = u
+		} else if u != batchUser {
+			return ErrCorrupt
+		}
+		decoded[i] = decodedSub{op: sub.op, rec: rec}
+	}
+	if batchUser == 0 || !exists(batchUser, len(s.libs)) {
+		return ErrCorrupt
+	}
+	if s.libs[batchUser].state == stateCold {
+		if err := s.hydrateColdSlotForRecovery(batchUser); err != nil {
+			return err
+		}
+	}
+	slot := s.libs[batchUser]
+
+	// Phase 1: Validate every sub-op against committed + intra-batch staged state
+	// with zero mutations to slot.lib or global high-water IDs.
+	stage := batchStage{recoveryCheck: true}
+	var addedBook, addedRead, addedLog, addedJob int
+	for i := range len(subs) {
+		sub := decoded[i]
+		added := 0
+		switch sub.op {
+		case opBook:
+			added = addedBook
+		case opRead:
+			added = addedRead
+		case opLog:
+			added = addedLog
+		case opImportJob:
+			added = addedJob
+		}
+		m := mutation{mode: staging, user: batchUser, added: added, slot: slot, stage: &stage}
+		if err := s.mutate(sub.op, sub.rec, m); err != nil {
+			return err
+		}
+		switch v := sub.rec.(type) {
+		case *model.UserBook:
+			if uint64(v.ID) == uint64(s.maxBookID)+uint64(addedBook)+1 {
+				addedBook++
+			}
+			stage.addBook(*v)
+		case *model.ReadThrough:
+			if uint64(v.ID) == uint64(s.maxReadID)+uint64(addedRead)+1 {
+				addedRead++
+			}
+			stage.addRead(*v)
+		case *logRecord:
+			if uint64(v.ID) == uint64(s.maxLogID)+uint64(addedLog)+1 {
+				addedLog++
+			}
+			stage.addLog(*v)
+		case *model.ImportJob:
+			if uint64(v.ID) == uint64(s.maxJobID)+uint64(addedJob)+1 {
+				addedJob++
+			}
+			stage.addJob(*v)
+		case *shelfRecord:
+			stage.addShelf(v.Slot, v.Name, sub.op == opUserShelf)
+		case *smartShelfRecord:
+			stage.applySmartShelf(slot.lib, v.shelf)
+		case *smartShelfDelete:
+			stage.deleteSmartShelf(slot.lib, v.id)
+		case *smartShelfSeq:
+			stage.applySmartShelfSeq(slot.lib, v.next)
+		case *model.ImportRow:
+			stage.addRow(slot.lib, *v)
+		}
+	}
+
+	// Phase 2: All sub-ops validated; apply atomically under a single slot.mu.Lock()
+	// and update lastMutLSN / dirtyUsers / activeImportCount once.
+	slot.mu.Lock()
+	defer slot.mu.Unlock()
+	var totalActiveDelta int32
+	for i := range len(subs) {
+		sub := decoded[i]
+		m := mutation{
+			mode:        recovery,
+			user:        batchUser,
+			slot:        slot,
+			lsn:         lsn,
+			batchLocked: true,
+			activeDelta: &totalActiveDelta,
+		}
+		if err := s.mutate(sub.op, sub.rec, m); err != nil {
+			return err
+		}
+	}
+	s.appliedUser(slot, mutation{mode: recovery, user: batchUser, slot: slot, lsn: lsn}, totalActiveDelta)
+	return nil
 }
 
 func (s *Store) applyColdPayload(op byte, c *codec, snapshot bool, lsn uint64) error {

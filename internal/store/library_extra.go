@@ -107,42 +107,78 @@ func hasBookText(v model.UserBookText) bool {
 }
 
 func (s *Store) putBookText(v *bookTextRecord, m mutation) error {
-	if _, err := s.checkOwned(v.user, v.UserBookID, s.maxBookID, m, (*userLibrary).bookIndex); err != nil {
+	if m.mode == staging && m.stage != nil {
+		if sb, ok := m.stage.findBook(v.UserBookID); ok {
+			if sb.UserID != v.user {
+				return ErrForbidden
+			}
+		} else if _, err := s.checkOwned(v.user, v.UserBookID, s.maxBookID, m, (*userLibrary).bookIndex); err != nil {
+			return err
+		}
+	} else if _, err := s.checkOwned(v.user, v.UserBookID, s.maxBookID, m, (*userLibrary).bookIndex); err != nil {
 		return err
 	}
 	if err := s.commit(opUserBookText, v, m); err != nil || m.mode == staging {
 		return err
 	}
 	slot := s.slotFor(v.user, m)
-	slot.mu.Lock()
-	defer slot.mu.Unlock()
+	if !m.batchLocked {
+		slot.mu.Lock()
+		defer slot.mu.Unlock()
+	}
 	saveSparse(&slot.lib.bookText, v.UserBookID, v.UserBookText, hasBookText(v.UserBookText))
-	s.appliedUser(slot, m, 0)
+	if !m.batchLocked {
+		s.appliedUser(slot, m, 0)
+	}
 	return nil
 }
 
 func (s *Store) putLibraryNote(op byte, v *libraryNote, m mutation) error {
-	maxID := s.maxLogID
-	find := (*userLibrary).logIndex
-	if op == opReadThroughReason {
-		maxID = s.maxReadID
-		find = (*userLibrary).readIndex
-	}
-	if _, err := s.checkOwned(v.user, v.id, maxID, m, find); err != nil {
-		return err
+	if m.mode == staging && m.stage != nil {
+		if op == opReadThroughReason {
+			if sr, ok := m.stage.findRead(v.id); ok {
+				if sr.UserID != v.user {
+					return ErrForbidden
+				}
+			} else if _, err := s.checkOwned(v.user, v.id, s.maxReadID, m, (*userLibrary).readIndex); err != nil {
+				return err
+			}
+		} else {
+			if sl, ok := m.stage.findLog(v.id); ok {
+				if sl.user != v.user {
+					return ErrForbidden
+				}
+			} else if _, err := s.checkOwned(v.user, v.id, s.maxLogID, m, (*userLibrary).logIndex); err != nil {
+				return err
+			}
+		}
+	} else {
+		maxID := s.maxLogID
+		find := (*userLibrary).logIndex
+		if op == opReadThroughReason {
+			maxID = s.maxReadID
+			find = (*userLibrary).readIndex
+		}
+		if _, err := s.checkOwned(v.user, v.id, maxID, m, find); err != nil {
+			return err
+		}
 	}
 	if err := s.commit(op, v, m); err != nil || m.mode == staging {
 		return err
 	}
 	slot := s.slotFor(v.user, m)
-	slot.mu.Lock()
-	defer slot.mu.Unlock()
+	if !m.batchLocked {
+		slot.mu.Lock()
+		defer slot.mu.Unlock()
+	}
 	table := &slot.lib.notes
 	if op == opReadThroughReason {
 		table = &slot.lib.reasons
 	}
 	saveSparse(table, v.id, v.text, v.text != "")
-	s.appliedUser(slot, m, 0)
+	if !m.batchLocked {
+		s.appliedUser(slot, m, 0)
+	}
 	return nil
 }
 
@@ -177,22 +213,40 @@ func (s *Store) putSmartShelf(v *smartShelfRecord, m mutation) error {
 		return invalid(err)
 	}
 	lib := slot.lib
+	shelves := lib.smartShelves
+	nextSmart := lib.nextSmartShelf
+	if m.mode == staging && m.stage != nil && m.stage.smartInit {
+		shelves = m.stage.smartShelves
+		nextSmart = m.stage.nextSmart
+	}
 	name := normalizeName(v.shelf.Name)
-	if m.mode == recovery || m.mode == publishing {
+	if m.mode == recovery || m.mode == publishing || (m.mode == staging && m.stage != nil && m.stage.recoveryCheck) {
 		if v.shelf.ID == 0 {
 			return ErrInvalid
 		}
+		if m.mode == staging && m.stage != nil && m.stage.recoveryCheck {
+			found := false
+			for _, sh := range shelves {
+				if sh.ID == v.shelf.ID {
+					found = true
+					break
+				}
+			}
+			if !found && len(shelves) >= model.MaxSmartShelves {
+				return ErrConflict
+			}
+		}
 	} else if v.shelf.ID == 0 {
-		if len(lib.smartShelves) >= model.MaxSmartShelves {
+		if len(shelves) >= model.MaxSmartShelves {
 			return ErrConflict
 		}
-		if lib.nextSmartShelf == ^uint32(0) {
+		if nextSmart == ^uint32(0) {
 			return ErrInvalid
 		}
-		v.shelf.ID = lib.nextSmartShelf + 1
+		v.shelf.ID = nextSmart + 1
 	} else {
 		found := false
-		for _, sh := range lib.smartShelves {
+		for _, sh := range shelves {
 			if sh.ID == v.shelf.ID {
 				found = true
 				break
@@ -202,7 +256,7 @@ func (s *Store) putSmartShelf(v *smartShelfRecord, m mutation) error {
 			return ErrNotFound
 		}
 	}
-	for _, sh := range lib.smartShelves {
+	for _, sh := range shelves {
 		if sh.ID != v.shelf.ID && normalizeName(sh.Name) == name {
 			return ErrConflict
 		}
@@ -210,8 +264,10 @@ func (s *Store) putSmartShelf(v *smartShelfRecord, m mutation) error {
 	if err := s.commit(opSmartShelf, v, m); err != nil || m.mode == staging {
 		return err
 	}
-	slot.mu.Lock()
-	defer slot.mu.Unlock()
+	if !m.batchLocked {
+		slot.mu.Lock()
+		defer slot.mu.Unlock()
+	}
 	if v.shelf.ID > lib.nextSmartShelf {
 		lib.nextSmartShelf = v.shelf.ID
 	}
@@ -226,7 +282,9 @@ func (s *Store) putSmartShelf(v *smartShelfRecord, m mutation) error {
 	if !replaced {
 		lib.smartShelves = append(lib.smartShelves, v.shelf)
 	}
-	s.appliedUser(slot, m, 0)
+	if !m.batchLocked {
+		s.appliedUser(slot, m, 0)
+	}
 	return nil
 }
 
@@ -236,9 +294,13 @@ func (s *Store) deleteSmartShelf(v *smartShelfDelete, m mutation) error {
 		return ErrNotFound
 	}
 	lib := slot.lib
+	shelves := lib.smartShelves
+	if m.mode == staging && m.stage != nil && m.stage.smartInit {
+		shelves = m.stage.smartShelves
+	}
 	idx := -1
-	for i := range lib.smartShelves {
-		if lib.smartShelves[i].ID == v.id {
+	for i := range shelves {
+		if shelves[i].ID == v.id {
 			idx = i
 			break
 		}
@@ -249,8 +311,10 @@ func (s *Store) deleteSmartShelf(v *smartShelfDelete, m mutation) error {
 	if err := s.commit(opDeleteSmartShelf, v, m); err != nil || m.mode == staging {
 		return err
 	}
-	slot.mu.Lock()
-	defer slot.mu.Unlock()
+	if !m.batchLocked {
+		slot.mu.Lock()
+		defer slot.mu.Unlock()
+	}
 	for i := range lib.smartShelves {
 		if lib.smartShelves[i].ID == v.id {
 			lib.smartShelves = slices.Delete(lib.smartShelves, i, i+1)
@@ -260,7 +324,9 @@ func (s *Store) deleteSmartShelf(v *smartShelfDelete, m mutation) error {
 	if len(lib.smartShelves) == 0 {
 		lib.smartShelves = nil
 	}
-	s.appliedUser(slot, m, 0)
+	if !m.batchLocked {
+		s.appliedUser(slot, m, 0)
+	}
 	return nil
 }
 
@@ -272,12 +338,16 @@ func (s *Store) putSmartShelfSeq(v *smartShelfSeq, m mutation) error {
 	if err := s.commit(opSmartShelfSeq, v, m); err != nil || m.mode == staging {
 		return err
 	}
-	slot.mu.Lock()
-	defer slot.mu.Unlock()
+	if !m.batchLocked {
+		slot.mu.Lock()
+		defer slot.mu.Unlock()
+	}
 	if v.next > slot.lib.nextSmartShelf {
 		slot.lib.nextSmartShelf = v.next
 	}
-	s.appliedUser(slot, m, 0)
+	if !m.batchLocked {
+		s.appliedUser(slot, m, 0)
+	}
 	return nil
 }
 
@@ -296,17 +366,25 @@ func (s *Store) putShelf(op byte, v *shelfRecord, m mutation) error {
 			return invalid(err)
 		}
 		name := normalizeName(v.Name)
-		for sSlot, shelf := range lib.shelves {
-			if sSlot != v.Slot && name == normalizeName(shelf.Name) {
+		if m.mode == staging && m.stage != nil {
+			if m.stage.shelfNameConflict(v.Slot, name, lib) {
 				return ErrConflict
+			}
+		} else {
+			for sSlot, shelf := range lib.shelves {
+				if sSlot != v.Slot && name == normalizeName(shelf.Name) {
+					return ErrConflict
+				}
 			}
 		}
 	}
 	if err := s.commit(op, v, m); err != nil || m.mode == staging {
 		return err
 	}
-	slot.mu.Lock()
-	defer slot.mu.Unlock()
+	if !m.batchLocked {
+		slot.mu.Lock()
+		defer slot.mu.Unlock()
+	}
 	saveSparse(&lib.shelves, v.Slot, v.UserShelf, keep)
 	if !keep {
 		mask := uint64(1) << v.Slot
@@ -319,7 +397,9 @@ func (s *Store) putShelf(op byte, v *shelfRecord, m mutation) error {
 			}
 		}
 	}
-	s.appliedUser(slot, m, 0)
+	if !m.batchLocked {
+		s.appliedUser(slot, m, 0)
+	}
 	return nil
 }
 
@@ -343,12 +423,22 @@ func (s *Store) putImportJob(v *model.ImportJob, m mutation) error {
 		if !found {
 			return ErrForbidden
 		}
+	} else if m.mode == staging && m.stage != nil {
+		if sj, ok := m.stage.findJob(v.ID); ok {
+			if sj.UserID != v.UserID {
+				return ErrForbidden
+			}
+		} else if m.stage.recoveryCheck && uint64(v.ID) != uint64(s.maxJobID)+uint64(m.added)+1 {
+			return ErrInvalid
+		}
 	}
 	if err := s.commit(opImportJob, v, m); err != nil || m.mode == staging {
 		return err
 	}
-	slot.mu.Lock()
-	defer slot.mu.Unlock()
+	if !m.batchLocked {
+		slot.mu.Lock()
+		defer slot.mu.Unlock()
+	}
 	var activeDelta int32
 	if !updating {
 		index = uint32(len(lib.jobs))
@@ -368,7 +458,13 @@ func (s *Store) putImportJob(v *model.ImportJob, m mutation) error {
 		}
 	}
 	saveValue(&lib.jobs, index, *v)
-	s.appliedUser(slot, m, activeDelta)
+	if m.batchLocked {
+		if m.activeDelta != nil {
+			*m.activeDelta += activeDelta
+		}
+	} else {
+		s.appliedUser(slot, m, activeDelta)
+	}
 	return nil
 }
 
@@ -382,7 +478,15 @@ func (lib *userLibrary) importRows(jobID uint32, fn func(model.ImportRow) bool) 
 }
 
 func (s *Store) putImportRow(v *model.ImportRow, m mutation) error {
-	if _, err := s.checkOwned(v.UserID, v.JobID, s.maxJobID, m, (*userLibrary).jobIndex); err != nil {
+	if m.mode == staging && m.stage != nil {
+		if sj, ok := m.stage.findJob(v.JobID); ok {
+			if sj.UserID != v.UserID {
+				return ErrForbidden
+			}
+		} else if _, err := s.checkOwned(v.UserID, v.JobID, s.maxJobID, m, (*userLibrary).jobIndex); err != nil {
+			return err
+		}
+	} else if _, err := s.checkOwned(v.UserID, v.JobID, s.maxJobID, m, (*userLibrary).jobIndex); err != nil {
 		return err
 	}
 	if err := v.Validate(); err != nil {
@@ -397,7 +501,14 @@ func (s *Store) putImportRow(v *model.ImportRow, m mutation) error {
 	lib := slot.lib
 	rows := lib.rows[v.JobID]
 	next := *v
-	if old, ok := rows[v.RowIndex]; ok {
+	var old model.ImportRow
+	var hasOld bool
+	if m.mode == staging && m.stage != nil {
+		old, hasOld = m.stage.findRow(lib, v.JobID, v.RowIndex)
+	} else {
+		old, hasOld = rows[v.RowIndex]
+	}
+	if hasOld {
 		if v.RawJSON != "" && v.RawJSON != old.RawJSON {
 			return ErrConflict
 		}
@@ -417,14 +528,18 @@ func (s *Store) putImportRow(v *model.ImportRow, m mutation) error {
 	if err := s.commit(opImportRow, v, m); err != nil || m.mode == staging {
 		return err
 	}
-	slot.mu.Lock()
-	defer slot.mu.Unlock()
+	if !m.batchLocked {
+		slot.mu.Lock()
+		defer slot.mu.Unlock()
+	}
 	if rows == nil {
 		rows = make(map[uint32]model.ImportRow)
 		saveSparse(&lib.rows, v.JobID, rows, true)
 	}
 	rows[v.RowIndex] = next
-	s.appliedUser(slot, m, 0)
+	if !m.batchLocked {
+		s.appliedUser(slot, m, 0)
+	}
 	return nil
 }
 

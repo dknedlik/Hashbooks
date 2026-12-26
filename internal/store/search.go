@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"encoding/binary"
+	"maps"
 	"math"
 	"slices"
 	"sort"
@@ -375,6 +376,12 @@ func (s *Store) updateSearch(id uint32, old searchDoc) bool {
 	for _, term := range doc.terms {
 		x.add(term, id)
 	}
+	if s.repackCapturing {
+		if s.repackTouched == nil {
+			s.repackTouched = make(map[uint32]struct{})
+		}
+		s.repackTouched[id] = struct{}{}
+	}
 	return x.deltaDocs >= searchDeltaLimit
 }
 
@@ -546,45 +553,188 @@ func (x *searchIndex) exactTitles(hash uint64) []uint32 {
 // Incremental repacks copy unchanged compressed lists. A full rebuild here
 // would repeatedly tokenize the entire catalog while importing new works.
 func (s *Store) repackSearch() error {
-	next, err := s.buildRepackedSearch(&s.search)
+	return s.repackSearchInternal(true)
+}
+
+// triggerSearchRepack schedules a single background goroutine to run
+// maybeRepackSearchOutsideWAL outside walMu so catalog/edition writes never
+// stall WAL writers (M7). Shutdown drains cleanly via opWG and sidecarWG.
+func (s *Store) triggerSearchRepack() {
+	if !s.repackRunning.CompareAndSwap(false, true) {
+		return
+	}
+	if !s.enterOp() {
+		s.repackRunning.Store(false)
+		return
+	}
+	s.sidecarWG.Add(1)
+	go func() {
+		defer s.leaveOp()
+		defer s.sidecarWG.Done()
+		for {
+			if err := s.maybeRepackSearchOutsideWAL(); err != nil {
+				s.recordBgErr(err)
+				s.repackRunning.Store(false)
+				return
+			}
+			s.repackRunning.Store(false)
+			if s.closing.Load() {
+				return
+			}
+			s.searchMu.RLock()
+			needMore := s.search.deltaDocs >= searchDeltaLimit
+			s.searchMu.RUnlock()
+			if !needMore || !s.repackRunning.CompareAndSwap(false, true) {
+				return
+			}
+		}
+	}()
+}
+
+// maybeRepackSearchOutsideWAL repacks the search index without holding walMu or
+// holding searchMu.Lock() across the posting rebuild (M1/M7).
+func (s *Store) maybeRepackSearchOutsideWAL() error {
+	return s.repackSearchInternal(false)
+}
+
+// repackSearchInternal executes a 3-phase lock-minimized search repack:
+//   - Phase 1 (brief searchMu.Lock -> catalogMu.RLock): capture immutable base
+//     slice headers, clone the small delta maps, record docs count, and enable
+//     repackCapturing to track any concurrent work/edition updates.
+//   - Phase 2 (ZERO searchMu/walMu held): build the repacked searchIndex from
+//     the captured snapshot outside searchMu.Lock() so catalog and library
+//     writers continue uninterrupted.
+//   - Phase 3 (brief searchMu.Lock -> catalogMu.RLock): reconcile only the
+//     workIDs modified during Phase 2 into next's delta maps and swap s.search.
+func (s *Store) repackSearchInternal(force bool) error {
+	s.repackMu.Lock()
+	defer s.repackMu.Unlock()
+
+	// Phase 1: brief capture under searchMu.Lock -> catalogMu.RLock.
+	s.searchMu.Lock()
+	if !force && s.search.deltaDocs < searchDeltaLimit {
+		s.searchMu.Unlock()
+		return nil
+	}
+	s.catalogMu.RLock()
+	docs := uint32(len(s.works) - 1)
+	s.catalogMu.RUnlock()
+
+	snap := searchIndex{
+		basePostings:    s.search.basePostings,
+		baseSkips:       s.search.baseSkips,
+		baseVocab:       s.search.baseVocab,
+		baseVocabBytes:  s.search.baseVocabBytes,
+		baseEytz:        s.search.baseEytz,
+		baseHighDFIdx:   s.search.baseHighDFIdx,
+		baseHighDF:      s.search.baseHighDF,
+		baseExactTitle:  s.search.baseExactTitle,
+		baseTitleHeads:  s.search.baseTitleHeads,
+		baseDocs:        s.search.baseDocs,
+		deltaDocs:       s.search.deltaDocs,
+		deltaAdd:        make(map[string][]uint32, len(s.search.deltaAdd)),
+		deltaExactTitle: make(map[uint64][]uint32, len(s.search.deltaExactTitle)),
+		overridden:      make(map[uint32]struct{}, len(s.search.overridden)),
+	}
+	for term, ids := range s.search.deltaAdd {
+		snap.deltaAdd[term] = slices.Clone(ids)
+	}
+	for hash, ids := range s.search.deltaExactTitle {
+		snap.deltaExactTitle[hash] = slices.Clone(ids)
+	}
+	for id := range s.search.overridden {
+		snap.overridden[id] = struct{}{}
+	}
+	faultFn := s.fault
+	s.repackCapturing = true
+	s.repackTouched = nil
+	s.searchMu.Unlock()
+
+	finished := false
+	defer func() {
+		if !finished {
+			s.searchMu.Lock()
+			s.repackCapturing = false
+			s.repackTouched = nil
+			s.searchMu.Unlock()
+		}
+	}()
+
+	// Phase 2: build repacked index outside searchMu and walMu.
+	if faultFn != nil {
+		if err := faultFn("repack.build"); err != nil {
+			return err
+		}
+	}
+	next, err := s.buildRepackedSearchFromSnapshot(&snap, docs, true)
 	if err != nil {
 		return err
 	}
+
+	// Phase 3: brief reconcile & swap under searchMu.Lock -> catalogMu.RLock.
 	s.searchMu.Lock()
+	s.catalogMu.RLock()
+	touched := s.repackTouched
+	s.repackCapturing = false
+	s.repackTouched = nil
+	if len(touched) > 0 {
+		ids := slices.Sorted(maps.Keys(touched))
+		for _, id := range ids {
+			if !exists(id, len(s.works)) {
+				continue
+			}
+			if id <= next.baseDocs {
+				next.overridden[id] = struct{}{}
+			}
+			next.deltaDocs++
+			doc := s.searchDoc(id)
+			for _, hash := range doc.titles {
+				next.deltaExactTitle[hash] = append(next.deltaExactTitle[hash], id)
+			}
+			for _, term := range doc.terms {
+				next.add(term, id)
+			}
+		}
+		if len(next.baseHighDFIdx) > 0 {
+			kept := next.baseHighDFIdx[:0]
+			for _, e := range next.baseHighDFIdx {
+				stale := e.n == 0
+				if !stale {
+					for _, id := range next.baseHighDF[e.off : e.off+uint32(e.n)] {
+						if _, ok := touched[id]; ok {
+							stale = true
+							break
+						}
+					}
+				}
+				if !stale && len(snap.overridden) == 0 {
+					if old, found := snap.findVocab(string(next.term(next.baseVocab[e.vocabIdx]))); found {
+						for _, id := range snap.highDFPosting(old) {
+							if _, ok := touched[id]; ok {
+								stale = true
+								break
+							}
+						}
+					}
+				}
+				if !stale {
+					kept = append(kept, e)
+				}
+			}
+			next.baseHighDFIdx = kept
+			if len(next.baseHighDFIdx) == 0 {
+				next.baseHighDF = nil
+			}
+		}
+	}
+	s.catalogMu.RUnlock()
 	s.search = next
+	finished = true
 	s.searchMu.Unlock()
 	return nil
 }
 
-// maybeRepackSearchOutsideWAL repacks the search index without holding walMu.
-// It acquires searchMu.Lock -> catalogMu.RLock (matching canonical lock order)
-// so non-search writers (libraries, sessions, notes) never stall.
-func (s *Store) maybeRepackSearchOutsideWAL() error {
-	s.searchMu.Lock()
-	defer s.searchMu.Unlock()
-	if s.search.deltaDocs < searchDeltaLimit {
-		return nil
-	}
-	s.catalogMu.RLock()
-	next, err := s.buildRepackedSearchLocked(&s.search)
-	s.catalogMu.RUnlock()
-	if err != nil {
-		return err
-	}
-	s.search = next
-	return nil
-}
-
-func (s *Store) buildRepackedSearch(x *searchIndex) (searchIndex, error) {
-	next, err := s.buildRepackedSearchLocked(x)
-	if err != nil {
-		return searchIndex{}, err
-	}
-	return next, nil
-}
-
-func (s *Store) buildRepackedSearchLocked(x *searchIndex) (searchIndex, error) {
-	docs := uint32(len(s.works) - 1)
+func (s *Store) buildRepackedSearchFromSnapshot(x *searchIndex, docs uint32, lockCatalog bool) (searchIndex, error) {
 	keys := make([]string, 0, len(x.deltaAdd))
 	size, terms, termBytes := len(x.basePostings), len(x.baseVocab), len(x.baseVocabBytes)
 	for term, ids := range x.deltaAdd {
@@ -633,7 +783,7 @@ func (s *Store) buildRepackedSearchLocked(x *searchIndex) (searchIndex, error) {
 		}
 	}
 	next.buildVocabRouting()
-	if err := s.buildHighDF(&next, x); err != nil {
+	if err := s.buildHighDF(&next, x, lockCatalog); err != nil {
 		return searchIndex{}, err
 	}
 	next.indexTitleHashes()
@@ -690,7 +840,7 @@ func (x *searchIndex) copyPosting(src *searchIndex, at int) error {
 
 func (s *Store) publishSearch(next searchIndex, prev *searchIndex) error {
 	next.buildVocabRouting()
-	if err := s.buildHighDF(&next, prev); err != nil {
+	if err := s.buildHighDF(&next, prev, false); err != nil {
 		return err
 	}
 	next.indexTitleHashes()
@@ -736,10 +886,19 @@ func (x *searchIndex) highDFPosting(at int) []uint32 {
 }
 
 func (x *searchIndex) cachedCandidates(top []uint32, term string, limit int) []uint32 {
+	if limit <= 0 || len(top) < limit {
+		return nil
+	}
 	var survivors [highDFTopK]uint32
 	n := 0
 	for _, id := range top {
+		if id == 0 {
+			continue
+		}
 		if _, removed := x.overridden[id]; !removed {
+			if n == len(survivors) {
+				break
+			}
 			survivors[n] = id
 			n++
 		}

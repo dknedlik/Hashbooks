@@ -49,13 +49,18 @@ func (s *Store) Compact() error {
 	}
 	defer s.leaveOp()
 
-	// Reject poisoned or closed stores before performing Phase A flushes.
+	// Reject poisoned or closed stores before waiting on compactMu or Phase A flushes.
 	s.walMu.Lock()
 	err := s.writable()
 	s.walMu.Unlock()
 	if err != nil {
 		return err
 	}
+
+	s.compactMu.Lock()
+	defer s.compactMu.Unlock()
+	s.compacting.Store(true)
+	defer s.compacting.Store(false)
 
 	now := time.Now().Unix()
 
@@ -92,9 +97,10 @@ func (s *Store) Compact() error {
 		}
 	}
 
-	// Phase B (inside walMu): flush any newly-dirtied users, verify any unverified
-	// generations, write v2 snapshot.tmp, verify, preserve snapshot.prev.bin,
-	// rename, syncDir, truncate WAL, promote gens.
+	// Phase B (M3/M2 non-blocking split):
+	//  - B1 (metaSnapMu.Lock + brief walMu): flush residual dirty users, validate & pin manifest, capture cut metadata, release walMu.
+	//  - B2 (metaSnapMu.Lock, outside walMu): stream snapshot.tmp (and record cut-expired sessions), release metaSnapMu BEFORE f.Sync()/f.Close()/readSnapshotMeta.
+	//  - B3 (brief walMu): preserve prev, rename snapshot.bin, promote gens, crash-safely trim WAL retaining any concurrent suffix, delete only unchanged cut-expired sessions.
 	snapLSN, snapSize, snapCRC, snapWorks, snapEditions, deltaDocs, baseSearch, saveSidecar, err := s.compactLocked(now, verified)
 	if err != nil {
 		return err
@@ -116,70 +122,115 @@ func (s *Store) Compact() error {
 }
 
 func (s *Store) compactLocked(now int64, verified map[userGenKey]struct{}) (snapLSN, snapSize uint64, snapCRC, snapWorks, snapEditions uint32, deltaDocs int, baseSearch searchIndex, saveSidecar bool, err error) {
-	s.walMu.Lock()
-	defer s.walMu.Unlock()
-	if err = s.writable(); err != nil {
-		return 0, 0, 0, 0, 0, 0, searchIndex{}, false, err
-	}
+	// Phase B1 (metaSnapMu.Lock -> brief walMu): freeze catalog/account writers
+	// BEFORE they touch walMu so unrelated user-library writes never stall behind
+	// queued catalog/account writers during Phase B2 (M2).
+	var (
+		walCutOffset int64
+		gseq         globalSeqRecord
+		manifestList []userGenDesc
+		manifestMap  map[uint32]userGenDesc
+		faultFn      func(string) error
+		expiredAtCut map[[32]byte]*sessionState
+		metaLocked   bool
+	)
+	defer func() {
+		if metaLocked {
+			s.metaSnapMu.Unlock()
+		}
+		if len(manifestList) > 0 {
+			s.unpinGens(manifestList)
+		}
+	}()
 
-	// Flush any users dirtied since Phase A so every user is clean and durable at snapLSN.
-	// B1 happens-before: snapshotDirtyUserIDs() runs FIRST; any concurrent flush publishes
-	// activeGens BEFORE clearing dirtyUsers, so reading activeGens next is guaranteed fresh.
-	for _, uid := range s.snapshotDirtyUserIDs() {
-		if !exists(uid, len(s.libs)) {
-			continue
-		}
-		var desc userGenDesc
-		desc, err = s.flushSlotLocked(s.libs[uid])
-		if err != nil {
-			return 0, 0, 0, 0, 0, 0, searchIndex{}, false, err
-		}
-		if desc.gen != 0 && verified != nil {
-			verified[userGenKey{userID: desc.userID, gen: desc.gen}] = struct{}{}
-		}
-	}
+	s.metaSnapMu.Lock()
+	metaLocked = true
 
-	manifestList := s.snapshotActiveGenList(false)
-	if err = s.validateManifestForPublish(manifestList, s.lsn.Load()); err != nil {
-		return 0, 0, 0, 0, 0, 0, searchIndex{}, false, err
-	}
-	// Ensure every generation referenced by the new checkpoint is durable (B3)
-	// and structurally intact on disk (B6) BEFORE overwriting snapshot.prev.bin or truncating WAL.
-	for _, d := range manifestList {
-		key := userGenKey{userID: d.userID, gen: d.gen}
-		if _, ok := verified[key]; ok {
-			continue
+	err = func() error {
+		s.walMu.Lock()
+		defer s.walMu.Unlock()
+		if err := s.writable(); err != nil {
+			return err
 		}
-		if err = s.ensureGenDurable(d.userID, d.gen); err != nil {
-			return 0, 0, 0, 0, 0, 0, searchIndex{}, false, err
-		}
-		if err = s.verifyUserGenFastOrFull(userGenPath(s.dir, d.userID, d.gen), d); err != nil {
-			return 0, 0, 0, 0, 0, 0, searchIndex{}, false, err
-		}
-	}
 
-	var manifestMap map[uint32]userGenDesc
-	if len(manifestList) > 0 {
-		manifestMap = make(map[uint32]userGenDesc, len(manifestList))
+		// Flush any users dirtied since Phase A so every user is clean and durable at snapLSN.
+		// B1 happens-before: snapshotDirtyUserIDs() runs FIRST; any concurrent flush publishes
+		// activeGens BEFORE clearing dirtyUsers, so reading activeGens next is guaranteed fresh.
+		if err := s.flushDirtySlotsLocked(s.snapshotDirtyUserIDs(), verified); err != nil {
+			return err
+		}
+
+		manifestList = s.snapshotActiveGenList(true)
+		snapLSN = s.lsn.Load()
+		if err := s.validateManifestForPublish(manifestList, snapLSN); err != nil {
+			return err
+		}
+		// Ensure every generation referenced by the new checkpoint is durable (B3)
+		// and structurally intact on disk (B6) BEFORE overwriting snapshot.prev.bin or trimming WAL.
 		for _, d := range manifestList {
-			manifestMap[d.userID] = d
+			key := userGenKey{userID: d.userID, gen: d.gen}
+			if _, ok := verified[key]; ok {
+				continue
+			}
+			if err := s.ensureGenDurable(d.userID, d.gen); err != nil {
+				return err
+			}
+			if err := s.verifyUserGenFastOrFull(userGenPath(s.dir, d.userID, d.gen), d); err != nil {
+				return err
+			}
+		}
+
+		if len(manifestList) > 0 {
+			manifestMap = make(map[uint32]userGenDesc, len(manifestList))
+			for _, d := range manifestList {
+				manifestMap[d.userID] = d
+			}
+		}
+
+		walCutOffset = s.walEnd
+		gseq = globalSeqRecord{
+			maxBookID: s.maxBookID,
+			maxReadID: s.maxReadID,
+			maxLogID:  s.maxLogID,
+			maxJobID:  s.maxJobID,
+			lastGen:   s.lastGen.Load(),
+		}
+		snapWorks = uint32(len(s.works) - 1)
+		snapEditions = uint32(len(s.editions) - 1)
+		faultFn = s.fault
+		return nil
+	}()
+	if err != nil {
+		return 0, 0, 0, 0, 0, 0, searchIndex{}, false, err
+	}
+
+	releaseMetaSnap := func() {
+		if metaLocked {
+			metaLocked = false
+			s.metaSnapMu.Unlock()
 		}
 	}
 
+	// Phase B2 (OUTSIDE walMu): stream snapshot.tmp while metaSnapMu.Lock() holds
+	// catalog & account state immutable at snapLSN (without blocking library writers
+	// or catalog/account readers), then immediately release metaSnapMu BEFORE
+	// f.Sync(), f.Close(), and readSnapshotMeta().
 	tmp := filepath.Join(s.dir, "snapshot.tmp")
 	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return 0, 0, 0, 0, 0, 0, searchIndex{}, false, err
 	}
 	defer func() { _ = os.Remove(tmp) }()
-	if s.fault != nil {
-		err = s.fault("compact.write")
+	if faultFn != nil {
+		err = faultFn("compact.write")
 	}
 	if err == nil {
-		err = s.writeSnapshotV2(f, now, manifestList)
+		err = s.writeSnapshotV2WithState(f, now, snapLSN, gseq, manifestList, &expiredAtCut)
 	}
-	if err == nil && s.fault != nil {
-		err = s.fault("compact.sync")
+	releaseMetaSnap()
+
+	if err == nil && faultFn != nil {
+		err = faultFn("compact.sync")
 	}
 	if err == nil {
 		err = f.Sync()
@@ -187,8 +238,8 @@ func (s *Store) compactLocked(now int64, verified map[userGenKey]struct{}) (snap
 	if err = errors.Join(err, f.Close()); err != nil {
 		return 0, 0, 0, 0, 0, 0, searchIndex{}, false, err
 	}
-	if s.fault != nil {
-		if err := s.fault("compact.verify"); err != nil {
+	if faultFn != nil {
+		if err := faultFn("compact.verify"); err != nil {
 			return 0, 0, 0, 0, 0, 0, searchIndex{}, false, fmt.Errorf("%w: snapshot verification: %v", ErrCorrupt, err)
 		}
 	}
@@ -197,6 +248,13 @@ func (s *Store) compactLocked(now int64, verified map[userGenKey]struct{}) (snap
 		return 0, 0, 0, 0, 0, 0, searchIndex{}, false, fmt.Errorf("%w: snapshot verification: %v", ErrCorrupt, err)
 	}
 	snapSize, snapCRC = meta.size, meta.crc
+
+	// Phase B3 (brief walMu): publish snapshot.bin, promote gens, crash-safely trim WAL.
+	s.walMu.Lock()
+	defer s.walMu.Unlock()
+	if err = s.writable(); err != nil {
+		return 0, 0, 0, 0, 0, 0, searchIndex{}, false, err
+	}
 	if s.fault != nil {
 		if err := s.fault("compact.rename"); err != nil {
 			return 0, 0, 0, 0, 0, 0, searchIndex{}, false, err
@@ -215,48 +273,124 @@ func (s *Store) compactLocked(now int64, verified map[userGenKey]struct{}) (snap
 		s.failed = err
 		return 0, 0, 0, 0, 0, 0, searchIndex{}, false, err
 	}
-	if s.fault != nil {
-		err = s.fault("compact.truncate")
-	}
-	if err == nil {
-		err = s.wal.Truncate(0)
-	}
-	if err == nil && s.fault != nil {
-		err = s.fault("compact.wal_sync")
-	}
-	if err == nil {
-		err = s.wal.Sync()
-	}
-	if err != nil {
+	if err := s.trimWALSuffixLocked(walCutOffset); err != nil {
 		s.failed = err
 		return 0, 0, 0, 0, 0, 0, searchIndex{}, false, err
 	}
-	s.accountsMu.Lock()
-	for hash, session := range s.sessions {
-		if session.ExpiresAt <= now {
-			delete(s.sessions, hash)
+	// H2: delete ONLY sessions that were expired & omitted at the snapshot cut AND
+	// remain that exact unchanged *sessionState (never deleting sessions created or
+	// recreated in the retained WAL suffix!).
+	if len(expiredAtCut) > 0 {
+		s.accountsMu.Lock()
+		for hash, cutSession := range expiredAtCut {
+			if s.sessions[hash] == cutSession {
+				delete(s.sessions, hash)
+			}
 		}
+		s.accountsMu.Unlock()
 	}
-	s.accountsMu.Unlock()
-	s.setWALEnd(0)
 	if s.deadWorkText > len(s.workText)/4 || s.deadWorkAuthors > len(s.workAuthors)/4 {
 		s.repackWorkArenas()
 	}
 	if s.deadEditionText > len(s.editionText)/4 {
 		s.repackEditionText()
 	}
-	snapLSN = s.lsn.Load()
-	snapWorks = uint32(len(s.works) - 1)
-	snapEditions = uint32(len(s.editions) - 1)
 	s.searchMu.RLock()
 	deltaDocs = s.search.deltaDocs
-	if deltaDocs == 0 && snapLSN > 0 && snapSize > 0 && s.search.baseDocs == snapWorks {
+	if s.lsn.Load() == snapLSN && deltaDocs == 0 && snapLSN > 0 && snapSize > 0 && s.search.baseDocs == snapWorks {
 		baseSearch = s.search
 		saveSidecar = true
 		s.sidecarWG.Add(1)
 	}
 	s.searchMu.RUnlock()
 	return snapLSN, snapSize, snapCRC, snapWorks, snapEditions, deltaDocs, baseSearch, saveSidecar, nil
+}
+
+// trimWALSuffixLocked truncates the WAL to 0 when no concurrent writes arrived
+// during Phase B2, or crash-safely preserves wal.log[walCutOffset:s.walEnd] via
+// wal.compact.tmp + atomic rename when concurrent writes arrived while walMu was released.
+func (s *Store) trimWALSuffixLocked(walCutOffset int64) error {
+	if s.walEnd < walCutOffset {
+		return fmt.Errorf("%w: WAL shrank during compaction (%d < %d)", ErrCorrupt, s.walEnd, walCutOffset)
+	}
+	if s.walEnd == walCutOffset {
+		var err error
+		if s.fault != nil {
+			err = s.fault("compact.truncate")
+		}
+		if err == nil {
+			err = s.wal.Truncate(0)
+		}
+		if err == nil && s.fault != nil {
+			err = s.fault("compact.wal_sync")
+		}
+		if err == nil {
+			err = s.wal.Sync()
+		}
+		if err != nil {
+			return err
+		}
+		s.setWALEnd(0)
+		return nil
+	}
+
+	suffixLen := s.walEnd - walCutOffset
+	if s.fault != nil {
+		if err := s.fault("compact.truncate"); err != nil {
+			return err
+		}
+	}
+	if realWAL, ok := s.wal.(*os.File); ok {
+		walTmp := filepath.Join(s.dir, "wal.compact.tmp")
+		if err := os.Remove(walTmp); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		tf, err := os.OpenFile(walTmp, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+		if err != nil {
+			return err
+		}
+		renamed := false
+		defer func() {
+			if !renamed {
+				_ = os.Remove(walTmp)
+			}
+		}()
+		n, err := io.Copy(tf, io.NewSectionReader(realWAL, walCutOffset, suffixLen))
+		if err == nil && n != suffixLen {
+			err = io.ErrShortWrite
+		}
+		if err == nil && s.fault != nil {
+			err = s.fault("compact.wal_sync")
+		}
+		if err == nil {
+			err = tf.Sync()
+		}
+		if err = errors.Join(err, tf.Close()); err != nil {
+			return err
+		}
+		walPath := filepath.Join(s.dir, "wal.log")
+		if err := os.Rename(walTmp, walPath); err != nil {
+			return err
+		}
+		renamed = true
+		if err := syncDir(s.dir); err != nil {
+			return err
+		}
+		newWAL, err := os.OpenFile(walPath, os.O_RDWR|os.O_CREATE, 0600)
+		if err != nil {
+			return err
+		}
+		old := s.wal
+		s.wal = newWAL
+		_ = old.Close()
+		s.setWALEnd(suffixLen)
+		return nil
+	}
+
+	// M4: Non-*os.File wrapped WAL (e.g. countedWAL) cannot be atomically renamed
+	// in place. Retain the existing WAL untouched instead of overwriting offset 0
+	// in place; replayWAL() already skips frames with LSN <= snapshot.LSN.
+	return nil
 }
 
 // compactV1 writes a legacy monolithic PZS1 v1 snapshot (used only by regenGoldenV1).
@@ -652,23 +786,12 @@ func (w *snapshotWriter) write(p []byte) {
 
 // writeSnapshotV2 emits a versioned PZS1 v2 snapshot manifest referencing
 // immutable per-user PZU1 generation files via recUserGen descriptors.
-// Callers must hold walMu (or own Store exclusively).
+// Callers must hold walMu (or own Store exclusively) and must NOT hold catalogMu or accountsMu.
 func (s *Store) writeSnapshotV2(f *os.File, now int64, manifest []userGenDesc) error {
-	if err := s.validateManifestForPublish(manifest, s.lsn.Load()); err != nil {
+	snapLSN := s.lsn.Load()
+	if err := s.validateManifestForPublish(manifest, snapLSN); err != nil {
 		return err
 	}
-	bw := getBufioWriter(f)
-	defer putBufioWriter(bw)
-	w := snapshotWriter{buf: bw, sum: crc32.NewIEEE()}
-	var header [snapHeader]byte
-	copy(header[:], snapMagic)
-	byteOrder.PutUint32(header[4:8], snapVersionV2)
-	byteOrder.PutUint64(header[8:], s.lsn.Load())
-	w.write(header[:])
-
-	total := s.recordCounts()
-	w.record(recCounts, &total)
-
 	gseq := globalSeqRecord{
 		maxBookID: s.maxBookID,
 		maxReadID: s.maxReadID,
@@ -676,6 +799,39 @@ func (s *Store) writeSnapshotV2(f *os.File, now int64, manifest []userGenDesc) e
 		maxJobID:  s.maxJobID,
 		lastGen:   s.lastGen.Load(),
 	}
+	s.catalogMu.RLock()
+	s.accountsMu.RLock()
+	defer func() {
+		s.accountsMu.RUnlock()
+		s.catalogMu.RUnlock()
+	}()
+	return s.writeSnapshotV2WithState(f, now, snapLSN, gseq, manifest, nil)
+}
+
+// writeSnapshotV2WithState streams a PZS1 v2 snapshot manifest using pre-captured
+// snapLSN, gseq, and manifest. Callers MUST hold either metaSnapMu.Lock() or
+// (walMu + catalogMu.RLock() + accountsMu.RLock()) so catalog & account state is
+// immutable during streaming. If expiredOut is non-nil, sessions omitted due to
+// ExpiresAt <= now are recorded with their exact *sessionState pointer (H2).
+func (s *Store) writeSnapshotV2WithState(f *os.File, now int64, snapLSN uint64, gseq globalSeqRecord, manifest []userGenDesc, expiredOut *map[[32]byte]*sessionState) error {
+	bw := getBufioWriter(f)
+	defer putBufioWriter(bw)
+	w := snapshotWriter{buf: bw, sum: crc32.NewIEEE()}
+	var header [snapHeader]byte
+	copy(header[:], snapMagic)
+	byteOrder.PutUint32(header[4:8], snapVersionV2)
+	byteOrder.PutUint64(header[8:], snapLSN)
+	w.write(header[:])
+
+	total := counts{
+		uint32(len(s.works) - 1),
+		uint32(len(s.editions) - 1),
+		uint32(len(s.users) - 1),
+		gseq.maxBookID,
+		gseq.maxReadID,
+		gseq.maxLogID,
+	}
+	w.record(recCounts, &total)
 	w.record(recGlobalSeq, &gseq)
 
 	for i := 1; i < len(s.works) && w.err == nil; i++ {
@@ -701,7 +857,7 @@ func (s *Store) writeSnapshotV2(f *os.File, now int64, manifest []userGenDesc) e
 	for i := 1; i < len(s.users) && w.err == nil; i++ {
 		w.record(opUser, &s.users[i])
 	}
-	s.writeAccountSnapshot(&w, now)
+	s.writeAccountSnapshotLocked(&w, now, expiredOut)
 	for i := range manifest {
 		if w.err != nil {
 			break
@@ -786,39 +942,47 @@ func (s *Store) writeSnapshotV1(f *os.File, now int64) error {
 // Touches can race with compaction even though walMu freezes durable writes.
 func (s *Store) writeAccountSnapshot(w *snapshotWriter, now int64) {
 	s.accountsMu.RLock()
+	defer s.accountsMu.RUnlock()
+	s.writeAccountSnapshotLocked(w, now, nil)
+}
+
+// writeAccountSnapshotLocked writes account records while caller holds either
+// metaSnapMu.Lock() or accountsMu.RLock().
+func (s *Store) writeAccountSnapshotLocked(w *snapshotWriter, now int64, expiredOut *map[[32]byte]*sessionState) {
 	keys := slices.SortedFunc(maps.Keys(s.identities), func(a, b identityKey) int {
 		if order := cmp.Compare(a.provider, b.provider); order != 0 {
 			return order
 		}
 		return cmp.Compare(a.subject, b.subject)
 	})
-	identities := make([]model.AuthIdentity, 0, len(keys))
 	for _, key := range keys {
-		identities = append(identities, s.identities[key])
+		if w.err != nil {
+			return
+		}
+		id := s.identities[key]
+		w.record(opAuthIdentity, &id)
 	}
 	hashes := slices.SortedFunc(maps.Keys(s.sessions), func(a, b [32]byte) int {
 		return bytes.Compare(a[:], b[:])
 	})
-	sessions := make([]model.Session, 0, len(hashes))
 	for _, hash := range hashes {
+		if w.err != nil {
+			return
+		}
 		session := s.sessions[hash]
 		if session.ExpiresAt > now {
-			sessions = append(sessions, session.Session)
+			sess := session.Session
+			w.record(opSessionPut, &sess)
+		} else if expiredOut != nil {
+			if *expiredOut == nil {
+				*expiredOut = make(map[[32]byte]*sessionState)
+			}
+			(*expiredOut)[hash] = session
 		}
 	}
-	tokens := make([]model.AccessToken, 0, len(s.tokens)-1)
 	for i := 1; i < len(s.tokens) && w.err == nil; i++ {
-		tokens = append(tokens, s.tokens[i].AccessToken)
-	}
-	s.accountsMu.RUnlock()
-	for i := range identities {
-		w.record(opAuthIdentity, &identities[i])
-	}
-	for i := range sessions {
-		w.record(opSessionPut, &sessions[i])
-	}
-	for i := range tokens {
-		w.record(opAccessToken, &tokens[i])
+		tok := s.tokens[i].AccessToken
+		w.record(opAccessToken, &tok)
 	}
 }
 
@@ -1125,6 +1289,7 @@ func readSnapshotBodyV1(
 						s.dirtyUsers = make(map[uint32]struct{})
 					}
 					s.dirtyUsers[slot.id] = struct{}{}
+					s.dirtyUsersAtomic.Store(int64(len(s.dirtyUsers)))
 				}
 			}
 		}
@@ -1334,7 +1499,7 @@ func readSnapshotBodyV2(
 
 func validSnapshotOp(op byte) bool {
 	switch op {
-	case opUpdateUser, opSessionDelete, opDeleteUserSessions, opRevokeAccessToken, opDeleteUserShelf, opDeleteSmartShelf:
+	case opUpdateUser, opSessionDelete, opDeleteUserSessions, opRevokeAccessToken, opDeleteUserShelf, opDeleteSmartShelf, opBatch:
 		return false
 	default:
 		return validOp(op)
@@ -1405,6 +1570,9 @@ func (s *Store) reserveSnapshot(total counts) {
 	s.users = make([]model.User, 1, uCap)
 	s.libs = make([]*userSlot, 1, uCap)
 	s.legacyReadOwner = make([]uint32, 1, rCap)
+	s.worksCount.Store(0)
+	s.editionsCount.Store(0)
+	s.usersCount.Store(0)
 }
 
 func (s *Store) reserveSnapshotV2(total counts) {
@@ -1418,6 +1586,9 @@ func (s *Store) reserveSnapshotV2(total counts) {
 	s.users = make([]model.User, 1, uCap)
 	s.libs = make([]*userSlot, 1, uCap)
 	s.legacyReadOwner = nil
+	s.worksCount.Store(0)
+	s.editionsCount.Store(0)
+	s.usersCount.Store(0)
 }
 
 func (lib *userLibrary) reserveSnapshot(n [3]int) {

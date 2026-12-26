@@ -347,6 +347,7 @@ func TestSearchAutomaticRepack(t *testing.T) {
 	capture(s.PutWork(w)).must(t)
 	equal(t, s.search.deltaDocs, searchDeltaLimit-1)
 	capture(s.PutWork(model.Work{Title: "Common book"})).must(t)
+	s.sidecarWG.Wait()
 	equal(t, s.search.deltaDocs, 0)
 	equal(t, s.search.baseDocs, uint32(searchDeltaLimit))
 	equal(t, searchIDs(s, "original", 0), []uint32(nil))

@@ -264,6 +264,7 @@ func (s *Store) putWork(op byte, w *model.Work, m mutation) error {
 		s.workEdHead = append(s.workEdHead, 0)
 	}
 	saveValue(&s.works, w.ID, slot)
+	s.worksCount.Store(int64(len(s.works) - 1))
 	if keyChanged && w.Key != "" {
 		s.workKeyCount++
 		s.workKeyHash = s.workKeyHash.insert(w.ID, w.Key, s.workKeyCount, s.workKeyBytes)
@@ -274,10 +275,7 @@ func (s *Store) putWork(op byte, w *model.Work, m mutation) error {
 		repack := s.updateSearch(w.ID, previous)
 		s.searchMu.Unlock()
 		if repack {
-			if err := s.repackSearch(); err != nil {
-				s.failed = err
-				return err
-			}
+			s.triggerSearchRepack()
 		}
 	} else if m.mode == recovery && (titleChanged || authorsChanged || popularityChanged) {
 		s.markReplayDirty(w.ID)

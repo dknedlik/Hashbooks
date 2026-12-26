@@ -38,7 +38,7 @@ type Service struct {
 	totpMu    sync.Mutex
 	totpSteps map[uint32]int64
 	// Serialize service-level read/modify/write sequences independently of store locks.
-	users  [64]sync.Mutex
+	users  [512]sync.Mutex
 	signup sync.Mutex
 }
 

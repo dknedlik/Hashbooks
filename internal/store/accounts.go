@@ -160,6 +160,7 @@ func (s *Store) putUser(op byte, u *model.User, m mutation) error {
 		s.emails[email] = u.ID
 	}
 	saveValue(&s.users, u.ID, *u)
+	s.usersCount.Store(int64(len(s.users) - 1))
 	s.userKeys[u.Key], s.handles[handle] = u.ID, u.ID
 	s.applied(m)
 	s.accountsMu.Unlock()

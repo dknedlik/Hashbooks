@@ -117,6 +117,7 @@ func (s *Store) putEdition(op byte, e *model.Edition, m mutation) error {
 	slot.workID, slot.format, slot.publishYear = e.WorkID, e.Format, e.PublishYear
 	slot.pageCount, slot.audioSeconds, slot.openLibraryCoverID = e.PageCount, e.AudioSeconds, e.OpenLibraryCoverID
 	saveValue(&s.editions, e.ID, slot)
+	s.editionsCount.Store(int64(len(s.editions) - 1))
 	if !update {
 		s.edNext = append(s.edNext, s.workEdHead[e.WorkID])
 		s.workEdHead[e.WorkID] = e.ID
@@ -149,10 +150,7 @@ func (s *Store) putEdition(op byte, e *model.Edition, m mutation) error {
 		repack := s.updateSearch(e.WorkID, previous)
 		s.searchMu.Unlock()
 		if repack {
-			if err := s.repackSearch(); err != nil {
-				s.failed = err
-				return err
-			}
+			s.triggerSearchRepack()
 		}
 	} else if m.mode == recovery && changed[edTitle] {
 		s.markReplayDirty(e.WorkID)
