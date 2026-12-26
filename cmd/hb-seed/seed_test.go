@@ -1725,3 +1725,81 @@ func BenchmarkParseEditionLine(b *testing.B) {
 		}
 	}
 }
+
+func TestOLArchiveAbridgedToModel(t *testing.T) {
+	if got := olArchiveAbridgedToModel(true); got != model.AbridgedYes {
+		t.Fatalf("olArchiveAbridgedToModel(true) = %v, want AbridgedYes", got)
+	}
+	if got := olArchiveAbridgedToModel(false); got != model.AbridgedUnknown {
+		t.Fatalf("olArchiveAbridgedToModel(false) = %v, want AbridgedUnknown", got)
+	}
+}
+
+func TestBuildL1SnapshotPersistsAbridged(t *testing.T) {
+	dir := t.TempDir()
+	archivePath := filepath.Join(dir, "ol-archive.bin")
+	outL1 := filepath.Join(dir, "l1")
+
+	works := []olarchive.WorkRecord{
+		{
+			OLWorkNum:        10,
+			Title:            "Abridged Audio Work",
+			Authors:          []string{"Author One"},
+			FirstPublishYear: 2020,
+			SeedPopularity:   500,
+			Editions: []olarchive.EditionRecord{
+				{
+					OLEditionNum: 101,
+					Title:        "Abridged Audio Work (Abridged)",
+					ISBN13:       9780441172719,
+					Format:       olarchive.FormatAudiobook,
+					PublishYear:  2020,
+					Abridged:     true,
+				},
+			},
+		},
+		{
+			OLWorkNum:        20,
+			Title:            "Unverified Flag Work",
+			Authors:          []string{"Author Two"},
+			FirstPublishYear: 2021,
+			SeedPopularity:   400,
+			Editions: []olarchive.EditionRecord{
+				{
+					OLEditionNum: 201,
+					Title:        "Unverified Flag Work (Unabridged)",
+					ISBN13:       9780547928227,
+					Format:       olarchive.FormatAudiobook,
+					PublishYear:  2021,
+					Abridged:     false,
+				},
+			},
+		},
+	}
+	if _, err := olarchive.Build(archivePath, works, olarchive.WriterOptions{}); err != nil {
+		t.Fatalf("olarchive.Build: %v", err)
+	}
+
+	candidates := []l1Candidate{
+		{olWorkNum: 10, seedPop: 500},
+		{olWorkNum: 20, seedPop: 400},
+	}
+	if _, _, err := buildL1Snapshot(archivePath, outL1, candidates, nil); err != nil {
+		t.Fatalf("buildL1Snapshot: %v", err)
+	}
+
+	st, err := store.Open(outL1, store.Options{})
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	ed101, ok := st.FindEditionByOpenLibraryKey("/books/OL101M")
+	if !ok || ed101.Abridged != model.AbridgedYes {
+		t.Fatalf("OL101M = %+v (ok=%v), want AbridgedYes", ed101, ok)
+	}
+	ed201, ok := st.FindEditionByOpenLibraryKey("/books/OL201M")
+	if !ok || ed201.Abridged != model.AbridgedUnknown {
+		t.Fatalf("OL201M = %+v (ok=%v), want AbridgedUnknown", ed201, ok)
+	}
+}

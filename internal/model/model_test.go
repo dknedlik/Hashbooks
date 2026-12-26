@@ -4,15 +4,31 @@ import (
 	"reflect"
 	"slices"
 	"testing"
+	"unsafe"
 )
 
 func TestValues(t *testing.T) {
 	for n := range 256 {
 		if Format(n).Valid() != (n <= 5) || Status(n).Valid() != (n <= 4) ||
-			Outcome(n).Valid() != (n <= 2) || ProgressUnit(n).Valid() != (n <= 2) ||
+			Outcome(n).Valid() != (n <= 2) || ProgressUnit(n).Valid() != (n <= 3) ||
+			DNFKind(n).Valid() != (n <= 2) || NoteKind(n).Valid() != (n <= 1) ||
+			AbridgedState(n).Valid() != (n <= 2) ||
 			Pace(n).Valid() != (n <= 3) || Rating(n).Valid() != (n <= 20) {
 			t.Errorf("enum bounds at %d", n)
 		}
+	}
+	if UnitPages.String() != "pages" || UnitPercent.String() != "percent" ||
+		UnitAudioSeconds.String() != "audio_seconds" || UnitAnnotation.String() != "annotation" {
+		t.Fatal("ProgressUnit.String() mismatch")
+	}
+	if DNFUnspecified.String() != "unspecified" || DNFHard.String() != "hard" || DNFSoft.String() != "soft" {
+		t.Fatal("DNFKind.String() mismatch")
+	}
+	if NoteThought.String() != "thought" || NoteQuote.String() != "quote" {
+		t.Fatal("NoteKind.String() mismatch")
+	}
+	if AbridgedUnknown.String() != "unknown" || AbridgedUnabridged.String() != "unabridged" || AbridgedYes.String() != "abridged" {
+		t.Fatal("AbridgedState.String() mismatch")
 	}
 	for i, want := range []string{"unrated", "0.25", "0.5", "0.75", "1.0", "1.25", "1.5", "1.75", "2.0", "2.25", "2.5", "2.75", "3.0", "3.25", "3.5", "3.75", "4.0", "4.25", "4.5", "4.75", "5.0"} {
 		if got := Rating(i).String(); got != want {
@@ -76,11 +92,18 @@ func TestEntityValidation(t *testing.T) {
 	type entity interface{ Validate() error }
 	valid := []entity{
 		Work{Title: "A", Year: -750, Moods: ^MoodMask(0), GenreThemes: ^GenreThemeMask(0)},
-		Edition{WorkID: 1, ISBN13: "9781234567890"},
+		Edition{WorkID: 1, ISBN13: "9781234567890", Abridged: AbridgedUnabridged},
+		Edition{WorkID: 1, Abridged: AbridgedYes},
 		User{Key: "k", Handle: "Reader"},
-		UserBook{UserID: 1, WorkID: 1, Status: StatusPaused},
-		ReadThrough{UserID: 1, WorkID: 1, UserBookID: 1, Outcome: OutcomeFinished},
+		UserBook{UserID: 1, WorkID: 1, Status: StatusPaused, Favorite: true, FavoriteRank: MaxPinnedFavorites, DeletedAt: 1700000000},
+		ReadThrough{UserID: 1, WorkID: 1, UserBookID: 1, Outcome: OutcomeFinished, DNFKind: DNFSoft, Rating: 20, Reflection: "Memorable ending"},
 		ProgressLog{ReadThroughID: 1, Unit: UnitPercent, Value: 100},
+		ProgressLog{ReadThroughID: 1, Unit: UnitAnnotation, Value: 0},
+		ProgressLog{ReadThroughID: 1, Unit: UnitAnnotation, Value: 450},
+		ProgressNote{Kind: NoteThought, Text: "Great scene"},
+		ProgressNote{Kind: NoteQuote, AnchorUnit: UnitPages, Location: "p. 47", Text: "Quoted passage"},
+		ProgressNote{Kind: NoteQuote, AnchorUnit: UnitPercent, Location: "42%", Text: "Halfway mark"},
+		ProgressNote{Kind: NoteThought, AnchorUnit: UnitAudioSeconds, Location: "01:15:00", Text: "Great narration"},
 	}
 	for _, v := range valid {
 		if err := v.Validate(); err != nil {
@@ -89,12 +112,20 @@ func TestEntityValidation(t *testing.T) {
 	}
 	for _, v := range []entity{
 		Work{Title: " "}, Work{Title: "A", Pace: 255},
-		Edition{}, Edition{WorkID: 1, ISBN13: "978123456789X"},
+		Edition{}, Edition{WorkID: 1, ISBN13: "978123456789X"}, Edition{WorkID: 1, Abridged: AbridgedYes + 1},
 		User{Key: "k", Handle: " "}, User{Handle: "reader"},
 		UserBook{WorkID: 1}, UserBook{UserID: 1, WorkID: 1, Rating: 21},
+		UserBook{UserID: 1, WorkID: 1, DeletedAt: -1},
+		UserBook{UserID: 1, WorkID: 1, FavoriteRank: MaxPinnedFavorites + 1},
 		ReadThrough{UserID: 1, WorkID: 1, UserBookID: 1, StartedDate: 20261231, EndedDate: 20260101},
 		ReadThrough{UserID: 1, WorkID: 1, UserBookID: 1, EndedDate: 20260229},
+		ReadThrough{UserID: 1, WorkID: 1, UserBookID: 1, DNFKind: DNFSoft + 1},
+		ReadThrough{UserID: 1, WorkID: 1, UserBookID: 1, Rating: 21},
 		ProgressLog{}, ProgressLog{ReadThroughID: 1, Unit: UnitPercent, Value: 101},
+		ProgressLog{ReadThroughID: 1, Unit: UnitAnnotation + 1, Value: 0},
+		ProgressNote{Kind: NoteQuote + 1, Text: "bad"},
+		ProgressNote{Kind: NoteThought, AnchorUnit: UnitAnnotation, Text: "bad anchor"},
+		ProgressNote{Kind: NoteQuote, AnchorUnit: UnitAnnotation + 1, Text: "oob anchor"},
 	} {
 		if err := v.Validate(); err == nil {
 			t.Errorf("%T %+v accepted", v, v)
@@ -121,10 +152,15 @@ func TestHotEntitiesPointerFree(t *testing.T) {
 			return false
 		}
 	}
-	for _, v := range []any{UserBook{}, ReadThrough{}, ProgressLog{}} {
+	// UserBook and ProgressLog remain strictly pointer-free; ReadThrough carries
+	// an optional Reflection string in Phase 2.
+	for _, v := range []any{UserBook{}, ProgressLog{}} {
 		if !pointerFree(reflect.TypeOf(v)) {
 			t.Errorf("%T must remain pointer-free", v)
 		}
+	}
+	if got := unsafe.Sizeof(ProgressLog{}); got != 24 {
+		t.Fatalf("unsafe.Sizeof(ProgressLog{}) = %d, want 24", got)
 	}
 }
 

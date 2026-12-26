@@ -1182,7 +1182,7 @@ func TestImportBatchLateStageParentRefAndRollbackBeyond8Ops(t *testing.T) {
 				Value:    120,
 			},
 		}
-		lateNote := libraryNote{user: u.ID, text: "late-stage note past 8 ops"}
+		lateNote := progressNoteRecord{user: u.ID, note: model.ProgressNote{Text: "late-stage note past 8 ops"}}
 		lateText := bookTextRecord{
 			user:         u.ID,
 			UserBookText: model.UserBookText{ReviewText: "late-stage review past 8 ops"},

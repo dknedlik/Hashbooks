@@ -15,6 +15,8 @@ type JournalYearSummary struct {
 	Year          int
 	BooksFinished uint32
 	DNFCount      uint32
+	SoftDNFCount  uint32
+	HardDNFCount  uint32
 	Pages         uint64
 	AudioMinutes  uint64
 	AverageRating float64
@@ -59,26 +61,30 @@ type JournalCenturyStat struct {
 // PausedCount is always the user's current snapshot of books with Status == StatusPaused
 // because no historical pause/resume event log is persisted.
 type JournalView struct {
-	Year            int
-	Month           int
-	AvailableYears  []int
-	Years           []JournalYearSummary // Populated when Year == 0.
-	FinishedBooks   []JournalBook        // Ordered by EndedDate ascending, ReadThroughID ascending.
-	DNFCount        uint32
-	PausedCount     uint32 // Current snapshot; no historical pause/resume log exists.
-	BooksFinished   uint32
-	Pages           uint64
-	AudioMinutes    uint64
-	RatingHistogram [21]uint32
-	AverageRating   float64
-	RatedCount      uint32
-	LongestBook     *JournalBook
-	HighestRated    *JournalBook
-	MostReadAuthors []JournalAuthorStat
-	AvgDaysToFinish float64
-	PubCenturies    []JournalCenturyStat
-	Days            []DayStat
-	GoalProgress    *GoalProgress // Populated on annual wraps when a YearlyGoal exists for Year.
+	Year                  int
+	Month                 int
+	AvailableYears        []int
+	Years                 []JournalYearSummary // Populated when Year == 0.
+	FinishedBooks         []JournalBook        // Ordered by EndedDate ascending, ReadThroughID ascending.
+	DNFCount              uint32
+	SoftDNFCount          uint32
+	HardDNFCount          uint32
+	PausedCount           uint32 // Current snapshot; no historical pause/resume log exists.
+	FavoriteCount         uint32 // Current live-library snapshot of favorited books.
+	UnclassifiedMoodCount uint32 // Current live-library snapshot of books with EffectiveMoods == 0.
+	BooksFinished         uint32
+	Pages                 uint64
+	AudioMinutes          uint64
+	RatingHistogram       [21]uint32
+	AverageRating         float64
+	RatedCount            uint32
+	LongestBook           *JournalBook
+	HighestRated          *JournalBook
+	MostReadAuthors       []JournalAuthorStat
+	AvgDaysToFinish       float64
+	PubCenturies          []JournalCenturyStat
+	Days                  []DayStat
+	GoalProgress          *GoalProgress // Populated on annual wraps when a YearlyGoal exists for Year.
 }
 
 type journalReadSnap struct {
@@ -102,7 +108,7 @@ func (s *Service) GetJournal(userID uint32, year, month int) (JournalView, error
 
 	// Strict lock discipline: ViewLibrary -> exit -> ViewCatalog -> exit.
 	var books []journalBookSnap
-	var pausedCount uint32
+	var pausedCount, favoriteCount uint32
 	var years [10000]bool
 	addYear := func(y int) {
 		if y > 0 && y < len(years) {
@@ -111,8 +117,14 @@ func (s *Service) GetJournal(userID uint32, year, month int) (JournalView, error
 	}
 	err = s.st.ViewLibrary(userID, func(v store.LibraryView) error {
 		v.Books(func(b model.UserBook) bool {
+			if !isLiveBook(b) {
+				return true
+			}
 			if b.Status == model.StatusPaused {
 				pausedCount++
+			}
+			if b.Favorite {
+				favoriteCount++
 			}
 			snap := journalBookSnap{book: b}
 			v.ReadThroughs(b.ID, func(r model.ReadThrough) bool {
@@ -124,6 +136,9 @@ func (s *Service) GetJournal(userID uint32, year, month int) (JournalView, error
 					addYear(int(r.EndedDate) / 10000)
 				}
 				v.ProgressLogs(r.ID, func(p model.ProgressLog) bool {
+					if p.Unit == model.UnitAnnotation {
+						return true
+					}
 					rs.logs = append(rs.logs, p)
 					addYear(time.Unix(p.LoggedAt, 0).UTC().Year())
 					return true
@@ -152,9 +167,9 @@ func (s *Service) GetJournal(userID uint32, year, month int) (JournalView, error
 	}
 
 	if year == 0 {
-		return s.buildJournalIndex(books, availableYears, pausedCount), nil
+		return s.buildJournalIndex(books, availableYears, pausedCount, favoriteCount), nil
 	}
-	return s.buildJournalPeriod(books, availableYears, pausedCount, u.YearlyGoals, year, month), nil
+	return s.buildJournalPeriod(books, availableYears, pausedCount, favoriteCount, u.YearlyGoals, year, month), nil
 }
 
 func sortModelLogs(logs []model.ProgressLog) {
@@ -166,10 +181,12 @@ func sortModelLogs(logs []model.ProgressLog) {
 	})
 }
 
-func (s *Service) buildJournalIndex(books []journalBookSnap, availableYears []int, pausedCount uint32) JournalView {
+func (s *Service) buildJournalIndex(books []journalBookSnap, availableYears []int, pausedCount, favoriteCount uint32) JournalView {
 	type yearAcc struct {
 		activity  readingActivity
 		dnf       uint32
+		softDNF   uint32
+		hardDNF   uint32
 		ratingSum uint64
 		rated     uint32
 		seenRated map[uint32]bool
@@ -187,9 +204,13 @@ func (s *Service) buildJournalIndex(books []journalBookSnap, availableYears []in
 		getAcc(y)
 	}
 
+	var unclassifiedMoodCount uint32
 	s.st.ViewCatalog(func(cv store.CatalogView) {
 		for _, entry := range books {
 			work, _ := cv.GetWork(entry.book.WorkID)
+			if model.EffectiveMoods(work.Moods, entry.book) == 0 {
+				unclassifiedMoodCount++
+			}
 			defaultEd, _ := cv.GetEdition(entry.book.EditionID)
 			for i := range entry.reads {
 				rs := &entry.reads[i]
@@ -200,7 +221,12 @@ func (s *Service) buildJournalIndex(books []journalBookSnap, availableYears []in
 				pages, seconds := readingSize(work, ed)
 				sortModelLogs(rs.logs)
 				var prevPages, prevSeconds float64
+				hasProgress := false
 				for _, p := range rs.logs {
+					if p.Unit == model.UnitAnnotation {
+						continue
+					}
+					hasProgress = true
 					at := time.Unix(p.LoggedAt, 0).UTC()
 					_, pageAmount, audioAmount := progressAmounts(p, pages, seconds)
 					if y := at.Year(); y > 0 && y < 10000 {
@@ -218,12 +244,18 @@ func (s *Service) buildJournalIndex(books []journalBookSnap, availableYears []in
 				acc := getAcc(y)
 				finished := rs.read.Outcome == model.OutcomeFinished
 				var pageAmount, audioAmount float64
-				if len(rs.logs) == 0 && rs.read.Outcome != model.OutcomeInProgress {
+				if !hasProgress && rs.read.Outcome != model.OutcomeInProgress {
 					pageAmount, audioAmount = readCompletionAmounts(rs.read, pages, seconds)
 				}
 				acc.activity.add(finished, pageAmount, audioAmount)
 				if rs.read.Outcome == model.OutcomeDNF {
 					acc.dnf++
+					switch rs.read.DNFKind {
+					case model.DNFSoft:
+						acc.softDNF++
+					case model.DNFHard:
+						acc.hardDNF++
+					}
 				}
 				if finished && entry.book.Rating != 0 && !acc.seenRated[entry.book.ID] {
 					acc.seenRated[entry.book.ID] = true
@@ -235,16 +267,21 @@ func (s *Service) buildJournalIndex(books []journalBookSnap, availableYears []in
 	})
 
 	summaries := make([]JournalYearSummary, 0, len(availableYears))
+	var totalSoftDNF, totalHardDNF uint32
 	for _, y := range availableYears {
 		acc := byYear[y]
 		var avg float64
 		if acc.rated != 0 {
 			avg = float64(acc.ratingSum) / (4 * float64(acc.rated))
 		}
+		totalSoftDNF += acc.softDNF
+		totalHardDNF += acc.hardDNF
 		summaries = append(summaries, JournalYearSummary{
 			Year:          y,
 			BooksFinished: acc.activity.finished,
 			DNFCount:      acc.dnf,
+			SoftDNFCount:  acc.softDNF,
+			HardDNFCount:  acc.hardDNF,
 			Pages:         whole(acc.activity.pages),
 			AudioMinutes:  whole(acc.activity.seconds / 60),
 			AverageRating: avg,
@@ -252,13 +289,17 @@ func (s *Service) buildJournalIndex(books []journalBookSnap, availableYears []in
 		})
 	}
 	return JournalView{
-		AvailableYears: availableYears,
-		Years:          summaries,
-		PausedCount:    pausedCount,
+		AvailableYears:        availableYears,
+		Years:                 summaries,
+		SoftDNFCount:          totalSoftDNF,
+		HardDNFCount:          totalHardDNF,
+		PausedCount:           pausedCount,
+		FavoriteCount:         favoriteCount,
+		UnclassifiedMoodCount: unclassifiedMoodCount,
 	}
 }
 
-func (s *Service) buildJournalPeriod(books []journalBookSnap, availableYears []int, pausedCount uint32, goals []model.YearlyGoal, year, month int) JournalView {
+func (s *Service) buildJournalPeriod(books []journalBookSnap, availableYears []int, pausedCount, favoriteCount uint32, goals []model.YearlyGoal, year, month int) JournalView {
 	var start, end time.Time
 	if month == 0 {
 		start = time.Date(year, time.January, 1, 0, 0, 0, 0, time.UTC)
@@ -276,6 +317,7 @@ func (s *Service) buildJournalPeriod(books []journalBookSnap, availableYears []i
 		Month:          month,
 		AvailableYears: availableYears,
 		PausedCount:    pausedCount,
+		FavoriteCount:  favoriteCount,
 	}
 	var totals readingActivity
 	days := make(map[int64]readingActivity)
@@ -296,6 +338,9 @@ func (s *Service) buildJournalPeriod(books []journalBookSnap, availableYears []i
 	s.st.ViewCatalog(func(cv store.CatalogView) {
 		for _, entry := range books {
 			work, _ := cv.GetWork(entry.book.WorkID)
+			if model.EffectiveMoods(work.Moods, entry.book) == 0 {
+				out.UnclassifiedMoodCount++
+			}
 			defaultEd, _ := cv.GetEdition(entry.book.EditionID)
 			for i := range entry.reads {
 				rs := &entry.reads[i]
@@ -306,7 +351,12 @@ func (s *Service) buildJournalPeriod(books []journalBookSnap, availableYears []i
 				pages, seconds := readingSize(work, ed)
 				sortModelLogs(rs.logs)
 				var prevPages, prevSeconds float64
+				hasProgress := false
 				for _, p := range rs.logs {
+					if p.Unit == model.UnitAnnotation {
+						continue
+					}
+					hasProgress = true
 					at := time.Unix(p.LoggedAt, 0).UTC()
 					_, pageAmount, audioAmount := progressAmounts(p, pages, seconds)
 					if inPeriod(at) {
@@ -323,12 +373,18 @@ func (s *Service) buildJournalPeriod(books []journalBookSnap, availableYears []i
 				}
 				finished := rs.read.Outcome == model.OutcomeFinished
 				var pageAmount, audioAmount float64
-				if len(rs.logs) == 0 && rs.read.Outcome != model.OutcomeInProgress {
+				if !hasProgress && rs.read.Outcome != model.OutcomeInProgress {
 					pageAmount, audioAmount = readCompletionAmounts(rs.read, pages, seconds)
 				}
 				credit(ended, finished, pageAmount, audioAmount)
 				if rs.read.Outcome == model.OutcomeDNF {
 					out.DNFCount++
+					switch rs.read.DNFKind {
+					case model.DNFSoft:
+						out.SoftDNFCount++
+					case model.DNFHard:
+						out.HardDNFCount++
+					}
 					continue
 				}
 				if !finished {

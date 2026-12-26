@@ -1749,7 +1749,7 @@ func TestFaultInjectionBatchRollbackWrappedWALAndConcurrentBackupLink(t *testing
 				book := model.UserBook{UserID: u.ID, WorkID: w.ID, Status: model.StatusReading}
 				read := model.ReadThrough{UserID: u.ID, WorkID: w.ID, Outcome: model.OutcomeInProgress}
 				logRec := logRecord{ProgressLog: model.ProgressLog{LoggedAt: 1700003000, Unit: model.UnitPages, Value: 10}, user: u.ID}
-				noteRec := libraryNote{user: u.ID, text: "should roll back"}
+				noteRec := progressNoteRecord{user: u.ID, note: model.ProgressNote{Text: "should roll back"}}
 				ops := []batchSubOp{
 					{op: opBook, record: &book},
 					{op: opRead, record: &read, linkParent: linkBookToRead},

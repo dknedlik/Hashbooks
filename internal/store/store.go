@@ -620,8 +620,10 @@ func (s *Store) mutateStaged(op byte, record any, m mutation, stage *batchStage)
 		return s.revokeToken(v, m)
 	case *bookTextRecord:
 		return s.putBookText(v, m, stage)
-	case *libraryNote:
-		return s.putLibraryNote(op, v, m, stage)
+	case *dnfReasonRecord:
+		return s.putDNFReason(v, m, stage)
+	case *progressNoteRecord:
+		return s.putProgressNote(v, m, stage)
 	case *shelfRecord:
 		return s.putShelf(op, v, m, stage)
 	case *smartShelfRecord:
@@ -665,7 +667,9 @@ func recordUser(op byte, rec any, explicitUser uint32) (uint32, bool) {
 		return explicitUser, true
 	case *bookTextRecord:
 		return v.user, true
-	case *libraryNote:
+	case *dnfReasonRecord:
+		return v.user, true
+	case *progressNoteRecord:
 		return v.user, true
 	case *shelfRecord:
 		return v.user, true

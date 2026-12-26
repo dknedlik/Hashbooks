@@ -50,9 +50,91 @@ const (
 	UnitPages ProgressUnit = iota
 	UnitPercent
 	UnitAudioSeconds
+	UnitAnnotation
 )
 
-func (v ProgressUnit) Valid() bool { return v <= UnitAudioSeconds }
+func (v ProgressUnit) Valid() bool { return v <= UnitAnnotation }
+
+func (v ProgressUnit) String() string {
+	switch v {
+	case UnitPages:
+		return "pages"
+	case UnitPercent:
+		return "percent"
+	case UnitAudioSeconds:
+		return "audio_seconds"
+	case UnitAnnotation:
+		return "annotation"
+	default:
+		return fmt.Sprintf("ProgressUnit(%d)", v)
+	}
+}
+
+type DNFKind uint8
+
+const (
+	DNFUnspecified DNFKind = iota
+	DNFHard
+	DNFSoft
+)
+
+func (v DNFKind) Valid() bool { return v <= DNFSoft }
+
+func (v DNFKind) String() string {
+	switch v {
+	case DNFUnspecified:
+		return "unspecified"
+	case DNFHard:
+		return "hard"
+	case DNFSoft:
+		return "soft"
+	default:
+		return fmt.Sprintf("DNFKind(%d)", v)
+	}
+}
+
+type NoteKind uint8
+
+const (
+	NoteThought NoteKind = iota
+	NoteQuote
+)
+
+func (v NoteKind) Valid() bool { return v <= NoteQuote }
+
+func (v NoteKind) String() string {
+	switch v {
+	case NoteThought:
+		return "thought"
+	case NoteQuote:
+		return "quote"
+	default:
+		return fmt.Sprintf("NoteKind(%d)", v)
+	}
+}
+
+type AbridgedState uint8
+
+const (
+	AbridgedUnknown AbridgedState = iota
+	AbridgedUnabridged
+	AbridgedYes
+)
+
+func (v AbridgedState) Valid() bool { return v <= AbridgedYes }
+
+func (v AbridgedState) String() string {
+	switch v {
+	case AbridgedUnknown:
+		return "unknown"
+	case AbridgedUnabridged:
+		return "unabridged"
+	case AbridgedYes:
+		return "abridged"
+	default:
+		return fmt.Sprintf("AbridgedState(%d)", v)
+	}
+}
 
 type Pace uint8
 
@@ -329,6 +411,7 @@ type Edition struct {
 	WorkID             uint32
 	Title              string
 	Format             Format
+	Abridged           AbridgedState
 	ISBN13             string
 	ISBN10             string
 	ASIN               string
@@ -344,6 +427,8 @@ type Edition struct {
 	Contributors       []Contributor
 }
 
+const MaxPinnedFavorites uint8 = 5
+
 type UserBook struct {
 	ID, UserID, WorkID, EditionID uint32
 	Status                        Status
@@ -358,8 +443,11 @@ type UserBook struct {
 	FocusOverride                 Focus
 	CharTraits                    CharTraits
 	ReviewHasSpoilers             bool
+	Favorite                      bool
+	FavoriteRank                  uint8
 	AddedAt                       int64
 	UpdatedAt                     int64
+	DeletedAt                     int64
 }
 
 type UserBookText struct {
@@ -372,10 +460,13 @@ type UserBookText struct {
 type ReadThrough struct {
 	ID, UserBookID, UserID, WorkID, EditionID uint32
 	Outcome                                   Outcome
+	DNFKind                                   DNFKind
+	Rating                                    Rating
 	StartedDate                               Date
 	EndedDate                                 Date
 	DNFPercent                                uint8
 	DNFPages                                  uint32
+	Reflection                                string
 }
 
 type ProgressLog struct {
@@ -384,6 +475,13 @@ type ProgressLog struct {
 	LoggedAt      int64
 	Unit          ProgressUnit
 	Value         uint32
+}
+
+type ProgressNote struct {
+	Kind       NoteKind
+	AnchorUnit ProgressUnit
+	Location   string
+	Text       string
 }
 
 func EffectiveMoods(workMoods MoodMask, ub UserBook) MoodMask {
@@ -576,8 +674,8 @@ func (c Contributor) Validate() error {
 }
 
 func (e Edition) Validate() error {
-	if e.WorkID == 0 || !e.Format.Valid() {
-		return errors.New("invalid edition work or format")
+	if e.WorkID == 0 || !e.Format.Valid() || !e.Abridged.Valid() {
+		return errors.New("invalid edition work, format, or abridged state")
 	}
 	if e.ISBN13 != "" && !isbnDigits(e.ISBN13, 13) {
 		return errors.New("ISBN13 must contain 13 digits")
@@ -602,17 +700,18 @@ func (b UserBookText) Validate() error {
 
 func (b UserBook) Validate() error {
 	if b.UserID == 0 || b.WorkID == 0 || !b.Status.Valid() || !b.Rating.Valid() ||
-		!b.MoodOverrides.Valid() || !b.PaceOverride.Valid() || !b.FocusOverride.Valid() || !b.OwnedFormats.Valid() {
-		return errors.New("invalid user book owner, work, status, rating, formats, or overrides")
+		!b.MoodOverrides.Valid() || !b.PaceOverride.Valid() || !b.FocusOverride.Valid() || !b.OwnedFormats.Valid() ||
+		b.DeletedAt < 0 || b.FavoriteRank > MaxPinnedFavorites {
+		return errors.New("invalid user book owner, work, status, rating, formats, overrides, deletion timestamp, or favorite rank")
 	}
 	return nil
 }
 
 func (r ReadThrough) Validate() error {
-	if r.UserBookID == 0 || r.UserID == 0 || r.WorkID == 0 || !r.Outcome.Valid() || r.DNFPercent > 100 ||
+	if r.UserBookID == 0 || r.UserID == 0 || r.WorkID == 0 || !r.Outcome.Valid() || !r.DNFKind.Valid() || !r.Rating.Valid() || r.DNFPercent > 100 ||
 		!r.StartedDate.Valid() || !r.EndedDate.Valid() ||
 		(r.StartedDate != 0 && r.EndedDate != 0 && r.EndedDate < r.StartedDate) {
-		return errors.New("invalid read-through book, owner, work, outcome, DNF percentage, or dates")
+		return errors.New("invalid read-through book, owner, work, outcome, DNF kind/percentage, rating, or dates")
 	}
 	return nil
 }
@@ -620,6 +719,13 @@ func (r ReadThrough) Validate() error {
 func (p ProgressLog) Validate() error {
 	if p.ReadThroughID == 0 || !p.Unit.Valid() || (p.Unit == UnitPercent && p.Value > 100) {
 		return errors.New("invalid progress parent, unit, or value")
+	}
+	return nil
+}
+
+func (n ProgressNote) Validate() error {
+	if !n.Kind.Valid() || n.AnchorUnit > UnitAudioSeconds {
+		return errors.New("invalid progress note kind or anchor unit")
 	}
 	return nil
 }

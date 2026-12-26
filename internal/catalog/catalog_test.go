@@ -2584,3 +2584,61 @@ func TestOLArchiveReviewRegressions(t *testing.T) {
 		}
 	})
 }
+
+func TestAnnotateExcludesSoftDeletedBooks(t *testing.T) {
+	c, st, svc, alice, _ := setup(t, Options{DisableRemote: true})
+	live := checked(st.PutWork(model.Work{Title: "Signal Live", Authors: []string{"Alice Author"}}))(t)
+	trashed := checked(st.PutWork(model.Work{Title: "Signal Trashed", Authors: []string{"Alice Author"}}))(t)
+	trashedEd := checked(st.PutEdition(model.Edition{WorkID: trashed.ID, Title: "Signal Trashed", ISBN13: "9780140449136"}))(t)
+
+	_ = checked(svc.AddBook(alice, service.AddBookInput{WorkID: live.ID, Status: model.StatusReading}))(t)
+	_ = checked(svc.AddBook(alice, service.AddBookInput{WorkID: trashed.ID, EditionID: trashedEd.ID, Status: model.StatusFinished}))(t)
+	ok(t, svc.RemoveBook(alice, trashed.ID, false))
+
+	var deletedAt int64
+	ok(t, st.ViewLibrary(alice, func(v store.LibraryView) error {
+		b, found := v.GetBook(trashed.ID)
+		if !found {
+			t.Fatalf("expected trashed book %d to remain soft-deleted in store", trashed.ID)
+		}
+		deletedAt = b.DeletedAt
+		return nil
+	}))
+	if deletedAt == 0 {
+		t.Fatal("expected soft-deleted book DeletedAt > 0")
+	}
+
+	got := checked(c.SearchCombined(t.Context(), alice, "Signal", SearchOptions{LocalOnly: true}))(t)
+	byID := make(map[uint32]SearchHit, len(got.Hits))
+	for _, h := range got.Hits {
+		byID[h.Work.ID] = h
+	}
+	if len(byID) != 2 {
+		t.Fatalf("expected 2 search hits, got %+v", got.Hits)
+	}
+	if h := byID[live.ID]; !h.InLibrary || h.UserStatus != model.StatusReading {
+		t.Fatalf("live book hit = %+v, want InLibrary=true Status=%v", h, model.StatusReading)
+	}
+	if h := byID[trashed.ID]; h.InLibrary || h.UserStatus != 0 {
+		t.Fatalf("trashed book hit = %+v, want InLibrary=false Status=0", h)
+	}
+
+	isbnGot := checked(c.SearchCombined(t.Context(), alice, trashedEd.ISBN13, SearchOptions{LocalOnly: true}))(t)
+	if len(isbnGot.Hits) != 1 || isbnGot.Hits[0].InLibrary || isbnGot.Hits[0].UserStatus != 0 {
+		t.Fatalf("trashed ISBN hit = %+v, want single hit with InLibrary=false Status=0", isbnGot.Hits)
+	}
+
+	ann := checked(c.annotate(alice, []SearchHit{{Work: live}, {Work: trashed}}))(t)
+	if !ann.Hits[0].InLibrary || ann.Hits[0].UserStatus != model.StatusReading {
+		t.Fatalf("annotate live hit = %+v, want InLibrary=true Status=%v", ann.Hits[0], model.StatusReading)
+	}
+	if ann.Hits[1].InLibrary || ann.Hits[1].UserStatus != 0 {
+		t.Fatalf("annotate trashed hit = %+v, want InLibrary=false Status=0", ann.Hits[1])
+	}
+
+	ok(t, svc.RestoreBook(alice, trashed.ID))
+	restored := checked(c.SearchCombined(t.Context(), alice, trashedEd.ISBN13, SearchOptions{LocalOnly: true}))(t)
+	if len(restored.Hits) != 1 || !restored.Hits[0].InLibrary || restored.Hits[0].UserStatus != model.StatusFinished {
+		t.Fatalf("restored ISBN hit = %+v, want InLibrary=true Status=%v", restored.Hits, model.StatusFinished)
+	}
+}

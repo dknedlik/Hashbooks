@@ -54,7 +54,11 @@ type StatsView struct {
 	ReadingCount                         uint32
 	PausedCount                          uint32
 	DNFCount                             uint32
+	SoftDNFCount                         uint32
+	HardDNFCount                         uint32
 	OwnedCount                           uint32
+	FavoriteCount                        uint32
+	UnclassifiedMoodCount                uint32
 	AvgDaysToFinish                      float64
 	GoalProgress                         *GoalProgress
 	AvailableYears                       []int
@@ -119,6 +123,8 @@ func (s *Service) GetStats(userID uint32, f StatsFilter) (StatsView, error) {
 		if len(entry.reads) == 0 && f.Year == 0 && facets && (f.Format == 0 || b.Edition.Format == f.Format) {
 			formats = 1 << b.Edition.Format
 		}
+		var latestDNF, latestAnyDNF model.ReadThrough
+		var hasMatchingDNF, hasAnyDNF bool
 		for _, r := range entry.reads {
 			startYear, endYear := int(r.StartedDate)/10000, int(r.EndedDate)/10000
 			addYear(startYear)
@@ -135,7 +141,12 @@ func (s *Service) GetStats(userID uint32, f StatsFilter) (StatsView, error) {
 				sortLogs(r.ProgressLogs)
 			}
 			var prevPages, prevSeconds float64
+			hasProgress := false
 			for _, p := range r.ProgressLogs {
+				if p.Unit == model.UnitAnnotation {
+					continue
+				}
+				hasProgress = true
 				at := time.Unix(p.LoggedAt, 0).UTC()
 				addYear(at.Year())
 				if !matches {
@@ -147,6 +158,18 @@ func (s *Service) GetStats(userID uint32, f StatsFilter) (StatsView, error) {
 					credit(at, false, max(0, pageAmount-prevPages), max(0, audioAmount-prevSeconds))
 				}
 				prevPages, prevSeconds = pageAmount, audioAmount
+			}
+			if r.Outcome == model.OutcomeDNF {
+				if !hasAnyDNF || r.EndedDate > latestAnyDNF.EndedDate || (r.EndedDate == latestAnyDNF.EndedDate && r.ID > latestAnyDNF.ID) {
+					latestAnyDNF = r.ReadThrough
+					hasAnyDNF = true
+				}
+				if matches && (f.Year == 0 || (r.EndedDate != 0 && inYear(ended)) || (r.EndedDate == 0 && readInYear)) {
+					if !hasMatchingDNF || r.EndedDate > latestDNF.EndedDate || (r.EndedDate == latestDNF.EndedDate && r.ID > latestDNF.ID) {
+						latestDNF = r.ReadThrough
+						hasMatchingDNF = true
+					}
+				}
 			}
 			if !matches {
 				continue
@@ -171,7 +194,7 @@ func (s *Service) GetStats(userID uint32, f StatsFilter) (StatsView, error) {
 				}
 			}
 			var pageAmount, audioAmount float64
-			if len(r.ProgressLogs) == 0 && r.Outcome != model.OutcomeInProgress {
+			if !hasProgress && r.Outcome != model.OutcomeInProgress {
 				pageAmount, audioAmount = readCompletionAmounts(r.ReadThrough, pages, seconds)
 			}
 			credit(ended, finished, pageAmount, audioAmount)
@@ -190,9 +213,25 @@ func (s *Service) GetStats(userID uint32, f StatsFilter) (StatsView, error) {
 				out.PausedCount++
 			case model.StatusDNF:
 				out.DNFCount++
+				dnfRead := latestDNF
+				if !hasMatchingDNF {
+					dnfRead = latestAnyDNF
+				}
+				switch dnfRead.DNFKind {
+				case model.DNFSoft:
+					out.SoftDNFCount++
+				case model.DNFHard:
+					out.HardDNFCount++
+				}
 			}
 			if b.UserBook.OwnedFormats != 0 {
 				out.OwnedCount++
+			}
+			if b.UserBook.Favorite {
+				out.FavoriteCount++
+			}
+			if b.EffectiveMoods == 0 {
+				out.UnclassifiedMoodCount++
 			}
 		}
 		if formats == 0 {

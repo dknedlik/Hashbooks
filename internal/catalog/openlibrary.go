@@ -145,7 +145,7 @@ func (c *Catalog) annotate(userID uint32, hits []SearchHit) (SearchResults, erro
 	}
 	err := c.st.ViewLibrary(userID, func(v store.LibraryView) error {
 		for i := range hits {
-			if b, ok := v.GetBook(hits[i].Work.ID); ok {
+			if b, ok := v.GetBook(hits[i].Work.ID); ok && b.DeletedAt == 0 {
 				hits[i].InLibrary, hits[i].UserStatus = true, b.Status
 			}
 		}
@@ -483,6 +483,7 @@ type olBook struct {
 	Title        string
 	Subtitle     string
 	Description  json.RawMessage
+	Notes        json.RawMessage
 	Subjects     []string
 	Authors      []olAuthor
 	Works        []olKey
@@ -1084,11 +1085,94 @@ func (c *Catalog) ListRemoteEditions(ctx context.Context, workKey string, limit 
 }
 
 var (
-	formatSuffix = regexp.MustCompile(`(?i)\s*\[(sound recording|electronic resource)\]\s*$`)
-	yearPattern  = regexp.MustCompile(`\b[0-9]{4}\b`)
-	audioHours   = regexp.MustCompile(`(?i)\b([0-9]+)\s*h(?:ours?|rs?)?\b(?:[[:space:]]*([0-9]+)\s*m(?:in(?:ute)?s?)?\b)?`)
-	audioMinutes = regexp.MustCompile(`(?i)\b([0-9]+)\s*m(?:in(?:ute)?s?)?\b`)
+	formatSuffix        = regexp.MustCompile(`(?i)\s*\[(sound recording|electronic resource)\]\s*$`)
+	yearPattern         = regexp.MustCompile(`\b[0-9]{4}\b`)
+	audioHours          = regexp.MustCompile(`(?i)\b([0-9]+)\s*h(?:ours?|rs?)?\b(?:[[:space:]]*([0-9]+)\s*m(?:in(?:ute)?s?)?\b)?`)
+	audioMinutes        = regexp.MustCompile(`(?i)\b([0-9]+)\s*m(?:in(?:ute)?s?)?\b`)
+	reNotAbridged       = regexp.MustCompile(`(?i)\bnot\s+(?:an?\s+)?abridged\b`)
+	reUnabridgedWord    = regexp.MustCompile(`(?i)(?:^|[^a-z])(?:un-?abridged|non-?abridged)(?:$|[^a-z])`)
+	reAbridgedWord      = regexp.MustCompile(`(?i)(?:^|[^a-z-])abridged(?:$|[^a-z])`)
+	reTitleAbridgedTag  = regexp.MustCompile(`(?i)[\(\[]\s*(un-?abridged|non-?abridged|abridged)(?:\s+(?:edition|version|audiobook|audio|recording|text))?\s*[\)\]]`)
+	reTitleAbridgedTail = regexp.MustCompile(`(?i)(?:[-–—:]|,)\s*(un-?abridged|non-?abridged|abridged)\s+(?:edition|version|audiobook|audio|recording)\s*$`)
+	reExactAbridgedNote = regexp.MustCompile(`(?i)^(un-?abridged|non-?abridged|abridged)(?:\s+(?:edition|version|audiobook|audio|text|recording))?$`)
 )
+
+func abridgedTokenState(tok string) model.AbridgedState {
+	if strings.EqualFold(tok, "abridged") {
+		return model.AbridgedYes
+	}
+	return model.AbridgedUnabridged
+}
+
+// detectAbridgedMetadata conservatively classifies short edition format strings
+// (e.g. Open Library physical_format, CSV Binding/Format). Negations or
+// conflicting signals return AbridgedUnknown.
+func detectAbridgedMetadata(s string) model.AbridgedState {
+	s = model.NormalizeWhitespace(s)
+	if s == "" || reNotAbridged.MatchString(s) {
+		return model.AbridgedUnknown
+	}
+	hasUnabridged := reUnabridgedWord.MatchString(s)
+	hasAbridged := reAbridgedWord.MatchString(s)
+	switch {
+	case hasAbridged && hasUnabridged:
+		return model.AbridgedUnknown
+	case hasUnabridged:
+		return model.AbridgedUnabridged
+	case hasAbridged:
+		return model.AbridgedYes
+	default:
+		return model.AbridgedUnknown
+	}
+}
+
+// detectAbridgedTitle only reads explicit parenthetical/bracketed qualifiers or
+// trailing edition labels so book titles like "An Abridged History" stay unknown.
+func detectAbridgedTitle(title string) model.AbridgedState {
+	title = model.NormalizeWhitespace(title)
+	if title == "" {
+		return model.AbridgedUnknown
+	}
+	result := model.AbridgedUnknown
+	for _, m := range reTitleAbridgedTag.FindAllStringSubmatch(title, -1) {
+		result = mergeAbridgedStates(result, abridgedTokenState(m[1]))
+		if result == model.AbridgedUnknown {
+			return model.AbridgedUnknown
+		}
+	}
+	if m := reTitleAbridgedTail.FindStringSubmatch(title); m != nil {
+		result = mergeAbridgedStates(result, abridgedTokenState(m[1]))
+	}
+	return result
+}
+
+// detectAbridgedExactNote only classifies standalone edition notes/descriptions
+// like "Abridged." or "Unabridged edition." to avoid false positives in prose.
+func detectAbridgedExactNote(s string) model.AbridgedState {
+	s = strings.TrimRight(model.NormalizeWhitespace(s), ".!")
+	if s == "" {
+		return model.AbridgedUnknown
+	}
+	if m := reExactAbridgedNote.FindStringSubmatch(s); m != nil {
+		return abridgedTokenState(m[1])
+	}
+	return model.AbridgedUnknown
+}
+
+func mergeAbridgedStates(states ...model.AbridgedState) model.AbridgedState {
+	result := model.AbridgedUnknown
+	for _, s := range states {
+		if s == model.AbridgedUnknown {
+			continue
+		}
+		if result == model.AbridgedUnknown {
+			result = s
+		} else if result != s {
+			return model.AbridgedUnknown
+		}
+	}
+	return result
+}
 
 func (raw olBook) edition(isbn string) model.Edition {
 	format := bookFormat(raw.PhysicalFormat)
@@ -1097,6 +1181,12 @@ func (raw olBook) edition(isbn string) model.Edition {
 	}
 	ed := model.Edition{
 		Title: model.NormalizeWhitespace(formatSuffix.ReplaceAllString(raw.Title, "")), Format: format,
+		Abridged: mergeAbridgedStates(
+			detectAbridgedMetadata(raw.PhysicalFormat),
+			detectAbridgedTitle(raw.Title),
+			detectAbridgedExactNote(description(raw.Notes)),
+			detectAbridgedExactNote(description(raw.Description)),
+		),
 		OpenLibraryKey: model.NormalizeOLEditionKey(raw.Key), OpenLibraryCoverID: firstCover(raw.Covers),
 		PublishYear: year(raw.PublishDate), PageCount: raw.Pages, AudioSeconds: audioDuration(raw.Pagination),
 	}

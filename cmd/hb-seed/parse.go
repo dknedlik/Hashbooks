@@ -1338,3 +1338,12 @@ func olArchiveFormatToModel(f uint8) model.Format {
 		return model.FormatUnknown
 	}
 }
+
+// olArchiveAbridgedToModel maps OLA1's lossy boolean (only written when true)
+// into the tri-state domain enum without ever fabricating AbridgedUnabridged.
+func olArchiveAbridgedToModel(abridged bool) model.AbridgedState {
+	if abridged {
+		return model.AbridgedYes
+	}
+	return model.AbridgedUnknown
+}

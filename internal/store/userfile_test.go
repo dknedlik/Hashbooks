@@ -24,7 +24,7 @@ func buildRichUserLibrary(userID uint32) *userLibrary {
 		byWork:         make(map[uint32]uint32),
 		bookText:       make(map[uint32]model.UserBookText),
 		reasons:        make(map[uint32]string),
-		notes:          make(map[uint32]string),
+		notes:          make(map[uint32]model.ProgressNote),
 		shelves:        make(map[uint8]model.UserShelf),
 		nextSmartShelf: 7, // intentionally higher than max surviving smart shelf ID (5)
 		rows:           make(map[uint32]map[uint32]model.ImportRow),
@@ -75,7 +75,7 @@ func buildRichUserLibrary(userID uint32) *userLibrary {
 		UserBookID: 7, ReviewText: "Sharp pacing.", PrivateNotes: "Re-read ch. 3", ContentWarningNote: "Spoilers",
 	}
 	lib.reasons[99] = "Narrator mismatch"
-	lib.notes[500] = "Stopped near part two"
+	lib.notes[500] = model.ProgressNote{Kind: model.NoteQuote, Location: "p. 112", Text: "Stopped near part two"}
 
 	lib.shelves[0] = model.UserShelf{Slot: 0, Name: "Favorites"}
 	lib.shelves[63] = model.UserShelf{Slot: 63, Name: "翻訳"}
@@ -108,7 +108,7 @@ func buildLargeUserLibrary(userID uint32, nBooks int) *userLibrary {
 		byWork:    make(map[uint32]uint32, nBooks),
 		bookText:  make(map[uint32]model.UserBookText, nBooks/5+1),
 		reasons:   make(map[uint32]string, nBooks/5+1),
-		notes:     make(map[uint32]string, nBooks/5+1),
+		notes:     make(map[uint32]model.ProgressNote, nBooks/5+1),
 		shelves:   make(map[uint8]model.UserShelf, 8),
 		rows:      make(map[uint32]map[uint32]model.ImportRow, 4),
 		bookReads: children{ends: make([]childEnds, 1, nBooks+1), next: make([]uint32, 1, nBooks*2+1)},
@@ -148,7 +148,7 @@ func buildLargeUserLibrary(userID uint32, nBooks int) *userLibrary {
 				lIdx := uint32(len(lib.logs) - 1)
 				lib.readLogs.append(rIdx, lIdx)
 				if logID%15 == 0 {
-					lib.notes[logID] = "Good chapter"
+					lib.notes[logID] = model.ProgressNote{Text: "Good chapter"}
 				}
 			}
 		}
@@ -591,10 +591,10 @@ func TestUserGenCorruptionMatrix(t *testing.T) {
 		{opUserBookText, &bookTextRecord{user: 1, UserBookText: model.UserBookText{UserBookID: 1, ReviewText: "x"}}},
 	}), 1, 1, 0, 0, 0, 0, nil)
 	checkCorrupt("orphan_reason", buildPZU1Bytes(t, 1, 1, 1, 0, 0, 0, 0, 0, 0, []rec{
-		{opReadThroughReason, &libraryNote{user: 1, id: 1, text: "why"}},
+		{opReadThroughReason, &dnfReasonRecord{user: 1, id: 1, text: "why"}},
 	}), 1, 1, 0, 0, 0, 0, nil)
 	checkCorrupt("orphan_note", buildPZU1Bytes(t, 1, 1, 1, 0, 0, 0, 0, 0, 0, []rec{
-		{opProgressNote, &libraryNote{user: 1, id: 1, text: "note"}},
+		{opProgressNote, &progressNoteRecord{user: 1, id: 1, note: model.ProgressNote{Text: "note"}}},
 	}), 1, 1, 0, 0, 0, 0, nil)
 	checkCorrupt("orphan_import_row", buildPZU1Bytes(t, 1, 1, 1, 0, 0, 0, 0, 0, 0, []rec{
 		{opImportRow, &model.ImportRow{JobID: 1, RowIndex: 0, UserID: 1, Status: model.ImportRowPending}},
@@ -716,9 +716,12 @@ func assertDecodedUserLibConsistent(t *testing.T, lib *userLibrary, desc userGen
 			t.Fatalf("orphan reason %d", id)
 		}
 	}
-	for id, txt := range lib.notes {
-		if txt == "" {
+	for id, note := range lib.notes {
+		if !hasProgressNote(note) {
 			t.Fatalf("empty note[%d]", id)
+		}
+		if err := note.Validate(); err != nil {
+			t.Fatalf("invalid note[%d]: %v", id, err)
 		}
 		if _, ok := lib.logIndex(id); !ok {
 			t.Fatalf("orphan note %d", id)
@@ -947,8 +950,8 @@ func FuzzUserLibraryFileLoad(f *testing.F) {
 		{opLog, mustEnc(&logRecord{ProgressLog: l1, user: 1})},
 	}), true)
 	f.Add(rawPZU(0, 0, 0, 0, 0, 0, []rawRec{{opUserBookText, mustEnc(&bookTextRecord{user: 1, UserBookText: model.UserBookText{UserBookID: 99, ReviewText: "orphan"}})}}), true)
-	f.Add(rawPZU(0, 0, 0, 0, 0, 0, []rawRec{{opReadThroughReason, mustEnc(&libraryNote{user: 1, id: 99, text: "orphan"})}}), true)
-	f.Add(rawPZU(0, 0, 0, 0, 0, 0, []rawRec{{opProgressNote, mustEnc(&libraryNote{user: 1, id: 99, text: "orphan"})}}), true)
+	f.Add(rawPZU(0, 0, 0, 0, 0, 0, []rawRec{{opReadThroughReason, mustEnc(&dnfReasonRecord{user: 1, id: 99, text: "orphan"})}}), true)
+	f.Add(rawPZU(0, 0, 0, 0, 0, 0, []rawRec{{opProgressNote, mustEnc(&progressNoteRecord{user: 1, id: 99, note: model.ProgressNote{Text: "orphan"}})}}), true)
 
 	f.Fuzz(func(t *testing.T, data []byte, repairCRC bool) {
 		var expUser uint32 = 1

@@ -161,8 +161,10 @@ func decodeBatchSubRecord(op byte, payload []byte) (any, uint32, error) {
 		rec = new(model.ReadThrough)
 	case opUserBookText:
 		rec = new(bookTextRecord)
-	case opReadThroughReason, opProgressNote:
-		rec = new(libraryNote)
+	case opReadThroughReason:
+		rec = new(dnfReasonRecord)
+	case opProgressNote:
+		rec = new(progressNoteRecord)
 	case opUserShelf, opDeleteUserShelf:
 		rec = new(shelfRecord)
 	case opSmartShelf:
@@ -219,8 +221,13 @@ func (c *codec) record(record any) {
 		c.fields(&v.user, &v.id, &v.at)
 	case *bookTextRecord:
 		c.fields(&v.user, &v.UserBookID, &v.ReviewText, &v.PrivateNotes, &v.ContentWarningNote)
-	case *libraryNote:
+	case *dnfReasonRecord:
 		c.fields(&v.user, &v.id, &v.text)
+	case *progressNoteRecord:
+		c.fields(&v.user, &v.id, &v.note.Text, (*uint8)(&v.note.Kind), &v.note.Location, (*uint8)(&v.note.AnchorUnit))
+		if c.decoding && v.note.Validate() != nil {
+			c.bad = true
+		}
 	case *shelfRecord:
 		c.fields(&v.user, &v.Slot, &v.Name)
 	case *smartShelfRecord:
@@ -274,7 +281,8 @@ func (c *codec) work(v *model.Work) {
 func (c *codec) edition(v *model.Edition) {
 	c.fields(&v.ID, &v.WorkID, (*uint8)(&v.Format), &v.ISBN13, &v.PageCount, &v.AudioSeconds,
 		&v.Title, &v.ISBN10, &v.ASIN, &v.OpenLibraryKey, &v.GoodreadsID,
-		&v.Publisher, &v.PublishYear, &v.Language, &v.CoverSHA256, &v.OpenLibraryCoverID, &v.Contributors)
+		&v.Publisher, &v.PublishYear, &v.Language, &v.CoverSHA256, &v.OpenLibraryCoverID, &v.Contributors,
+		(*uint8)(&v.Abridged))
 }
 
 func (c *codec) user(v *model.User) {
@@ -286,12 +294,14 @@ func (c *codec) book(v *model.UserBook) {
 	c.fields(&v.ID, &v.UserID, &v.WorkID, &v.EditionID, (*uint8)(&v.Status), (*uint8)(&v.Rating),
 		&v.MoodsOverridden, (*uint64)(&v.MoodOverrides), &v.PaceOverridden, (*uint8)(&v.PaceOverride),
 		&v.AddedAt, &v.UpdatedAt, &v.Shelves, (*uint8)(&v.OwnedFormats),
-		&v.FocusOverridden, (*uint8)(&v.FocusOverride), (*uint8)(&v.CharTraits), &v.ReviewHasSpoilers)
+		&v.FocusOverridden, (*uint8)(&v.FocusOverride), (*uint8)(&v.CharTraits), &v.ReviewHasSpoilers,
+		&v.Favorite, &v.DeletedAt, &v.FavoriteRank)
 }
 
 func (c *codec) read(v *model.ReadThrough) {
 	c.fields(&v.ID, &v.UserBookID, &v.UserID, &v.WorkID, &v.EditionID, (*uint8)(&v.Outcome),
-		(*int32)(&v.StartedDate), (*int32)(&v.EndedDate), &v.DNFPercent, &v.DNFPages)
+		(*int32)(&v.StartedDate), (*int32)(&v.EndedDate), &v.DNFPercent, &v.DNFPages,
+		(*uint8)(&v.DNFKind), (*uint8)(&v.Rating), &v.Reflection)
 }
 
 func (c *codec) log(v *model.ProgressLog) {
@@ -457,6 +467,10 @@ func (c *codec) fieldsUnique(fields ...any) {
 		c.fields(fields...)
 		return
 	}
+	if len(fields) > 64 {
+		c.bad = true
+		return
+	}
 	var seen uint64
 	for len(c.src) != 0 && !c.bad {
 		tag := int(c.src[0])
@@ -467,14 +481,12 @@ func (c *codec) fieldsUnique(fields ...any) {
 		}
 		c.src = rest
 		if tag <= len(fields) {
-			if tag <= 64 {
-				bit := uint64(1) << (tag - 1)
-				if seen&bit != 0 {
-					c.bad = true
-					return
-				}
-				seen |= bit
+			bit := uint64(1) << (tag - 1)
+			if seen&bit != 0 {
+				c.bad = true
+				return
 			}
+			seen |= bit
 			c.decodeField(fields[tag-1], value)
 		}
 	}
@@ -484,12 +496,14 @@ func (c *codec) bookUnique(v *model.UserBook) {
 	c.fieldsUnique(&v.ID, &v.UserID, &v.WorkID, &v.EditionID, (*uint8)(&v.Status), (*uint8)(&v.Rating),
 		&v.MoodsOverridden, (*uint64)(&v.MoodOverrides), &v.PaceOverridden, (*uint8)(&v.PaceOverride),
 		&v.AddedAt, &v.UpdatedAt, &v.Shelves, (*uint8)(&v.OwnedFormats),
-		&v.FocusOverridden, (*uint8)(&v.FocusOverride), (*uint8)(&v.CharTraits), &v.ReviewHasSpoilers)
+		&v.FocusOverridden, (*uint8)(&v.FocusOverride), (*uint8)(&v.CharTraits), &v.ReviewHasSpoilers,
+		&v.Favorite, &v.DeletedAt, &v.FavoriteRank)
 }
 
 func (c *codec) readUnique(v *model.ReadThrough) {
 	c.fieldsUnique(&v.ID, &v.UserBookID, &v.UserID, &v.WorkID, &v.EditionID, (*uint8)(&v.Outcome),
-		(*int32)(&v.StartedDate), (*int32)(&v.EndedDate), &v.DNFPercent, &v.DNFPages)
+		(*int32)(&v.StartedDate), (*int32)(&v.EndedDate), &v.DNFPercent, &v.DNFPages,
+		(*uint8)(&v.DNFKind), (*uint8)(&v.Rating), &v.Reflection)
 }
 
 func (c *codec) globalSeqUnique(v *globalSeqRecord) {
@@ -914,8 +928,10 @@ func (s *Store) applyColdPayload(op byte, c *codec, snapshot bool, lsn uint64) e
 		record = new(tokenRevocation)
 	case opUserBookText:
 		record = new(bookTextRecord)
-	case opReadThroughReason, opProgressNote:
-		record = new(libraryNote)
+	case opReadThroughReason:
+		record = new(dnfReasonRecord)
+	case opProgressNote:
+		record = new(progressNoteRecord)
 	case opUserShelf, opDeleteUserShelf:
 		record = new(shelfRecord)
 	case opSmartShelf:
@@ -957,15 +973,10 @@ func (s *Store) validColdSnapshotRecord(op byte, record any) bool {
 		return uint64(v.ID) == uint64(len(s.tokens))
 	case *bookTextRecord:
 		return exists(v.user, len(s.libs)) && s.libs[v.user].lib != nil && hasBookText(v.UserBookText) && s.libs[v.user].lib.bookText[v.UserBookID].UserBookID == 0
-	case *libraryNote:
-		if !exists(v.user, len(s.libs)) || s.libs[v.user].lib == nil || v.text == "" {
-			return false
-		}
-		lib := s.libs[v.user].lib
-		if op == opReadThroughReason {
-			return lib.reasons[v.id] == ""
-		}
-		return lib.notes[v.id] == ""
+	case *dnfReasonRecord:
+		return op == opReadThroughReason && exists(v.user, len(s.libs)) && s.libs[v.user].lib != nil && v.text != "" && s.libs[v.user].lib.reasons[v.id] == ""
+	case *progressNoteRecord:
+		return op == opProgressNote && exists(v.user, len(s.libs)) && s.libs[v.user].lib != nil && v.note.Validate() == nil && hasProgressNote(v.note) && !hasProgressNote(s.libs[v.user].lib.notes[v.id])
 	case *shelfRecord:
 		return op == opUserShelf && exists(v.user, len(s.libs)) && s.libs[v.user].lib != nil && s.libs[v.user].lib.shelves[v.Slot].Name == ""
 	case *smartShelfRecord:

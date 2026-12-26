@@ -470,6 +470,18 @@ func (s *Server) parseTemplates() error {
 		"hasMood": func(mask, bit model.MoodMask) bool {
 			return mask.Has(bit)
 		},
+		"moodBit": func(name string) model.MoodMask {
+			m, _ := model.ParseMood(name)
+			return m
+		},
+		"classificationSource": classificationSourceLabel,
+		"abridgedLabel":        abridgedLabel,
+		"dnfKindLabel":         dnfKindLabel,
+		"noteKindLabel":        noteKindLabel,
+		"anchorLabel":          anchorLabel,
+		"isAnnotation": func(u model.ProgressUnit) bool {
+			return u == model.UnitAnnotation
+		},
 		"hasShelf": func(mask uint64, slot uint8) bool {
 			return mask&(uint64(1)<<slot) != 0
 		},
@@ -577,6 +589,11 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /book/{id}/overrides", s.handleBookOverrides)
 	s.mux.HandleFunc("POST /book/{id}/shelves", s.handleBookShelves)
 	s.mux.HandleFunc("POST /book/{id}/edition", s.handleBookEdition)
+	s.mux.HandleFunc("POST /book/{id}/favorite", s.handleBookFavorite)
+	s.mux.HandleFunc("POST /book/{id}/remove", s.handleBookRemove)
+	s.mux.HandleFunc("POST /book/{id}/restore", s.handleBookRestore)
+	s.mux.HandleFunc("POST /book/{id}/read/{rid}", s.handleBookReadUpdate)
+	s.mux.HandleFunc("POST /book/{id}/note", s.handleBookNote)
 
 	// Discovery & Add
 	s.mux.HandleFunc("GET /add", s.handleAddGet)
@@ -614,6 +631,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /settings/link/complete", s.handleOAuthLinkCompletePost)
 	s.mux.HandleFunc("GET /settings/export.json", s.handleExportJSON)
 	s.mux.HandleFunc("GET /settings/export.csv", s.handleExportCSV)
+	s.mux.HandleFunc("GET /export/reads.csv", s.handleExportReadsCSV)
+	s.mux.HandleFunc("GET /export/notes.csv", s.handleExportNotesCSV)
 }
 
 // ServeHTTP applies global security headers, body limits, and rate limiting before routing.

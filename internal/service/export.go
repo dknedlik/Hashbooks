@@ -6,10 +6,16 @@ import (
 	"io"
 	"strconv"
 	"strings"
+	"time"
 
 	"hashbooks/internal/model"
 	"hashbooks/internal/store"
 )
+
+// ExportJSONOptions controls optional behavior for ExportJSONWithOptions.
+type ExportJSONOptions struct {
+	IncludeRemoved bool
+}
 
 type exportUser struct {
 	Key         string       `json:"key"`
@@ -27,12 +33,21 @@ type exportGoal struct {
 	AudioMinutes uint32 `json:"audio_minutes"`
 }
 
+type exportProgressLog struct {
+	ProgressResult
+	AnchorUnit *model.ProgressUnit `json:"anchor_unit,omitempty"`
+}
+
 func (s *Service) ExportJSON(userID uint32, w io.Writer) error {
+	return s.ExportJSONWithOptions(userID, w, ExportJSONOptions{})
+}
+
+func (s *Service) ExportJSONWithOptions(userID uint32, w io.Writer, opts ExportJSONOptions) error {
 	u, err := s.user(userID)
 	if err != nil {
 		return err
 	}
-	ids, shelves, smartShelves, err := s.exportBookIDs(userID)
+	ids, shelves, smartShelves, err := s.exportBookIDs(userID, opts.IncludeRemoved)
 	if err != nil {
 		return err
 	}
@@ -73,7 +88,7 @@ func (s *Service) ExportJSON(userID uint32, w io.Writer) error {
 	}
 	index := 0
 	for start := 0; start < len(ids); start += 64 {
-		entries, err := s.exportBookChunk(userID, ids[start:min(start+64, len(ids))], true, true)
+		entries, err := s.exportBookChunk(userID, ids[start:min(start+64, len(ids))], true, true, opts.IncludeRemoved)
 		if err != nil {
 			return err
 		}
@@ -117,7 +132,14 @@ func (s *Service) ExportJSON(userID uint32, w io.Writer) error {
 							return err
 						}
 					}
-					if err := enc.Encode(progressView(p.ProgressLog, p.Note, b.Work, edition)); err != nil {
+					noteRec := model.ProgressNote{Kind: p.NoteKind, AnchorUnit: p.AnchorUnit, Location: p.Location, Text: p.Note}
+					pv := progressView(p.ProgressLog, noteRec, b.Work, edition)
+					outLog := exportProgressLog{ProgressResult: pv}
+					if p.Unit == model.UnitAnnotation {
+						au := pv.AnchorUnit
+						outLog.AnchorUnit = &au
+					}
+					if err := enc.Encode(outLog); err != nil {
 						return err
 					}
 				}
@@ -150,7 +172,7 @@ func encodeObjectStart(w io.Writer, value any, next string) error {
 }
 
 func (s *Service) ExportCSV(userID uint32, w io.Writer) error {
-	ids, shelves, _, err := s.exportBookIDs(userID)
+	ids, shelves, _, err := s.exportBookIDs(userID, false)
 	if err != nil {
 		return err
 	}
@@ -166,7 +188,7 @@ func (s *Service) ExportCSV(userID uint32, w io.Writer) error {
 		return err
 	}
 	for start := 0; start < len(ids); start += 64 {
-		entries, err := s.exportBookChunk(userID, ids[start:min(start+64, len(ids))], true, false)
+		entries, err := s.exportBookChunk(userID, ids[start:min(start+64, len(ids))], true, false, false)
 		if err != nil {
 			return err
 		}
@@ -271,25 +293,182 @@ func safeCSVCell(s string) string {
 	return s
 }
 
-func (s *Service) exportBookIDs(userID uint32) ([]uint32, []model.UserShelf, []model.SmartShelf, error) {
+// ExportReadsCSV writes one normalized CSV row per ReadThrough belonging to
+// live (non-removed) books in userID's library. Every cell is sanitized via safeCSVCell.
+func (s *Service) ExportReadsCSV(userID uint32, w io.Writer) error {
+	ids, _, _, err := s.exportBookIDs(userID, false)
+	if err != nil {
+		return err
+	}
+	out := csv.NewWriter(w)
+	out.UseCRLF = true
+	if err := out.Write([]string{
+		"work_id", "title", "authors", "edition_id", "isbn13", "format", "abridged",
+		"read_through_id", "outcome", "dnf_kind", "dnf_percent", "dnf_pages",
+		"dnf_reason", "started_date", "ended_date", "rating", "reflection",
+	}); err != nil {
+		return err
+	}
+	formatNames := [...]string{"unknown", "print", "ebook", "audiobook", "hardcover", "paperback"}
+	outcomeNames := [...]string{"in_progress", "finished", "dnf"}
+	for start := 0; start < len(ids); start += 64 {
+		entries, err := s.exportBookChunk(userID, ids[start:min(start+64, len(ids))], true, false, false)
+		if err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			b := s.summary(entry.book)
+			authors := strings.Join(b.Work.Authors, ", ")
+			for _, r := range entry.reads {
+				var ed model.Edition
+				edIDStr := ""
+				if r.EditionID != 0 {
+					edIDStr = strconv.FormatUint(uint64(r.EditionID), 10)
+					ed, _ = s.st.GetEdition(r.EditionID)
+				}
+				dnfKind := ""
+				dnfPercent := ""
+				dnfPages := ""
+				if r.Outcome == model.OutcomeDNF {
+					if r.DNFKind != model.DNFUnspecified {
+						dnfKind = r.DNFKind.String()
+					}
+					if r.DNFPercent != 0 {
+						dnfPercent = strconv.Itoa(int(r.DNFPercent))
+					}
+					if r.DNFPages != 0 {
+						dnfPages = strconv.FormatUint(uint64(r.DNFPages), 10)
+					}
+				}
+				rating := ""
+				if r.Rating != 0 {
+					rating = r.Rating.String()
+				}
+				record := []string{
+					strconv.FormatUint(uint64(b.Work.ID), 10),
+					b.Work.Title,
+					authors,
+					edIDStr,
+					ed.ISBN13,
+					formatNames[ed.Format],
+					ed.Abridged.String(),
+					strconv.FormatUint(uint64(r.ID), 10),
+					outcomeNames[r.Outcome],
+					dnfKind,
+					dnfPercent,
+					dnfPages,
+					r.DNFReason,
+					r.StartedDate.String(),
+					r.EndedDate.String(),
+					rating,
+					r.Reflection,
+				}
+				for i := range record {
+					record[i] = safeCSVCell(record[i])
+				}
+				if err := out.Write(record); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	out.Flush()
+	return out.Error()
+}
+
+// ExportNotesCSV writes one normalized CSV row per ProgressNote belonging to
+// live (non-removed) books in userID's library. Every cell is sanitized via safeCSVCell.
+func (s *Service) ExportNotesCSV(userID uint32, w io.Writer) error {
+	ids, _, _, err := s.exportBookIDs(userID, false)
+	if err != nil {
+		return err
+	}
+	out := csv.NewWriter(w)
+	out.UseCRLF = true
+	if err := out.Write([]string{
+		"work_id", "title", "authors", "read_through_id", "log_id",
+		"logged_at", "anchor_unit", "anchor_value", "kind", "location", "text",
+	}); err != nil {
+		return err
+	}
+	for start := 0; start < len(ids); start += 64 {
+		entries, err := s.exportBookChunk(userID, ids[start:min(start+64, len(ids))], true, true, false)
+		if err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			b := s.summary(entry.book)
+			authors := strings.Join(b.Work.Authors, ", ")
+			for _, r := range entry.reads {
+				sortLogs(r.ProgressLogs)
+				for _, p := range r.ProgressLogs {
+					if p.Note == "" && p.Location == "" && p.NoteKind == model.NoteThought && p.AnchorUnit == model.UnitPages {
+						continue
+					}
+					anchorUnit := p.Unit
+					if p.Unit == model.UnitAnnotation {
+						anchorUnit = p.AnchorUnit
+					}
+					anchorUnitStr := ""
+					if p.Unit != model.UnitAnnotation || p.Value != 0 || p.AnchorUnit != model.UnitPages {
+						anchorUnitStr = anchorUnit.String()
+					}
+					anchor := ""
+					if p.Value != 0 {
+						anchor = strconv.FormatUint(uint64(p.Value), 10)
+					}
+					record := []string{
+						strconv.FormatUint(uint64(b.Work.ID), 10),
+						b.Work.Title,
+						authors,
+						strconv.FormatUint(uint64(r.ID), 10),
+						strconv.FormatUint(uint64(p.ID), 10),
+						time.Unix(p.LoggedAt, 0).UTC().Format(time.RFC3339),
+						anchorUnitStr,
+						anchor,
+						p.NoteKind.String(),
+						p.Location,
+						p.Note,
+					}
+					for i := range record {
+						record[i] = safeCSVCell(record[i])
+					}
+					if err := out.Write(record); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+	out.Flush()
+	return out.Error()
+}
+
+func (s *Service) exportBookIDs(userID uint32, includeRemoved bool) ([]uint32, []model.UserShelf, []model.SmartShelf, error) {
 	var ids []uint32
 	var shelves []model.UserShelf
 	var smartShelves []model.SmartShelf
 	err := s.st.ViewLibrary(userID, func(v store.LibraryView) error {
 		shelves = v.Shelves()
 		smartShelves = v.SmartShelves()
-		v.Books(func(b model.UserBook) bool { ids = append(ids, b.ID); return true })
+		v.Books(func(b model.UserBook) bool {
+			if !includeRemoved && !isLiveBook(b) {
+				return true
+			}
+			ids = append(ids, b.ID)
+			return true
+		})
 		return nil
 	})
 	return ids, shelves, smartShelves, err
 }
 
-func (s *Service) exportBookChunk(userID uint32, ids []uint32, reads, logs bool) ([]libraryBook, error) {
+func (s *Service) exportBookChunk(userID uint32, ids []uint32, reads, logs, includeRemoved bool) ([]libraryBook, error) {
 	books := make([]libraryBook, 0, len(ids))
 	err := s.st.ViewLibrary(userID, func(v store.LibraryView) error {
 		for _, id := range ids {
 			b, ok := v.GetBookByID(id)
-			if !ok {
+			if !ok || (!includeRemoved && !isLiveBook(b)) {
 				continue
 			}
 			books = append(books, copyBook(v, b, logs, true))

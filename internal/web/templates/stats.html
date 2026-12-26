@@ -52,6 +52,15 @@
     </div>
   </section>
 
+  <section class="card" aria-label="Library classification and DNF summary">
+    <p class="small muted">
+      Favorites: <strong>{{.Stats.FavoriteCount}}</strong> &middot;
+      Soft DNF: <strong>{{.Stats.SoftDNFCount}}</strong> &middot;
+      Hard DNF: <strong>{{.Stats.HardDNFCount}}</strong> &middot;
+      Unclassified mood: <strong>{{.Stats.UnclassifiedMoodCount}}</strong>
+    </p>
+  </section>
+
   <section id="stats-charts" class="stats-charts-slot" aria-label="Reading charts">
     {{if .Stats.GoalProgress}}
       <div class="card">

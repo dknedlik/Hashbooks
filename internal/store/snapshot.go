@@ -1000,10 +1000,10 @@ func (s *Store) writeLibrarySnapshot(w *snapshotWriter) {
 			w.record(opUserBookText, &bookTextRecord{id, lib.bookText[key]})
 		}
 		for _, key := range slices.Sorted(maps.Keys(lib.reasons)) {
-			w.record(opReadThroughReason, &libraryNote{id, key, lib.reasons[key]})
+			w.record(opReadThroughReason, &dnfReasonRecord{user: id, id: key, text: lib.reasons[key]})
 		}
 		for _, key := range slices.Sorted(maps.Keys(lib.notes)) {
-			w.record(opProgressNote, &libraryNote{id, key, lib.notes[key]})
+			w.record(opProgressNote, &progressNoteRecord{user: id, id: key, note: lib.notes[key]})
 		}
 		for _, shelf := range lib.listShelves() {
 			w.record(opUserShelf, &shelfRecord{id, shelf})

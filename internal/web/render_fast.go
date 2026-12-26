@@ -62,6 +62,7 @@ type shelfPageData struct {
 	PageSize        int
 	ShowAll         bool
 	ShowAllCapped   bool
+	IsTrash         bool
 	Tabs            []statusTab
 	Shelves         []model.UserShelf
 	SmartShelves    []model.SmartShelf
@@ -152,6 +153,9 @@ func writeShelfHrefBase(buf *bytes.Buffer, p shelfQueryParams, k1, v1, k2, v2 st
 	if k1 != "" && k1 != "sort" && k1 != "show" && k1 != "smart" {
 		if k1 != "page" {
 			p.Smart = ""
+		}
+		if p.Show == "removed" {
+			p.Show = ""
 		}
 	}
 	if p.Smart != "" && k1 == "" && page >= 1 {
@@ -390,13 +394,22 @@ func renderShelfFast(w http.ResponseWriter, data *shelfPageData) {
 
 	buf.WriteString(`<div class="row-between">
   <h1>`)
-	if data.ActiveSmartName != "" {
+	if data.IsTrash {
+		buf.WriteString(`Trash`)
+	} else if data.ActiveSmartName != "" {
 		writeEscapedHTML(buf, data.ActiveSmartName)
 	} else {
 		buf.WriteString(`Your Shelf`)
 	}
 	buf.WriteString(`</h1>
-  <a class="btn btn-primary btn-sm" href="/add">+ Add book</a>
+  <div class="row">`)
+	if data.IsTrash {
+		buf.WriteString(`<a class="btn btn-sm" href="/shelf">Active shelf</a>`)
+	} else {
+		buf.WriteString(`<a class="btn btn-sm" href="/shelf?show=removed">Trash</a>`)
+		buf.WriteString(`<a class="btn btn-primary btn-sm" href="/add">+ Add book</a>`)
+	}
+	buf.WriteString(`</div>
 </div>`)
 	writeShelfTabs(buf, data)
 	writeShelfSmartBar(buf, data)
@@ -638,7 +651,11 @@ func writeShelfFilterBar(buf *bytes.Buffer, data *shelfPageData) {
 
 	sortVal := p.Sort
 	if sortVal == "" && p.Series == "" {
-		sortVal = "added_desc"
+		if data.IsTrash {
+			sortVal = "deleted_desc"
+		} else {
+			sortVal = "added_desc"
+		}
 	}
 	sortLabel := activeOptionLabel(data.Sorts, sortVal)
 	if sortVal == "" && p.Series != "" {
@@ -688,9 +705,16 @@ func writeShelfResults(w http.ResponseWriter, buf *bytes.Buffer, data *shelfPage
 		buf.WriteString(`<div class="book-grid">`)
 		for i := range data.Cards {
 			card := &data.Cards[i]
-			buf.WriteString(`<a class="book-card" href="/book/`)
-			writeUint(buf, uint64(card.Work.ID))
-			buf.WriteString(`"><div class="book-cover-frame">`)
+			if data.IsTrash {
+				buf.WriteString(`<div class="book-card">`)
+				buf.WriteString(`<a href="/book/`)
+				writeUint(buf, uint64(card.Work.ID))
+				buf.WriteString(`"><div class="book-cover-frame">`)
+			} else {
+				buf.WriteString(`<a class="book-card" href="/book/`)
+				writeUint(buf, uint64(card.Work.ID))
+				buf.WriteString(`"><div class="book-cover-frame">`)
+			}
 			if isSafeRelativeURL(card.CoverURL) {
 				buf.WriteString(`<img src="`)
 				writeEscapedHTML(buf, card.CoverURL)
@@ -721,15 +745,31 @@ func writeShelfResults(w http.ResponseWriter, buf *bytes.Buffer, data *shelfPage
 				buf.WriteString(formatRating(card.UserBook.Rating))
 				buf.WriteString(`</span>`)
 			}
+			if card.UserBook.Favorite {
+				buf.WriteString(`<span class="badge">Fav`)
+				if card.UserBook.FavoriteRank > 0 {
+					buf.WriteString(` #`)
+					writeUint(buf, uint64(card.UserBook.FavoriteRank))
+				}
+				buf.WriteString(`</span>`)
+			}
 			buf.WriteString(`</div>`)
-			if card.HasProgress {
+			if !data.IsTrash && card.HasProgress {
 				buf.WriteString(`<progress class="progress" value="`)
 				writeInt(buf, int64(card.ProgressPct))
 				buf.WriteString(`" max="100"></progress><span class="tiny muted">`)
 				writeEscapedHTML(buf, card.ProgressText)
 				buf.WriteString(`</span>`)
 			}
-			buf.WriteString(`</a>`)
+			if data.IsTrash {
+				buf.WriteString(`</a><form method="post" action="/book/`)
+				writeUint(buf, uint64(card.Work.ID))
+				buf.WriteString(`/restore"><input type="hidden" name="csrf" value="`)
+				writeEscapedHTML(buf, card.RestoreCSRF)
+				buf.WriteString(`"><input type="hidden" name="return" value="trash"><button class="btn btn-sm" type="submit">Restore</button></form></div>`)
+			} else {
+				buf.WriteString(`</a>`)
+			}
 			if w != nil && buf.Len() > shelfSpillThreshold {
 				if _, err := w.Write(buf.Bytes()); err != nil {
 					buf.Reset()

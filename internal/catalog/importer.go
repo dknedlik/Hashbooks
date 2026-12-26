@@ -695,6 +695,7 @@ func fallbackImportData(row model.ImportRow) importData {
 	data.Edition.Title = data.Work.Title
 	data.RawFormat = row.RawFormat
 	data.Edition.Format = bookFormat(row.RawFormat)
+	data.Edition.Abridged = detectAbridgedMetadata(row.RawFormat)
 	data.RawStatus = row.RawStatus
 	data.Reading.Book.Status = importStatus(row.RawStatus)
 	return data
@@ -1573,6 +1574,7 @@ func normalizeImport(source model.ImportSource, get func(string) string) importD
 	}
 	data.Edition.Title = data.Work.Title
 	data.Edition.Format = bookFormat(data.RawFormat)
+	data.Edition.Abridged = detectAbridgedMetadata(data.RawFormat)
 	data.Edition.PublishYear = year(yearPublished)
 	if data.Edition.Format != model.FormatAudiobook {
 		data.Edition.PageCount = number(pageCount)

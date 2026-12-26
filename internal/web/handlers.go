@@ -76,6 +76,14 @@ var (
 		{"rating_desc", "Highest Rated"},
 		{"title_asc", "Title A–Z"},
 	}
+	trashSortOptions = []optionItem{
+		{"deleted_desc", "Recently Deleted"},
+		{"added_desc", "Recently Added"},
+		{"updated_desc", "Recently Updated"},
+		{"finished_desc", "Recently Finished"},
+		{"rating_desc", "Highest Rated"},
+		{"title_asc", "Title A–Z"},
+	}
 )
 
 type ratingStep struct {
@@ -296,6 +304,124 @@ func scopeLabel(sc model.TokenScope) string {
 	return strings.Join(parts, ", ")
 }
 
+func classificationSourceLabel(src model.ClassificationSource) string {
+	switch src {
+	case model.ClassificationAIInferred:
+		return "AI-inferred"
+	case model.ClassificationCommunity:
+		return "Community"
+	case model.ClassificationCurated:
+		return "Curated"
+	default:
+		return ""
+	}
+}
+
+func abridgedLabel(a model.AbridgedState) string {
+	switch a {
+	case model.AbridgedUnabridged:
+		return "Unabridged"
+	case model.AbridgedYes:
+		return "Abridged"
+	default:
+		return ""
+	}
+}
+
+func dnfKindLabel(k model.DNFKind) string {
+	switch k {
+	case model.DNFHard:
+		return "Hard DNF"
+	case model.DNFSoft:
+		return "Soft DNF"
+	default:
+		return ""
+	}
+}
+
+func parseDNFKind(s string) (model.DNFKind, bool) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "unspecified":
+		return model.DNFUnspecified, true
+	case "hard":
+		return model.DNFHard, true
+	case "soft":
+		return model.DNFSoft, true
+	default:
+		return model.DNFUnspecified, false
+	}
+}
+
+func noteKindLabel(k model.NoteKind) string {
+	switch k {
+	case model.NoteQuote:
+		return "Quote"
+	default:
+		return "Thought"
+	}
+}
+
+func anchorLabel(u model.ProgressUnit, v uint32) string {
+	if v == 0 {
+		return ""
+	}
+	switch u {
+	case model.UnitPages:
+		return fmt.Sprintf("p. %d", v)
+	case model.UnitPercent:
+		return fmt.Sprintf("%d%%", v)
+	case model.UnitAudioSeconds:
+		return fmt.Sprintf("%ds", v)
+	default:
+		return ""
+	}
+}
+
+func parseNoteKind(s string) (model.NoteKind, bool) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "thought":
+		return model.NoteThought, true
+	case "quote":
+		return model.NoteQuote, true
+	default:
+		return model.NoteThought, false
+	}
+}
+
+func triStateKey(t model.TriState) string {
+	switch t {
+	case model.TriYes:
+		return "yes"
+	case model.TriNo:
+		return "no"
+	case model.TriComplicated:
+		return "complicated"
+	default:
+		return "unset"
+	}
+}
+
+func parseTriState(s string) (model.TriState, bool) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "unset":
+		return model.TriUnset, true
+	case "yes":
+		return model.TriYes, true
+	case "no":
+		return model.TriNo, true
+	case "complicated":
+		return model.TriComplicated, true
+	default:
+		return model.TriUnset, false
+	}
+}
+
+type charTraitField struct {
+	Name  string
+	Label string
+	Value string
+}
+
 // formatYear formats a signed int16 publication year safely for all values
 // including -32768 (widens to int before negation). Zero returns "".
 func formatYear(y int16) string {
@@ -361,6 +487,14 @@ func parseRatingInput(s string) (model.Rating, error) {
 	}
 	if v, err := strconv.Atoi(s); err == nil && !strings.Contains(s, ".") && v >= 0 && v <= 20 {
 		return model.Rating(v), nil
+	}
+	return model.ParseRating(s)
+}
+
+func parseStarRatingInput(s string) (model.Rating, error) {
+	s = strings.TrimSpace(s)
+	if s == "" || s == "0" || strings.EqualFold(s, "unrated") {
+		return 0, nil
 	}
 	return model.ParseRating(s)
 }
@@ -830,6 +964,7 @@ type shelfCard struct {
 	ProgressText string
 	CoverURL     string
 	StatusKey    string
+	RestoreCSRF  string
 }
 
 type statusTab struct {
@@ -1041,12 +1176,30 @@ func (s *Server) handleShelf(w http.ResponseWriter, r *http.Request) {
 	}
 
 	showParam := strings.ToLower(strings.TrimSpace(q.Get("show")))
-	showAll := showParam == "all"
+	isTrash := showParam == "removed"
+	showAll := !isTrash && showParam == "all"
 	showAllCapped := false
 	pageSize := defaultShelfPageSize
 	curPage := 1
 	totalPages := 1
-	if showAll {
+	if isTrash {
+		showParam = "removed"
+		filter.RemovedOnly = true
+		if filter.Sort == "" {
+			filter.Sort = "deleted_desc"
+		}
+		if rawPage := strings.TrimSpace(q.Get("page")); rawPage != "" {
+			if pv, err := strconv.Atoi(rawPage); err == nil && pv >= 1 {
+				curPage = pv
+			}
+		}
+		if curPage > 1 && curPage-1 > math.MaxInt/pageSize {
+			filter.Offset = math.MaxInt
+		} else {
+			filter.Offset = (curPage - 1) * pageSize
+		}
+		filter.Limit = pageSize
+	} else if showAll {
 		showParam = "all"
 		filter.Limit = maxShelfShowAll
 		filter.Offset = 0
@@ -1127,6 +1280,9 @@ func (s *Server) handleShelf(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := s.st.ViewLibrary(user.ID, func(v store.LibraryView) error {
 		v.Books(func(b model.UserBook) bool {
+			if b.DeletedAt != 0 {
+				return true
+			}
 			if b.Status.Valid() {
 				statusCounts[b.Status]++
 			}
@@ -1141,6 +1297,9 @@ func (s *Server) handleShelf(w http.ResponseWriter, r *http.Request) {
 			if wantProg && latestRead.ID != 0 {
 				var latestLog model.ProgressLog
 				v.ProgressLogs(latestRead.ID, func(pl model.ProgressLog) bool {
+					if pl.Unit == model.UnitAnnotation {
+						return true
+					}
 					if pl.LoggedAt >= latestLog.LoggedAt {
 						latestLog = pl
 					}
@@ -1245,10 +1404,15 @@ func (s *Server) handleShelf(w http.ResponseWriter, r *http.Request) {
 			CoverURL:    cover,
 			StatusKey:   statusKey(bs.UserBook.Status),
 		}
-		if p, found := progressMap[bs.Work.ID]; found {
-			card.HasProgress = true
-			card.ProgressPct = p.pct
-			card.ProgressText = p.text
+		if isTrash {
+			card.RestoreCSRF = service.SignCSRF(sess.CSRFSecret, fmt.Sprintf("book:%d:restore", bs.Work.ID))
+		}
+		if !isTrash {
+			if p, found := progressMap[bs.Work.ID]; found {
+				card.HasProgress = true
+				card.ProgressPct = p.pct
+				card.ProgressText = p.text
+			}
 		}
 		cards = append(cards, card)
 	}
@@ -1266,6 +1430,10 @@ func (s *Server) handleShelf(w http.ResponseWriter, r *http.Request) {
 	if activeSmart.ID != 0 {
 		smartIDStr = strconv.FormatUint(uint64(activeSmart.ID), 10)
 	}
+	sortOptions := allSortOptions
+	if isTrash {
+		sortOptions = trashSortOptions
+	}
 	data := shelfPageData{
 		User:            user,
 		LogoutCSRF:      service.SignCSRF(sess.CSRFSecret, "logout"),
@@ -1281,6 +1449,7 @@ func (s *Server) handleShelf(w http.ResponseWriter, r *http.Request) {
 		PageSize:        pageSize,
 		ShowAll:         showAll,
 		ShowAllCapped:   showAllCapped,
+		IsTrash:         isTrash,
 		Tabs:            tabs,
 		Shelves:         shelves,
 		SmartShelves:    smartShelves,
@@ -1292,7 +1461,7 @@ func (s *Server) handleShelf(w http.ResponseWriter, r *http.Request) {
 		Formats:         allFormatOptions,
 		Paces:           allPaceOptions,
 		Focuses:         allFocusOptions,
-		Sorts:           allSortOptions,
+		Sorts:           sortOptions,
 		Params: shelfQueryParams{
 			Smart:      smartIDStr,
 			Q:          filter.Query,
@@ -1591,6 +1760,7 @@ func (s *Server) handleBookGet(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var (
+		isRemoved     bool
 		csrfAdd       string
 		csrfStatus    string
 		csrfProgress  string
@@ -1601,6 +1771,11 @@ func (s *Server) handleBookGet(w http.ResponseWriter, r *http.Request) {
 		csrfOverrides string
 		csrfShelves   string
 		csrfEdition   string
+		csrfFavorite  string
+		csrfRemove    string
+		csrfRestore   string
+		csrfNote      string
+		readCSRFs     map[uint32]string
 	)
 	if detail.HasUserBook {
 		prefix := "book:" + strconv.FormatUint(uint64(workID), 10) + ":"
@@ -1615,11 +1790,37 @@ func (s *Server) handleBookGet(w http.ResponseWriter, r *http.Request) {
 		csrfReview = service.SignCSRF(sess.CSRFSecret, prefix+"review")
 		csrfOverrides = service.SignCSRF(sess.CSRFSecret, prefix+"overrides")
 		csrfShelves = service.SignCSRF(sess.CSRFSecret, prefix+"shelves")
+		csrfFavorite = service.SignCSRF(sess.CSRFSecret, prefix+"favorite")
+		csrfRemove = service.SignCSRF(sess.CSRFSecret, prefix+"remove")
+		if len(detail.ReadThroughs) > 0 {
+			csrfNote = service.SignCSRF(sess.CSRFSecret, prefix+"note")
+			readCSRFs = make(map[uint32]string, len(detail.ReadThroughs))
+			for _, rt := range detail.ReadThroughs {
+				readCSRFs[rt.ID] = service.SignCSRF(sess.CSRFSecret, prefix+"read:"+strconv.FormatUint(uint64(rt.ID), 10))
+			}
+		}
 		if len(detail.Editions) > 0 || len(remoteEditions) > 0 {
 			csrfEdition = service.SignCSRF(sess.CSRFSecret, prefix+"edition")
 		}
 	} else {
-		csrfAdd = service.SignCSRF(sess.CSRFSecret, "add")
+		_ = s.st.ViewLibrary(user.ID, func(v store.LibraryView) error {
+			if b, ok := v.GetBook(workID); ok && b.DeletedAt != 0 {
+				isRemoved = true
+			}
+			return nil
+		})
+		if isRemoved {
+			csrfRestore = service.SignCSRF(sess.CSRFSecret, "book:"+strconv.FormatUint(uint64(workID), 10)+":restore")
+		} else {
+			csrfAdd = service.SignCSRF(sess.CSRFSecret, "add")
+		}
+	}
+
+	charTraitFields := [4]charTraitField{
+		{Name: "trait_strong_dev", Label: "Strong character development", Value: triStateKey(detail.UserBook.CharTraits.Get(model.TraitStrongDev))},
+		{Name: "trait_loveable", Label: "Loveable characters", Value: triStateKey(detail.UserBook.CharTraits.Get(model.TraitLoveable))},
+		{Name: "trait_diverse", Label: "Diverse cast of characters", Value: triStateKey(detail.UserBook.CharTraits.Get(model.TraitDiverse))},
+		{Name: "trait_flawed", Label: "Flawed characters", Value: triStateKey(detail.UserBook.CharTraits.Get(model.TraitFlawed))},
 	}
 
 	type overlappingReadView struct {
@@ -1656,11 +1857,15 @@ func (s *Server) handleBookGet(w http.ResponseWriter, r *http.Request) {
 		CoverURL           string
 		StatusKey          string
 		HasActiveRead      bool
+		HasReadThroughs    bool
+		IsRemoved          bool
 		AllShelves         []model.UserShelf
 		Statuses           []optionItem
 		Moods              []string
+		MoodCheckboxMask   model.MoodMask
 		Paces              []optionItem
 		Focuses            []optionItem
+		CharTraitFields    [4]charTraitField
 		RatingSteps        []ratingStep
 		Today              string
 		Similar            []similarCard
@@ -1682,6 +1887,11 @@ func (s *Server) handleBookGet(w http.ResponseWriter, r *http.Request) {
 		CSRFOverrides      string
 		CSRFShelves        string
 		CSRFEdition        string
+		CSRFFavorite       string
+		CSRFRemove         string
+		CSRFRestore        string
+		CSRFNote           string
+		ReadCSRFs          map[uint32]string
 	}{
 		pageBase:           s.baseData(w, r, detail.Work.Title+" — HashBooks", "shelf", &user, &sess, "logout"),
 		Detail:             detail,
@@ -1689,11 +1899,15 @@ func (s *Server) handleBookGet(w http.ResponseWriter, r *http.Request) {
 		CoverURL:           s.coverURL(currentEd),
 		StatusKey:          statusKey(detail.UserBook.Status),
 		HasActiveRead:      hasActiveRead,
+		HasReadThroughs:    len(detail.ReadThroughs) > 0,
+		IsRemoved:          isRemoved,
 		AllShelves:         allShelves,
 		Statuses:           allStatusOptions,
 		Moods:              allMoodNames,
+		MoodCheckboxMask:   detail.EffectiveMoods,
 		Paces:              allPaceOptions,
 		Focuses:            allFocusOptions,
+		CharTraitFields:    charTraitFields,
 		RatingSteps:        ratingStepsFor(detail.UserBook.Rating),
 		Today:              s.now().Format("2006-01-02"),
 		Similar:            simCards,
@@ -1721,6 +1935,11 @@ func (s *Server) handleBookGet(w http.ResponseWriter, r *http.Request) {
 		CSRFOverrides: csrfOverrides,
 		CSRFShelves:   csrfShelves,
 		CSRFEdition:   csrfEdition,
+		CSRFFavorite:  csrfFavorite,
+		CSRFRemove:    csrfRemove,
+		CSRFRestore:   csrfRestore,
+		CSRFNote:      csrfNote,
+		ReadCSRFs:     readCSRFs,
 	}
 	s.render(w, "book.html", http.StatusOK, data)
 }
@@ -1951,8 +2170,15 @@ func (s *Server) handleBookDNF(w http.ResponseWriter, r *http.Request) {
 		}
 		dnfPages = uint32(v)
 	}
+	dnfKind, validKind := parseDNFKind(r.FormValue("dnf_kind"))
+	if !validKind {
+		s.setFlash(w, "err", "Invalid DNF kind.")
+		http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+		return
+	}
 	if _, _, err := s.svc.MarkDNF(user.ID, workID, service.MarkDNFInput{
 		EndedDate:  ended,
+		DNFKind:    dnfKind,
 		DNFPercent: dnfPct,
 		DNFPages:   dnfPages,
 		DNFReason:  strings.TrimSpace(r.FormValue("dnf_reason")),
@@ -1989,13 +2215,40 @@ func (s *Server) handleBookReview(w http.ResponseWriter, r *http.Request) {
 	cwNote := strings.TrimSpace(r.FormValue("content_warning_note"))
 	spoilers := r.FormValue("spoilers") == "1" || r.FormValue("spoilers") == "on"
 
-	if _, err := s.svc.PatchRateReviewAndOverrides(user.ID, workID, service.PatchBookInput{
+	patch := service.PatchBookInput{
 		Rating:             &rating,
 		ReviewHasSpoilers:  &spoilers,
 		ReviewText:         &reviewText,
 		PrivateNotes:       &privateNotes,
 		ContentWarningNote: &cwNote,
-	}); err != nil {
+	}
+	var traitPatch service.CharTraitPatch
+	hasTrait := false
+	parseTrait := func(field string, dst **model.TriState) bool {
+		if !r.Form.Has(field) {
+			return true
+		}
+		v, valid := parseTriState(r.FormValue(field))
+		if !valid {
+			return false
+		}
+		*dst = &v
+		hasTrait = true
+		return true
+	}
+	if !parseTrait("trait_strong_dev", &traitPatch.StrongDev) ||
+		!parseTrait("trait_loveable", &traitPatch.Loveable) ||
+		!parseTrait("trait_diverse", &traitPatch.Diverse) ||
+		!parseTrait("trait_flawed", &traitPatch.Flawed) {
+		s.setFlash(w, "err", "Invalid character trait value.")
+		http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+		return
+	}
+	if hasTrait {
+		patch.CharTraitPatch = &traitPatch
+	}
+
+	if _, err := s.svc.PatchRateReviewAndOverrides(user.ID, workID, patch); err != nil {
 		s.setFlash(w, "err", "Could not save review.")
 		http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
 		return
@@ -2017,13 +2270,19 @@ func (s *Server) handleBookOverrides(w http.ResponseWriter, r *http.Request) {
 	if !s.requireCSRF(w, r, sess, fmt.Sprintf("book:%d:overrides", workID)) {
 		return
 	}
+	clearMoodsOverride := r.FormValue("clear_moods_override") == "1" || r.FormValue("clear_moods_override") == "on"
 	var moodMask model.MoodMask
-	for _, mName := range r.Form["moods"] {
-		if m, valid := model.ParseMood(mName); valid {
-			moodMask |= m
+	moodsOverridden := r.FormValue("moods_overridden") == "1" || r.FormValue("moods_overridden") == "on"
+	if clearMoodsOverride {
+		moodsOverridden = false
+		moodMask = 0
+	} else {
+		for _, mName := range r.Form["moods"] {
+			if m, valid := model.ParseMood(mName); valid {
+				moodMask |= m
+			}
 		}
 	}
-	moodsOverridden := r.FormValue("moods_overridden") == "1" || r.FormValue("moods_overridden") == "on"
 
 	var paceOverride model.Pace
 	paceOverridden := false
@@ -2039,14 +2298,16 @@ func (s *Server) handleBookOverrides(w http.ResponseWriter, r *http.Request) {
 		focusOverridden = true
 	}
 
-	if _, err := s.svc.SetOverrides(user.ID, workID, service.OverridesInput{
-		MoodsOverridden: moodsOverridden,
-		MoodOverrides:   moodMask,
-		PaceOverridden:  paceOverridden,
-		PaceOverride:    paceOverride,
-		FocusOverridden: focusOverridden,
-		FocusOverride:   focusOverride,
-	}); err != nil {
+	patch := service.PatchBookInput{
+		MoodsOverridden:    &moodsOverridden,
+		MoodOverrides:      &moodMask,
+		ClearMoodsOverride: &clearMoodsOverride,
+		PaceOverridden:     &paceOverridden,
+		PaceOverride:       &paceOverride,
+		FocusOverridden:    &focusOverridden,
+		FocusOverride:      &focusOverride,
+	}
+	if _, err := s.svc.PatchRateReviewAndOverrides(user.ID, workID, patch); err != nil {
 		s.setFlash(w, "err", "Could not save personal facet overrides.")
 		http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
 		return
@@ -2098,6 +2359,233 @@ func (s *Server) handleBookShelves(w http.ResponseWriter, r *http.Request) {
 	_, _ = s.svc.SetOwnedFormats(user.ID, workID, owned)
 
 	s.setFlash(w, "msg", "Shelves and owned formats updated.")
+	http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+}
+
+func (s *Server) handleBookFavorite(w http.ResponseWriter, r *http.Request) {
+	sess, user, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	workID, ok := parseUint32Path(r, "id")
+	if !ok {
+		s.renderError(w, r, http.StatusNotFound, "Book not found.")
+		return
+	}
+	if !s.requireCSRF(w, r, sess, fmt.Sprintf("book:%d:favorite", workID)) {
+		return
+	}
+	favVal := strings.ToLower(strings.TrimSpace(r.FormValue("favorite")))
+	favorite := favVal == "1" || favVal == "on" || favVal == "true"
+	var rank uint8
+	if rawRank := strings.TrimSpace(r.FormValue("favorite_rank")); rawRank != "" {
+		v, err := strconv.ParseUint(rawRank, 10, 8)
+		if err != nil || v > uint64(model.MaxPinnedFavorites) {
+			s.setFlash(w, "err", "Favorite rank must be between 0 and 5.")
+			http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+			return
+		}
+		rank = uint8(v)
+	}
+	if _, err := s.svc.SetFavorite(user.ID, workID, favorite, rank); err != nil {
+		if errors.Is(err, service.ErrInvalid) {
+			s.setFlash(w, "err", "Check Favorite before pinning a rank (1–5).")
+		} else {
+			s.setFlash(w, "err", "Could not update favorite status.")
+		}
+		http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+		return
+	}
+	if favorite && rank > 0 {
+		s.setFlash(w, "msg", fmt.Sprintf("Pinned as favorite #%d.", rank))
+	} else if favorite {
+		s.setFlash(w, "msg", "Marked as favorite.")
+	} else {
+		s.setFlash(w, "msg", "Removed from favorites.")
+	}
+	http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+}
+
+func (s *Server) handleBookRemove(w http.ResponseWriter, r *http.Request) {
+	sess, user, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	workID, ok := parseUint32Path(r, "id")
+	if !ok {
+		s.renderError(w, r, http.StatusNotFound, "Book not found.")
+		return
+	}
+	if !s.requireCSRF(w, r, sess, fmt.Sprintf("book:%d:remove", workID)) {
+		return
+	}
+	wipeVal := strings.ToLower(strings.TrimSpace(r.FormValue("wipe_text")))
+	wipeText := wipeVal == "1" || wipeVal == "on" || wipeVal == "true"
+	if err := s.svc.RemoveBook(user.ID, workID, wipeText); err != nil {
+		s.setFlash(w, "err", "Could not remove book.")
+		http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+		return
+	}
+	if wipeText {
+		s.setFlash(w, "msg", "Book moved to Trash and free text wiped.")
+	} else {
+		s.setFlash(w, "msg", "Book moved to Trash.")
+	}
+	http.Redirect(w, r, "/shelf", http.StatusSeeOther)
+}
+
+func (s *Server) handleBookRestore(w http.ResponseWriter, r *http.Request) {
+	sess, user, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	workID, ok := parseUint32Path(r, "id")
+	if !ok {
+		s.renderError(w, r, http.StatusNotFound, "Book not found.")
+		return
+	}
+	if !s.requireCSRF(w, r, sess, fmt.Sprintf("book:%d:restore", workID)) {
+		return
+	}
+	if err := s.svc.RestoreBook(user.ID, workID); err != nil {
+		s.setFlash(w, "err", "Could not restore book.")
+		if r.FormValue("return") == "trash" {
+			http.Redirect(w, r, "/shelf?show=removed", http.StatusSeeOther)
+			return
+		}
+		http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+		return
+	}
+	s.setFlash(w, "msg", "Book restored to shelf.")
+	if r.FormValue("return") == "trash" {
+		http.Redirect(w, r, "/shelf?show=removed", http.StatusSeeOther)
+		return
+	}
+	http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+}
+
+func (s *Server) handleBookReadUpdate(w http.ResponseWriter, r *http.Request) {
+	sess, user, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	workID, ok := parseUint32Path(r, "id")
+	if !ok {
+		s.renderError(w, r, http.StatusNotFound, "Book not found.")
+		return
+	}
+	readID, ok := parseUint32Path(r, "rid")
+	if !ok {
+		s.renderError(w, r, http.StatusNotFound, "Read-through not found.")
+		return
+	}
+	if !s.requireCSRF(w, r, sess, fmt.Sprintf("book:%d:read:%d", workID, readID)) {
+		return
+	}
+	var patch service.ReadThroughPatch
+	if r.Form.Has("rating") {
+		rating, err := parseStarRatingInput(r.FormValue("rating"))
+		if err != nil {
+			s.setFlash(w, "err", "Invalid read-through rating.")
+			http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+			return
+		}
+		patch.Rating = &rating
+	}
+	if r.Form.Has("reflection") {
+		reflection := strings.TrimSpace(r.FormValue("reflection"))
+		patch.Reflection = &reflection
+	}
+	if r.Form.Has("dnf_kind") {
+		kind, valid := parseDNFKind(r.FormValue("dnf_kind"))
+		if !valid {
+			s.setFlash(w, "err", "Invalid DNF kind.")
+			http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+			return
+		}
+		patch.DNFKind = &kind
+	}
+	if r.Form.Has("dnf_reason") {
+		reason := strings.TrimSpace(r.FormValue("dnf_reason"))
+		patch.DNFReason = &reason
+	}
+	if _, err := s.svc.UpdateReadThrough(user.ID, workID, readID, patch); err != nil {
+		s.setFlash(w, "err", "Could not update read-through.")
+		http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+		return
+	}
+	s.setFlash(w, "msg", "Read-through updated.")
+	http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+}
+
+func (s *Server) handleBookNote(w http.ResponseWriter, r *http.Request) {
+	sess, user, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	workID, ok := parseUint32Path(r, "id")
+	if !ok {
+		s.renderError(w, r, http.StatusNotFound, "Book not found.")
+		return
+	}
+	if !s.requireCSRF(w, r, sess, fmt.Sprintf("book:%d:note", workID)) {
+		return
+	}
+	kind, valid := parseNoteKind(r.FormValue("kind"))
+	if !valid {
+		s.setFlash(w, "err", "Invalid note kind.")
+		http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+		return
+	}
+	anchorUnitStr := strings.ToLower(strings.TrimSpace(r.FormValue("anchor_unit")))
+	var anchorUnit model.ProgressUnit
+	switch anchorUnitStr {
+	case "", "annotation":
+		anchorUnit = model.UnitAnnotation
+	case "pages":
+		anchorUnit = model.UnitPages
+	case "percent":
+		anchorUnit = model.UnitPercent
+	case "audio_minutes", "minutes":
+		anchorUnit = model.UnitAudioSeconds
+	default:
+		s.setFlash(w, "err", "Invalid anchor unit.")
+		http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+		return
+	}
+	var anchorValue uint32
+	if rawVal := strings.TrimSpace(r.FormValue("anchor_value")); rawVal != "" {
+		v, err := strconv.ParseUint(rawVal, 10, 32)
+		if err != nil {
+			s.setFlash(w, "err", "Invalid anchor value.")
+			http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+			return
+		}
+		anchorValue = uint32(v)
+		if anchorUnitStr == "audio_minutes" || anchorUnitStr == "minutes" {
+			anchorValue *= 60
+		}
+	}
+	var readThroughID uint32
+	if rawRID := strings.TrimSpace(r.FormValue("read_through_id")); rawRID != "" {
+		if v, err := strconv.ParseUint(rawRID, 10, 32); err == nil {
+			readThroughID = uint32(v)
+		}
+	}
+	if _, err := s.svc.AddNote(user.ID, service.AddNoteInput{
+		WorkID:        workID,
+		ReadThroughID: readThroughID,
+		Kind:          kind,
+		Location:      strings.TrimSpace(r.FormValue("location")),
+		AnchorUnit:    anchorUnit,
+		AnchorValue:   anchorValue,
+		Text:          strings.TrimSpace(r.FormValue("text")),
+	}); err != nil {
+		s.setFlash(w, "err", "Could not save note. Ensure text is non-empty and a read-through exists.")
+		http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+		return
+	}
+	s.setFlash(w, "msg", noteKindLabel(kind)+" saved.")
 	http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
 }
 
@@ -2287,7 +2775,7 @@ func (s *Server) handleAddGet(w http.ResponseWriter, r *http.Request) {
 						var inLib bool
 						var status model.Status
 						if err := s.st.ViewLibrary(user.ID, func(v store.LibraryView) error {
-							if ub, ok := v.GetBook(work.ID); ok {
+							if ub, ok := v.GetBook(work.ID); ok && ub.DeletedAt == 0 {
 								inLib = true
 								status = ub.Status
 							}
@@ -2348,7 +2836,7 @@ func (s *Server) handleAddGet(w http.ResponseWriter, r *http.Request) {
 					}
 					if err := s.st.ViewLibrary(user.ID, func(v store.LibraryView) error {
 						for i, work := range works {
-							if ub, found := v.GetBook(work.ID); found {
+							if ub, found := v.GetBook(work.ID); found && ub.DeletedAt == 0 {
 								inLib[i] = true
 								statuses[i] = ub.Status
 							}
@@ -3287,8 +3775,8 @@ func appendStatsQueryParam(b *strings.Builder, sep byte, key, val string) byte {
 	return '&'
 }
 
-func buildStatsHref(year, format, mood, pace, focus, shelf string) string {
-	if focus == "" && format == "" && mood == "" && pace == "" && shelf == "" && year == "" {
+func buildStatsHref(year, format, mood, pace, focus, genre, shelf string) string {
+	if focus == "" && format == "" && genre == "" && mood == "" && pace == "" && shelf == "" && year == "" {
 		return "/stats"
 	}
 	n := len("/stats")
@@ -3297,6 +3785,9 @@ func buildStatsHref(year, format, mood, pace, focus, shelf string) string {
 	}
 	if format != "" {
 		n += 1 + len("format=") + len(format)
+	}
+	if genre != "" {
+		n += 1 + len("genre=") + len(genre)
 	}
 	if mood != "" {
 		n += 1 + len("mood=") + len(mood)
@@ -3316,6 +3807,7 @@ func buildStatsHref(year, format, mood, pace, focus, shelf string) string {
 	sep := byte('?')
 	sep = appendStatsQueryParam(&b, sep, "focus", focus)
 	sep = appendStatsQueryParam(&b, sep, "format", format)
+	sep = appendStatsQueryParam(&b, sep, "genre", genre)
 	sep = appendStatsQueryParam(&b, sep, "mood", mood)
 	sep = appendStatsQueryParam(&b, sep, "pace", pace)
 	sep = appendStatsQueryParam(&b, sep, "shelf", shelf)
@@ -3349,6 +3841,12 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	focusParam := strings.TrimSpace(q.Get("focus"))
 	if f, valid := parseFocus(focusParam); valid {
 		filter.Focus = f
+	}
+	genreParam := strings.TrimSpace(q.Get("genre"))
+	if g, valid := model.ParseGenreTheme(genreParam); valid {
+		filter.GenreTheme = g
+	} else {
+		genreParam = ""
 	}
 	shelfParam := strings.TrimSpace(q.Get("shelf"))
 	if slot, err := strconv.Atoi(shelfParam); err == nil && slot >= 0 && slot < 64 {
@@ -3430,14 +3928,14 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	yearLinks := make([]statsFilterLink, 0, len(stats.AvailableYears)+1)
 	yearLinks = append(yearLinks, statsFilterLink{
 		Label:  "All time",
-		Href:   buildStatsHref("", formatParam, moodParam, paceParam, focusParam, shelfParam),
+		Href:   buildStatsHref("", formatParam, moodParam, paceParam, focusParam, genreParam, shelfParam),
 		Active: yearParam == "",
 	})
 	for _, y := range stats.AvailableYears {
 		ys := strconv.Itoa(y)
 		yearLinks = append(yearLinks, statsFilterLink{
 			Label:  ys,
-			Href:   buildStatsHref(ys, formatParam, moodParam, paceParam, focusParam, shelfParam),
+			Href:   buildStatsHref(ys, formatParam, moodParam, paceParam, focusParam, genreParam, shelfParam),
 			Active: yearParam == ys,
 		})
 	}
@@ -3460,31 +3958,38 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	for i, m := range allMoodNames {
 		moodOpts[i] = optionItem{Value: m, Label: m}
 	}
+	genreOpts := make([]optionItem, len(allGenreNames))
+	for i, g := range allGenreNames {
+		genreOpts[i] = optionItem{Value: g, Label: g}
+	}
 	shelfOpts := make([]optionItem, len(shelves))
 	for i, sh := range shelves {
 		shelfOpts[i] = optionItem{Value: strconv.Itoa(int(sh.Slot)), Label: sh.Name}
 	}
 	filterMenus := []statsFilterMenu{
 		makeStatsMenu("Format", formatParam, "All formats", allFormatOptions, func(v string) string {
-			return buildStatsHref(yearParam, v, moodParam, paceParam, focusParam, shelfParam)
+			return buildStatsHref(yearParam, v, moodParam, paceParam, focusParam, genreParam, shelfParam)
 		}),
 		makeStatsMenu("Mood", moodParam, "All moods", moodOpts, func(v string) string {
-			return buildStatsHref(yearParam, formatParam, v, paceParam, focusParam, shelfParam)
+			return buildStatsHref(yearParam, formatParam, v, paceParam, focusParam, genreParam, shelfParam)
 		}),
 		makeStatsMenu("Pace", paceParam, "All paces", allPaceOptions, func(v string) string {
-			return buildStatsHref(yearParam, formatParam, moodParam, v, focusParam, shelfParam)
+			return buildStatsHref(yearParam, formatParam, moodParam, v, focusParam, genreParam, shelfParam)
 		}),
 		makeStatsMenu("Focus", focusParam, "All focus", allFocusOptions, func(v string) string {
-			return buildStatsHref(yearParam, formatParam, moodParam, paceParam, v, shelfParam)
+			return buildStatsHref(yearParam, formatParam, moodParam, paceParam, v, genreParam, shelfParam)
+		}),
+		makeStatsMenu("Genre", genreParam, "All genres", genreOpts, func(v string) string {
+			return buildStatsHref(yearParam, formatParam, moodParam, paceParam, focusParam, v, shelfParam)
 		}),
 	}
 	if len(shelfOpts) > 0 {
 		filterMenus = append(filterMenus, makeStatsMenu("Shelf", shelfParam, "All shelves", shelfOpts, func(v string) string {
-			return buildStatsHref(yearParam, formatParam, moodParam, paceParam, focusParam, v)
+			return buildStatsHref(yearParam, formatParam, moodParam, paceParam, focusParam, genreParam, v)
 		}))
 	}
 
-	hasFilters := yearParam != "" || formatParam != "" || moodParam != "" || paceParam != "" || focusParam != "" || shelfParam != ""
+	hasFilters := yearParam != "" || formatParam != "" || moodParam != "" || paceParam != "" || focusParam != "" || genreParam != "" || shelfParam != ""
 
 	data := struct {
 		pageBase
@@ -3970,7 +4475,34 @@ func (s *Server) handleExportCSV(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 	w.Header().Set("Content-Disposition", `attachment; filename="hashbooks-export.csv"`)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	if err := s.svc.ExportCSV(user.ID, w); err != nil {
+		http.Error(w, "export failed", http.StatusInternalServerError)
+	}
+}
+
+func (s *Server) handleExportReadsCSV(w http.ResponseWriter, r *http.Request) {
+	_, user, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="hashbooks-reads.csv"`)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if err := s.svc.ExportReadsCSV(user.ID, w); err != nil {
+		http.Error(w, "export failed", http.StatusInternalServerError)
+	}
+}
+
+func (s *Server) handleExportNotesCSV(w http.ResponseWriter, r *http.Request) {
+	_, user, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="hashbooks-notes.csv"`)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if err := s.svc.ExportNotesCSV(user.ID, w); err != nil {
 		http.Error(w, "export failed", http.StatusInternalServerError)
 	}
 }

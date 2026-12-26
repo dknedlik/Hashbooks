@@ -429,11 +429,11 @@ func encodeUserGenStream(dst io.Writer, userID uint32, gen uint64, includedLSN u
 			if w.err != nil {
 				break
 			}
-			txt := lib.notes[id]
+			n := lib.notes[id]
 			uid := userID
 			lid := id
 			w.beginRecord()
-			w.c.fields(&uid, &lid, &txt)
+			w.c.fields(&uid, &lid, &n.Text, (*uint8)(&n.Kind), &n.Location, (*uint8)(&n.AnchorUnit))
 			w.finishRecord(opProgressNote)
 		}
 	}
@@ -835,15 +835,17 @@ func verifyUserGenFileStructural(path string, expected userGenDesc) error {
 func pzu1KnownTagLimit(op byte) int {
 	switch op {
 	case opBook:
-		return 18
+		return 21
 	case opRead:
-		return 10
+		return 13
 	case opLog:
 		return 5
 	case opUserBookText:
 		return 5
-	case opReadThroughReason, opProgressNote, opUserShelf:
+	case opReadThroughReason, opUserShelf:
 		return 3
+	case opProgressNote:
+		return 6
 	case opSmartShelf:
 		return 23
 	case opImportJob:
@@ -857,10 +859,14 @@ func pzu1KnownTagLimit(op byte) int {
 
 // validatePZU1RecordStructural validates TLV framing, rejects duplicate known tags
 // (using a zero-allocation uint64 bitmask), rejects WAL-only opLog tag 6, checks
-// smartShelf ID ordering against smartShelfNext, and tallies active import jobs —
-// all in O(1) RAM with zero heap allocations.
+// enum/bounds constraints on Phase 2 trailing tags, checks smartShelf ID ordering
+// against smartShelfNext, and tallies active import jobs — all in O(1) RAM with
+// zero heap allocations.
 func validatePZU1RecordStructural(op byte, src []byte, smartShelfNext uint32, lastSmartID, seenActiveImports *uint32) bool {
 	knownMax := pzu1KnownTagLimit(op)
+	if knownMax <= 0 || knownMax > 64 {
+		return false
+	}
 	var (
 		seen      uint64
 		smartID   uint32
@@ -883,18 +889,66 @@ func validatePZU1RecordStructural(op byte, src []byte, smartShelfNext uint32, la
 			}
 			seen |= bit
 		}
-		if op == opSmartShelf && tag == 2 {
-			num, n := binary.Uvarint(value)
-			if n <= 0 || n != len(value) || num > math.MaxUint32 {
-				return false
+		switch op {
+		case opBook:
+			switch tag {
+			case 19: // Favorite (bool)
+				if len(value) != 1 || value[0] > 1 {
+					return false
+				}
+			case 20: // DeletedAt (int64 >= 0)
+				num, n := binary.Varint(value)
+				if n <= 0 || n != len(value) || num < 0 {
+					return false
+				}
+			case 21: // FavoriteRank (uint8 <= MaxPinnedFavorites)
+				num, n := binary.Uvarint(value)
+				if n <= 0 || n != len(value) || num > uint64(model.MaxPinnedFavorites) {
+					return false
+				}
 			}
-			smartID = uint32(num)
-		} else if op == opImportJob && tag == 4 {
-			num, n := binary.Uvarint(value)
-			if n <= 0 || n != len(value) || num > uint64(model.ImportFailed) {
-				return false
+		case opRead:
+			switch tag {
+			case 11: // DNFKind (uint8 <= DNFSoft)
+				num, n := binary.Uvarint(value)
+				if n <= 0 || n != len(value) || num > uint64(model.DNFSoft) {
+					return false
+				}
+			case 12: // Rating (uint8 <= 20)
+				num, n := binary.Uvarint(value)
+				if n <= 0 || n != len(value) || num > 20 {
+					return false
+				}
 			}
-			jobStatus = model.ImportJobStatus(num)
+		case opProgressNote:
+			switch tag {
+			case 4: // Kind (uint8 <= NoteQuote)
+				num, n := binary.Uvarint(value)
+				if n <= 0 || n != len(value) || num > uint64(model.NoteQuote) {
+					return false
+				}
+			case 6: // AnchorUnit (uint8 <= UnitAudioSeconds)
+				num, n := binary.Uvarint(value)
+				if n <= 0 || n != len(value) || num > uint64(model.UnitAudioSeconds) {
+					return false
+				}
+			}
+		case opSmartShelf:
+			if tag == 2 {
+				num, n := binary.Uvarint(value)
+				if n <= 0 || n != len(value) || num > math.MaxUint32 {
+					return false
+				}
+				smartID = uint32(num)
+			}
+		case opImportJob:
+			if tag == 4 {
+				num, n := binary.Uvarint(value)
+				if n <= 0 || n != len(value) || num > uint64(model.ImportFailed) {
+					return false
+				}
+				jobStatus = model.ImportJobStatus(num)
+			}
 		}
 	}
 	switch op {
@@ -1263,18 +1317,18 @@ func decodeUserGenReader(
 
 		case opProgressNote:
 			var uid, id uint32
-			var text string
-			c.fieldsUnique(&uid, &id, &text)
-			if c.bad || len(c.src) != 0 || uid != userID || id == 0 || id <= lastNoteID || text == "" {
+			var note model.ProgressNote
+			c.fieldsUnique(&uid, &id, &note.Text, (*uint8)(&note.Kind), &note.Location, (*uint8)(&note.AnchorUnit))
+			if c.bad || len(c.src) != 0 || uid != userID || id == 0 || id <= lastNoteID || note.Validate() != nil || !hasProgressNote(note) {
 				return nil, userGenDesc{}, fmt.Errorf("%w: PZU1 invalid progress note", ErrCorrupt)
 			}
 			if _, found := lib.logIndex(id); !found {
 				return nil, userGenDesc{}, fmt.Errorf("%w: PZU1 orphan progress note %d", ErrCorrupt, id)
 			}
 			if lib.notes == nil {
-				lib.notes = make(map[uint32]string)
+				lib.notes = make(map[uint32]model.ProgressNote)
 			}
-			lib.notes[id] = text
+			lib.notes[id] = note
 			lastNoteID = id
 
 		case opUserShelf:

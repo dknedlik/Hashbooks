@@ -9,7 +9,7 @@
         <h1>{{.Detail.Work.Title}}</h1>
         {{if .Detail.WorkMeta.Subtitle}}<p class="muted">{{.Detail.WorkMeta.Subtitle}}</p>{{end}}
         <p class="muted">
-          {{if .Detail.Work.Authors}}{{range $i, $a := .Detail.Work.Authors}}{{if $i}}, {{end}}<a class="author-link" href="/shelf?author={{urlquery $a}}">{{$a}}</a>{{end}}{{end}}{{if .Detail.Work.Year}} &middot; Original: {{yearStr .Detail.Work.Year}}{{end}}{{if and .CurrentEdition.PublishYear (ne .CurrentEdition.PublishYear .Detail.Work.Year)}} &middot; Edition: {{yearStr .CurrentEdition.PublishYear}}{{end}}{{if .CurrentEdition.PageCount}} &middot; {{.CurrentEdition.PageCount}} pages{{end}}{{if .CurrentEdition.AudioSeconds}} &middot; {{audioStr .CurrentEdition.AudioSeconds}}{{end}}
+          {{if .Detail.Work.Authors}}{{range $i, $a := .Detail.Work.Authors}}{{if $i}}, {{end}}<a class="author-link" href="/shelf?author={{urlquery $a}}">{{$a}}</a>{{end}}{{end}}{{if .Detail.Work.Year}} &middot; Original: {{yearStr .Detail.Work.Year}}{{end}}{{if and .CurrentEdition.PublishYear (ne .CurrentEdition.PublishYear .Detail.Work.Year)}} &middot; Edition: {{yearStr .CurrentEdition.PublishYear}}{{end}}{{if .CurrentEdition.PageCount}} &middot; {{.CurrentEdition.PageCount}} pages{{end}}{{if .CurrentEdition.AudioSeconds}} &middot; {{audioStr .CurrentEdition.AudioSeconds}}{{end}}{{if abridgedLabel .CurrentEdition.Abridged}} &middot; {{abridgedLabel .CurrentEdition.Abridged}}{{end}}
         </p>
         {{if .CurrentEdition.Contributors}}
           <p class="small muted">Contributors: {{range $i, $c := .CurrentEdition.Contributors}}{{if $i}}, {{end}}{{$c.Name}}{{if $c.Role}} ({{$c.Role}}){{end}}{{end}}</p>
@@ -23,7 +23,14 @@
         {{if .Detail.HasUserBook}}
           <span class="badge badge-{{.StatusKey}}">{{statusName .Detail.UserBook.Status}}</span>
           {{if .Detail.UserBook.Rating}}<span class="badge badge-star">&#9733; {{ratingStr .Detail.UserBook.Rating}}</span>{{end}}
+          {{if .Detail.UserBook.Favorite}}<span class="badge">Favorite{{if .Detail.UserBook.FavoriteRank}} #{{.Detail.UserBook.FavoriteRank}}{{end}}</span>{{end}}
           {{range .Detail.Shelves}}<a class="tag" href="/shelf?shelf={{.Slot}}">{{.Name}}</a>{{end}}
+        {{else if .IsRemoved}}
+          <span class="badge badge-dnf">In Trash</span>
+          <form method="post" action="/book/{{.Detail.Work.ID}}/restore">
+            <input type="hidden" name="csrf" value="{{.CSRFRestore}}">
+            <button class="btn btn-primary btn-sm" type="submit">Restore from Trash</button>
+          </form>
         {{else}}
           <form method="post" action="/add" class="row">
             <input type="hidden" name="csrf" value="{{.CSRFAdd}}">
@@ -65,14 +72,40 @@
         <input type="date" name="date" aria-label="Status date">
         <button class="btn btn-sm" type="submit">Update</button>
       </form>
+
+      <form method="post" action="/book/{{.Detail.Work.ID}}/favorite" class="row">
+        <input type="hidden" name="csrf" value="{{.CSRFFavorite}}">
+        <label class="check-row">
+          <input type="checkbox" name="favorite" value="1"{{if .Detail.UserBook.Favorite}} checked{{end}}>
+          <span>Favorite</span>
+        </label>
+        <label class="small muted" for="fav-rank">Rank</label>
+        <select id="fav-rank" name="favorite_rank">
+          <option value="0"{{if eq .Detail.UserBook.FavoriteRank 0}} selected{{end}}>Unpinned</option>
+          <option value="1"{{if eq .Detail.UserBook.FavoriteRank 1}} selected{{end}}>#1</option>
+          <option value="2"{{if eq .Detail.UserBook.FavoriteRank 2}} selected{{end}}>#2</option>
+          <option value="3"{{if eq .Detail.UserBook.FavoriteRank 3}} selected{{end}}>#3</option>
+          <option value="4"{{if eq .Detail.UserBook.FavoriteRank 4}} selected{{end}}>#4</option>
+          <option value="5"{{if eq .Detail.UserBook.FavoriteRank 5}} selected{{end}}>#5</option>
+        </select>
+        <button class="btn btn-sm" type="submit">Save favorite</button>
+      </form>
       {{end}}
 
       <div class="tag-list">
-        {{range moodList .Detail.EffectiveMoods}}<a class="tag" href="/shelf?mood={{.}}">{{.}}</a>{{end}}
+        {{range moodList .Detail.EffectiveMoods}}<a class="tag" href="/shelf?mood={{.}}">{{.}}{{if $.Detail.UserBook.MoodsOverridden}} (custom){{end}}</a>{{end}}
         {{if .Detail.EffectivePace}}<span class="tag">Pace: {{paceName .Detail.EffectivePace}}{{if .Detail.UserBook.PaceOverridden}} (custom){{end}}</span>{{end}}
         {{if .Detail.EffectiveFocus}}<span class="tag">Focus: {{focusName .Detail.EffectiveFocus}}{{if .Detail.UserBook.FocusOverridden}} (custom){{end}}</span>{{end}}
         {{range genreList .Detail.Work.GenreThemes}}<a class="tag" href="/shelf?genre={{.}}">{{.}}</a>{{end}}
       </div>
+
+      {{if classificationSource .Detail.WorkMeta.Classification.Source}}
+        <p class="tiny muted">
+          Classification: {{classificationSource .Detail.WorkMeta.Classification.Source}}{{if .Detail.WorkMeta.Classification.Model}} &middot; Model: {{.Detail.WorkMeta.Classification.Model}}{{end}}{{if .Detail.WorkMeta.Classification.TaxonomyVersion}} &middot; Taxonomy v{{.Detail.WorkMeta.Classification.TaxonomyVersion}}{{end}}{{if .Detail.WorkMeta.Classification.ClassifiedAt}} &middot; {{timeStr .Detail.WorkMeta.Classification.ClassifiedAt}}{{end}}
+          {{if .Detail.WorkMeta.Classification.Themes}}<br>Themes: {{join .Detail.WorkMeta.Classification.Themes ", "}}{{end}}
+          {{if .Detail.WorkMeta.Classification.ContentWarnings}}<br>Content warnings: {{join .Detail.WorkMeta.Classification.ContentWarnings ", "}}{{end}}
+        </p>
+      {{end}}
 
       {{if .Detail.WorkMeta.Description}}
         <p class="book-desc small">{{.Detail.WorkMeta.Description}}</p>
@@ -130,6 +163,14 @@
         <input id="dnf-date" name="ended_date" type="date" value="{{.Today}}">
       </div>
       <div class="field">
+        <label for="dnf-kind">DNF kind</label>
+        <select id="dnf-kind" name="dnf_kind">
+          <option value="unspecified">Unspecified</option>
+          <option value="soft">Soft DNF (may revisit)</option>
+          <option value="hard">Hard DNF (done for good)</option>
+        </select>
+      </div>
+      <div class="field">
         <label for="dnf-reason">Reason (private)</label>
         <textarea id="dnf-reason" name="dnf_reason" placeholder="Why did you set this aside?"></textarea>
       </div>
@@ -182,6 +223,22 @@
           <label for="cw-note">Content warning note</label>
           <input id="cw-note" name="content_warning_note" type="text" value="{{.Detail.UserBookText.ContentWarningNote}}">
         </div>
+        <details>
+          <summary class="small muted">Character notes</summary>
+          <div class="grid-2">
+            {{range .CharTraitFields}}
+              <div class="field">
+                <label for="trait-{{.Name}}">{{.Label}}</label>
+                <select id="trait-{{.Name}}" name="{{.Name}}">
+                  <option value="unset"{{if eq .Value "unset"}} selected{{end}}>Unset</option>
+                  <option value="yes"{{if eq .Value "yes"}} selected{{end}}>Yes</option>
+                  <option value="no"{{if eq .Value "no"}} selected{{end}}>No</option>
+                  <option value="complicated"{{if eq .Value "complicated"}} selected{{end}}>Complicated</option>
+                </select>
+              </div>
+            {{end}}
+          </div>
+        </details>
         <button class="btn btn-primary btn-sm" type="submit">Save review</button>
       </form>
     </section>
@@ -291,10 +348,14 @@
             <input type="checkbox" name="moods_overridden" value="1"{{if .Detail.UserBook.MoodsOverridden}} checked{{end}}>
             <span>Override moods</span>
           </label>
+          <label class="check-row">
+            <input type="checkbox" name="clear_moods_override" value="1">
+            <span>Reset moods to catalog default</span>
+          </label>
           <div class="chip-grid">
             {{range $i, $m := .Moods}}
               <label class="chip-check">
-                <input type="checkbox" name="moods" value="{{$m}}">
+                <input type="checkbox" name="moods" value="{{$m}}"{{if hasMood $.MoodCheckboxMask (moodBit $m)}} checked{{end}}>
                 <span>{{$m}}</span>
               </label>
             {{end}}
@@ -325,8 +386,49 @@
     </section>
   </div>
 
-  <section class="card">
+  <section class="card stack">
     <h2>Read-through Timeline</h2>
+    {{if .HasReadThroughs}}
+      <details>
+        <summary class="small muted">Add thought or quote</summary>
+        <form method="post" action="/book/{{.Detail.Work.ID}}/note" class="stack">
+          <input type="hidden" name="csrf" value="{{.CSRFNote}}">
+          <div class="grid-2">
+            <div class="field">
+              <label for="note-kind">Kind</label>
+              <select id="note-kind" name="kind">
+                <option value="thought">Thought</option>
+                <option value="quote">Quote</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="note-location">Location (optional)</label>
+              <input id="note-location" name="location" type="text" placeholder="e.g. Ch. 4, p. 88">
+            </div>
+          </div>
+          <div class="grid-2">
+            <div class="field">
+              <label for="note-anchor-unit">Anchor unit (optional)</label>
+              <select id="note-anchor-unit" name="anchor_unit">
+                <option value="">None</option>
+                <option value="pages">Page</option>
+                <option value="percent">Percent (%)</option>
+                <option value="audio_minutes">Audio minutes</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="note-anchor-value">Anchor value</label>
+              <input id="note-anchor-value" name="anchor_value" type="number" min="0" inputmode="numeric">
+            </div>
+          </div>
+          <div class="field">
+            <label for="note-text">Text</label>
+            <textarea id="note-text" name="text" required></textarea>
+          </div>
+          <button class="btn btn-sm" type="submit">Save note</button>
+        </form>
+      </details>
+    {{end}}
     {{if .Detail.ReadThroughs}}
       <ol class="timeline">
         {{range .Detail.ReadThroughs}}
@@ -335,17 +437,54 @@
               <strong>{{outcomeStr .Outcome}}</strong>
               {{if .StartedDate}}<span class="small muted">Started {{dateStr .StartedDate}}</span>{{end}}
               {{if .EndedDate}}<span class="small muted">Ended {{dateStr .EndedDate}}</span>{{end}}
+              {{if .Rating}}<span class="badge badge-star">&#9733; {{ratingStr .Rating}}</span>{{end}}
+              {{if dnfKindLabel .DNFKind}}<span class="badge badge-dnf">{{dnfKindLabel .DNFKind}}</span>{{end}}
               {{if .DNFPercent}}<span class="badge badge-dnf">{{.DNFPercent}}%</span>{{end}}
               {{if .Edition.Format}}<span class="tag">{{formatName .Edition.Format}}</span>{{end}}
             </div>
+            {{if .Reflection}}<p class="small">{{.Reflection}}</p>{{end}}
             {{if .DNFReason}}<p class="small muted">Reason: {{.DNFReason}}</p>{{end}}
+            <details>
+              <summary class="tiny muted">Edit read-through</summary>
+              <form method="post" action="/book/{{$.Detail.Work.ID}}/read/{{.ID}}" class="stack">
+                <input type="hidden" name="csrf" value="{{index $.ReadCSRFs .ID}}">
+                <div class="grid-2">
+                  <div class="field">
+                    <label for="rt-rating-{{.ID}}">Read rating (0–5 stars, e.g. 4 or 4.5)</label>
+                    <input id="rt-rating-{{.ID}}" name="rating" type="text" inputmode="decimal" value="{{if .Rating}}{{ratingStr .Rating}}{{end}}" placeholder="Unrated">
+                  </div>
+                  {{if eq (outcomeStr .Outcome) "DNF"}}
+                  <div class="field">
+                    <label for="rt-dnf-kind-{{.ID}}">DNF kind</label>
+                    <select id="rt-dnf-kind-{{.ID}}" name="dnf_kind">
+                      <option value="unspecified"{{if eq .DNFKind.String "unspecified"}} selected{{end}}>Unspecified</option>
+                      <option value="hard"{{if eq .DNFKind.String "hard"}} selected{{end}}>Hard DNF</option>
+                      <option value="soft"{{if eq .DNFKind.String "soft"}} selected{{end}}>Soft DNF</option>
+                    </select>
+                  </div>
+                  {{end}}
+                </div>
+                <div class="field">
+                  <label for="rt-reflection-{{.ID}}">Reflection</label>
+                  <textarea id="rt-reflection-{{.ID}}" name="reflection">{{.Reflection}}</textarea>
+                </div>
+                <button class="btn btn-sm" type="submit">Save read-through</button>
+              </form>
+            </details>
             {{if .ProgressLogs}}
               <ul class="log-list small">
                 {{range .ProgressLogs}}
                   <li>
                     <span class="muted">{{timeStr .LoggedAt}}</span> &middot;
-                    <strong>{{unitVal .Unit .Value}} {{unitName .Unit}}</strong>
-                    {{if .Note}} &mdash; {{.Note}}{{end}}
+                    {{if isAnnotation .Unit}}
+                      <span class="tag">{{noteKindLabel .NoteKind}}</span>
+                      {{$anchor := anchorLabel .AnchorUnit .Value}}
+                      {{if .Location}}<span class="muted">{{.Location}}{{if and $anchor (ne .Location $anchor)}} ({{$anchor}}){{end}}</span>{{else if $anchor}}<span class="muted">{{$anchor}}</span>{{end}}
+                      {{if .Note}} &mdash; {{.Note}}{{end}}
+                    {{else}}
+                      <strong>{{unitVal .Unit .Value}} {{unitName .Unit}}</strong>
+                      {{if .Note}} &mdash; {{.Note}}{{end}}
+                    {{end}}
                   </li>
                 {{end}}
               </ul>
@@ -356,6 +495,20 @@
     {{else}}
       <p class="small muted">No read-throughs logged yet. Click <strong>Log progress</strong> or switch status to Reading to start.</p>
     {{end}}
+  </section>
+
+  <section class="card">
+    <details>
+      <summary class="small muted">Remove book from library</summary>
+      <form method="post" action="/book/{{.Detail.Work.ID}}/remove" class="stack">
+        <input type="hidden" name="csrf" value="{{.CSRFRemove}}">
+        <label class="check-row">
+          <input type="checkbox" name="wipe_text" value="1">
+          <span>Also wipe review, private notes, reflections, DNF reasons, and highlights</span>
+        </label>
+        <button class="btn btn-danger btn-sm" type="submit">Move to Trash</button>
+      </form>
+    </details>
   </section>
   {{end}}
 

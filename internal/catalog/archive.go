@@ -43,11 +43,21 @@ func archiveFormat(f uint8) model.Format {
 	}
 }
 
+// archiveAbridged maps OLA1's lossy boolean (only written when true) into
+// the tri-state domain enum without ever fabricating AbridgedUnabridged.
+func archiveAbridged(abridged bool) model.AbridgedState {
+	if abridged {
+		return model.AbridgedYes
+	}
+	return model.AbridgedUnknown
+}
+
 func archiveEditionToModel(ed olarchive.EditionRecord, workCoverID uint32) model.Edition {
 	format := archiveFormat(ed.Format)
 	out := model.Edition{
 		Title:              model.NormalizeWhitespace(ed.Title),
 		Format:             format,
+		Abridged:           archiveAbridged(ed.Abridged),
 		OpenLibraryKey:     archiveEditionKey(ed.OLEditionNum),
 		OpenLibraryCoverID: ed.CoverID,
 		PublishYear:        ed.PublishYear,

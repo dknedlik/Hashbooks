@@ -26,6 +26,7 @@ type editionSlot struct {
 	workID, pageCount, audioSeconds, openLibraryCoverID uint32
 	publishYear                                         int16
 	format                                              model.Format
+	abridged                                            model.AbridgedState
 }
 
 func editionStrings(e *model.Edition) [editionTextCount]string {
@@ -114,7 +115,7 @@ func (s *Store) putEdition(op byte, e *model.Edition, m mutation) error {
 		slot.text[i] = textSpan{uint32(len(s.editionText)), uint32(len(value))}
 		s.editionText = append(s.editionText, value...)
 	}
-	slot.workID, slot.format, slot.publishYear = e.WorkID, e.Format, e.PublishYear
+	slot.workID, slot.format, slot.abridged, slot.publishYear = e.WorkID, e.Format, e.Abridged, e.PublishYear
 	slot.pageCount, slot.audioSeconds, slot.openLibraryCoverID = e.PageCount, e.AudioSeconds, e.OpenLibraryCoverID
 	saveValue(&s.editions, e.ID, slot)
 	s.editionsCount.Store(int64(len(s.editions) - 1))
@@ -209,7 +210,7 @@ func (s *Store) getEdition(id uint32) (model.Edition, bool) {
 	}
 	e := s.editions[id]
 	text := func(field int) string { return string(e.text[field].bytes(s.editionText)) }
-	return model.Edition{ID: id, WorkID: e.workID, Title: text(edTitle), Format: e.format,
+	return model.Edition{ID: id, WorkID: e.workID, Title: text(edTitle), Format: e.format, Abridged: e.abridged,
 		ISBN13: text(edISBN13), ISBN10: text(edISBN10), ASIN: text(edASIN),
 		OpenLibraryKey: text(edOpenLibrary), GoodreadsID: text(edGoodreads),
 		Publisher: text(edPublisher), PublishYear: e.publishYear, Language: text(edLanguage),

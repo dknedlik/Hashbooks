@@ -1007,6 +1007,7 @@ func buildL1Snapshot(archivePath, outDir string, candidates []l1Candidate, cover
 					WorkID:             workID,
 					Title:              edRec.Title,
 					Format:             olArchiveFormatToModel(edRec.Format),
+					Abridged:           olArchiveAbridgedToModel(edRec.Abridged),
 					ISBN13:             isbn13Str,
 					ISBN10:             edRec.ISBN10,
 					OpenLibraryKey:     olEdKey,

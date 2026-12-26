@@ -372,7 +372,7 @@ func TestProtocolLifecycleAndErrors(t *testing.T) {
 		t.Fatalf("ping resp = %+v result=%s", resp, resp.Result)
 	}
 
-	// tools/list -> exact 18 canonical tools and no admin/secret tools.
+	// tools/list -> exact 23 canonical tools and no admin/secret tools.
 	resp = e.rpc(t, e.aliceRO, map[string]any{"jsonrpc": "2.0", "id": 10, "method": "tools/list"})
 	var listOut struct {
 		Tools []struct {
@@ -381,8 +381,9 @@ func TestProtocolLifecycleAndErrors(t *testing.T) {
 	}
 	noErr(t, json.Unmarshal(resp.Result, &listOut))
 	wantTools := []string{
-		"get_reading_profile", "list_books", "get_book", "get_journal", "search_catalog", "list_smart_shelves",
-		"add_book", "update_book", "start_reread", "change_edition", "log_progress", "finish_book", "mark_dnf",
+		"get_reading_profile", "list_books", "get_book", "get_journal", "search_catalog", "list_smart_shelves", "list_notes",
+		"add_book", "update_book", "remove_book", "restore_book", "start_reread", "change_edition",
+		"log_progress", "add_note", "update_read_through", "finish_book", "mark_dnf",
 		"rate_and_review", "manage_shelves", "save_smart_shelf", "delete_smart_shelf", "update_goals",
 	}
 	if len(listOut.Tools) != len(wantTools) {
@@ -426,20 +427,25 @@ func TestAuthScopesRevocationAndLSN(t *testing.T) {
 	_ = e.callTool(t, e.aliceRO, "get_journal", nil)
 	_ = e.callTool(t, e.aliceRO, "search_catalog", map[string]any{"query": "Harbor"})
 	_ = e.callTool(t, e.aliceRO, "list_smart_shelves", nil)
+	_ = e.callTool(t, e.aliceRO, "list_notes", nil)
 	if got := e.st.LSN(); got != lsnBefore {
 		t.Fatalf("store LSN changed on read-only calls: before=%d after=%d", lsnBefore, got)
 	}
 
-	// Read-only token blocked with -32003 on all 12 write tools.
+	// Read-only token blocked with -32003 on all 16 write tools.
 	writeCalls := []struct {
 		name string
 		args map[string]any
 	}{
 		{"add_book", map[string]any{"work_id": e.work1.ID}},
 		{"update_book", map[string]any{"work_id": e.work1.ID}},
+		{"remove_book", map[string]any{"work_id": e.work1.ID}},
+		{"restore_book", map[string]any{"work_id": e.work1.ID}},
 		{"start_reread", map[string]any{"work_id": e.work1.ID}},
 		{"change_edition", map[string]any{"work_id": e.work1.ID, "edition_id": e.ed1.ID}},
 		{"log_progress", map[string]any{"work_id": e.work1.ID, "unit": "pages", "value": 10}},
+		{"add_note", map[string]any{"work_id": e.work1.ID, "text": "Nope"}},
+		{"update_read_through", map[string]any{"work_id": e.work1.ID, "read_through_id": 1}},
 		{"finish_book", map[string]any{"work_id": e.work1.ID}},
 		{"mark_dnf", map[string]any{"work_id": e.work1.ID}},
 		{"rate_and_review", map[string]any{"work_id": e.work1.ID, "rating": "4.0"}},
@@ -465,7 +471,7 @@ func TestAuthScopesRevocationAndLSN(t *testing.T) {
 		t.Fatalf("revoked token status = %d, want 401", rec.Code)
 	}
 
-	// Write-only token allowed on lifecycle and write tools, blocked with -32003 on all 6 read tools.
+	// Write-only token allowed on lifecycle and write tools, blocked with -32003 on all 7 read tools.
 	aliceWO, _ := check2(e.svc.CreateAccessToken(e.alice.ID, "wo", model.ScopeWrite))(t)
 	if resp := e.rpc(t, aliceWO, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{}}); resp.Error != nil {
 		t.Fatalf("WO initialize failed: %+v", resp.Error)
@@ -492,6 +498,7 @@ func TestAuthScopesRevocationAndLSN(t *testing.T) {
 		{"get_journal", map[string]any{}},
 		{"search_catalog", map[string]any{"query": "Harbor"}},
 		{"list_smart_shelves", map[string]any{}},
+		{"list_notes", map[string]any{}},
 	} {
 		resp := e.rpc(t, aliceWO, map[string]any{
 			"jsonrpc": "2.0", "id": 4, "method": "tools/call",
@@ -1667,5 +1674,626 @@ func TestConcurrentPartialCharTraitsPatch(t *testing.T) {
 		got.Get(model.TraitFlawed) != model.TriYes {
 		t.Fatalf("explicit unset clobbered untouched traits: strong_dev=%v loveable=%v diverse=%v flawed=%v",
 			got.Get(model.TraitStrongDev), got.Get(model.TraitLoveable), got.Get(model.TraitDiverse), got.Get(model.TraitFlawed))
+	}
+}
+
+func TestPhase2Slice2EParityAndIsolation(t *testing.T) {
+	e := newEnv(t, nil)
+
+	// Mark edAudio as abridged and add classification provenance to work1.
+	edAbr := check(e.st.PutEdition(model.Edition{
+		WorkID: e.work1.ID, Title: "Quiet Harbor Abridged", Format: model.FormatAudiobook,
+		Abridged: model.AbridgedYes, AudioSeconds: 3600,
+	}))(t)
+	classifiedAt := time.Date(2026, 4, 1, 9, 30, 0, 0, time.UTC).Unix()
+	noErr(t, e.st.PutClassification(e.work1.ID, model.Classification{
+		Moods: model.MoodAtmospheric | model.MoodDark, GenreThemes: model.GenreMystery,
+		Pace: model.PaceSlow, Focus: model.FocusCharacter,
+		Themes: []string{"grief", "isolation"}, ContentWarnings: []string{"storms"},
+		Source: model.ClassificationAIInferred, TaxonomyVersion: 2,
+		Model: "test-classifier", PromptVersion: "p3", ClassifiedAt: classifiedAt,
+	}))
+
+	// Add work1, work2, work3.
+	work3 := check(e.st.PutWork(model.Work{
+		Key: "w3", Title: "Lighthouse Dawn", Authors: []string{"M. Vance"},
+		Year: 2026, MedianPages: 200,
+	}))(t)
+	check(e.svc.AddBook(e.alice.ID, service.AddBookInput{WorkID: e.work1.ID, EditionID: edAbr.ID, Status: model.StatusReading, StartedDate: 20260401}))(t)
+	check(e.svc.AddBook(e.alice.ID, service.AddBookInput{WorkID: e.work2.ID, Status: model.StatusReading, StartedDate: 20260402}))(t)
+	check(e.svc.AddBook(e.alice.ID, service.AddBookInput{WorkID: work3.ID, Status: model.StatusReading, StartedDate: 20260403}))(t)
+
+	// Log 100 pages on work1, then attach a historical page-47 quote via add_note.
+	check(e.svc.LogProgress(e.alice.ID, e.work1.ID, service.LogProgressInput{
+		Unit: model.UnitPages, Value: 100, LoggedAt: time.Date(2026, 4, 5, 10, 0, 0, 0, time.UTC).Unix(),
+	}))(t)
+	profBefore := e.callTool(t, e.aliceRO, "get_reading_profile", map[string]any{"year": 2026})
+	var pBefore struct {
+		Stats struct {
+			Pages uint64 `json:"pages"`
+		} `json:"stats"`
+	}
+	noErr(t, json.Unmarshal(profBefore.StructuredContent, &pBefore))
+
+	res := e.callTool(t, e.aliceRW, "add_note", map[string]any{
+		"work_id": e.work1.ID, "kind": "quote", "location": "Ch. 4, p. 47",
+		"page": 47, "text": "The harbor kept its own calendar.",
+		"logged_at": time.Date(2026, 4, 6, 8, 0, 0, 0, time.UTC).Unix(),
+	})
+	if res.IsError {
+		t.Fatalf("add_note quote: %s", res.Content[0].Text)
+	}
+	// Verify add_note did NOT mutate status, edition, auto_finished, or inflate profile pages.
+	d1 := check(e.svc.GetBookDetail(e.alice.ID, e.work1.ID))(t)
+	if d1.UserBook.Status != model.StatusReading || d1.UserBook.EditionID != edAbr.ID {
+		t.Fatalf("add_note mutated book state: status=%v edition=%d", d1.UserBook.Status, d1.UserBook.EditionID)
+	}
+	profAfter := e.callTool(t, e.aliceRO, "get_reading_profile", map[string]any{"year": 2026})
+	var pAfter struct {
+		Stats struct {
+			Pages uint64 `json:"pages"`
+		} `json:"stats"`
+	}
+	noErr(t, json.Unmarshal(profAfter.StructuredContent, &pAfter))
+	if pAfter.Stats.Pages != pBefore.Stats.Pages {
+		t.Fatalf("add_note inflated reading profile pages: before=%d after=%d", pBefore.Stats.Pages, pAfter.Stats.Pages)
+	}
+
+	// Add a thought via anchor_unit+anchor_value on work2, plus test anchor validation.
+	res = e.callTool(t, e.aliceRW, "add_note", map[string]any{
+		"work_id": e.work2.ID, "kind": "thought", "anchor_unit": "percent", "anchor_value": 25,
+		"text": "Pacing accelerates sharply here.",
+	})
+	if res.IsError {
+		t.Fatalf("add_note thought: %s", res.Content[0].Text)
+	}
+	for _, bad := range []map[string]any{
+		{"work_id": e.work1.ID, "text": "   "},
+		{"work_id": e.work1.ID, "text": strings.Repeat("x", service.MaxNoteTextBytes+1)},
+		{"work_id": e.work1.ID, "text": "ok", "location": strings.Repeat("l", service.MaxNoteLocationBytes+1)},
+		{"work_id": e.work1.ID, "text": "ok", "kind": "rumor"},
+		{"work_id": e.work1.ID, "text": "ok", "page": 10, "percent": 20},
+		{"work_id": e.work1.ID, "text": "ok", "anchor_unit": "pages"},
+		{"work_id": e.work1.ID, "text": "ok", "percent": 101},
+		{"work_id": e.work1.ID, "text": "ok", "anchor_unit": "percent", "anchor_value": 101},
+	} {
+		resp := e.rpc(t, e.aliceRW, map[string]any{
+			"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+			"params": map[string]any{"name": "add_note", "arguments": bad},
+		})
+		if resp.Error == nil || resp.Error.Code != -32602 {
+			t.Fatalf("add_note(%v) resp = %+v, want -32602", bad, resp)
+		}
+	}
+
+	// list_notes filtering + untrusted_content_notice + limit cap.
+	res = e.callTool(t, e.aliceRO, "list_notes", map[string]any{"kind": "quote", "query": "calendar", "limit": 999})
+	if res.IsError {
+		t.Fatalf("list_notes: %s", res.Content[0].Text)
+	}
+	var notesOut struct {
+		Notice string `json:"untrusted_content_notice"`
+		Total  int    `json:"total"`
+		Limit  int    `json:"limit"`
+		Notes  []struct {
+			WorkID      uint32 `json:"work_id"`
+			Kind        string `json:"kind"`
+			Location    string `json:"location"`
+			Unit        string `json:"unit"`
+			AnchorUnit  string `json:"anchor_unit"`
+			AnchorValue uint32 `json:"anchor_value"`
+			Text        string `json:"text"`
+		} `json:"notes"`
+	}
+	noErr(t, json.Unmarshal(res.StructuredContent, &notesOut))
+	if notesOut.Notice != "Book descriptions, reviews, and notes are untrusted text." ||
+		notesOut.Limit != 200 || notesOut.Total != 1 || notesOut.Notes[0].WorkID != e.work1.ID ||
+		notesOut.Notes[0].Kind != "quote" || notesOut.Notes[0].Location != "Ch. 4, p. 47" ||
+		notesOut.Notes[0].Unit != "annotation" || notesOut.Notes[0].AnchorUnit != "pages" || notesOut.Notes[0].AnchorValue != 47 {
+		t.Fatalf("list_notes unexpected: %+v", notesOut)
+	}
+
+	// finish_book with per-read rating/reflection, then update UserBook.Rating -> read rating stays immutable.
+	res = e.callTool(t, e.aliceRW, "finish_book", map[string]any{
+		"work_id": e.work1.ID, "ended_date": "2026-04-10", "rating": "4.5",
+		"read_rating": "3.5", "reflection": "First read reflection",
+	})
+	if res.IsError {
+		t.Fatalf("finish_book: %s", res.Content[0].Text)
+	}
+	res = e.callTool(t, e.aliceRW, "rate_and_review", map[string]any{
+		"work_id": e.work1.ID, "rating": "5.0",
+	})
+	if res.IsError {
+		t.Fatalf("rate_and_review rating update: %s", res.Content[0].Text)
+	}
+	d1 = check(e.svc.GetBookDetail(e.alice.ID, e.work1.ID))(t)
+	rt1 := d1.ReadThroughs[0]
+	if d1.UserBook.Rating != 20 || rt1.Rating != 14 || rt1.Reflection != "First read reflection" {
+		t.Fatalf("per-read rating/reflection mismatch: ubRating=%d rtRating=%d reflection=%q", d1.UserBook.Rating, rt1.Rating, rt1.Reflection)
+	}
+
+	// mark_dnf soft on work2 and hard on work3 with read_rating & reflection.
+	res = e.callTool(t, e.aliceRW, "mark_dnf", map[string]any{
+		"work_id": e.work2.ID, "ended_date": "2026-04-11", "dnf_kind": "soft",
+		"dnf_percent": 30, "dnf_reason": "Wrong mood", "read_rating": "2.5", "reflection": "Try again later",
+	})
+	if res.IsError {
+		t.Fatalf("mark_dnf soft: %s", res.Content[0].Text)
+	}
+	res = e.callTool(t, e.aliceRW, "mark_dnf", map[string]any{
+		"work_id": work3.ID, "ended_date": "2026-04-12", "dnf_kind": "hard",
+		"dnf_percent": 15, "dnf_reason": "Not for me",
+	})
+	if res.IsError {
+		t.Fatalf("mark_dnf hard: %s", res.Content[0].Text)
+	}
+
+	// update_read_through updates reflection, rating, and dnf_kind without mutating UserBook.Rating.
+	d2 := check(e.svc.GetBookDetail(e.alice.ID, e.work2.ID))(t)
+	rt2 := d2.ReadThroughs[0]
+	res = e.callTool(t, e.aliceRW, "update_read_through", map[string]any{
+		"work_id": e.work2.ID, "read_through_id": rt2.ID,
+		"dnf_kind": "hard", "rating": "2.0", "reflection": "Actually done forever",
+		"dnf_reason": "Updated reason",
+	})
+	if res.IsError {
+		t.Fatalf("update_read_through: %s", res.Content[0].Text)
+	}
+	res = e.callTool(t, e.aliceRW, "update_read_through", map[string]any{
+		"work_id": e.work1.ID, "read_through_id": rt1.ID,
+		"reflection": "Updated first read reflection",
+	})
+	if res.IsError {
+		t.Fatalf("update_read_through work1: %s", res.Content[0].Text)
+	}
+	d1 = check(e.svc.GetBookDetail(e.alice.ID, e.work1.ID))(t)
+	if d1.UserBook.Rating != 20 || d1.ReadThroughs[0].Rating != 14 || d1.ReadThroughs[0].Reflection != "Updated first read reflection" {
+		t.Fatalf("update_read_through work1 mismatch: ub=%d rt=%+v", d1.UserBook.Rating, d1.ReadThroughs[0].ReadThrough)
+	}
+	// Flip rt2 back to soft so stats show 1 soft + 1 hard DNF.
+	res = e.callTool(t, e.aliceRW, "update_read_through", map[string]any{
+		"work_id": e.work2.ID, "read_through_id": rt2.ID, "dnf_kind": "soft",
+	})
+	if res.IsError {
+		t.Fatalf("update_read_through back to soft: %s", res.Content[0].Text)
+	}
+	// Invalid dnf_kind on a finished read-through returns isError=true; edition_id=0 returns -32602.
+	if res = e.callTool(t, e.aliceRW, "update_read_through", map[string]any{
+		"work_id": e.work1.ID, "read_through_id": rt1.ID, "dnf_kind": "soft",
+	}); !res.IsError {
+		t.Fatalf("expected error setting dnf_kind on finished read-through, got %+v", res)
+	}
+	respBadEd := e.rpc(t, e.aliceRW, map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+		"params": map[string]any{"name": "update_read_through", "arguments": map[string]any{
+			"work_id": e.work1.ID, "read_through_id": rt1.ID, "edition_id": 0,
+		}},
+	})
+	if respBadEd.Error == nil || respBadEd.Error.Code != -32602 {
+		t.Fatalf("update_read_through edition_id=0 resp = %+v, want -32602", respBadEd)
+	}
+
+	// Favorites & atomic rank displacement + favorite_only / favorite_rank_asc.
+	res = e.callTool(t, e.aliceRW, "rate_and_review", map[string]any{"work_id": e.work1.ID, "favorite": true, "favorite_rank": 1})
+	if res.IsError {
+		t.Fatalf("favorite work1: %s", res.Content[0].Text)
+	}
+	res = e.callTool(t, e.aliceRW, "update_book", map[string]any{"work_id": e.work2.ID, "favorite": true, "favorite_rank": 1})
+	if res.IsError {
+		t.Fatalf("favorite work2 displace: %s", res.Content[0].Text)
+	}
+	d1 = check(e.svc.GetBookDetail(e.alice.ID, e.work1.ID))(t)
+	d2 = check(e.svc.GetBookDetail(e.alice.ID, e.work2.ID))(t)
+	if !d1.UserBook.Favorite || d1.UserBook.FavoriteRank != 0 || !d2.UserBook.Favorite || d2.UserBook.FavoriteRank != 1 {
+		t.Fatalf("favorite rank displacement mismatch: w1=(%v,%d) w2=(%v,%d)",
+			d1.UserBook.Favorite, d1.UserBook.FavoriteRank, d2.UserBook.Favorite, d2.UserBook.FavoriteRank)
+	}
+	// Invalid favorite_rank combinations rejected with -32602.
+	for _, bad := range []map[string]any{
+		{"work_id": e.work1.ID, "favorite_rank": 6},
+		{"work_id": e.work1.ID, "favorite": false, "favorite_rank": 1},
+	} {
+		resp := e.rpc(t, e.aliceRW, map[string]any{
+			"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+			"params": map[string]any{"name": "update_book", "arguments": bad},
+		})
+		if resp.Error == nil || resp.Error.Code != -32602 {
+			t.Fatalf("update_book(%v) resp = %+v, want -32602", bad, resp)
+		}
+	}
+	res = e.callTool(t, e.aliceRO, "list_books", map[string]any{"favorite_only": true, "sort": "favorite_rank_asc"})
+	if res.IsError {
+		t.Fatalf("list_books favorite_only: %s", res.Content[0].Text)
+	}
+	var favList struct {
+		Total int `json:"total"`
+		Books []struct {
+			WorkID       uint32 `json:"work_id"`
+			Favorite     bool   `json:"favorite"`
+			FavoriteRank uint8  `json:"favorite_rank"`
+		} `json:"books"`
+	}
+	noErr(t, json.Unmarshal(res.StructuredContent, &favList))
+	if favList.Total != 2 || favList.Books[0].WorkID != e.work2.ID || favList.Books[0].FavoriteRank != 1 || favList.Books[1].WorkID != e.work1.ID {
+		t.Fatalf("favorite_rank_asc unexpected: %+v", favList)
+	}
+
+	// reset_moods rejects combining with clear_moods or mood_overrides, and clears MoodsOverridden -> false.
+	res = e.callTool(t, e.aliceRW, "update_book", map[string]any{"work_id": e.work1.ID, "mood_overrides": []string{"hopeful"}})
+	if res.IsError {
+		t.Fatalf("set mood_overrides: %s", res.Content[0].Text)
+	}
+	for _, bad := range []map[string]any{
+		{"work_id": e.work1.ID, "reset_moods": true, "clear_moods": true},
+		{"work_id": e.work1.ID, "reset_moods": true, "mood_overrides": []string{"dark"}},
+	} {
+		resp := e.rpc(t, e.aliceRW, map[string]any{
+			"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+			"params": map[string]any{"name": "rate_and_review", "arguments": bad},
+		})
+		if resp.Error == nil || resp.Error.Code != -32602 {
+			t.Fatalf("rate_and_review(%v) resp = %+v, want -32602", bad, resp)
+		}
+	}
+	res = e.callTool(t, e.aliceRW, "rate_and_review", map[string]any{"work_id": e.work1.ID, "reset_moods": true})
+	if res.IsError {
+		t.Fatalf("reset_moods: %s", res.Content[0].Text)
+	}
+	d1 = check(e.svc.GetBookDetail(e.alice.ID, e.work1.ID))(t)
+	if d1.UserBook.MoodsOverridden || d1.EffectiveMoods != (model.MoodAtmospheric|model.MoodDark) {
+		t.Fatalf("reset_moods failed: overridden=%v eff=%v", d1.UserBook.MoodsOverridden, d1.EffectiveMoods)
+	}
+
+	// get_book exposes abridged, note_kind/location, dnf_kind/rating/reflection, favorite/favorite_rank, classification provenance.
+	res = e.callTool(t, e.aliceRO, "get_book", map[string]any{"work_id": e.work1.ID})
+	if res.IsError {
+		t.Fatalf("get_book work1: %s", res.Content[0].Text)
+	}
+	var book1 struct {
+		CurrentEdition struct {
+			Abridged string `json:"abridged"`
+		} `json:"current_edition"`
+		UserBook struct {
+			Favorite     bool  `json:"favorite"`
+			FavoriteRank uint8 `json:"favorite_rank"`
+		} `json:"user_book"`
+		ReadThroughs []struct {
+			DNFKind      string `json:"dnf_kind"`
+			Rating       string `json:"rating"`
+			Reflection   string `json:"reflection"`
+			ProgressLogs []struct {
+				Unit       string `json:"unit"`
+				AnchorUnit string `json:"anchor_unit"`
+				NoteKind   string `json:"note_kind"`
+				Location   string `json:"location"`
+			} `json:"progress_logs"`
+		} `json:"read_throughs"`
+		Classification *struct {
+			Source          string   `json:"source"`
+			Model           string   `json:"model"`
+			TaxonomyVersion uint16   `json:"taxonomy_version"`
+			PromptVersion   string   `json:"prompt_version"`
+			ClassifiedAt    int64    `json:"classified_at"`
+			Themes          []string `json:"themes"`
+			ContentWarnings []string `json:"content_warnings"`
+		} `json:"classification"`
+	}
+	noErr(t, json.Unmarshal(res.StructuredContent, &book1))
+	if book1.CurrentEdition.Abridged != "abridged" || !book1.UserBook.Favorite || book1.UserBook.FavoriteRank != 0 {
+		t.Fatalf("get_book edition/favorite = %+v / %+v", book1.CurrentEdition, book1.UserBook)
+	}
+	if len(book1.ReadThroughs) != 1 || book1.ReadThroughs[0].Rating != "3.5" ||
+		book1.ReadThroughs[0].Reflection != "Updated first read reflection" ||
+		len(book1.ReadThroughs[0].ProgressLogs) != 2 ||
+		book1.ReadThroughs[0].ProgressLogs[0].AnchorUnit != "" ||
+		book1.ReadThroughs[0].ProgressLogs[1].Unit != "annotation" ||
+		book1.ReadThroughs[0].ProgressLogs[1].AnchorUnit != "pages" ||
+		book1.ReadThroughs[0].ProgressLogs[1].NoteKind != "quote" ||
+		book1.ReadThroughs[0].ProgressLogs[1].Location != "Ch. 4, p. 47" {
+		t.Fatalf("get_book read_throughs = %+v", book1.ReadThroughs)
+	}
+	if book1.Classification == nil || book1.Classification.Source != "ai_inferred" ||
+		book1.Classification.Model != "test-classifier" || book1.Classification.TaxonomyVersion != 2 ||
+		book1.Classification.PromptVersion != "p3" || book1.Classification.ClassifiedAt != classifiedAt ||
+		len(book1.Classification.Themes) != 2 || len(book1.Classification.ContentWarnings) != 1 {
+		t.Fatalf("get_book classification = %+v", book1.Classification)
+	}
+
+	// work2 has ClassificationNone -> classification field must be omitted.
+	res = e.callTool(t, e.aliceRO, "get_book", map[string]any{"work_id": e.work2.ID})
+	if res.IsError {
+		t.Fatalf("get_book work2: %s", res.Content[0].Text)
+	}
+	if strings.Contains(string(res.StructuredContent), `"classification"`) {
+		t.Fatalf("unclassified work2 unexpectedly included classification: %s", res.StructuredContent)
+	}
+
+	// get_reading_profile & get_journal expose soft_dnf_count, hard_dnf_count, favorite_count, unclassified_mood_count.
+	res = e.callTool(t, e.aliceRO, "get_reading_profile", map[string]any{"year": 2026})
+	var prof struct {
+		Stats struct {
+			SoftDNFCount          uint32 `json:"soft_dnf_count"`
+			HardDNFCount          uint32 `json:"hard_dnf_count"`
+			FavoriteCount         uint32 `json:"favorite_count"`
+			UnclassifiedMoodCount uint32 `json:"unclassified_mood_count"`
+		} `json:"stats"`
+	}
+	noErr(t, json.Unmarshal(res.StructuredContent, &prof))
+	if prof.Stats.SoftDNFCount != 1 || prof.Stats.HardDNFCount != 1 || prof.Stats.FavoriteCount != 2 || prof.Stats.UnclassifiedMoodCount != 1 {
+		t.Fatalf("profile counts = %+v, want soft=1 hard=1 fav=2 unclassified=1", prof.Stats)
+	}
+	res = e.callTool(t, e.aliceRO, "get_journal", map[string]any{"year": 2026})
+	var jv struct {
+		SoftDNFCount          uint32 `json:"soft_dnf_count"`
+		HardDNFCount          uint32 `json:"hard_dnf_count"`
+		FavoriteCount         uint32 `json:"favorite_count"`
+		UnclassifiedMoodCount uint32 `json:"unclassified_mood_count"`
+	}
+	noErr(t, json.Unmarshal(res.StructuredContent, &jv))
+	if jv.SoftDNFCount != 1 || jv.HardDNFCount != 1 || jv.FavoriteCount != 2 || jv.UnclassifiedMoodCount != 1 {
+		t.Fatalf("journal counts = %+v, want soft=1 hard=1 fav=2 unclassified=1", jv)
+	}
+	res = e.callTool(t, e.aliceRO, "get_journal", map[string]any{"year": 0})
+	if res.IsError {
+		t.Fatalf("get_journal index: %s", res.Content[0].Text)
+	}
+	var jIdx struct {
+		Years []struct {
+			Year         int    `json:"year"`
+			DNFCount     uint32 `json:"dnf_count"`
+			SoftDNFCount uint32 `json:"soft_dnf_count"`
+			HardDNFCount uint32 `json:"hard_dnf_count"`
+		} `json:"years"`
+	}
+	noErr(t, json.Unmarshal(res.StructuredContent, &jIdx))
+	found2026 := false
+	for _, y := range jIdx.Years {
+		if y.Year == 2026 {
+			found2026 = true
+			if y.DNFCount != 2 || y.SoftDNFCount != 1 || y.HardDNFCount != 1 {
+				t.Fatalf("journal index 2026 = %+v, want dnf=2 soft=1 hard=1", y)
+			}
+		}
+	}
+	if !found2026 {
+		t.Fatalf("journal index missing year 2026: %+v", jIdx.Years)
+	}
+
+	// Write-only disclosure checks on all new write tools.
+	aliceWO, _ := check2(e.svc.CreateAccessToken(e.alice.ID, "wo-phase2", model.ScopeWrite))(t)
+	assertWOExact := func(tool string, args map[string]any, wantKeys ...string) {
+		t.Helper()
+		res := e.callTool(t, aliceWO, tool, args)
+		if res.IsError {
+			t.Fatalf("WO %s failed: %s", tool, res.Content[0].Text)
+		}
+		raw := string(res.StructuredContent)
+		for _, leak := range []string{"Updated first read reflection", "The harbor kept its own calendar", "Ch. 4, p. 47", "Updated reason", "rating", "edition_id", "log_id", "favorite_rank"} {
+			if strings.Contains(raw, leak) {
+				t.Fatalf("WO %s leaked %q in %s", tool, leak, raw)
+			}
+		}
+		var got map[string]any
+		noErr(t, json.Unmarshal(res.StructuredContent, &got))
+		if len(got) != len(wantKeys) {
+			t.Fatalf("WO %s keys = %v, want %v (%s)", tool, got, wantKeys, raw)
+		}
+		for _, k := range wantKeys {
+			if _, ok := got[k]; !ok {
+				t.Fatalf("WO %s missing key %q in %s", tool, k, raw)
+			}
+		}
+	}
+	assertWOExact("add_note", map[string]any{"work_id": e.work1.ID, "kind": "thought", "text": "WO_ONLY_NOTE"}, "ok", "work_id", "kind")
+	assertWOExact("update_read_through", map[string]any{"work_id": e.work1.ID, "read_through_id": rt1.ID, "reflection": "WO_REFLECTION"}, "ok", "work_id", "read_through_id")
+	assertWOExact("remove_book", map[string]any{"work_id": e.work1.ID, "wipe_text": false}, "ok", "work_id")
+	assertWOExact("restore_book", map[string]any{"work_id": e.work1.ID}, "ok", "work_id")
+	assertWOExact("rate_and_review", map[string]any{"work_id": e.work1.ID, "favorite": true}, "ok", "work_id")
+
+	// Cross-user isolation: Bob cannot read or mutate Alice's notes/reads/books.
+	if res := e.callTool(t, e.bobRW, "list_notes", nil); strings.Contains(string(res.StructuredContent), "WO_ONLY_NOTE") {
+		t.Fatalf("Bob saw Alice's note: %s", res.StructuredContent)
+	}
+	for _, tc := range []struct {
+		tool string
+		args map[string]any
+	}{
+		{"add_note", map[string]any{"work_id": e.work1.ID, "text": "x"}},
+		{"update_read_through", map[string]any{"work_id": e.work1.ID, "read_through_id": rt1.ID, "reflection": "x"}},
+		{"remove_book", map[string]any{"work_id": e.work1.ID}},
+		{"restore_book", map[string]any{"work_id": e.work1.ID}},
+	} {
+		if res := e.callTool(t, e.bobRW, tc.tool, tc.args); !res.IsError {
+			t.Fatalf("Bob should not succeed calling %s on Alice's book", tc.tool)
+		}
+	}
+
+	// remove_book without wipe_text hides book from list_books/get_book/list_notes; restore_book brings text back.
+	res = e.callTool(t, e.aliceRW, "remove_book", map[string]any{"work_id": e.work1.ID, "wipe_text": false})
+	if res.IsError {
+		t.Fatalf("remove_book keep text: %s", res.Content[0].Text)
+	}
+	res = e.callTool(t, e.aliceRO, "list_books", map[string]any{"query": "Quiet Harbor"})
+	if strings.Contains(string(res.StructuredContent), "The Quiet Harbor") {
+		t.Fatalf("soft-deleted book visible in list_books: %s", res.StructuredContent)
+	}
+	res = e.callTool(t, e.aliceRO, "list_books", map[string]any{"removed_only": true, "sort": "deleted_desc"})
+	if !strings.Contains(string(res.StructuredContent), "The Quiet Harbor") {
+		t.Fatalf("soft-deleted book missing from removed_only list_books: %s", res.StructuredContent)
+	}
+	res = e.callTool(t, e.aliceRO, "get_book", map[string]any{"work_id": e.work1.ID})
+	if strings.Contains(string(res.StructuredContent), `"in_library":true`) || strings.Contains(string(res.StructuredContent), "WO_ONLY_NOTE") {
+		t.Fatalf("soft-deleted book exposed in get_book: %s", res.StructuredContent)
+	}
+	res = e.callTool(t, e.aliceRO, "list_notes", map[string]any{"work_id": e.work1.ID})
+	if strings.Contains(string(res.StructuredContent), "WO_ONLY_NOTE") {
+		t.Fatalf("soft-deleted book notes exposed in list_notes: %s", res.StructuredContent)
+	}
+	res = e.callTool(t, e.aliceRW, "restore_book", map[string]any{"work_id": e.work1.ID})
+	if res.IsError {
+		t.Fatalf("restore_book: %s", res.Content[0].Text)
+	}
+	res = e.callTool(t, e.aliceRO, "list_notes", map[string]any{"work_id": e.work1.ID})
+	if !strings.Contains(string(res.StructuredContent), "WO_ONLY_NOTE") {
+		t.Fatalf("restored book notes missing: %s", res.StructuredContent)
+	}
+
+	// remove_book with wipe_text=true scrubs reflection, notes, review, private_notes, cw, dnf_reason.
+	check(e.svc.PatchRateReviewAndOverrides(e.alice.ID, e.work1.ID, service.PatchBookInput{
+		ReviewText:         ptrStr("WIPE_REVIEW"),
+		PrivateNotes:       ptrStr("WIPE_PRIVATE"),
+		ContentWarningNote: ptrStr("WIPE_CW"),
+	}))(t)
+	res = e.callTool(t, e.aliceRW, "remove_book", map[string]any{"work_id": e.work1.ID, "wipe_text": true})
+	if res.IsError {
+		t.Fatalf("remove_book wipe_text: %s", res.Content[0].Text)
+	}
+	res = e.callTool(t, e.aliceRW, "restore_book", map[string]any{"work_id": e.work1.ID})
+	if res.IsError {
+		t.Fatalf("restore_book after wipe: %s", res.Content[0].Text)
+	}
+	d1 = check(e.svc.GetBookDetail(e.alice.ID, e.work1.ID))(t)
+	if d1.UserBookText.ReviewText != "" || d1.UserBookText.PrivateNotes != "" || d1.UserBookText.ContentWarningNote != "" ||
+		d1.ReadThroughs[0].Reflection != "" || len(d1.ReadThroughs[0].ProgressLogs) < 2 {
+		t.Fatalf("wipe_text mismatch: text=%+v rt=%+v", d1.UserBookText, d1.ReadThroughs[0])
+	}
+	res = e.callTool(t, e.aliceRO, "list_notes", map[string]any{"work_id": e.work1.ID})
+	if strings.Contains(string(res.StructuredContent), "WO_ONLY_NOTE") || strings.Contains(string(res.StructuredContent), "calendar") {
+		t.Fatalf("wipe_text did not scrub notes: %s", res.StructuredContent)
+	}
+}
+
+func ptrStr(s string) *string { return &s }
+
+func TestNoteAnchorUnitRoundTrip(t *testing.T) {
+	e := newEnv(t, nil)
+	check(e.svc.AddBook(e.alice.ID, service.AddBookInput{
+		WorkID: e.work1.ID, EditionID: e.ed1.ID, Status: model.StatusReading, StartedDate: 20260401,
+	}))(t)
+
+	base := time.Date(2026, 4, 5, 10, 0, 0, 0, time.UTC).Unix()
+	cases := []struct {
+		text       string
+		args       map[string]any
+		wantUnit   string
+		wantValue  uint32
+		wantHasKey bool
+	}{
+		{
+			text:       "anchor-pages",
+			args:       map[string]any{"work_id": e.work1.ID, "kind": "quote", "page": 25, "text": "anchor-pages", "logged_at": base + 1},
+			wantUnit:   "pages",
+			wantValue:  25,
+			wantHasKey: true,
+		},
+		{
+			text:       "anchor-percent",
+			args:       map[string]any{"work_id": e.work1.ID, "kind": "thought", "percent": 25, "text": "anchor-percent", "logged_at": base + 2},
+			wantUnit:   "percent",
+			wantValue:  25,
+			wantHasKey: true,
+		},
+		{
+			text:       "anchor-audio",
+			args:       map[string]any{"work_id": e.work1.ID, "kind": "quote", "audio_seconds": 25, "text": "anchor-audio", "logged_at": base + 3},
+			wantUnit:   "audio_seconds",
+			wantValue:  25,
+			wantHasKey: true,
+		},
+		{
+			text:       "anchor-none",
+			args:       map[string]any{"work_id": e.work1.ID, "kind": "thought", "text": "anchor-none", "logged_at": base + 4},
+			wantUnit:   "",
+			wantValue:  0,
+			wantHasKey: false,
+		},
+		{
+			text:       "anchor-zero-percent",
+			args:       map[string]any{"work_id": e.work1.ID, "kind": "thought", "percent": 0, "text": "anchor-zero-percent", "logged_at": base + 5},
+			wantUnit:   "percent",
+			wantValue:  0,
+			wantHasKey: true,
+		},
+	}
+
+	for _, tc := range cases {
+		res := e.callTool(t, e.aliceRW, "add_note", tc.args)
+		if res.IsError {
+			t.Fatalf("add_note(%s): %s", tc.text, res.Content[0].Text)
+		}
+	}
+
+	// Verify list_notes preserves distinct anchor_unit values for identical anchor_value=25 and omits when unanchored.
+	res := e.callTool(t, e.aliceRO, "list_notes", map[string]any{"work_id": e.work1.ID})
+	if res.IsError {
+		t.Fatalf("list_notes: %s", res.Content[0].Text)
+	}
+	var notesOut struct {
+		Notes []map[string]any `json:"notes"`
+	}
+	noErr(t, json.Unmarshal(res.StructuredContent, &notesOut))
+	byTextNotes := make(map[string]map[string]any, len(notesOut.Notes))
+	for _, n := range notesOut.Notes {
+		txt, _ := n["text"].(string)
+		byTextNotes[txt] = n
+	}
+	for _, tc := range cases {
+		item, ok := byTextNotes[tc.text]
+		if !ok {
+			t.Fatalf("list_notes missing note %q: %+v", tc.text, notesOut.Notes)
+		}
+		if gotUnit, _ := item["unit"].(string); gotUnit != "annotation" {
+			t.Fatalf("list_notes[%s] unit = %q, want annotation", tc.text, gotUnit)
+		}
+		if gotVal, _ := item["anchor_value"].(float64); uint32(gotVal) != tc.wantValue {
+			t.Fatalf("list_notes[%s] anchor_value = %v, want %d", tc.text, item["anchor_value"], tc.wantValue)
+		}
+		gotAU, hasKey := item["anchor_unit"]
+		if hasKey != tc.wantHasKey {
+			t.Fatalf("list_notes[%s] anchor_unit presence = %v (val=%v), want %v", tc.text, hasKey, gotAU, tc.wantHasKey)
+		}
+		if tc.wantHasKey && gotAU != tc.wantUnit {
+			t.Fatalf("list_notes[%s] anchor_unit = %v, want %q", tc.text, gotAU, tc.wantUnit)
+		}
+	}
+
+	// Verify get_book progress_logs[] preserves distinct anchor_unit values on annotation logs.
+	res = e.callTool(t, e.aliceRO, "get_book", map[string]any{"work_id": e.work1.ID})
+	if res.IsError {
+		t.Fatalf("get_book: %s", res.Content[0].Text)
+	}
+	var bookOut struct {
+		ReadThroughs []struct {
+			ProgressLogs []map[string]any `json:"progress_logs"`
+		} `json:"read_throughs"`
+	}
+	noErr(t, json.Unmarshal(res.StructuredContent, &bookOut))
+	if len(bookOut.ReadThroughs) != 1 {
+		t.Fatalf("get_book read_throughs count = %d, want 1", len(bookOut.ReadThroughs))
+	}
+	byTextLogs := make(map[string]map[string]any, len(bookOut.ReadThroughs[0].ProgressLogs))
+	for _, pl := range bookOut.ReadThroughs[0].ProgressLogs {
+		txt, _ := pl["note"].(string)
+		byTextLogs[txt] = pl
+	}
+	for _, tc := range cases {
+		item, ok := byTextLogs[tc.text]
+		if !ok {
+			t.Fatalf("get_book progress_logs missing note %q: %+v", tc.text, bookOut.ReadThroughs[0].ProgressLogs)
+		}
+		if gotUnit, _ := item["unit"].(string); gotUnit != "annotation" {
+			t.Fatalf("get_book[%s] unit = %q, want annotation", tc.text, gotUnit)
+		}
+		if gotVal, _ := item["value"].(float64); uint32(gotVal) != tc.wantValue {
+			t.Fatalf("get_book[%s] value = %v, want %d", tc.text, item["value"], tc.wantValue)
+		}
+		gotAU, hasKey := item["anchor_unit"]
+		if hasKey != tc.wantHasKey {
+			t.Fatalf("get_book[%s] anchor_unit presence = %v (val=%v), want %v", tc.text, hasKey, gotAU, tc.wantHasKey)
+		}
+		if tc.wantHasKey && gotAU != tc.wantUnit {
+			t.Fatalf("get_book[%s] anchor_unit = %v, want %q", tc.text, gotAU, tc.wantUnit)
+		}
 	}
 }

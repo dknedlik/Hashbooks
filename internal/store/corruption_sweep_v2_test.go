@@ -156,9 +156,44 @@ func setTLV(tlvs []rawTLV, tag byte, val []byte) []rawTLV {
 	return out
 }
 
+// Independent expected-tag tables (intentionally decoupled from prod pzu1KnownTagLimit
+// so schema/codec drift is caught independently).
+var expectedPZU1MaxTags = map[byte]int{
+	opBook:              21,
+	opRead:              13,
+	opLog:               5, // tag 6 is WAL-only and forbidden in PZU1
+	opUserBookText:      5,
+	opReadThroughReason: 3,
+	opProgressNote:      6,
+	opUserShelf:         3,
+	opSmartShelf:        23,
+	opImportJob:         11,
+	opImportRow:         12,
+}
+
+var expectedSnapshotV2MaxTags = map[byte]int{
+	recCounts:        6,
+	recGlobalSeq:     5,
+	recUserGen:       10,
+	opWork:           11,
+	opEdition:        18,
+	opWorkMeta:       7,
+	opClassification: 2,
+	opUser:           10,
+	opAuthIdentity:   6,
+	opSessionPut:     6,
+	opAccessToken:    8,
+}
+
 func encodeUvarintBytes(v uint64) []byte {
 	var b [binary.MaxVarintLen64]byte
 	n := binary.PutUvarint(b[:], v)
+	return b[:n]
+}
+
+func encodeVarintBytes(v int64) []byte {
+	var b [binary.MaxVarintLen64]byte
+	n := binary.PutVarint(b[:], v)
 	return b[:n]
 }
 
@@ -668,6 +703,7 @@ func TestCorruptionSweepV2Snapshot(t *testing.T) {
 		recCounts, opBook, opRead, opLog, opUserBookText, opReadThroughReason, opProgressNote,
 		opUserShelf, opDeleteUserShelf, opSmartShelf, opDeleteSmartShelf, opSmartShelfSeq,
 		opImportJob, opImportRow, opUpdateUser, opSessionDelete, opDeleteUserSessions, opRevokeAccessToken,
+		opBatch,
 	}
 	for _, op := range disallowedOps {
 		o := op
@@ -755,6 +791,18 @@ func TestCorruptionSweepV2Snapshot(t *testing.T) {
 				ei := findFirstRec(recs, opEdition)
 				tlvs := parseTLVs(t, recs[ei].payload)
 				tlvs = setTLV(tlvs, 2, encodeUvarintBytes(999))
+				recs[ei].payload = buildTLVs(tlvs)
+				writeSnap(t, dir, buildSnapshotV2Raw(baseHdr, recs))
+			},
+			semanticOnly: true,
+		},
+		sweepCase{
+			name: "catalog/edition_invalid_abridged",
+			mutate: func(t *testing.T, dir string, _ map[uint32]userGenDesc) {
+				recs := cloneRecs(baseRecs)
+				ei := findFirstRec(recs, opEdition)
+				tlvs := parseTLVs(t, recs[ei].payload)
+				tlvs = setTLV(tlvs, 18, encodeUvarintBytes(uint64(model.AbridgedYes+1)))
 				recs[ei].payload = buildTLVs(tlvs)
 				writeSnap(t, dir, buildSnapshotV2Raw(baseHdr, recs))
 			},
@@ -1265,7 +1313,7 @@ func TestCorruptionSweepV2UserFile(t *testing.T) {
 	for _, op := range []byte{
 		0, 0xff, opWork, opEdition, opUser, opWorkMeta, opClassification,
 		opAuthIdentity, opSessionPut, opAccessToken, recCounts, recGlobalSeq, recUserGen,
-		opUpdateUser, opDeleteUserShelf, opDeleteSmartShelf, opSmartShelfSeq,
+		opUpdateUser, opDeleteUserShelf, opDeleteSmartShelf, opSmartShelfSeq, opBatch,
 	} {
 		o := op
 		cases = append(cases, sweepCase{
@@ -1304,7 +1352,7 @@ func TestCorruptionSweepV2UserFile(t *testing.T) {
 				mutate: func(t *testing.T, dir string, _ map[uint32]userGenDesc) {
 					recs := cloneRecs(baseU1Recs)
 					idx := findFirstRec(recs, o)
-					maxTag := byte(pzu1KnownTagLimit(o))
+					maxTag := byte(expectedPZU1MaxTags[o])
 					recs[idx].payload = append(recs[idx].payload, maxTag, 1, 1, maxTag, 1, 1)
 					updateManifestForUserFile(t, dir, 1, d1.gen, buildUserFileV1Raw(baseU1Hdr, recs), false)
 				},
@@ -1370,12 +1418,21 @@ func TestCorruptionSweepV2UserFile(t *testing.T) {
 		{"book_dangling_editionID", opBook, 0, func(_ *testing.T, t []rawTLV) []rawTLV { return setTLV(t, 4, encodeUvarintBytes(999)) }},
 		{"book_invalid_status", opBook, 0, func(_ *testing.T, t []rawTLV) []rawTLV { return setTLV(t, 5, encodeUvarintBytes(99)) }},
 		{"book_invalid_rating", opBook, 0, func(_ *testing.T, t []rawTLV) []rawTLV { return setTLV(t, 6, encodeUvarintBytes(21)) }},
+		{"book_invalid_favorite_bool", opBook, 0, func(_ *testing.T, t []rawTLV) []rawTLV { return setTLV(t, 19, []byte{2}) }},
+		{"book_negative_deleted_at", opBook, 0, func(_ *testing.T, t []rawTLV) []rawTLV { return setTLV(t, 20, encodeVarintBytes(-1)) }},
+		{"book_favorite_rank_gt_max", opBook, 0, func(_ *testing.T, t []rawTLV) []rawTLV {
+			return setTLV(t, 21, encodeUvarintBytes(uint64(model.MaxPinnedFavorites+1)))
+		}},
 		{"read_wrong_userID", opRead, 0, func(_ *testing.T, t []rawTLV) []rawTLV { return setTLV(t, 3, encodeUvarintBytes(2)) }},
 		{"read_unsorted_id", opRead, 1, func(_ *testing.T, t []rawTLV) []rawTLV { return setTLV(t, 1, encodeUvarintBytes(1)) }},
 		{"read_dangling_bookID", opRead, 0, func(_ *testing.T, t []rawTLV) []rawTLV { return setTLV(t, 2, encodeUvarintBytes(99)) }},
 		{"read_mismatched_workID", opRead, 0, func(_ *testing.T, t []rawTLV) []rawTLV { return setTLV(t, 4, encodeUvarintBytes(3)) }},
 		{"read_invalid_outcome", opRead, 0, func(_ *testing.T, t []rawTLV) []rawTLV { return setTLV(t, 6, encodeUvarintBytes(9)) }},
 		{"read_invalid_dnf_percent", opRead, 2, func(_ *testing.T, t []rawTLV) []rawTLV { return setTLV(t, 9, encodeUvarintBytes(101)) }},
+		{"read_invalid_dnf_kind", opRead, 0, func(_ *testing.T, t []rawTLV) []rawTLV {
+			return setTLV(t, 11, encodeUvarintBytes(uint64(model.DNFSoft+1)))
+		}},
+		{"read_invalid_rating", opRead, 0, func(_ *testing.T, t []rawTLV) []rawTLV { return setTLV(t, 12, encodeUvarintBytes(21)) }},
 		{"log_unsorted_id", opLog, 1, func(_ *testing.T, t []rawTLV) []rawTLV { return setTLV(t, 1, encodeUvarintBytes(1)) }},
 		{"log_wal_only_tag_6", opLog, 0, func(_ *testing.T, t []rawTLV) []rawTLV { return setTLV(t, 6, encodeUvarintBytes(1)) }},
 		{"log_dangling_readID", opLog, 0, func(_ *testing.T, t []rawTLV) []rawTLV { return setTLV(t, 2, encodeUvarintBytes(99)) }},
@@ -1387,6 +1444,15 @@ func TestCorruptionSweepV2UserFile(t *testing.T) {
 		{"reason_dangling_readID", opReadThroughReason, 0, func(_ *testing.T, t []rawTLV) []rawTLV { return setTLV(t, 2, encodeUvarintBytes(99)) }},
 		{"note_wrong_userID", opProgressNote, 0, func(_ *testing.T, t []rawTLV) []rawTLV { return setTLV(t, 1, encodeUvarintBytes(2)) }},
 		{"note_dangling_logID", opProgressNote, 0, func(_ *testing.T, t []rawTLV) []rawTLV { return setTLV(t, 2, encodeUvarintBytes(99)) }},
+		{"note_invalid_kind", opProgressNote, 0, func(_ *testing.T, t []rawTLV) []rawTLV {
+			return setTLV(t, 4, encodeUvarintBytes(uint64(model.NoteQuote+1)))
+		}},
+		{"note_invalid_anchor_unit_annotation", opProgressNote, 0, func(_ *testing.T, t []rawTLV) []rawTLV {
+			return setTLV(t, 6, encodeUvarintBytes(uint64(model.UnitAnnotation)))
+		}},
+		{"note_invalid_anchor_unit_oob", opProgressNote, 0, func(_ *testing.T, t []rawTLV) []rawTLV {
+			return setTLV(t, 6, encodeUvarintBytes(uint64(model.UnitAnnotation+1)))
+		}},
 		{"shelf_wrong_userID", opUserShelf, 0, func(_ *testing.T, t []rawTLV) []rawTLV { return setTLV(t, 1, encodeUvarintBytes(2)) }},
 		{"shelf_slot_64", opUserShelf, 0, func(_ *testing.T, t []rawTLV) []rawTLV { return setTLV(t, 2, encodeUvarintBytes(64)) }},
 		{"shelf_unsorted_slot", opUserShelf, 1, func(_ *testing.T, t []rawTLV) []rawTLV { return setTLV(t, 2, encodeUvarintBytes(3)) }},
@@ -1407,7 +1473,17 @@ func TestCorruptionSweepV2UserFile(t *testing.T) {
 	}
 	for _, sc := range semanticCases {
 		c := sc
-		structural := c.name == "log_wal_only_tag_6" || c.name == "smartShelf_id_gt_next" || c.name == "importJob_invalid_status"
+		structural := c.name == "log_wal_only_tag_6" ||
+			c.name == "smartShelf_id_gt_next" ||
+			c.name == "importJob_invalid_status" ||
+			c.name == "book_invalid_favorite_bool" ||
+			c.name == "book_negative_deleted_at" ||
+			c.name == "book_favorite_rank_gt_max" ||
+			c.name == "read_invalid_dnf_kind" ||
+			c.name == "read_invalid_rating" ||
+			c.name == "note_invalid_kind" ||
+			c.name == "note_invalid_anchor_unit_annotation" ||
+			c.name == "note_invalid_anchor_unit_oob"
 		cases = append(cases, sweepCase{
 			name: "semantic/" + c.name,
 			mutate: func(t *testing.T, dir string, _ map[uint32]userGenDesc) {
@@ -1542,9 +1618,46 @@ func TestCorruptionSweepV2UserFile(t *testing.T) {
 	}
 }
 
+// TestKnownTagLimitsMatchAndWithinUint64Mask independently verifies that prod
+// pzu1KnownTagLimit matches expectedPZU1MaxTags and fails closed if any known
+// record schema exceeds 64 tags (guarding fieldsUnique's uint64 shift mask).
+func TestKnownTagLimitsMatchAndWithinUint64Mask(t *testing.T) {
+	for op := range 256 {
+		got := pzu1KnownTagLimit(byte(op))
+		want := expectedPZU1MaxTags[byte(op)]
+		if got != want {
+			t.Errorf("pzu1KnownTagLimit(%d) = %d, want %d", op, got, want)
+		}
+		if got > 64 {
+			t.Fatalf("pzu1KnownTagLimit(%d) = %d exceeds uint64 bitmask width (64)", op, got)
+		}
+	}
+	for op, maxTag := range expectedPZU1MaxTags {
+		if maxTag <= 0 || maxTag > 64 {
+			t.Fatalf("expectedPZU1MaxTags[%d] = %d out of 1..64 range", op, maxTag)
+		}
+	}
+	for op, maxTag := range expectedSnapshotV2MaxTags {
+		if maxTag <= 0 || maxTag > 64 {
+			t.Fatalf("expectedSnapshotV2MaxTags[%d] = %d out of 1..64 range", op, maxTag)
+		}
+	}
+	// Verify fieldsUnique fails closed if invoked with > 64 fields.
+	var slots [65]uint8
+	fields := make([]any, 65)
+	for i := range slots {
+		fields[i] = &slots[i]
+	}
+	c := codec{src: []byte{1, 1, 1}, decoding: true}
+	c.fieldsUnique(fields...)
+	if !c.bad {
+		t.Fatal("fieldsUnique with > 64 fields did not fail closed")
+	}
+}
+
 // TestForwardCompatUnknownTLVTagsV2 locks in the current forward-compatibility
 // behavior of codec.go: well-framed unknown TLV tags (> len(fields)) are skipped
-// without error across PZS1 v2 metadata and all 10 PZU1 v1 record types.
+// without error across PZS1 v2 metadata, opEdition, and all 10 PZU1 v1 record types.
 func TestForwardCompatUnknownTLVTagsV2(t *testing.T) {
 	baseSnap, gens, _, _ := loadGoldenV2Gens(t)
 	baseHdr, baseRecs, _ := parseSnapshotV2Raw(t, baseSnap)
@@ -1552,30 +1665,34 @@ func TestForwardCompatUnknownTLVTagsV2(t *testing.T) {
 	baseU1 := capture(os.ReadFile(userGenPath(goldenV2Dir, 1, d1.gen))).must(t)
 	baseU1Hdr, baseU1Recs, _ := parseUserFileV1Raw(t, baseU1)
 
-	for _, op := range []byte{recGlobalSeq, recUserGen} {
+	for _, op := range []byte{recGlobalSeq, recUserGen, opEdition} {
 		o := op
-		t.Run(fmt.Sprintf("snapshot_op_%d_unknown_tag_99", o), func(t *testing.T) {
-			dir := t.TempDir()
-			copyStoreDir(t, goldenV2Dir, dir)
-			recs := cloneRecs(baseRecs)
-			idx := findFirstRec(recs, o)
-			recs[idx].payload = append(recs[idx].payload, 99, 1, 1)
-			check(t, os.WriteFile(filepath.Join(dir, "snapshot.bin"), buildSnapshotV2Raw(baseHdr, recs), 0600))
-			check(t, capture(VerifyBackupStructural(dir)).err)
-			check(t, capture(VerifyBackup(dir)).err)
-			rep := capture(InspectDir(dir)).must(t)
-			equal(t, rep.SnapshotValid, true)
-			s := capture(Open(dir, Options{DisableSync: true})).must(t)
-			check(t, s.VerifyInvariants())
-			check(t, s.Close())
-		})
+		nextUnknown := byte(expectedSnapshotV2MaxTags[o] + 1)
+		for _, unknownTag := range []byte{nextUnknown, 99} {
+			ut := unknownTag
+			t.Run(fmt.Sprintf("snapshot_op_%d_unknown_tag_%d", o, ut), func(t *testing.T) {
+				dir := t.TempDir()
+				copyStoreDir(t, goldenV2Dir, dir)
+				recs := cloneRecs(baseRecs)
+				idx := findFirstRec(recs, o)
+				recs[idx].payload = append(recs[idx].payload, ut, 1, 1)
+				check(t, os.WriteFile(filepath.Join(dir, "snapshot.bin"), buildSnapshotV2Raw(baseHdr, recs), 0600))
+				check(t, capture(VerifyBackupStructural(dir)).err)
+				check(t, capture(VerifyBackup(dir)).err)
+				rep := capture(InspectDir(dir)).must(t)
+				equal(t, rep.SnapshotValid, true)
+				s := capture(Open(dir, Options{DisableSync: true})).must(t)
+				check(t, s.VerifyInvariants())
+				check(t, s.Close())
+			})
+		}
 	}
 	for _, op := range []byte{
 		opBook, opRead, opLog, opUserBookText, opReadThroughReason,
 		opProgressNote, opUserShelf, opSmartShelf, opImportJob, opImportRow,
 	} {
 		o := op
-		nextUnknown := byte(pzu1KnownTagLimit(o) + 1)
+		nextUnknown := byte(expectedPZU1MaxTags[o] + 1)
 		if o == opLog {
 			nextUnknown = 7 // tag 6 is WAL-only and forbidden in PZU1
 		}

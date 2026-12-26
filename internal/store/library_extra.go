@@ -14,9 +14,14 @@ type bookTextRecord struct {
 	model.UserBookText
 }
 
-type libraryNote struct {
+type dnfReasonRecord struct {
 	user, id uint32
 	text     string
+}
+
+type progressNoteRecord struct {
+	user, id uint32
+	note     model.ProgressNote
 }
 
 type shelfRecord struct {
@@ -42,11 +47,15 @@ func (s *Store) PutUserBookText(userID uint32, text model.UserBookText) error {
 }
 
 func (s *Store) PutReadThroughReason(userID, readThroughID uint32, reason string) error {
-	return s.put(opReadThroughReason, &libraryNote{userID, readThroughID, reason})
+	return s.put(opReadThroughReason, &dnfReasonRecord{user: userID, id: readThroughID, text: reason})
 }
 
 func (s *Store) PutProgressNote(userID, progressLogID uint32, note string) error {
-	return s.put(opProgressNote, &libraryNote{userID, progressLogID, note})
+	return s.PutProgressNoteRecord(userID, progressLogID, model.ProgressNote{Text: note})
+}
+
+func (s *Store) PutProgressNoteRecord(userID, progressLogID uint32, note model.ProgressNote) error {
+	return s.put(opProgressNote, &progressNoteRecord{user: userID, id: progressLogID, note: note})
 }
 
 func (s *Store) PutUserShelf(userID uint32, shelf model.UserShelf) error {
@@ -146,6 +155,10 @@ func hasBookText(v model.UserBookText) bool {
 	return v.ReviewText != "" || v.PrivateNotes != "" || v.ContentWarningNote != ""
 }
 
+func hasProgressNote(v model.ProgressNote) bool {
+	return v.Text != "" || v.Location != "" || v.Kind != model.NoteThought || v.AnchorUnit != model.UnitPages
+}
+
 func (s *Store) putBookText(v *bookTextRecord, m mutation, stage *batchStage) error {
 	if m.mode == staging && stage != nil && !m.requireCommittedBook {
 		if sb, ok := stage.findBook(v.UserBookID); ok {
@@ -173,37 +186,19 @@ func (s *Store) putBookText(v *bookTextRecord, m mutation, stage *batchStage) er
 	return nil
 }
 
-func (s *Store) putLibraryNote(op byte, v *libraryNote, m mutation, stage *batchStage) error {
+func (s *Store) putDNFReason(v *dnfReasonRecord, m mutation, stage *batchStage) error {
 	if m.mode == staging && stage != nil {
-		if op == opReadThroughReason {
-			if sr, ok := stage.findRead(v.id); ok {
-				if sr.UserID != v.user {
-					return ErrForbidden
-				}
-			} else if _, err := s.checkOwned(v.user, v.id, s.maxReadID, m, (*userLibrary).readIndex); err != nil {
-				return err
+		if sr, ok := stage.findRead(v.id); ok {
+			if sr.UserID != v.user {
+				return ErrForbidden
 			}
-		} else {
-			if sl, ok := stage.findLog(v.id); ok {
-				if sl.user != v.user {
-					return ErrForbidden
-				}
-			} else if _, err := s.checkOwned(v.user, v.id, s.maxLogID, m, (*userLibrary).logIndex); err != nil {
-				return err
-			}
-		}
-	} else {
-		maxID := s.maxLogID
-		find := (*userLibrary).logIndex
-		if op == opReadThroughReason {
-			maxID = s.maxReadID
-			find = (*userLibrary).readIndex
-		}
-		if _, err := s.checkOwned(v.user, v.id, maxID, m, find); err != nil {
+		} else if _, err := s.checkOwned(v.user, v.id, s.maxReadID, m, (*userLibrary).readIndex); err != nil {
 			return err
 		}
+	} else if _, err := s.checkOwned(v.user, v.id, s.maxReadID, m, (*userLibrary).readIndex); err != nil {
+		return err
 	}
-	if err := s.commit(op, v, m); err != nil || m.mode == staging {
+	if err := s.commit(opReadThroughReason, v, m); err != nil || m.mode == staging {
 		return err
 	}
 	slot := s.slotFor(v.user, m)
@@ -211,11 +206,37 @@ func (s *Store) putLibraryNote(op byte, v *libraryNote, m mutation, stage *batch
 		slot.mu.Lock()
 		defer slot.mu.Unlock()
 	}
-	table := &slot.lib.notes
-	if op == opReadThroughReason {
-		table = &slot.lib.reasons
+	saveSparse(&slot.lib.reasons, v.id, v.text, v.text != "")
+	if !m.batchLocked {
+		s.appliedUser(slot, m, 0)
 	}
-	saveSparse(table, v.id, v.text, v.text != "")
+	return nil
+}
+
+func (s *Store) putProgressNote(v *progressNoteRecord, m mutation, stage *batchStage) error {
+	if err := v.note.Validate(); err != nil {
+		return invalid(err)
+	}
+	if m.mode == staging && stage != nil {
+		if sl, ok := stage.findLog(v.id); ok {
+			if sl.user != v.user {
+				return ErrForbidden
+			}
+		} else if _, err := s.checkOwned(v.user, v.id, s.maxLogID, m, (*userLibrary).logIndex); err != nil {
+			return err
+		}
+	} else if _, err := s.checkOwned(v.user, v.id, s.maxLogID, m, (*userLibrary).logIndex); err != nil {
+		return err
+	}
+	if err := s.commit(opProgressNote, v, m); err != nil || m.mode == staging {
+		return err
+	}
+	slot := s.slotFor(v.user, m)
+	if !m.batchLocked {
+		slot.mu.Lock()
+		defer slot.mu.Unlock()
+	}
+	saveSparse(&slot.lib.notes, v.id, v.note, hasProgressNote(v.note))
 	if !m.batchLocked {
 		s.appliedUser(slot, m, 0)
 	}

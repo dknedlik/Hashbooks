@@ -18,6 +18,15 @@ import (
 	"hashbooks/internal/store"
 )
 
+const (
+	MaxReflectionBytes   = 64 << 10 // 64 KiB max per-read reflection
+	MaxDNFReasonBytes    = 4 << 10  // 4 KiB max DNF reason
+	MaxNoteTextBytes     = 4 << 10  // 4 KiB max reading note/quote text
+	MaxNoteLocationBytes = 128      // 128 B max note location string
+	DefaultNotesLimit    = 100
+	MaxNotesLimit        = 500
+)
+
 type AddBookInput struct {
 	WorkID, EditionID uint32
 	Status            model.Status
@@ -30,6 +39,8 @@ type FinishBookInput struct {
 	EditionID              uint32
 	StartedDate, EndedDate model.Date
 	Rating                 *model.Rating
+	ReadRating             *model.Rating
+	Reflection             *string
 	ReviewText             *string
 	ReviewHasSpoilers      *bool
 }
@@ -37,9 +48,12 @@ type FinishBookInput struct {
 type MarkDNFInput struct {
 	EditionID  uint32
 	EndedDate  model.Date
+	DNFKind    model.DNFKind
 	DNFPercent uint8
 	DNFPages   uint32
 	DNFReason  string
+	ReadRating *model.Rating
+	Reflection *string
 }
 
 type LogProgressInput struct {
@@ -52,10 +66,13 @@ type LogProgressInput struct {
 
 type ProgressResult struct {
 	model.ProgressLog
-	Note             string  `json:"note"`
-	EstimatedPercent float64 `json:"estimated_percent"`
-	EstimatedPages   uint32  `json:"estimated_pages"`
-	AutoFinished     bool    `json:"auto_finished,omitempty"`
+	Note             string             `json:"note"`
+	NoteKind         model.NoteKind     `json:"note_kind"`
+	AnchorUnit       model.ProgressUnit `json:"-"`
+	Location         string             `json:"location,omitempty"`
+	EstimatedPercent float64            `json:"estimated_percent"`
+	EstimatedPages   uint32             `json:"estimated_pages"`
+	AutoFinished     bool               `json:"auto_finished,omitempty"`
 }
 
 type RateReviewInput struct {
@@ -116,9 +133,13 @@ func (s *Service) readBookState(userID, workID uint32) (bookState, error) {
 	return b, err
 }
 
+func isLiveBook(b model.UserBook) bool {
+	return b.ID != 0 && b.DeletedAt == 0
+}
+
 func (s *Service) readingState(userID, workID uint32) (bookState, error) {
 	b, err := s.readBookState(userID, workID)
-	if err == nil && b.book.ID == 0 {
+	if err == nil && !isLiveBook(b.book) {
 		err = ErrNotFound
 	}
 	return b, err
@@ -150,6 +171,10 @@ func (s *Service) saveBook(b model.UserBook) (model.UserBook, error) {
 	return s.st.PutUserBook(b.UserID, b)
 }
 
+// AddBook adds a work to the user's library or overwrites status/shelves/owned
+// formats on an existing entry. If the work was previously soft-deleted,
+// AddBook clears DeletedAt, Favorite, and FavoriteRank so re-adding starts
+// fresh without resurrecting a stale pinned favorite rank.
 func (s *Service) AddBook(userID uint32, in AddBookInput) (model.UserBook, error) {
 	defer s.lockUser(userID)()
 	state, err := s.readBookState(userID, in.WorkID)
@@ -160,6 +185,11 @@ func (s *Service) AddBook(userID uint32, in AddBookInput) (model.UserBook, error
 		return model.UserBook{}, ErrInvalid
 	}
 	b := state.book
+	if b.DeletedAt != 0 {
+		b.DeletedAt = 0
+		b.Favorite = false
+		b.FavoriteRank = 0
+	}
 	b.UserID, b.WorkID = userID, in.WorkID
 	b.Status, b.Shelves, b.OwnedFormats = in.Status, in.Shelves, in.OwnedFormats
 	if in.EditionID != 0 {
@@ -214,6 +244,11 @@ func (s *Service) StartReRead(userID, workID, editionID uint32, started model.Da
 }
 
 func (s *Service) FinishBook(userID, workID uint32, in FinishBookInput) (model.UserBook, model.ReadThrough, error) {
+	if (in.Rating != nil && !in.Rating.Valid()) ||
+		(in.ReadRating != nil && !in.ReadRating.Valid()) ||
+		(in.Reflection != nil && len(*in.Reflection) > MaxReflectionBytes) {
+		return model.UserBook{}, model.ReadThrough{}, ErrInvalid
+	}
 	defer s.lockUser(userID)()
 	state, err := s.readingState(userID, workID)
 	if err != nil {
@@ -226,13 +261,21 @@ func (s *Service) FinishBook(userID, workID uint32, in FinishBookInput) (model.U
 	if in.ReviewHasSpoilers != nil {
 		b.ReviewHasSpoilers = *in.ReviewHasSpoilers
 	}
-	if in.ReviewText == nil {
-		return s.saveReading(b, state.active, model.StatusFinished, in.EditionID, in.StartedDate, in.EndedDate)
+	read := state.active
+	if in.ReadRating != nil {
+		read.Rating = *in.ReadRating
 	}
-	b, read, readChanged, err := s.prepareReading(b, state.active, model.StatusFinished, in.EditionID, in.StartedDate, in.EndedDate)
+	if in.Reflection != nil {
+		read.Reflection = *in.Reflection
+	}
+	if in.ReviewText == nil {
+		return s.saveReading(b, read, model.StatusFinished, in.EditionID, in.StartedDate, in.EndedDate)
+	}
+	b, read, readChanged, err := s.prepareReading(b, read, model.StatusFinished, in.EditionID, in.StartedDate, in.EndedDate)
 	if err != nil {
 		return model.UserBook{}, model.ReadThrough{}, err
 	}
+	readChanged = readChanged || read != state.active || read.ID == 0
 	state.text.UserBookID, state.text.ReviewText = b.ID, *in.ReviewText
 	var readPtr *model.ReadThrough
 	if readChanged {
@@ -253,13 +296,26 @@ func (s *Service) FinishBook(userID, workID uint32, in FinishBookInput) (model.U
 }
 
 func (s *Service) MarkDNF(userID, workID uint32, in MarkDNFInput) (model.UserBook, model.ReadThrough, error) {
+	if !in.DNFKind.Valid() ||
+		len(in.DNFReason) > MaxDNFReasonBytes ||
+		(in.ReadRating != nil && !in.ReadRating.Valid()) ||
+		(in.Reflection != nil && len(*in.Reflection) > MaxReflectionBytes) {
+		return model.UserBook{}, model.ReadThrough{}, ErrInvalid
+	}
 	defer s.lockUser(userID)()
 	state, err := s.readingState(userID, workID)
 	if err != nil {
 		return model.UserBook{}, model.ReadThrough{}, err
 	}
 	read := state.active
+	read.DNFKind = in.DNFKind
 	read.DNFPercent, read.DNFPages = in.DNFPercent, in.DNFPages
+	if in.ReadRating != nil {
+		read.Rating = *in.ReadRating
+	}
+	if in.Reflection != nil {
+		read.Reflection = *in.Reflection
+	}
 	if in.DNFReason == "" {
 		return s.saveReading(state.book, read, model.StatusDNF, in.EditionID, 0, in.EndedDate)
 	}
@@ -359,17 +415,36 @@ func progressAmounts(p model.ProgressLog, pages, seconds uint32) (percent, pageA
 		percent = float64(p.Value)
 		pageAmount = float64(pages) * percent / 100
 		audioSeconds = float64(seconds) * percent / 100
+	case model.UnitAnnotation:
+		return 0, 0, 0
 	}
 	return min(100, percent), pageAmount, audioSeconds
 }
 
-func progressView(log model.ProgressLog, note string, work model.Work, edition model.Edition) ProgressResult {
+func progressView(log model.ProgressLog, note model.ProgressNote, work model.Work, edition model.Edition) ProgressResult {
+	res := ProgressResult{
+		ProgressLog: log,
+		Note:        note.Text,
+		NoteKind:    note.Kind,
+		AnchorUnit:  note.AnchorUnit,
+		Location:    note.Location,
+	}
+	if log.Unit == model.UnitAnnotation {
+		return res
+	}
 	pages, seconds := readingSize(work, edition)
 	percent, amount, _ := progressAmounts(log, pages, seconds)
-	return ProgressResult{ProgressLog: log, Note: note, EstimatedPercent: percent, EstimatedPages: uint32(math.Round(amount))}
+	res.EstimatedPercent = percent
+	res.EstimatedPages = uint32(math.Round(amount))
+	return res
 }
 
 func (s *Service) LogProgress(userID, workID uint32, in LogProgressInput) (ProgressResult, error) {
+	// Decoupled annotations (quotes/thoughts) must use AddNote so they never
+	// mutate status, edition, or auto-finish state.
+	if in.Unit == model.UnitAnnotation {
+		return ProgressResult{}, ErrInvalid
+	}
 	defer s.lockUser(userID)()
 	state, err := s.readingState(userID, workID)
 	if err != nil {
@@ -444,7 +519,7 @@ func (s *Service) LogProgress(userID, workID uint32, in LogProgressInput) (Progr
 	if err != nil {
 		return ProgressResult{}, err
 	}
-	res := progressView(committed.Log, in.Note, work, edition)
+	res := progressView(committed.Log, model.ProgressNote{Text: in.Note}, work, edition)
 	res.AutoFinished = completed
 	return res, nil
 }
@@ -530,16 +605,177 @@ type PatchBookInput struct {
 	ContentWarningNote *string
 	MoodsOverridden    *bool
 	MoodOverrides      *model.MoodMask
+	ClearMoodsOverride *bool
 	PaceOverridden     *bool
 	PaceOverride       *model.Pace
 	FocusOverridden    *bool
 	FocusOverride      *model.Focus
+	Favorite           *bool
+	FavoriteRank       *uint8
+}
+
+func validateMoodAndFavoritePatch(
+	moodsOverridden *bool,
+	moodOverrides *model.MoodMask,
+	clearMoodsOverride *bool,
+	favorite *bool,
+	favoriteRank *uint8,
+) error {
+	if moodOverrides != nil && !moodOverrides.Valid() {
+		return ErrInvalid
+	}
+	if clearMoodsOverride != nil && *clearMoodsOverride {
+		if (moodsOverridden != nil && *moodsOverridden) || (moodOverrides != nil && *moodOverrides != 0) {
+			return ErrInvalid
+		}
+	}
+	if favoriteRank != nil && *favoriteRank > model.MaxPinnedFavorites {
+		return ErrInvalid
+	}
+	if favorite != nil && !*favorite && favoriteRank != nil && *favoriteRank > 0 {
+		return ErrInvalid
+	}
+	return nil
+}
+
+// displacedFavoriteBooks returns copies of any other live books in userID's
+// library currently holding rank (> 0) with FavoriteRank cleared to 0.
+// Caller must hold s.lockUser(userID).
+func (s *Service) displacedFavoriteBooks(userID, workID uint32, rank uint8, now int64) ([]model.UserBook, error) {
+	if rank == 0 {
+		return nil, nil
+	}
+	var displaced []model.UserBook
+	err := s.st.ViewLibrary(userID, func(v store.LibraryView) error {
+		v.Books(func(other model.UserBook) bool {
+			if isLiveBook(other) && other.WorkID != workID && other.FavoriteRank == rank {
+				other.FavoriteRank = 0
+				other.UpdatedAt = now
+				displaced = append(displaced, other)
+			}
+			return true
+		})
+		return nil
+	})
+	return displaced, err
+}
+
+// commitBookBundle atomically commits target along with any displaced pinned
+// favorite books and optional text, read-through, and DNF reason updates in a
+// single store.CommitUserBookBundle call (one opBatch WAL frame, one fsync,
+// one slot.mu write lock hold, all-or-nothing rollback).
+// Caller must hold s.lockUser(userID).
+func (s *Service) commitBookBundle(
+	userID, workID uint32,
+	target model.UserBook,
+	pinRank uint8,
+	text *model.UserBookText,
+	read *model.ReadThrough,
+	dnfReason *string,
+) (model.UserBook, error) {
+	if pinRank > model.MaxPinnedFavorites {
+		return model.UserBook{}, ErrInvalid
+	}
+	if target.DeletedAt != 0 {
+		return model.UserBook{}, ErrNotFound
+	}
+	now := s.now().Unix()
+	target.UserID = userID
+	target.WorkID = workID
+	if pinRank > 0 {
+		target.Favorite = true
+		target.FavoriteRank = pinRank
+	}
+	target.UpdatedAt = now
+	if target.ID == 0 {
+		target.AddedAt = now
+	}
+	if target.Validate() != nil {
+		return model.UserBook{}, ErrInvalid
+	}
+
+	displaced, err := s.displacedFavoriteBooks(userID, workID, pinRank, now)
+	if err != nil {
+		return model.UserBook{}, err
+	}
+
+	bundle := store.UserBookBundle{
+		Books: append(displaced, target),
+	}
+	if text != nil {
+		t := *text
+		if t.UserBookID == 0 {
+			t.UserBookID = target.ID
+		}
+		bundle.Texts = []model.UserBookText{t}
+	}
+	if read != nil {
+		r := *read
+		if r.UserBookID == 0 {
+			r.UserBookID = target.ID
+		}
+		bundle.Reads = []model.ReadThrough{r}
+	}
+	if dnfReason != nil {
+		var rid uint32
+		if read != nil {
+			rid = read.ID
+		}
+		bundle.DNFReasons = []store.ReadReasonUpdate{{
+			ReadThroughID: rid,
+			Text:          *dnfReason,
+		}}
+	}
+
+	res, err := s.st.CommitUserBookBundle(userID, bundle)
+	if err != nil {
+		return model.UserBook{}, err
+	}
+	return res.Books[len(res.Books)-1], nil
+}
+
+// applyFavoriteRank atomically persists target with FavoriteRank = rank (setting
+// Favorite = true whenever rank > 0) and clears FavoriteRank = 0 on any other
+// live book holding the same rank in a single store.CommitUserBookBundle call
+// so there are never transient duplicate pinned ranks.
+// Caller must hold s.lockUser(userID).
+func (s *Service) applyFavoriteRank(userID, workID uint32, target model.UserBook, rank uint8) (model.UserBook, error) {
+	target.FavoriteRank = rank
+	if rank > 0 {
+		target.Favorite = true
+	}
+	return s.commitBookBundle(userID, workID, target, rank, nil, nil, nil)
+}
+
+// SetFavorite updates a live book's Favorite flag and optional pinned
+// FavoriteRank (0..model.MaxPinnedFavorites). Pinning rank > 0 automatically
+// sets Favorite = true and atomically displaces any other live book holding
+// that rank. Setting favorite = false with rank > 0 returns ErrInvalid.
+func (s *Service) SetFavorite(userID, workID uint32, favorite bool, rank uint8) (model.UserBook, error) {
+	if rank > model.MaxPinnedFavorites || (!favorite && rank > 0) {
+		return model.UserBook{}, ErrInvalid
+	}
+	defer s.lockUser(userID)()
+	state, err := s.readingState(userID, workID)
+	if err != nil {
+		return model.UserBook{}, err
+	}
+	b := state.book
+	b.Favorite = favorite
+	if !favorite {
+		b.FavoriteRank = 0
+	}
+	if rank > 0 {
+		return s.applyFavoriteRank(userID, workID, b, rank)
+	}
+	b.FavoriteRank = 0
+	return s.saveBook(b)
 }
 
 func (s *Service) PatchRateReviewAndOverrides(userID, workID uint32, in PatchBookInput) (model.UserBook, error) {
 	if (in.Rating != nil && !in.Rating.Valid()) ||
 		!in.CharTraitPatch.valid() ||
-		(in.MoodOverrides != nil && !in.MoodOverrides.Valid()) ||
+		validateMoodAndFavoritePatch(in.MoodsOverridden, in.MoodOverrides, in.ClearMoodsOverride, in.Favorite, in.FavoriteRank) != nil ||
 		(in.PaceOverride != nil && !in.PaceOverride.Valid()) ||
 		(in.FocusOverride != nil && !in.FocusOverride.Valid()) {
 		return model.UserBook{}, ErrInvalid
@@ -579,6 +815,9 @@ func (s *Service) PatchRateReviewAndOverrides(userID, workID uint32, in PatchBoo
 	if in.MoodOverrides != nil {
 		b.MoodOverrides, touchBook = *in.MoodOverrides, true
 	}
+	if in.ClearMoodsOverride != nil && *in.ClearMoodsOverride {
+		b.MoodsOverridden, b.MoodOverrides, touchBook = false, 0, true
+	}
 	if in.PaceOverridden != nil {
 		b.PaceOverridden, touchBook = *in.PaceOverridden, true
 	}
@@ -591,17 +830,30 @@ func (s *Service) PatchRateReviewAndOverrides(userID, workID uint32, in PatchBoo
 	if in.FocusOverride != nil {
 		b.FocusOverride, touchBook = *in.FocusOverride, true
 	}
+	if in.Favorite != nil {
+		b.Favorite, touchBook = *in.Favorite, true
+		if !*in.Favorite {
+			b.FavoriteRank = 0
+		}
+	}
+	pinRank := uint8(0)
+	if in.FavoriteRank != nil {
+		b.FavoriteRank, touchBook = *in.FavoriteRank, true
+		if *in.FavoriteRank > 0 {
+			b.Favorite = true
+			pinRank = *in.FavoriteRank
+		}
+	}
 	if touchBook && b.Validate() != nil {
 		return model.UserBook{}, ErrInvalid
 	}
 	if touchBook && touchText {
-		b.UpdatedAt = s.now().Unix()
-		if b.ID == 0 {
-			b.AddedAt = b.UpdatedAt
-		}
-		return s.st.CommitUserBookAndText(userID, b, text)
+		return s.commitBookBundle(userID, workID, b, pinRank, &text, nil, nil)
 	}
 	if touchBook {
+		if pinRank > 0 {
+			return s.applyFavoriteRank(userID, workID, b, pinRank)
+		}
 		if b, err = s.saveBook(b); err != nil {
 			return model.UserBook{}, err
 		}
@@ -623,9 +875,12 @@ type UpdateBookInput struct {
 	OwnedFormats       *model.OwnedFormats
 	StartedDate        *model.Date
 	EndedDate          *model.Date
+	DNFKind            *model.DNFKind
 	DNFPercent         *uint8
 	DNFPages           *uint32
 	DNFReason          *string
+	ReadRating         *model.Rating
+	Reflection         *string
 	Rating             *model.Rating
 	ReviewHasSpoilers  *bool
 	CharTraits         *model.CharTraits
@@ -635,25 +890,32 @@ type UpdateBookInput struct {
 	ContentWarningNote *string
 	MoodsOverridden    *bool
 	MoodOverrides      *model.MoodMask
+	ClearMoodsOverride *bool
 	PaceOverridden     *bool
 	PaceOverride       *model.Pace
 	FocusOverridden    *bool
 	FocusOverride      *model.Focus
+	Favorite           *bool
+	FavoriteRank       *uint8
 }
 
 // UpdateBook atomically updates only the explicitly supplied fields on an
-// existing UserBook (and optionally its active ReadThrough / text / DNF reason)
-// without AddBook's overwrite behavior. Returns ErrNotFound if the work is not
-// already in the user's library.
+// existing live UserBook (and optionally its active ReadThrough / text / DNF
+// reason) without AddBook's overwrite behavior. Returns ErrNotFound if the work
+// is missing or soft-deleted.
 func (s *Service) UpdateBook(userID, workID uint32, in UpdateBookInput) (model.UserBook, error) {
 	if (in.Status != nil && !in.Status.Valid()) ||
 		(in.OwnedFormats != nil && !in.OwnedFormats.Valid()) ||
 		(in.StartedDate != nil && !in.StartedDate.Valid()) ||
 		(in.EndedDate != nil && !in.EndedDate.Valid()) ||
+		(in.DNFKind != nil && !in.DNFKind.Valid()) ||
 		(in.DNFPercent != nil && *in.DNFPercent > 100) ||
+		(in.DNFReason != nil && len(*in.DNFReason) > MaxDNFReasonBytes) ||
+		(in.ReadRating != nil && !in.ReadRating.Valid()) ||
+		(in.Reflection != nil && len(*in.Reflection) > MaxReflectionBytes) ||
 		(in.Rating != nil && !in.Rating.Valid()) ||
 		!in.CharTraitPatch.valid() ||
-		(in.MoodOverrides != nil && !in.MoodOverrides.Valid()) ||
+		validateMoodAndFavoritePatch(in.MoodsOverridden, in.MoodOverrides, in.ClearMoodsOverride, in.Favorite, in.FavoriteRank) != nil ||
 		(in.PaceOverride != nil && !in.PaceOverride.Valid()) ||
 		(in.FocusOverride != nil && !in.FocusOverride.Valid()) {
 		return model.UserBook{}, ErrInvalid
@@ -713,6 +975,9 @@ func (s *Service) UpdateBook(userID, workID uint32, in UpdateBookInput) (model.U
 	if in.MoodOverrides != nil {
 		b.MoodOverrides, touchBook = *in.MoodOverrides, true
 	}
+	if in.ClearMoodsOverride != nil && *in.ClearMoodsOverride {
+		b.MoodsOverridden, b.MoodOverrides, touchBook = false, 0, true
+	}
 	if in.PaceOverridden != nil {
 		b.PaceOverridden, touchBook = *in.PaceOverridden, true
 	}
@@ -724,6 +989,20 @@ func (s *Service) UpdateBook(userID, workID uint32, in UpdateBookInput) (model.U
 	}
 	if in.FocusOverride != nil {
 		b.FocusOverride, touchBook = *in.FocusOverride, true
+	}
+	if in.Favorite != nil {
+		b.Favorite, touchBook = *in.Favorite, true
+		if !*in.Favorite {
+			b.FavoriteRank = 0
+		}
+	}
+	pinRank := uint8(0)
+	if in.FavoriteRank != nil {
+		b.FavoriteRank, touchBook = *in.FavoriteRank, true
+		if *in.FavoriteRank > 0 {
+			b.Favorite = true
+			pinRank = *in.FavoriteRank
+		}
 	}
 
 	if in.Status != nil {
@@ -738,18 +1017,31 @@ func (s *Service) UpdateBook(userID, workID uint32, in UpdateBookInput) (model.U
 		case model.StatusReading, model.StatusFinished, model.StatusDNF:
 			isTerminal := *in.Status == model.StatusFinished || *in.Status == model.StatusDNF
 			if isTerminal && *in.Status == b.Status && state.active.ID == 0 && started == 0 && ended == 0 {
-				if in.DNFPercent != nil || in.DNFPages != nil || in.DNFReason != nil {
+				if in.DNFKind != nil || in.DNFPercent != nil || in.DNFPages != nil || in.DNFReason != nil ||
+					in.ReadRating != nil || in.Reflection != nil {
 					return model.UserBook{}, ErrInvalid
 				}
 				break
 			}
+			if *in.Status != model.StatusDNF && in.DNFKind != nil && *in.DNFKind != model.DNFUnspecified {
+				return model.UserBook{}, ErrInvalid
+			}
 			if *in.Status == model.StatusDNF {
+				if in.DNFKind != nil {
+					read.DNFKind = *in.DNFKind
+				}
 				if in.DNFPercent != nil {
 					read.DNFPercent = *in.DNFPercent
 				}
 				if in.DNFPages != nil {
 					read.DNFPages = *in.DNFPages
 				}
+			}
+			if in.ReadRating != nil {
+				read.Rating = *in.ReadRating
+			}
+			if in.Reflection != nil {
+				read.Reflection = *in.Reflection
 			}
 			b, read, readChanged, err = s.prepareReading(b, read, *in.Status, edID, started, ended)
 			if err != nil {
@@ -759,14 +1051,32 @@ func (s *Service) UpdateBook(userID, workID uint32, in UpdateBookInput) (model.U
 				read.StartedDate = started
 				readChanged = true
 			}
+			if read != state.active || read.ID == 0 {
+				readChanged = true
+			}
 			if read.StartedDate != 0 && read.EndedDate != 0 && read.EndedDate < read.StartedDate {
 				return model.UserBook{}, ErrInvalid
 			}
 			touchBook = true
 		case model.StatusPaused, model.StatusTBR:
+			if in.DNFKind != nil && *in.DNFKind != model.DNFUnspecified {
+				return model.UserBook{}, ErrInvalid
+			}
 			b.Status, touchBook = *in.Status, true
 			if edID != 0 && state.active.ID != 0 && state.active.EditionID != edID {
 				read.EditionID = edID
+				readChanged = true
+			}
+			if in.ReadRating != nil || in.Reflection != nil {
+				if state.active.ID == 0 {
+					return model.UserBook{}, ErrInvalid
+				}
+				if in.ReadRating != nil {
+					read.Rating = *in.ReadRating
+				}
+				if in.Reflection != nil {
+					read.Reflection = *in.Reflection
+				}
 				readChanged = true
 			}
 		}
@@ -775,7 +1085,9 @@ func (s *Service) UpdateBook(userID, workID uint32, in UpdateBookInput) (model.U
 			read.EditionID = edID
 			readChanged = true
 		}
-		if in.StartedDate != nil || in.EndedDate != nil || in.DNFPercent != nil || in.DNFPages != nil || in.DNFReason != nil {
+		if in.StartedDate != nil || in.EndedDate != nil || in.DNFKind != nil ||
+			in.DNFPercent != nil || in.DNFPages != nil || in.DNFReason != nil ||
+			in.ReadRating != nil || in.Reflection != nil {
 			if state.active.ID == 0 {
 				return model.UserBook{}, ErrInvalid
 			}
@@ -785,11 +1097,23 @@ func (s *Service) UpdateBook(userID, workID uint32, in UpdateBookInput) (model.U
 			if in.EndedDate != nil {
 				read.EndedDate = *in.EndedDate
 			}
+			if in.DNFKind != nil {
+				if read.Outcome != model.OutcomeDNF && *in.DNFKind != model.DNFUnspecified {
+					return model.UserBook{}, ErrInvalid
+				}
+				read.DNFKind = *in.DNFKind
+			}
 			if in.DNFPercent != nil {
 				read.DNFPercent = *in.DNFPercent
 			}
 			if in.DNFPages != nil {
 				read.DNFPages = *in.DNFPages
+			}
+			if in.ReadRating != nil {
+				read.Rating = *in.ReadRating
+			}
+			if in.Reflection != nil {
+				read.Reflection = *in.Reflection
 			}
 			if read.Validate() != nil {
 				return model.UserBook{}, ErrInvalid
@@ -800,6 +1124,9 @@ func (s *Service) UpdateBook(userID, workID uint32, in UpdateBookInput) (model.U
 	if in.DNFReason != nil && !readChanged {
 		return model.UserBook{}, ErrInvalid
 	}
+	if readChanged && read.Outcome != model.OutcomeDNF && read.DNFKind != model.DNFUnspecified {
+		return model.UserBook{}, ErrInvalid
+	}
 	if touchBook && b.Validate() != nil {
 		return model.UserBook{}, ErrInvalid
 	}
@@ -807,24 +1134,19 @@ func (s *Service) UpdateBook(userID, workID uint32, in UpdateBookInput) (model.U
 		return b, nil
 	}
 	if readChanged {
-		b.UpdatedAt = s.now().Unix()
 		var textPtr *model.UserBookText
 		if touchText {
 			textPtr = &text
 		}
-		committedBook, _, err := s.st.CommitUserBookReading(userID, store.UserBookReadingCommit{
-			Book:      b,
-			Read:      &read,
-			Text:      textPtr,
-			DNFReason: in.DNFReason,
-		})
-		return committedBook, err
+		return s.commitBookBundle(userID, workID, b, pinRank, textPtr, &read, in.DNFReason)
 	}
 	if touchBook && touchText {
-		b.UpdatedAt = s.now().Unix()
-		return s.st.CommitUserBookAndText(userID, b, text)
+		return s.commitBookBundle(userID, workID, b, pinRank, &text, nil, nil)
 	}
 	if touchBook {
+		if pinRank > 0 {
+			return s.applyFavoriteRank(userID, workID, b, pinRank)
+		}
 		return s.saveBook(b)
 	}
 	if err = s.st.PutUserBookText(userID, text); err != nil {
@@ -864,13 +1186,625 @@ func (s *Service) ChangeEdition(userID, workID, editionID uint32) (model.UserBoo
 	return s.saveBook(b)
 }
 
+// RemoveBook soft-deletes a live book from userID's library by setting
+// DeletedAt = now and clearing FavoriteRank = 0 (preserving Favorite for
+// RestoreBook without reserving a pinned slot). Returns ErrNotFound if the
+// book is absent, or if it is already soft-deleted and wipeText is false.
+//
+// When wipeText is true, RemoveBook also scrubs all user-authored free text
+// attached to the book inside the same user lock:
+//   - UserBookText (ReviewText, PrivateNotes, ContentWarningNote)
+//   - ReadThrough.Reflection and DNFReason on every read-through of the book
+//   - Every ProgressNote record on every progress log of those read-throughs
+//
+// Wipe operations are committed atomically via store.CommitUserBookBundle: when
+// the total sub-operation count fits within store.ImportBatchMaxOps (256), the
+// soft-deleted UserBook and all wipe ops commit in one single bundle; when it
+// exceeds 256, wipe chunks commit first and the soft-deleted UserBook commits
+// in the final chunk. Calling RemoveBook(userID, workID, true) on an already
+// soft-deleted book is idempotent and resumable, scrubbing any lingering text
+// and returning nil once clean.
+func (s *Service) RemoveBook(userID, workID uint32, wipeText bool) error {
+	defer s.lockUser(userID)()
+	var (
+		b       model.UserBook
+		texts   []model.UserBookText
+		reads   []model.ReadThrough
+		reasons []store.ReadReasonUpdate
+		notes   []store.ProgressNoteUpdate
+	)
+	err := s.st.ViewLibrary(userID, func(v store.LibraryView) error {
+		var ok bool
+		b, ok = v.GetBook(workID)
+		if !ok || b.ID == 0 {
+			return ErrNotFound
+		}
+		if !isLiveBook(b) && !wipeText {
+			return ErrNotFound
+		}
+		if !wipeText {
+			return nil
+		}
+		if t, ok := v.BookText(b.ID); ok && (t.ReviewText != "" || t.PrivateNotes != "" || t.ContentWarningNote != "") {
+			texts = append(texts, model.UserBookText{UserBookID: b.ID})
+		}
+		v.ReadThroughs(b.ID, func(r model.ReadThrough) bool {
+			if r.Reflection != "" {
+				r.Reflection = ""
+				reads = append(reads, r)
+			}
+			if reason, ok := v.DNFReason(r.ID); ok && reason != "" {
+				reasons = append(reasons, store.ReadReasonUpdate{ReadThroughID: r.ID, Text: ""})
+			}
+			v.ProgressLogs(r.ID, func(p model.ProgressLog) bool {
+				if note, ok := v.ProgressNoteRecord(p.ID); ok && note != (model.ProgressNote{}) {
+					notes = append(notes, store.ProgressNoteUpdate{ProgressLogID: p.ID, Note: model.ProgressNote{}})
+				}
+				return true
+			})
+			return true
+		})
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	needBookUpdate := b.DeletedAt == 0 || b.FavoriteRank != 0
+	if needBookUpdate {
+		now := s.now().Unix()
+		if b.DeletedAt == 0 {
+			b.DeletedAt = now
+		}
+		b.FavoriteRank = 0
+		b.UpdatedAt = now
+	}
+	if !wipeText {
+		_, err := s.st.PutUserBook(userID, b)
+		return err
+	}
+
+	wipeOps := len(texts) + len(reads) + len(reasons) + len(notes)
+	totalOps := wipeOps
+	if needBookUpdate {
+		totalOps++
+	}
+	if totalOps == 0 {
+		return nil
+	}
+	if totalOps <= store.ImportBatchMaxOps {
+		bundle := store.UserBookBundle{
+			Texts:      texts,
+			Reads:      reads,
+			DNFReasons: reasons,
+			Notes:      notes,
+		}
+		if needBookUpdate {
+			bundle.Books = []model.UserBook{b}
+		}
+		_, err := s.st.CommitUserBookBundle(userID, bundle)
+		return err
+	}
+
+	// Oversized wipe (> store.ImportBatchMaxOps): commit wipe chunks first and
+	// include the soft-deleted UserBook in the final chunk.
+	ti, ri, di, ni := 0, 0, 0, 0
+	for ti < len(texts) || ri < len(reads) || di < len(reasons) || ni < len(notes) {
+		var chunk store.UserBookBundle
+		rem := store.ImportBatchMaxOps
+		if n := min(rem, len(texts)-ti); n > 0 {
+			chunk.Texts = texts[ti : ti+n]
+			ti += n
+			rem -= n
+		}
+		if n := min(rem, len(reads)-ri); n > 0 {
+			chunk.Reads = reads[ri : ri+n]
+			ri += n
+			rem -= n
+		}
+		if n := min(rem, len(reasons)-di); n > 0 {
+			chunk.DNFReasons = reasons[di : di+n]
+			di += n
+			rem -= n
+		}
+		if n := min(rem, len(notes)-ni); n > 0 {
+			chunk.Notes = notes[ni : ni+n]
+			ni += n
+			rem -= n
+		}
+		moreWipes := ti < len(texts) || ri < len(reads) || di < len(reasons) || ni < len(notes)
+		if !moreWipes && needBookUpdate && rem > 0 {
+			chunk.Books = []model.UserBook{b}
+			needBookUpdate = false
+		}
+		if _, err := s.st.CommitUserBookBundle(userID, chunk); err != nil {
+			return err
+		}
+	}
+	if needBookUpdate {
+		_, err := s.st.CommitUserBookBundle(userID, store.UserBookBundle{Books: []model.UserBook{b}})
+		return err
+	}
+	return nil
+}
+
+// RestoreBook clears DeletedAt = 0 (and ensures FavoriteRank = 0 so no
+// displaced pinned slot is resurrected) on a soft-deleted book. Returns
+// ErrNotFound if the book is absent or not currently soft-deleted.
+func (s *Service) RestoreBook(userID, workID uint32) error {
+	defer s.lockUser(userID)()
+	var b model.UserBook
+	err := s.st.ViewLibrary(userID, func(v store.LibraryView) error {
+		var ok bool
+		b, ok = v.GetBook(workID)
+		if !ok || b.DeletedAt == 0 {
+			return ErrNotFound
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	b.DeletedAt = 0
+	b.FavoriteRank = 0
+	_, err = s.saveBook(b)
+	return err
+}
+
+// ReadThroughPatch specifies partial updates to a single owned ReadThrough.
+// Nil pointer fields are left unchanged.
+type ReadThroughPatch struct {
+	EditionID   *uint32
+	DNFKind     *model.DNFKind
+	DNFPercent  *uint8
+	DNFPages    *uint32
+	DNFReason   *string
+	Rating      *model.Rating
+	Reflection  *string
+	StartedDate *model.Date
+	EndedDate   *model.Date
+}
+
+// UpdateReadThrough validates ownership and updates an individual ReadThrough
+// (and optional DNFReason) on a live book in userID's library. Per-read Rating
+// is independent of UserBook.Rating (0 stays unset).
+func (s *Service) UpdateReadThrough(userID, workID, readThroughID uint32, in ReadThroughPatch) (model.ReadThrough, error) {
+	if readThroughID == 0 {
+		return model.ReadThrough{}, ErrNotFound
+	}
+	if (in.EditionID != nil && *in.EditionID == 0) ||
+		(in.DNFKind != nil && !in.DNFKind.Valid()) ||
+		(in.DNFPercent != nil && *in.DNFPercent > 100) ||
+		(in.DNFReason != nil && len(*in.DNFReason) > MaxDNFReasonBytes) ||
+		(in.Rating != nil && !in.Rating.Valid()) ||
+		(in.Reflection != nil && len(*in.Reflection) > MaxReflectionBytes) ||
+		(in.StartedDate != nil && !in.StartedDate.Valid()) ||
+		(in.EndedDate != nil && !in.EndedDate.Valid()) {
+		return model.ReadThrough{}, ErrInvalid
+	}
+	if in.EditionID != nil {
+		if _, _, err := s.catalog(workID, *in.EditionID); err != nil {
+			return model.ReadThrough{}, err
+		}
+	}
+	defer s.lockUser(userID)()
+	var (
+		b  model.UserBook
+		rt model.ReadThrough
+	)
+	err := s.st.ViewLibrary(userID, func(v store.LibraryView) error {
+		var ok bool
+		b, ok = v.GetBook(workID)
+		if !ok || !isLiveBook(b) {
+			return ErrNotFound
+		}
+		found := false
+		v.ReadThroughs(b.ID, func(r model.ReadThrough) bool {
+			if r.ID == readThroughID {
+				rt = r
+				found = true
+				return false
+			}
+			return true
+		})
+		if !found {
+			return ErrNotFound
+		}
+		return nil
+	})
+	if err != nil {
+		return model.ReadThrough{}, err
+	}
+	orig := rt
+	if in.EditionID != nil {
+		rt.EditionID = *in.EditionID
+	}
+	if in.DNFKind != nil {
+		if rt.Outcome != model.OutcomeDNF && *in.DNFKind != model.DNFUnspecified {
+			return model.ReadThrough{}, ErrInvalid
+		}
+		rt.DNFKind = *in.DNFKind
+	}
+	if in.DNFPercent != nil {
+		rt.DNFPercent = *in.DNFPercent
+	}
+	if in.DNFPages != nil {
+		rt.DNFPages = *in.DNFPages
+	}
+	if in.Rating != nil {
+		rt.Rating = *in.Rating
+	}
+	if in.Reflection != nil {
+		rt.Reflection = *in.Reflection
+	}
+	if in.StartedDate != nil {
+		rt.StartedDate = *in.StartedDate
+	}
+	if in.EndedDate != nil {
+		rt.EndedDate = *in.EndedDate
+	}
+	if rt.Validate() != nil {
+		return model.ReadThrough{}, ErrInvalid
+	}
+	readChanged := rt != orig
+	if !readChanged && in.DNFReason == nil {
+		return rt, nil
+	}
+	if readChanged && in.DNFReason != nil {
+		b.UpdatedAt = s.now().Unix()
+		_, committedRead, err := s.st.CommitUserBookReading(userID, store.UserBookReadingCommit{
+			Book:      b,
+			Read:      &rt,
+			DNFReason: in.DNFReason,
+		})
+		return committedRead, err
+	}
+	if readChanged {
+		return s.st.PutReadThrough(userID, rt)
+	}
+	if err := s.st.PutReadThroughReason(userID, rt.ID, *in.DNFReason); err != nil {
+		return model.ReadThrough{}, err
+	}
+	return rt, nil
+}
+
+// AddNoteInput attaches a decoupled reading note (thought or quote) as a
+// UnitAnnotation ProgressLog + ProgressNote to an owned ReadThrough of a live
+// book without mutating UserBook.Status, EditionID, or progress analytics.
+type AddNoteInput struct {
+	WorkID        uint32
+	ReadThroughID uint32
+	Kind          model.NoteKind
+	Location      string
+	AnchorUnit    model.ProgressUnit
+	AnchorValue   uint32
+	Text          string
+	LoggedAt      int64
+}
+
+// NoteEntry represents one persisted reading note or quote returned by AddNote
+// and ListNotes.
+type NoteEntry struct {
+	LogID         uint32             `json:"log_id"`
+	WorkID        uint32             `json:"work_id"`
+	WorkTitle     string             `json:"work_title,omitempty"`
+	WorkAuthors   []string           `json:"work_authors,omitempty"`
+	EditionID     uint32             `json:"edition_id,omitempty"`
+	ReadThroughID uint32             `json:"read_through_id"`
+	LoggedAt      int64              `json:"logged_at"`
+	Unit          model.ProgressUnit `json:"unit"`
+	AnchorUnit    model.ProgressUnit `json:"anchor_unit"`
+	AnchorValue   uint32             `json:"anchor_value,omitempty"`
+	Kind          model.NoteKind     `json:"kind"`
+	Location      string             `json:"location,omitempty"`
+	Text          string             `json:"text"`
+}
+
+func effectiveNoteAnchorUnit(logUnit model.ProgressUnit, note model.ProgressNote) model.ProgressUnit {
+	if logUnit == model.UnitAnnotation {
+		return note.AnchorUnit
+	}
+	return logUnit
+}
+
+func isMoreRecentRead(cand, cur model.ReadThrough) bool {
+	if cur.ID == 0 {
+		return true
+	}
+	if cand.EndedDate != cur.EndedDate {
+		return cand.EndedDate > cur.EndedDate
+	}
+	if cand.StartedDate != cur.StartedDate {
+		return cand.StartedDate > cur.StartedDate
+	}
+	return cand.ID > cur.ID
+}
+
+// NotesFilter filters reading notes returned by ListNotes.
+type NotesFilter struct {
+	WorkID uint32
+	Kind   *model.NoteKind
+	Query  string
+	Limit  int
+	Offset int
+}
+
+// NotesPage is a paginated slice of reading notes across live books.
+type NotesPage struct {
+	Notes  []NoteEntry
+	Total  int
+	Limit  int
+	Offset int
+}
+
+// AddNote attaches a decoupled UnitAnnotation progress log and structured
+// ProgressNote to an owned ReadThrough of a live book. When ReadThroughID is 0,
+// AddNote targets the active in-progress read-through or, if none is active,
+// the book's most recent read-through ordered by reading date (EndedDate desc,
+// StartedDate desc, ID desc); returns ErrInvalid if the book has no
+// read-throughs yet. AddNote never mutates UserBook.Status, EditionID, or
+// read completion state.
+func (s *Service) AddNote(userID uint32, in AddNoteInput) (NoteEntry, error) {
+	if in.WorkID == 0 || !in.Kind.Valid() || !in.AnchorUnit.Valid() ||
+		(in.AnchorUnit == model.UnitAnnotation && in.AnchorValue != 0) ||
+		(in.AnchorUnit == model.UnitPercent && in.AnchorValue > 100) ||
+		len(in.Location) > MaxNoteLocationBytes ||
+		len(in.Text) > MaxNoteTextBytes {
+		return NoteEntry{}, ErrInvalid
+	}
+	anchorUnit := in.AnchorUnit
+	if anchorUnit == model.UnitAnnotation {
+		anchorUnit = model.UnitPages
+	}
+	text := strings.TrimSpace(in.Text)
+	if text == "" {
+		return NoteEntry{}, ErrInvalid
+	}
+	location := strings.TrimSpace(in.Location)
+	if len(location) > MaxNoteLocationBytes {
+		return NoteEntry{}, ErrInvalid
+	}
+
+	defer s.lockUser(userID)()
+	var (
+		b  model.UserBook
+		rt model.ReadThrough
+	)
+	err := s.st.ViewLibrary(userID, func(v store.LibraryView) error {
+		var ok bool
+		b, ok = v.GetBook(in.WorkID)
+		if !ok || !isLiveBook(b) {
+			return ErrNotFound
+		}
+		var active, latest model.ReadThrough
+		foundExplicit := false
+		v.ReadThroughs(b.ID, func(r model.ReadThrough) bool {
+			if in.ReadThroughID != 0 {
+				if r.ID == in.ReadThroughID {
+					rt = r
+					foundExplicit = true
+					return false
+				}
+				return true
+			}
+			if r.Outcome == model.OutcomeInProgress && isMoreRecentRead(r, active) {
+				active = r
+			}
+			if isMoreRecentRead(r, latest) {
+				latest = r
+			}
+			return true
+		})
+		if in.ReadThroughID != 0 {
+			if !foundExplicit {
+				return ErrNotFound
+			}
+			return nil
+		}
+		if active.ID != 0 {
+			rt = active
+			return nil
+		}
+		if latest.ID != 0 {
+			rt = latest
+			return nil
+		}
+		return ErrInvalid
+	})
+	if err != nil {
+		return NoteEntry{}, err
+	}
+
+	loggedAt := in.LoggedAt
+	if loggedAt == 0 {
+		loggedAt = s.now().Unix()
+	}
+	log := model.ProgressLog{
+		ReadThroughID: rt.ID,
+		LoggedAt:      loggedAt,
+		Unit:          model.UnitAnnotation,
+		Value:         in.AnchorValue,
+	}
+	noteRec := model.ProgressNote{
+		Kind:       in.Kind,
+		AnchorUnit: anchorUnit,
+		Location:   location,
+		Text:       text,
+	}
+	committed, err := s.st.CommitUserProgress(userID, store.UserProgressCommit{
+		Log:        log,
+		NoteRecord: &noteRec,
+	})
+	if err != nil {
+		return NoteEntry{}, err
+	}
+	work, _ := s.st.GetWork(in.WorkID)
+	return NoteEntry{
+		LogID:         committed.Log.ID,
+		WorkID:        in.WorkID,
+		WorkTitle:     work.Title,
+		WorkAuthors:   slices.Clone(work.Authors),
+		EditionID:     firstID(rt.EditionID, b.EditionID),
+		ReadThroughID: rt.ID,
+		LoggedAt:      committed.Log.LoggedAt,
+		Unit:          committed.Log.Unit,
+		AnchorUnit:    noteRec.AnchorUnit,
+		AnchorValue:   committed.Log.Value,
+		Kind:          noteRec.Kind,
+		Location:      noteRec.Location,
+		Text:          noteRec.Text,
+	}, nil
+}
+
+// ListNotes returns paginated reading notes and quotes across userID's live
+// (non-removed) books, sorted newest first (LoggedAt desc, LogID desc).
+func (s *Service) ListNotes(userID uint32, f NotesFilter) (NotesPage, error) {
+	if f.Limit < 0 || f.Offset < 0 || (f.Kind != nil && !f.Kind.Valid()) {
+		return NotesPage{}, ErrInvalid
+	}
+	limit := f.Limit
+	if limit == 0 {
+		limit = DefaultNotesLimit
+	} else if limit > MaxNotesLimit {
+		limit = MaxNotesLimit
+	}
+
+	type rawNote struct {
+		logID         uint32
+		workID        uint32
+		editionID     uint32
+		readThroughID uint32
+		loggedAt      int64
+		unit          model.ProgressUnit
+		anchorValue   uint32
+		note          model.ProgressNote
+	}
+
+	// Strict lock discipline: ViewLibrary -> exit -> ViewCatalog -> exit.
+	var raw []rawNote
+	err := s.st.ViewLibrary(userID, func(v store.LibraryView) error {
+		scanBook := func(b model.UserBook) {
+			if !isLiveBook(b) {
+				return
+			}
+			v.ReadThroughs(b.ID, func(r model.ReadThrough) bool {
+				edID := firstID(r.EditionID, b.EditionID)
+				v.ProgressLogs(r.ID, func(p model.ProgressLog) bool {
+					note, ok := v.ProgressNoteRecord(p.ID)
+					if !ok || strings.TrimSpace(note.Text) == "" {
+						return true
+					}
+					if f.Kind != nil && note.Kind != *f.Kind {
+						return true
+					}
+					raw = append(raw, rawNote{
+						logID:         p.ID,
+						workID:        b.WorkID,
+						editionID:     edID,
+						readThroughID: r.ID,
+						loggedAt:      p.LoggedAt,
+						unit:          p.Unit,
+						anchorValue:   p.Value,
+						note:          note,
+					})
+					return true
+				})
+				return true
+			})
+		}
+		if f.WorkID != 0 {
+			if b, ok := v.GetBook(f.WorkID); ok {
+				scanBook(b)
+			}
+			return nil
+		}
+		v.Books(func(b model.UserBook) bool {
+			scanBook(b)
+			return true
+		})
+		return nil
+	})
+	if err != nil {
+		return NotesPage{}, err
+	}
+	if len(raw) == 0 {
+		return NotesPage{Notes: []NoteEntry{}, Total: 0, Limit: limit, Offset: f.Offset}, nil
+	}
+
+	var tokens []string
+	if q := strings.TrimSpace(f.Query); q != "" {
+		tokens = strings.Fields(strings.ToLower(q))
+	}
+
+	var notes []NoteEntry
+	var total int
+	s.st.ViewCatalog(func(cv store.CatalogView) {
+		var matched []rawNote
+		if len(tokens) == 0 {
+			matched = raw
+		} else {
+			matched = make([]rawNote, 0, len(raw))
+			for _, rn := range raw {
+				lowerText := strings.ToLower(rn.note.Text)
+				lowerLoc := strings.ToLower(rn.note.Location)
+				ok := true
+				for _, tok := range tokens {
+					if strings.Contains(lowerText, tok) ||
+						strings.Contains(lowerLoc, tok) ||
+						cv.WorkTitleContainsFold(rn.workID, tok) ||
+						cv.WorkAnyAuthorContainsFold(rn.workID, tok) {
+						continue
+					}
+					ok = false
+					break
+				}
+				if ok {
+					matched = append(matched, rn)
+				}
+			}
+		}
+		total = len(matched)
+		if total == 0 {
+			notes = []NoteEntry{}
+			return
+		}
+		slices.SortFunc(matched, func(a, b rawNote) int {
+			if c := cmp.Compare(b.loggedAt, a.loggedAt); c != 0 {
+				return c
+			}
+			return cmp.Compare(b.logID, a.logID)
+		})
+		start, end := pageBounds(total, f.Offset, limit)
+		notes = make([]NoteEntry, end-start)
+		for i, rn := range matched[start:end] {
+			w, _ := cv.GetWork(rn.workID)
+			notes[i] = NoteEntry{
+				LogID:         rn.logID,
+				WorkID:        rn.workID,
+				WorkTitle:     w.Title,
+				WorkAuthors:   slices.Clone(w.Authors),
+				EditionID:     rn.editionID,
+				ReadThroughID: rn.readThroughID,
+				LoggedAt:      rn.loggedAt,
+				Unit:          rn.unit,
+				AnchorUnit:    effectiveNoteAnchorUnit(rn.unit, rn.note),
+				AnchorValue:   rn.anchorValue,
+				Kind:          rn.note.Kind,
+				Location:      rn.note.Location,
+				Text:          rn.note.Text,
+			}
+		}
+	})
+	return NotesPage{Notes: notes, Total: total, Limit: limit, Offset: f.Offset}, nil
+}
+
 func (s *Service) editBook(userID, workID uint32, edit func(*model.UserBook)) (model.UserBook, error) {
 	defer s.lockUser(userID)()
 	var b model.UserBook
 	err := s.st.ViewLibrary(userID, func(v store.LibraryView) error {
 		var ok bool
 		b, ok = v.GetBook(workID)
-		if !ok {
+		if !ok || !isLiveBook(b) {
 			return ErrNotFound
 		}
 		return nil
@@ -1030,6 +1964,9 @@ type BooksFilter struct {
 	GenreTheme           model.GenreThemeMask
 	MinRating, MaxRating model.Rating
 	OwnedOnly            bool
+	FavoriteOnly         bool
+	IncludeRemoved       bool
+	RemovedOnly          bool
 	MinPages, MaxPages   uint32
 	MinPubYear           int16
 	MaxPubYear           int16
@@ -1113,7 +2050,12 @@ func copyBook(v store.LibraryView, b model.UserBook, logs, text bool) libraryBoo
 			v.ProgressLogs(read.ID, func(log model.ProgressLog) bool {
 				p := ProgressResult{ProgressLog: log}
 				if text {
-					p.Note, _ = v.ProgressNote(log.ID)
+					if note, ok := v.ProgressNoteRecord(log.ID); ok {
+						p.Note = note.Text
+						p.NoteKind = note.Kind
+						p.AnchorUnit = note.AnchorUnit
+						p.Location = note.Location
+					}
 				}
 				r.ProgressLogs = append(r.ProgressLogs, p)
 				return true
@@ -1131,6 +2073,9 @@ func (s *Service) librarySnapshot(userID uint32, reads, logs, text bool) ([]libr
 	err := s.st.ViewLibrary(userID, func(v store.LibraryView) error {
 		shelves = v.Shelves()
 		v.Books(func(b model.UserBook) bool {
+			if !isLiveBook(b) {
+				return true
+			}
 			entry := libraryBook{book: b}
 			if reads {
 				entry = copyBook(v, b, logs, text)
@@ -1237,17 +2182,30 @@ func materializeSummary(cv store.CatalogView, cand shelfCandidate) BookSummary {
 	}
 }
 
+// ListRemovedBooks returns soft-deleted books (Trash) for userID ordered by
+// DeletedAt descending (most recently removed first), tie-breaking by book ID.
+func (s *Service) ListRemovedBooks(userID uint32, limit, offset int) (BooksPage, error) {
+	return s.ListBooks(userID, BooksFilter{
+		ShelfSlot:   -1,
+		RemovedOnly: true,
+		Sort:        "deleted_desc",
+		Limit:       limit,
+		Offset:      offset,
+	})
+}
+
 func (s *Service) ListBooks(userID uint32, f BooksFilter) (BooksPage, error) {
 	if !validFacets(f.ShelfSlot, f.Format, f.Mood, f.Pace, f.Focus, f.GenreTheme) ||
 		f.Offset < 0 || f.Limit < 0 || f.YearFinished < 0 || f.YearFinished > 9999 ||
 		!f.MinRating.Valid() || !f.MaxRating.Valid() || (f.MaxRating != 0 && f.MinRating > f.MaxRating) ||
 		(f.MinPages > 0 && f.MaxPages > 0 && f.MinPages > f.MaxPages) ||
 		(f.MinPubYear != 0 && f.MaxPubYear != 0 && f.MinPubYear > f.MaxPubYear) ||
-		(f.Status != nil && !f.Status.Valid()) {
+		(f.Status != nil && !f.Status.Valid()) ||
+		(f.IncludeRemoved && f.RemovedOnly) {
 		return BooksPage{}, ErrInvalid
 	}
 	switch f.Sort {
-	case "", "added_desc", "updated_desc", "finished_desc", "rating_desc", "title_asc":
+	case "", "added_desc", "updated_desc", "finished_desc", "rating_desc", "title_asc", "deleted_desc", "favorite_rank_asc":
 	default:
 		return BooksPage{}, ErrInvalid
 	}
@@ -1265,6 +2223,16 @@ func (s *Service) ListBooks(userID uint32, f BooksFilter) (BooksPage, error) {
 	}()
 	err := s.st.ViewLibrary(userID, func(v store.LibraryView) error {
 		v.Books(func(b model.UserBook) bool {
+			if f.RemovedOnly {
+				if b.DeletedAt == 0 {
+					return true
+				}
+			} else if !f.IncludeRemoved && !isLiveBook(b) {
+				return true
+			}
+			if f.FavoriteOnly && !b.Favorite {
+				return true
+			}
 			if (f.Status != nil && b.Status != *f.Status) ||
 				b.Rating < f.MinRating ||
 				(f.MaxRating != 0 && b.Rating > f.MaxRating) {
@@ -1490,6 +2458,12 @@ func (s *Service) ListBooks(userID uint32, f BooksFilter) (BooksPage, error) {
 					primary = int64(cand.lastFinished)
 				case "rating_desc":
 					primary = int64(b.Rating)
+				case "deleted_desc":
+					primary = b.DeletedAt
+				case "favorite_rank_asc":
+					if b.FavoriteRank > 0 && b.FavoriteRank <= model.MaxPinnedFavorites {
+						primary = int64(model.MaxPinnedFavorites + 1 - b.FavoriteRank)
+					}
 				default:
 					primary = b.AddedAt
 				}
@@ -1613,7 +2587,7 @@ func (s *Service) GetBookDetail(userID, workID uint32) (BookDetail, error) {
 	var overlapsByWork map[uint32]overlapCand
 	err := s.st.ViewLibrary(userID, func(v store.LibraryView) error {
 		b, ok := v.GetBook(workID)
-		if !ok {
+		if !ok || !isLiveBook(b) {
 			return nil
 		}
 		entry = copyBook(v, b, true, true)
@@ -1628,7 +2602,7 @@ func (s *Service) GetBookDetail(userID, workID uint32) (BookDetail, error) {
 			return nil
 		}
 		v.Books(func(other model.UserBook) bool {
-			if other.WorkID == workID {
+			if !isLiveBook(other) || other.WorkID == workID {
 				return true
 			}
 			v.ReadThroughs(other.ID, func(r model.ReadThrough) bool {
@@ -1752,7 +2726,8 @@ func (s *Service) enrichReads(reads []ReadThroughDetail, work model.Work) []Read
 		r.Edition, _ = s.st.GetEdition(r.EditionID)
 		sortLogs(r.ProgressLogs)
 		for j, p := range r.ProgressLogs {
-			r.ProgressLogs[j] = progressView(p.ProgressLog, p.Note, work, r.Edition)
+			noteRec := model.ProgressNote{Kind: p.NoteKind, AnchorUnit: p.AnchorUnit, Location: p.Location, Text: p.Note}
+			r.ProgressLogs[j] = progressView(p.ProgressLog, noteRec, work, r.Edition)
 		}
 		if r.ProgressLogs == nil {
 			r.ProgressLogs = []ProgressResult{}
@@ -1960,6 +2935,7 @@ type ImportedBook struct {
 	Shelves               []string
 	UndatedFinishes       uint32
 	KeepUnresolvedEdition bool
+	ResurrectRemoved      bool
 }
 
 // ImportedRowCommit represents one resolved import row and its optional
@@ -2040,6 +3016,12 @@ func planImportedBookMerge(
 	oldText := snap.text
 	existingReads := slices.Clone(snap.reads)
 
+	// Re-importing a CSV must never silently resurrect a soft-deleted book
+	// unless the caller explicitly sets ResurrectRemoved.
+	if old.ID != 0 && old.DeletedAt != 0 && !in.ResurrectRemoved {
+		return plannedBookMerge{}, nil
+	}
+
 	type readKey struct {
 		outcome    model.Outcome
 		start, end model.Date
@@ -2058,6 +3040,10 @@ func planImportedBookMerge(
 	}
 
 	b := old
+	if b.DeletedAt != 0 && in.ResurrectRemoved {
+		b.DeletedAt = 0
+		b.FavoriteRank = 0
+	}
 	b.UserID, b.WorkID = userID, in.Book.WorkID
 	if b.EditionID == 0 {
 		b.EditionID = in.Book.EditionID

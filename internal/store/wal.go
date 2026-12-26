@@ -523,8 +523,10 @@ func unlinkSubOpParent(sub *batchSubOp) {
 		sub.record.(*model.ReadThrough).UserBookID = 0
 	case linkReadToLog:
 		sub.record.(*logRecord).ReadThroughID = 0
-	case linkLogToNote, linkReadToReason:
-		sub.record.(*libraryNote).id = 0
+	case linkLogToNote:
+		sub.record.(*progressNoteRecord).id = 0
+	case linkReadToReason:
+		sub.record.(*dnfReasonRecord).id = 0
 	case linkBookToText:
 		sub.record.(*bookTextRecord).UserBookID = 0
 	}
@@ -768,9 +770,9 @@ func (s *Store) flushGroupLocked(batch []*commitReq, directBatch *batchCommit) i
 					}
 				case linkLogToNote:
 					if stagedLog != nil {
-						ln := sub.record.(*libraryNote)
-						if ln.id == 0 {
-							ln.id = stagedLog.ID
+						pn := sub.record.(*progressNoteRecord)
+						if pn.id == 0 {
+							pn.id = stagedLog.ID
 							sub.linkedID = true
 						}
 					}
@@ -784,9 +786,9 @@ func (s *Store) flushGroupLocked(batch []*commitReq, directBatch *batchCommit) i
 					}
 				case linkReadToReason:
 					if stagedRead != nil {
-						ln := sub.record.(*libraryNote)
-						if ln.id == 0 {
-							ln.id = stagedRead.ID
+						dr := sub.record.(*dnfReasonRecord)
+						if dr.id == 0 {
+							dr.id = stagedRead.ID
 							sub.linkedID = true
 						}
 					}
@@ -1208,13 +1210,12 @@ func (s *Store) recordGroupAccesses(op byte, record any, user uint32, slot *user
 	case *bookTextRecord:
 		addID(opBook, v.UserBookID, false)
 		addID(opUserBookText, v.UserBookID, true)
-	case *libraryNote:
-		parent := opLog
-		if op == opReadThroughReason {
-			parent = opRead
-		}
-		addID(parent, v.id, false)
-		addID(op, v.id, true)
+	case *dnfReasonRecord:
+		addID(opRead, v.id, false)
+		addID(opReadThroughReason, v.id, true)
+	case *progressNoteRecord:
+		addID(opLog, v.id, false)
+		addID(opProgressNote, v.id, true)
 	case *shelfRecord:
 		addID(opUser, v.user, false)
 		if op == opDeleteUserShelf {

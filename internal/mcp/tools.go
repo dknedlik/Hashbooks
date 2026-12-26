@@ -43,10 +43,12 @@ var (
 	formatNames   = [...]string{"unknown", "print", "ebook", "audiobook", "hardcover", "paperback"}
 	paceNames     = [...]string{"unknown", "slow", "medium", "fast"}
 	focusNames    = [...]string{"unknown", "character", "plot", "balanced"}
-	unitNames     = [...]string{"pages", "percent", "audio_seconds"}
+	unitNames     = [...]string{"pages", "percent", "audio_seconds", "annotation"}
+	dnfKindNames  = [...]string{"unspecified", "hard", "soft"}
+	noteKindNames = [...]string{"thought", "quote"}
 	outNames      = [...]string{"in_progress", "finished", "dnf"}
 	triStateNames = [...]string{"unset", "yes", "no", "complicated"}
-	sortNames     = [...]string{"added_desc", "updated_desc", "finished_desc", "rating_desc", "title_asc"}
+	sortNames     = [...]string{"added_desc", "updated_desc", "finished_desc", "rating_desc", "title_asc", "deleted_desc", "favorite_rank_asc"}
 	ownedNames    = [...]struct {
 		name string
 		bit  model.OwnedFormats
@@ -67,8 +69,10 @@ var tools = []toolSpec{
 		"year_finished": pInt("Year finished (1-9999)."), "mood": pStr("Effective mood."), "pace": pEnum(paceNames[1:]),
 		"focus": pEnum(focusNames[1:]), "genre_theme": pStr("Genre or theme."),
 		"min_rating": pAny("Minimum rating (0.25-5.00 or 'unrated')."), "max_rating": pAny("Maximum rating."),
-		"owned_only": pBool("Only books with an owned format."),
-		"min_pages":  pInt("Minimum page count."), "max_pages": pInt("Maximum page count."),
+		"owned_only":    pBool("Only books with an owned format."),
+		"favorite_only": pBool("Only favorited books."),
+		"removed_only":  pBool("Only soft-deleted books (trash)."),
+		"min_pages":     pInt("Minimum page count."), "max_pages": pInt("Maximum page count."),
 		"min_pub_year": pInt("Minimum publication year."), "max_pub_year": pInt("Maximum publication year."),
 		"author": pStr("Author substring filter."), "series": pStr("Series name substring filter."),
 		"query": pStr("Search title, edition, authors."),
@@ -87,6 +91,13 @@ var tools = []toolSpec{
 		"limit": pInt("Max results (capped at 200)."),
 	}, "query"), model.ScopeRead, (*Server).handleSearchCatalog},
 	{def("list_smart_shelves", "List the authenticated user's saved smart shelves.", map[string]any{}), model.ScopeRead, (*Server).handleListSmartShelves},
+	{def("list_notes", "List decoupled reading notes and quotes across live library books.", map[string]any{
+		"work_id": pInt("Filter by catalog work ID."),
+		"kind":    pEnum(noteKindNames[:]),
+		"query":   pStr("Search note text, location, book title, or author."),
+		"limit":   pInt("Max results (capped at 200)."),
+		"offset":  pInt("Result offset."),
+	}), model.ScopeRead, (*Server).handleListNotes},
 	{def("add_book", "Add a local work or materialize an Open Library book.", map[string]any{
 		"work_id": pInt("Catalog work ID."), "work_key": pStr("Open Library work key."),
 		"edition_key": pStr("Open Library edition key."), "isbn": pStr("ISBN-10 or ISBN-13."),
@@ -99,13 +110,24 @@ var tools = []toolSpec{
 		"shelves_mask": pInt("Shelf bitmask."), "shelf_slots": pArr("integer", "Shelf slots (0-63)."),
 		"owned_formats": pArr("string", "Owned formats."),
 		"started_date":  pStr("Start date (YYYY-MM-DD)."), "ended_date": pStr("End date (YYYY-MM-DD)."),
+		"dnf_kind":    pEnum(dnfKindNames[:]),
 		"dnf_percent": pInt("DNF percent (0-100)."), "dnf_pages": pInt("DNF pages."), "dnf_reason": pStr("DNF reason."),
+		"read_rating": pAny("Per-read rating (0.25-5.00 or 'unrated')."), "reflection": pStr("Per-read reflection."),
 		"rating": pAny("Rating (0.25-5.00 or 'unrated')."), "review_text": pStr("Review text."),
 		"review_has_spoilers": pBool("Spoiler flag."), "private_notes": pStr("Private notes."),
 		"content_warning_note": pStr("Content warning note."), "char_traits": pCharTraits(),
+		"favorite": pBool("Favorite flag."), "favorite_rank": pInt("Pinned favorite rank (0-5)."),
 		"mood_overrides": pArr("string", "Personal mood overrides."), "clear_moods": pBool("Override moods to empty."),
+		"reset_moods":   pBool("Clear personal mood override and inherit catalog moods."),
 		"pace_override": pStr("Pace override or '' to reset."), "focus_override": pStr("Focus override or '' to reset."),
 	}, "work_id"), model.ScopeWrite, (*Server).handleUpdateBook},
+	{def("remove_book", "Soft-delete a book from the user's library (optionally wiping user-authored text).", map[string]any{
+		"work_id":   pInt("Catalog work ID."),
+		"wipe_text": pBool("Also wipe reviews, private notes, reflections, DNF reasons, and reading notes."),
+	}, "work_id"), model.ScopeWrite, (*Server).handleRemoveBook},
+	{def("restore_book", "Restore a soft-deleted book to the user's library.", map[string]any{
+		"work_id": pInt("Catalog work ID."),
+	}, "work_id"), model.ScopeWrite, (*Server).handleRestoreBook},
 	{def("start_reread", "Start a new in-progress read-through for a book in the user's library.", map[string]any{
 		"work_id": pInt("Catalog work ID."), "edition_id": pInt("Edition ID."),
 		"started_date": pStr("Start date (YYYY-MM-DD)."),
@@ -114,25 +136,57 @@ var tools = []toolSpec{
 		"work_id": pInt("Catalog work ID."), "edition_id": pInt("Edition ID."),
 	}, "work_id", "edition_id"), model.ScopeWrite, (*Server).handleChangeEdition},
 	{def("log_progress", "Append a progress entry for a book in the user's library.", map[string]any{
-		"work_id": pInt("Catalog work ID."), "unit": pEnum(unitNames[:]), "value": pInt("Progress value."),
+		"work_id": pInt("Catalog work ID."), "unit": pEnum(unitNames[:3]), "value": pInt("Progress value."),
 		"note": pStr("Optional note."), "edition_id": pInt("Edition ID."), "logged_at": pInt("Unix timestamp."),
 	}, "work_id", "unit", "value"), model.ScopeWrite, (*Server).handleLogProgress},
+	{def("add_note", "Attach a decoupled thought or quote note without changing reading status or progress analytics.", map[string]any{
+		"work_id":         pInt("Catalog work ID."),
+		"text":            pStr("Note or quote text (max 4 KiB)."),
+		"kind":            pEnum(noteKindNames[:]),
+		"location":        pStr("Optional free-form location (max 128 bytes)."),
+		"page":            pInt("Optional page anchor."),
+		"percent":         pInt("Optional percent anchor (0-100)."),
+		"audio_seconds":   pInt("Optional audiobook seconds anchor."),
+		"anchor_unit":     pEnum(unitNames[:3]),
+		"anchor_value":    pInt("Optional anchor value paired with anchor_unit."),
+		"read_through_id": pInt("Optional read-through ID."),
+		"logged_at":       pInt("Optional Unix timestamp."),
+	}, "work_id", "text"), model.ScopeWrite, (*Server).handleAddNote},
+	{def("update_read_through", "Update selected fields on a single owned read-through.", map[string]any{
+		"work_id":         pInt("Catalog work ID."),
+		"read_through_id": pInt("Read-through ID."),
+		"edition_id":      pInt("Edition ID."),
+		"dnf_kind":        pEnum(dnfKindNames[:]),
+		"dnf_percent":     pInt("DNF percent (0-100)."),
+		"dnf_pages":       pInt("DNF pages."),
+		"dnf_reason":      pStr("DNF reason."),
+		"rating":          pAny("Per-read rating (0.25-5.00 or 'unrated')."),
+		"reflection":      pStr("Per-read reflection."),
+		"started_date":    pStr("Start date (YYYY-MM-DD or '' to clear)."),
+		"ended_date":      pStr("End date (YYYY-MM-DD or '' to clear)."),
+	}, "work_id", "read_through_id"), model.ScopeWrite, (*Server).handleUpdateReadThrough},
 	{def("finish_book", "Mark a book as finished with optional dates, rating, and review.", map[string]any{
 		"work_id": pInt("Catalog work ID."), "edition_id": pInt("Edition ID."),
 		"started_date": pStr("Start date (YYYY-MM-DD)."), "ended_date": pStr("Finish date (YYYY-MM-DD)."),
-		"rating": pAny("Rating (0.25-5.00)."), "review_text": pStr("Review text."), "review_has_spoilers": pBool("Spoiler flag."),
+		"rating":      pAny("Rating (0.25-5.00)."),
+		"read_rating": pAny("Per-read rating (0.25-5.00 or 'unrated')."), "reflection": pStr("Per-read reflection."),
+		"review_text": pStr("Review text."), "review_has_spoilers": pBool("Spoiler flag."),
 	}, "work_id"), model.ScopeWrite, (*Server).handleFinishBook},
 	{def("mark_dnf", "Mark a book as did-not-finish with optional progress and reason.", map[string]any{
 		"work_id": pInt("Catalog work ID."), "edition_id": pInt("Edition ID."),
-		"ended_date": pStr("DNF date (YYYY-MM-DD)."), "dnf_percent": pInt("Percent read (0-100)."),
-		"dnf_pages": pInt("Pages read."), "dnf_reason": pStr("Reason for stopping."),
+		"ended_date": pStr("DNF date (YYYY-MM-DD)."), "dnf_kind": pEnum(dnfKindNames[1:]),
+		"dnf_percent": pInt("Percent read (0-100)."),
+		"dnf_pages":   pInt("Pages read."), "dnf_reason": pStr("Reason for stopping."),
+		"read_rating": pAny("Per-read rating (0.25-5.00 or 'unrated')."), "reflection": pStr("Per-read reflection."),
 	}, "work_id"), model.ScopeWrite, (*Server).handleMarkDNF},
 	{def("rate_and_review", "Update rating, review, notes, character traits, and personal facet overrides.", map[string]any{
 		"work_id": pInt("Catalog work ID."), "rating": pAny("Rating (0.25-5.00 or 'unrated')."),
 		"review_text": pStr("Review text."), "review_has_spoilers": pBool("Spoiler flag."),
 		"private_notes": pStr("Private notes."), "content_warning_note": pStr("Content warning note."),
-		"char_traits":    pCharTraits(),
+		"char_traits": pCharTraits(),
+		"favorite":    pBool("Favorite flag."), "favorite_rank": pInt("Pinned favorite rank (0-5)."),
 		"mood_overrides": pArr("string", "Personal mood overrides."), "clear_moods": pBool("Override moods to empty."),
+		"reset_moods":   pBool("Clear personal mood override and inherit catalog moods."),
 		"pace_override": pStr("Pace override or '' to reset."), "focus_override": pStr("Focus override or '' to reset."),
 	}, "work_id"), model.ScopeWrite, (*Server).handleRateAndReview},
 	{def("manage_shelves", "Create, rename, or delete shelves, or set book shelf membership.", map[string]any{
@@ -311,19 +365,27 @@ func parseFacets(a facetArgs) (f model.Format, m model.MoodMask, p model.Pace, f
 func parseOverrideArgs(
 	moodOverrides *[]string,
 	clearMoods bool,
+	resetMoods bool,
 	paceOverride *string,
 	focusOverride *string,
 ) (
-	moodsOverridden *bool, moods *model.MoodMask,
+	moodsOverridden *bool, moods *model.MoodMask, clearMoodsOverride *bool,
 	paceOverridden *bool, pace *model.Pace,
 	focusOverridden *bool, focus *model.Focus,
 	err error,
 ) {
+	if resetMoods && (clearMoods || moodOverrides != nil) {
+		err = invalidParams("cannot combine reset_moods with clear_moods or mood_overrides")
+		return
+	}
 	if clearMoods && moodOverrides != nil && len(*moodOverrides) > 0 {
 		err = invalidParams("cannot specify both clear_moods and non-empty mood_overrides")
 		return
 	}
-	if clearMoods {
+	if resetMoods {
+		t := true
+		clearMoodsOverride = &t
+	} else if clearMoods {
 		ov, mask := true, model.MoodMask(0)
 		moodsOverridden, moods = &ov, &mask
 	} else if moodOverrides != nil {
@@ -428,6 +490,8 @@ func (s *Server) handleListBooks(_ context.Context, user model.User, raw json.Ra
 		MinRating    json.RawMessage `json:"min_rating"`
 		MaxRating    json.RawMessage `json:"max_rating"`
 		OwnedOnly    bool            `json:"owned_only"`
+		FavoriteOnly bool            `json:"favorite_only"`
+		RemovedOnly  bool            `json:"removed_only"`
 		MinPages     uint32          `json:"min_pages"`
 		MaxPages     uint32          `json:"max_pages"`
 		MinPubYear   int16           `json:"min_pub_year"`
@@ -466,7 +530,8 @@ func (s *Server) handleListBooks(_ context.Context, user model.User, raw json.Ra
 	}
 	f := service.BooksFilter{
 		ShelfSlot: -1, Format: fmtV, YearFinished: args.YearFinished, Mood: mood, Pace: pace, Focus: focus,
-		GenreTheme: genre, OwnedOnly: args.OwnedOnly, MinPages: args.MinPages, MaxPages: args.MaxPages,
+		GenreTheme: genre, OwnedOnly: args.OwnedOnly, FavoriteOnly: args.FavoriteOnly, RemovedOnly: args.RemovedOnly,
+		MinPages: args.MinPages, MaxPages: args.MaxPages,
 		MinPubYear: args.MinPubYear, MaxPubYear: args.MaxPubYear, Author: args.Author, Series: args.Series,
 		Query: args.Query, Sort: args.Sort, Limit: limit, Offset: args.Offset,
 	}
@@ -497,18 +562,23 @@ func (s *Server) handleListBooks(_ context.Context, user model.User, raw json.Ra
 	}
 	books := make([]map[string]any, 0, len(page.Books))
 	for _, b := range page.Books {
-		books = append(books, map[string]any{
+		item := map[string]any{
 			"work_id": b.Work.ID, "work_key": b.Work.Key, "title": b.Work.Title, "authors": orEmpty(b.Work.Authors),
 			"year": b.Work.Year, "median_pages": b.Work.MedianPages, "edition_id": b.Edition.ID,
 			"edition_title": b.Edition.Title, "format": formatNames[b.Edition.Format], "page_count": b.Edition.PageCount,
 			"audio_seconds": b.Edition.AudioSeconds, "status": statusNames[b.UserBook.Status],
 			"rating": b.UserBook.Rating.String(), "rating_value": b.UserBook.Rating,
+			"favorite": b.UserBook.Favorite, "favorite_rank": b.UserBook.FavoriteRank,
 			"shelves": b.UserBook.Shelves, "shelf_slots": maskSlots(b.UserBook.Shelves),
 			"owned_formats": ownedStrings(b.UserBook.OwnedFormats), "last_finished": b.LastFinished.String(),
 			"effective_moods": orEmpty(b.EffectiveMoods.Strings()), "effective_pace": paceNames[b.EffectivePace],
 			"effective_focus": focusNames[b.EffectiveFocus], "genre_themes": orEmpty(b.Work.GenreThemes.Strings()),
 			"added_at": b.UserBook.AddedAt, "updated_at": b.UserBook.UpdatedAt,
-		})
+		}
+		if b.UserBook.DeletedAt != 0 {
+			item["deleted_at"] = b.UserBook.DeletedAt
+		}
+		books = append(books, item)
 	}
 	return map[string]any{
 		"untrusted_content_notice": untrustedContentNotice,
@@ -579,7 +649,7 @@ func (s *Server) handleGetBook(_ context.Context, user model.User, raw json.RawM
 		m["review_text"], m["private_notes"], m["content_warning_note"] = d.UserBookText.ReviewText, d.UserBookText.PrivateNotes, d.UserBookText.ContentWarningNote
 		ub = m
 	}
-	return map[string]any{
+	out := map[string]any{
 		"untrusted_content_notice": untrustedContentNotice,
 		"work": map[string]any{
 			"id": d.Work.ID, "key": d.Work.Key, "title": d.Work.Title, "authors": orEmpty(d.Work.Authors),
@@ -594,7 +664,19 @@ func (s *Server) handleGetBook(_ context.Context, user model.User, raw json.RawM
 		"effective_moods": orEmpty(d.EffectiveMoods.Strings()),
 		"effective_pace":  paceNames[d.EffectivePace], "effective_focus": focusNames[d.EffectiveFocus],
 		"shelves": shelvesOut(d.Shelves),
-	}, nil
+	}
+	if c := d.WorkMeta.Classification; c.Source != model.ClassificationNone {
+		out["classification"] = map[string]any{
+			"source":           classificationSourceName(c.Source),
+			"model":            c.Model,
+			"taxonomy_version": c.TaxonomyVersion,
+			"prompt_version":   c.PromptVersion,
+			"classified_at":    c.ClassifiedAt,
+			"themes":           orEmpty(c.Themes),
+			"content_warnings": orEmpty(c.ContentWarnings),
+		}
+	}
+	return out, nil
 }
 
 func (s *Server) handleGetJournal(_ context.Context, user model.User, raw json.RawMessage) (any, error) {
@@ -620,6 +702,7 @@ func (s *Server) handleGetJournal(_ context.Context, user model.User, raw json.R
 	for _, y := range jv.Years {
 		years = append(years, map[string]any{
 			"year": y.Year, "books_finished": y.BooksFinished, "dnf_count": y.DNFCount,
+			"soft_dnf_count": y.SoftDNFCount, "hard_dnf_count": y.HardDNFCount,
 			"pages": y.Pages, "audio_minutes": y.AudioMinutes,
 			"average_rating": y.AverageRating, "rated_count": y.RatedCount,
 		})
@@ -654,8 +737,11 @@ func (s *Server) handleGetJournal(_ context.Context, user model.User, raw json.R
 		"untrusted_content_notice": untrustedContentNotice,
 		"year":                     jv.Year, "month": jv.Month,
 		"available_years": availableYears, "years": years,
-		"finished_books": finished, "dnf_count": jv.DNFCount, "paused_count": jv.PausedCount,
-		"books_finished": jv.BooksFinished, "pages": jv.Pages, "audio_minutes": jv.AudioMinutes,
+		"finished_books": finished, "dnf_count": jv.DNFCount,
+		"soft_dnf_count": jv.SoftDNFCount, "hard_dnf_count": jv.HardDNFCount,
+		"paused_count": jv.PausedCount, "favorite_count": jv.FavoriteCount,
+		"unclassified_mood_count": jv.UnclassifiedMoodCount,
+		"books_finished":          jv.BooksFinished, "pages": jv.Pages, "audio_minutes": jv.AudioMinutes,
 		"rating_histogram": ratingHistOut(jv.RatingHistogram),
 		"average_rating":   jv.AverageRating, "rated_count": jv.RatedCount,
 		"longest_book": longest, "highest_rated": highest,
@@ -751,6 +837,72 @@ func (s *Server) handleListSmartShelves(_ context.Context, user model.User, raw 
 	}, nil
 }
 
+func (s *Server) handleListNotes(_ context.Context, user model.User, raw json.RawMessage) (any, error) {
+	var args struct {
+		WorkID uint32 `json:"work_id"`
+		Kind   string `json:"kind"`
+		Query  string `json:"query"`
+		Limit  int    `json:"limit"`
+		Offset int    `json:"offset"`
+	}
+	if err := decodeArgs(raw, &args); err != nil {
+		return nil, err
+	}
+	if args.Offset < 0 {
+		return nil, invalidParams("offset must be non-negative")
+	}
+	if err := checkTextLen("query", args.Query, maxShortText); err != nil {
+		return nil, err
+	}
+	limit := args.Limit
+	if limit <= 0 {
+		limit = defaultListLimit
+	} else if limit > maxListLimit {
+		limit = maxListLimit
+	}
+	f := service.NotesFilter{WorkID: args.WorkID, Query: args.Query, Limit: limit, Offset: args.Offset}
+	if args.Kind != "" {
+		idx, err := parseEnum(args.Kind, noteKindNames[:], 0, "kind")
+		if err != nil {
+			return nil, err
+		}
+		k := model.NoteKind(idx)
+		f.Kind = &k
+	}
+	page, err := s.svc.ListNotes(user.ID, f)
+	if err != nil {
+		return nil, err
+	}
+	notes := make([]map[string]any, 0, len(page.Notes))
+	for _, n := range page.Notes {
+		item := map[string]any{
+			"log_id":          n.LogID,
+			"work_id":         n.WorkID,
+			"work_title":      n.WorkTitle,
+			"work_authors":    orEmpty(n.WorkAuthors),
+			"edition_id":      n.EditionID,
+			"read_through_id": n.ReadThroughID,
+			"logged_at":       n.LoggedAt,
+			"unit":            n.Unit.String(),
+			"anchor_value":    n.AnchorValue,
+			"kind":            noteKindNames[n.Kind],
+			"location":        n.Location,
+			"text":            n.Text,
+		}
+		if n.AnchorValue > 0 || n.Unit != model.UnitAnnotation || n.AnchorUnit != model.UnitPages {
+			item["anchor_unit"] = n.AnchorUnit.String()
+		}
+		notes = append(notes, item)
+	}
+	return map[string]any{
+		"untrusted_content_notice": untrustedContentNotice,
+		"notes":                    notes,
+		"total":                    page.Total,
+		"limit":                    page.Limit,
+		"offset":                   page.Offset,
+	}, nil
+}
+
 // --- Write handlers ---
 
 func (s *Server) handleAddBook(ctx context.Context, user model.User, raw json.RawMessage) (any, error) {
@@ -826,17 +978,23 @@ func (s *Server) handleUpdateBook(_ context.Context, user model.User, raw json.R
 		OwnedFormats       *[]string       `json:"owned_formats"`
 		StartedDate        *string         `json:"started_date"`
 		EndedDate          *string         `json:"ended_date"`
+		DNFKind            *string         `json:"dnf_kind"`
 		DNFPercent         *uint8          `json:"dnf_percent"`
 		DNFPages           *uint32         `json:"dnf_pages"`
 		DNFReason          *string         `json:"dnf_reason"`
+		ReadRating         json.RawMessage `json:"read_rating"`
+		Reflection         *string         `json:"reflection"`
 		Rating             json.RawMessage `json:"rating"`
 		ReviewText         *string         `json:"review_text"`
 		ReviewHasSpoilers  *bool           `json:"review_has_spoilers"`
 		PrivateNotes       *string         `json:"private_notes"`
 		ContentWarningNote *string         `json:"content_warning_note"`
 		CharTraits         *charTraitsArgs `json:"char_traits"`
+		Favorite           *bool           `json:"favorite"`
+		FavoriteRank       *uint8          `json:"favorite_rank"`
 		MoodOverrides      *[]string       `json:"mood_overrides"`
 		ClearMoods         bool            `json:"clear_moods"`
+		ResetMoods         bool            `json:"reset_moods"`
 		PaceOverride       *string         `json:"pace_override"`
 		FocusOverride      *string         `json:"focus_override"`
 	}
@@ -890,6 +1048,14 @@ func (s *Server) handleUpdateBook(_ context.Context, user model.User, raw json.R
 		}
 		in.EndedDate = &d
 	}
+	if args.DNFKind != nil {
+		idx, err := parseEnum(*args.DNFKind, dnfKindNames[:], 0, "dnf_kind")
+		if err != nil {
+			return nil, err
+		}
+		dk := model.DNFKind(idx)
+		in.DNFKind = &dk
+	}
 	if args.DNFPercent != nil {
 		if *args.DNFPercent > 100 {
 			return nil, invalidParams("dnf_percent must be between 0 and 100")
@@ -898,10 +1064,23 @@ func (s *Server) handleUpdateBook(_ context.Context, user model.User, raw json.R
 	}
 	in.DNFPages = args.DNFPages
 	if args.DNFReason != nil {
-		if err := checkTextLen("dnf_reason", *args.DNFReason, maxShortText); err != nil {
+		if err := checkTextLen("dnf_reason", *args.DNFReason, service.MaxDNFReasonBytes); err != nil {
 			return nil, err
 		}
 		in.DNFReason = args.DNFReason
+	}
+	if hasValue(args.ReadRating) {
+		rr, err := parseRating(args.ReadRating)
+		if err != nil {
+			return nil, err
+		}
+		in.ReadRating = &rr
+	}
+	if args.Reflection != nil {
+		if err := checkTextLen("reflection", *args.Reflection, service.MaxReflectionBytes); err != nil {
+			return nil, err
+		}
+		in.Reflection = args.Reflection
 	}
 	if hasValue(args.Rating) {
 		r, err := parseRating(args.Rating)
@@ -924,13 +1103,18 @@ func (s *Server) handleUpdateBook(_ context.Context, user model.User, raw json.R
 			}
 		}
 	}
+	if err := validateFavoriteArgs(args.Favorite, args.FavoriteRank); err != nil {
+		return nil, err
+	}
+	in.Favorite = args.Favorite
+	in.FavoriteRank = args.FavoriteRank
 	in.ReviewText = args.ReviewText
 	in.ReviewHasSpoilers = args.ReviewHasSpoilers
 	in.PrivateNotes = args.PrivateNotes
 	in.ContentWarningNote = args.ContentWarningNote
 	var err error
-	in.MoodsOverridden, in.MoodOverrides, in.PaceOverridden, in.PaceOverride, in.FocusOverridden, in.FocusOverride, err =
-		parseOverrideArgs(args.MoodOverrides, args.ClearMoods, args.PaceOverride, args.FocusOverride)
+	in.MoodsOverridden, in.MoodOverrides, in.ClearMoodsOverride, in.PaceOverridden, in.PaceOverride, in.FocusOverridden, in.FocusOverride, err =
+		parseOverrideArgs(args.MoodOverrides, args.ClearMoods, args.ResetMoods, args.PaceOverride, args.FocusOverride)
 	if err != nil {
 		return nil, err
 	}
@@ -949,6 +1133,39 @@ func (s *Server) handleUpdateBook(_ context.Context, user model.User, raw json.R
 		ack["status"] = statusNames[*in.Status]
 	}
 	return ack, nil
+}
+
+func (s *Server) handleRemoveBook(_ context.Context, user model.User, raw json.RawMessage) (any, error) {
+	var args struct {
+		WorkID   uint32 `json:"work_id"`
+		WipeText bool   `json:"wipe_text"`
+	}
+	if err := decodeArgs(raw, &args); err != nil {
+		return nil, err
+	}
+	if args.WorkID == 0 {
+		return nil, invalidParams("work_id is required")
+	}
+	if err := s.svc.RemoveBook(user.ID, args.WorkID, args.WipeText); err != nil {
+		return nil, err
+	}
+	return map[string]any{"ok": true, "work_id": args.WorkID}, nil
+}
+
+func (s *Server) handleRestoreBook(_ context.Context, user model.User, raw json.RawMessage) (any, error) {
+	var args struct {
+		WorkID uint32 `json:"work_id"`
+	}
+	if err := decodeArgs(raw, &args); err != nil {
+		return nil, err
+	}
+	if args.WorkID == 0 {
+		return nil, invalidParams("work_id is required")
+	}
+	if err := s.svc.RestoreBook(user.ID, args.WorkID); err != nil {
+		return nil, err
+	}
+	return map[string]any{"ok": true, "work_id": args.WorkID}, nil
 }
 
 func (s *Server) handleStartReread(_ context.Context, user model.User, raw json.RawMessage) (any, error) {
@@ -1016,7 +1233,7 @@ func (s *Server) handleLogProgress(_ context.Context, user model.User, raw json.
 	if err := checkTextLen("note", args.Note, maxShortText); err != nil {
 		return nil, err
 	}
-	idx, err := parseEnum(args.Unit, unitNames[:], 0, "unit")
+	idx, err := parseEnum(args.Unit, unitNames[:3], 0, "unit")
 	if err != nil {
 		return nil, err
 	}
@@ -1029,6 +1246,178 @@ func (s *Server) handleLogProgress(_ context.Context, user model.User, raw json.
 	return progressOut(p), nil
 }
 
+func (s *Server) handleAddNote(_ context.Context, user model.User, raw json.RawMessage) (any, error) {
+	var args struct {
+		WorkID        uint32  `json:"work_id"`
+		Text          string  `json:"text"`
+		Kind          string  `json:"kind"`
+		Location      string  `json:"location"`
+		Page          *uint32 `json:"page"`
+		Percent       *uint32 `json:"percent"`
+		AudioSeconds  *uint32 `json:"audio_seconds"`
+		AnchorUnit    *string `json:"anchor_unit"`
+		AnchorValue   *uint32 `json:"anchor_value"`
+		ReadThroughID uint32  `json:"read_through_id"`
+		LoggedAt      int64   `json:"logged_at"`
+	}
+	if err := decodeArgs(raw, &args); err != nil {
+		return nil, err
+	}
+	if args.WorkID == 0 {
+		return nil, invalidParams("work_id is required")
+	}
+	if err := checkTextLen("text", args.Text, service.MaxNoteTextBytes); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(args.Text) == "" {
+		return nil, invalidParams("text is required")
+	}
+	if err := checkTextLen("location", args.Location, service.MaxNoteLocationBytes); err != nil {
+		return nil, err
+	}
+	in := service.AddNoteInput{
+		WorkID:        args.WorkID,
+		ReadThroughID: args.ReadThroughID,
+		Location:      args.Location,
+		Text:          args.Text,
+		LoggedAt:      args.LoggedAt,
+	}
+	if strings.TrimSpace(args.Kind) != "" {
+		idx, err := parseEnum(args.Kind, noteKindNames[:], 0, "kind")
+		if err != nil {
+			return nil, err
+		}
+		in.Kind = model.NoteKind(idx)
+	}
+	anchorForms := 0
+	if args.Page != nil {
+		anchorForms++
+	}
+	if args.Percent != nil {
+		anchorForms++
+	}
+	if args.AudioSeconds != nil {
+		anchorForms++
+	}
+	if args.AnchorUnit != nil || args.AnchorValue != nil {
+		anchorForms++
+	}
+	if anchorForms > 1 {
+		return nil, invalidParams("specify at most one anchor: page, percent, audio_seconds, or anchor_unit+anchor_value")
+	}
+	switch {
+	case args.Page != nil:
+		in.AnchorUnit, in.AnchorValue = model.UnitPages, *args.Page
+	case args.Percent != nil:
+		if *args.Percent > 100 {
+			return nil, invalidParams("percent must be between 0 and 100")
+		}
+		in.AnchorUnit, in.AnchorValue = model.UnitPercent, *args.Percent
+	case args.AudioSeconds != nil:
+		in.AnchorUnit, in.AnchorValue = model.UnitAudioSeconds, *args.AudioSeconds
+	case args.AnchorUnit != nil || args.AnchorValue != nil:
+		if args.AnchorUnit == nil || args.AnchorValue == nil {
+			return nil, invalidParams("anchor_unit and anchor_value must be provided together")
+		}
+		idx, err := parseEnum(*args.AnchorUnit, unitNames[:3], 0, "anchor_unit")
+		if err != nil {
+			return nil, err
+		}
+		u := model.ProgressUnit(idx)
+		if u == model.UnitPercent && *args.AnchorValue > 100 {
+			return nil, invalidParams("percent anchor_value must be between 0 and 100")
+		}
+		in.AnchorUnit, in.AnchorValue = u, *args.AnchorValue
+	}
+	entry, err := s.svc.AddNote(user.ID, in)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"ok": true, "work_id": entry.WorkID, "kind": noteKindNames[entry.Kind]}, nil
+}
+
+func (s *Server) handleUpdateReadThrough(_ context.Context, user model.User, raw json.RawMessage) (any, error) {
+	var args struct {
+		WorkID        uint32          `json:"work_id"`
+		ReadThroughID uint32          `json:"read_through_id"`
+		EditionID     *uint32         `json:"edition_id"`
+		DNFKind       *string         `json:"dnf_kind"`
+		DNFPercent    *uint8          `json:"dnf_percent"`
+		DNFPages      *uint32         `json:"dnf_pages"`
+		DNFReason     *string         `json:"dnf_reason"`
+		Rating        json.RawMessage `json:"rating"`
+		Reflection    *string         `json:"reflection"`
+		StartedDate   *string         `json:"started_date"`
+		EndedDate     *string         `json:"ended_date"`
+	}
+	if err := decodeArgs(raw, &args); err != nil {
+		return nil, err
+	}
+	if args.WorkID == 0 || args.ReadThroughID == 0 {
+		return nil, invalidParams("work_id and read_through_id are required")
+	}
+	var in service.ReadThroughPatch
+	if args.EditionID != nil {
+		if *args.EditionID == 0 {
+			return nil, invalidParams("edition_id must be positive")
+		}
+		in.EditionID = args.EditionID
+	}
+	if args.DNFKind != nil {
+		idx, err := parseEnum(*args.DNFKind, dnfKindNames[:], 0, "dnf_kind")
+		if err != nil {
+			return nil, err
+		}
+		dk := model.DNFKind(idx)
+		in.DNFKind = &dk
+	}
+	if args.DNFPercent != nil {
+		if *args.DNFPercent > 100 {
+			return nil, invalidParams("dnf_percent must be between 0 and 100")
+		}
+		in.DNFPercent = args.DNFPercent
+	}
+	in.DNFPages = args.DNFPages
+	if args.DNFReason != nil {
+		if err := checkTextLen("dnf_reason", *args.DNFReason, service.MaxDNFReasonBytes); err != nil {
+			return nil, err
+		}
+		in.DNFReason = args.DNFReason
+	}
+	if hasValue(args.Rating) {
+		r, err := parseRating(args.Rating)
+		if err != nil {
+			return nil, err
+		}
+		in.Rating = &r
+	}
+	if args.Reflection != nil {
+		if err := checkTextLen("reflection", *args.Reflection, service.MaxReflectionBytes); err != nil {
+			return nil, err
+		}
+		in.Reflection = args.Reflection
+	}
+	if args.StartedDate != nil {
+		d, err := parseDate(*args.StartedDate)
+		if err != nil {
+			return nil, err
+		}
+		in.StartedDate = &d
+	}
+	if args.EndedDate != nil {
+		d, err := parseDate(*args.EndedDate)
+		if err != nil {
+			return nil, err
+		}
+		in.EndedDate = &d
+	}
+	rt, err := s.svc.UpdateReadThrough(user.ID, args.WorkID, args.ReadThroughID, in)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"ok": true, "work_id": args.WorkID, "read_through_id": rt.ID}, nil
+}
+
 func (s *Server) handleFinishBook(_ context.Context, user model.User, raw json.RawMessage) (any, error) {
 	var args struct {
 		WorkID            uint32          `json:"work_id"`
@@ -1036,6 +1425,8 @@ func (s *Server) handleFinishBook(_ context.Context, user model.User, raw json.R
 		StartedDate       string          `json:"started_date"`
 		EndedDate         string          `json:"ended_date"`
 		Rating            json.RawMessage `json:"rating"`
+		ReadRating        json.RawMessage `json:"read_rating"`
+		Reflection        *string         `json:"reflection"`
 		ReviewText        *string         `json:"review_text"`
 		ReviewHasSpoilers *bool           `json:"review_has_spoilers"`
 	}
@@ -1050,8 +1441,16 @@ func (s *Server) handleFinishBook(_ context.Context, user model.User, raw json.R
 			return nil, err
 		}
 	}
+	if args.Reflection != nil {
+		if err := checkTextLen("reflection", *args.Reflection, service.MaxReflectionBytes); err != nil {
+			return nil, err
+		}
+	}
 	var err error
-	in := service.FinishBookInput{EditionID: args.EditionID, ReviewText: args.ReviewText, ReviewHasSpoilers: args.ReviewHasSpoilers}
+	in := service.FinishBookInput{
+		EditionID: args.EditionID, Reflection: args.Reflection,
+		ReviewText: args.ReviewText, ReviewHasSpoilers: args.ReviewHasSpoilers,
+	}
 	if in.StartedDate, err = parseDate(args.StartedDate); err != nil {
 		return nil, err
 	}
@@ -1064,6 +1463,13 @@ func (s *Server) handleFinishBook(_ context.Context, user model.User, raw json.R
 			return nil, err
 		}
 		in.Rating = &r
+	}
+	if hasValue(args.ReadRating) {
+		rr, err := parseRating(args.ReadRating)
+		if err != nil {
+			return nil, err
+		}
+		in.ReadRating = &rr
 	}
 	b, _, err := s.svc.FinishBook(user.ID, args.WorkID, in)
 	if err != nil {
@@ -1078,12 +1484,15 @@ func (s *Server) handleFinishBook(_ context.Context, user model.User, raw json.R
 
 func (s *Server) handleMarkDNF(_ context.Context, user model.User, raw json.RawMessage) (any, error) {
 	var args struct {
-		WorkID     uint32 `json:"work_id"`
-		EditionID  uint32 `json:"edition_id"`
-		EndedDate  string `json:"ended_date"`
-		DNFPercent *uint8 `json:"dnf_percent"`
-		DNFPages   uint32 `json:"dnf_pages"`
-		DNFReason  string `json:"dnf_reason"`
+		WorkID     uint32          `json:"work_id"`
+		EditionID  uint32          `json:"edition_id"`
+		EndedDate  string          `json:"ended_date"`
+		DNFKind    string          `json:"dnf_kind"`
+		DNFPercent *uint8          `json:"dnf_percent"`
+		DNFPages   uint32          `json:"dnf_pages"`
+		DNFReason  string          `json:"dnf_reason"`
+		ReadRating json.RawMessage `json:"read_rating"`
+		Reflection *string         `json:"reflection"`
 	}
 	if err := decodeArgs(raw, &args); err != nil {
 		return nil, err
@@ -1091,19 +1500,41 @@ func (s *Server) handleMarkDNF(_ context.Context, user model.User, raw json.RawM
 	if args.WorkID == 0 {
 		return nil, invalidParams("work_id is required")
 	}
-	if err := checkTextLen("dnf_reason", args.DNFReason, maxShortText); err != nil {
+	if err := checkTextLen("dnf_reason", args.DNFReason, service.MaxDNFReasonBytes); err != nil {
 		return nil, err
+	}
+	if args.Reflection != nil {
+		if err := checkTextLen("reflection", *args.Reflection, service.MaxReflectionBytes); err != nil {
+			return nil, err
+		}
 	}
 	ended, err := parseDate(args.EndedDate)
 	if err != nil {
 		return nil, err
 	}
-	in := service.MarkDNFInput{EditionID: args.EditionID, EndedDate: ended, DNFPages: args.DNFPages, DNFReason: args.DNFReason}
+	in := service.MarkDNFInput{
+		EditionID: args.EditionID, EndedDate: ended, DNFPages: args.DNFPages,
+		DNFReason: args.DNFReason, Reflection: args.Reflection,
+	}
+	if args.DNFKind != "" {
+		idx, err := parseEnum(args.DNFKind, dnfKindNames[:], 1, "dnf_kind")
+		if err != nil {
+			return nil, err
+		}
+		in.DNFKind = model.DNFKind(idx)
+	}
 	if args.DNFPercent != nil {
 		if *args.DNFPercent > 100 {
 			return nil, invalidParams("dnf_percent must be between 0 and 100")
 		}
 		in.DNFPercent = *args.DNFPercent
+	}
+	if hasValue(args.ReadRating) {
+		rr, err := parseRating(args.ReadRating)
+		if err != nil {
+			return nil, err
+		}
+		in.ReadRating = &rr
 	}
 	b, _, err := s.svc.MarkDNF(user.ID, args.WorkID, in)
 	if err != nil {
@@ -1125,8 +1556,11 @@ func (s *Server) handleRateAndReview(_ context.Context, user model.User, raw jso
 		PrivateNotes       *string         `json:"private_notes"`
 		ContentWarningNote *string         `json:"content_warning_note"`
 		CharTraits         *charTraitsArgs `json:"char_traits"`
+		Favorite           *bool           `json:"favorite"`
+		FavoriteRank       *uint8          `json:"favorite_rank"`
 		MoodOverrides      *[]string       `json:"mood_overrides"`
 		ClearMoods         bool            `json:"clear_moods"`
+		ResetMoods         bool            `json:"reset_moods"`
 		PaceOverride       *string         `json:"pace_override"`
 		FocusOverride      *string         `json:"focus_override"`
 	}
@@ -1158,13 +1592,18 @@ func (s *Server) handleRateAndReview(_ context.Context, user model.User, raw jso
 			}
 		}
 	}
+	if err := validateFavoriteArgs(args.Favorite, args.FavoriteRank); err != nil {
+		return nil, err
+	}
+	in.Favorite = args.Favorite
+	in.FavoriteRank = args.FavoriteRank
 	in.ReviewText = args.ReviewText
 	in.ReviewHasSpoilers = args.ReviewHasSpoilers
 	in.PrivateNotes = args.PrivateNotes
 	in.ContentWarningNote = args.ContentWarningNote
 	var err error
-	in.MoodsOverridden, in.MoodOverrides, in.PaceOverridden, in.PaceOverride, in.FocusOverridden, in.FocusOverride, err =
-		parseOverrideArgs(args.MoodOverrides, args.ClearMoods, args.PaceOverride, args.FocusOverride)
+	in.MoodsOverridden, in.MoodOverrides, in.ClearMoodsOverride, in.PaceOverridden, in.PaceOverride, in.FocusOverridden, in.FocusOverride, err =
+		parseOverrideArgs(args.MoodOverrides, args.ClearMoods, args.ResetMoods, args.PaceOverride, args.FocusOverride)
 	if err != nil {
 		return nil, err
 	}
@@ -1404,6 +1843,29 @@ func checkTextLen(field, s string, limit int) error {
 	return nil
 }
 
+func validateFavoriteArgs(favorite *bool, favoriteRank *uint8) error {
+	if favoriteRank != nil && *favoriteRank > model.MaxPinnedFavorites {
+		return invalidParams(fmt.Sprintf("favorite_rank must be between 0 and %d", model.MaxPinnedFavorites))
+	}
+	if favorite != nil && !*favorite && favoriteRank != nil && *favoriteRank > 0 {
+		return invalidParams("cannot set favorite_rank > 0 when favorite is false")
+	}
+	return nil
+}
+
+func classificationSourceName(s model.ClassificationSource) string {
+	switch s {
+	case model.ClassificationAIInferred:
+		return "ai_inferred"
+	case model.ClassificationCommunity:
+		return "community"
+	case model.ClassificationCurated:
+		return "curated"
+	default:
+		return "none"
+	}
+}
+
 func parseEnum(val string, names []string, start int, kind string) (int, error) {
 	v := strings.ToLower(strings.TrimSpace(val))
 	for i := start; i < len(names); i++ {
@@ -1543,7 +2005,8 @@ func editionOut(e model.Edition) map[string]any {
 	}
 	return map[string]any{
 		"id": e.ID, "work_id": e.WorkID, "title": e.Title, "format": formatNames[e.Format],
-		"isbn13": e.ISBN13, "isbn10": e.ISBN10, "asin": e.ASIN, "openlibrary_key": e.OpenLibraryKey,
+		"abridged": e.Abridged.String(),
+		"isbn13":   e.ISBN13, "isbn10": e.ISBN10, "asin": e.ASIN, "openlibrary_key": e.OpenLibraryKey,
 		"goodreads_id": e.GoodreadsID, "page_count": e.PageCount, "audio_seconds": e.AudioSeconds,
 		"publisher": e.Publisher, "publish_year": e.PublishYear, "language": e.Language,
 		"cover_sha256": coverHex(e.CoverSHA256), "openlibrary_cover_id": e.OpenLibraryCoverID,
@@ -1568,24 +2031,32 @@ func userBookOut(b model.UserBook) map[string]any {
 		"mood_overrides": orEmpty(b.MoodOverrides.Strings()), "pace_overridden": b.PaceOverridden,
 		"pace_override": paceNames[b.PaceOverride], "focus_overridden": b.FocusOverridden,
 		"focus_override": focusNames[b.FocusOverride], "char_traits": charTraitsOut(b.CharTraits),
-		"review_has_spoilers": b.ReviewHasSpoilers, "added_at": b.AddedAt, "updated_at": b.UpdatedAt,
+		"review_has_spoilers": b.ReviewHasSpoilers, "favorite": b.Favorite, "favorite_rank": b.FavoriteRank,
+		"added_at": b.AddedAt, "updated_at": b.UpdatedAt,
 	}
 }
 
 func readOut(r model.ReadThrough) map[string]any {
 	return map[string]any{
 		"id": r.ID, "edition_id": r.EditionID, "outcome": outNames[r.Outcome],
+		"dnf_kind": r.DNFKind.String(), "rating": r.Rating.String(), "rating_value": r.Rating,
 		"started_date": r.StartedDate.String(), "ended_date": r.EndedDate.String(),
 		"dnf_percent": r.DNFPercent, "dnf_pages": r.DNFPages,
+		"reflection": r.Reflection,
 	}
 }
 
 func progressOut(p service.ProgressResult) map[string]any {
-	return map[string]any{
-		"id": p.ID, "read_through_id": p.ReadThroughID, "logged_at": p.LoggedAt, "unit": unitNames[p.Unit],
-		"value": p.Value, "note": p.Note, "estimated_percent": p.EstimatedPercent,
-		"estimated_pages": p.EstimatedPages, "auto_finished": p.AutoFinished,
+	out := map[string]any{
+		"id": p.ID, "read_through_id": p.ReadThroughID, "logged_at": p.LoggedAt, "unit": p.Unit.String(),
+		"value": p.Value, "note": p.Note, "note_kind": p.NoteKind.String(), "location": p.Location,
+		"estimated_percent": p.EstimatedPercent,
+		"estimated_pages":   p.EstimatedPages, "auto_finished": p.AutoFinished,
 	}
+	if p.Unit == model.UnitAnnotation && (p.Value > 0 || p.AnchorUnit != model.UnitPages) {
+		out["anchor_unit"] = p.AnchorUnit.String()
+	}
+	return out
 }
 
 func journalBookOut(b service.JournalBook) map[string]any {
@@ -1668,8 +2139,11 @@ func statsOut(st service.StatsView) map[string]any {
 	return map[string]any{
 		"books_finished": st.BooksFinished, "pages": st.Pages, "audio_minutes": st.AudioMinutes,
 		"tbr_count": st.TBRCount, "reading_count": st.ReadingCount, "paused_count": st.PausedCount,
-		"dnf_count": st.DNFCount, "owned_count": st.OwnedCount, "avg_days_to_finish": st.AvgDaysToFinish,
-		"current_streak_days": st.CurrentStreakDays, "longest_streak_days": st.LongestStreakDays,
+		"dnf_count": st.DNFCount, "soft_dnf_count": st.SoftDNFCount, "hard_dnf_count": st.HardDNFCount,
+		"owned_count": st.OwnedCount, "favorite_count": st.FavoriteCount,
+		"unclassified_mood_count": st.UnclassifiedMoodCount,
+		"avg_days_to_finish":      st.AvgDaysToFinish,
+		"current_streak_days":     st.CurrentStreakDays, "longest_streak_days": st.LongestStreakDays,
 		"average_rating": st.AverageRating, "rated_count": st.RatedCount,
 		"rating_histogram": ratingHistOut(st.RatingHistogram),
 		"mood_counts":      moods, "pace_counts": paces, "focus_counts": focuses, "genre_counts": genres,

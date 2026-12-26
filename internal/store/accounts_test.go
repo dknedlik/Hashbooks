@@ -214,7 +214,7 @@ func TestLibrarySideTablesAndImports(t *testing.T) {
 		t.Helper()
 		equal(t, lib.bookText, map[uint32]model.UserBookText(nil))
 		equal(t, lib.reasons, map[uint32]string(nil))
-		equal(t, lib.notes, map[uint32]string(nil))
+		equal(t, lib.notes, map[uint32]model.ProgressNote(nil))
 	}
 	assertSparseEmpty()
 	text.ReviewText, text.PrivateNotes, text.ContentWarningNote = "review", "private", "warning"
