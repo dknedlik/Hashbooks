@@ -101,6 +101,8 @@ func TestAdminMetricsPprofAndFlight(t *testing.T) {
 	for _, key := range []string{
 		"goroutines",
 		"gc_heap_live_bytes",
+		"gc_heap_objects",
+		"gc_cycles_total",
 		"mutex_wait_total_seconds",
 		"gc_pauses_total",
 		"sched_latency",
@@ -120,6 +122,9 @@ func TestAdminMetricsPprofAndFlight(t *testing.T) {
 	}
 	if m.GCHeapLiveBytes == 0 {
 		t.Fatalf("expected gc_heap_live_bytes > 0, got %d", m.GCHeapLiveBytes)
+	}
+	if m.GCHeapObjects == 0 {
+		t.Fatalf("expected gc_heap_objects > 0, got %d", m.GCHeapObjects)
 	}
 	if m.Store.Works != 1 || m.Store.LSN != st.LSN() {
 		t.Fatalf("unexpected store stats: %+v (want works=1 lsn=%d)", m.Store, st.LSN())
@@ -790,5 +795,104 @@ func TestSummarizeFloat64HistogramInfBounds(t *testing.T) {
 		Counts:  []uint64{0},
 	}); empty != (adminHistogramSummary{}) {
 		t.Fatalf("expected zero summary for empty histogram, got %+v", empty)
+	}
+}
+
+func TestRuntimeProfileFlagsAndEnv(t *testing.T) {
+	prevMutex := runtime.SetMutexProfileFraction(-1)
+	t.Cleanup(func() {
+		runtime.SetMutexProfileFraction(prevMutex)
+		runtime.SetBlockProfileRate(0)
+	})
+
+	t.Setenv("HB_MUTEX_PROFILE_FRACTION", "")
+	t.Setenv("HB_BLOCK_PROFILE_RATE", "")
+
+	dataDir := filepath.Join(t.TempDir(), "data")
+	var out, errBuf bytes.Buffer
+
+	// Default 0 accepted without changing mutex profile fraction.
+	ctx, cancel := context.WithCancel(context.Background())
+	code := runServeContext(ctx, []string{
+		"-addr", "127.0.0.1:0",
+		"-data", dataDir,
+		"-admin-sock", "none",
+		"-disable-remote",
+	}, &out, &errBuf, func(string) { cancel() })
+	if code != 0 {
+		t.Fatalf("serve default profile flags exit=%d stderr=%s stdout=%s", code, errBuf.String(), out.String())
+	}
+	if got := runtime.SetMutexProfileFraction(-1); got != prevMutex {
+		t.Fatalf("default flags modified mutex profile fraction: got %d, want %d", got, prevMutex)
+	}
+	if strings.Contains(out.String(), "profiling enabled") {
+		t.Fatalf("expected profiling not to log enabled when flags are 0, got:\n%s", out.String())
+	}
+
+	// Negative and invalid values rejected cleanly with exit 2 (flags and env vars).
+	for _, args := range [][]string{
+		{"serve", "-mutex-profile-fraction", "-1", "-data", dataDir, "-admin-sock", "none"},
+		{"serve", "-mutex-profile-fraction", "abc", "-data", dataDir, "-admin-sock", "none"},
+		{"serve", "-block-profile-rate", "-5", "-data", dataDir, "-admin-sock", "none"},
+		{"serve", "-block-profile-rate", "nope", "-data", dataDir, "-admin-sock", "none"},
+	} {
+		out.Reset()
+		errBuf.Reset()
+		if code := run(args, &out, &errBuf); code != 2 {
+			t.Errorf("run(%v) = %d, want 2 (stderr=%q)", args, code, errBuf.String())
+		}
+	}
+
+	t.Setenv("HB_MUTEX_PROFILE_FRACTION", "-2")
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"serve", "-data", dataDir, "-admin-sock", "none"}, &out, &errBuf); code != 2 {
+		t.Fatalf("negative HB_MUTEX_PROFILE_FRACTION exit=%d, want 2 (stderr=%q)", code, errBuf.String())
+	}
+	t.Setenv("HB_MUTEX_PROFILE_FRACTION", "")
+
+	t.Setenv("HB_BLOCK_PROFILE_RATE", "-10")
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"serve", "-data", dataDir, "-admin-sock", "none"}, &out, &errBuf); code != 2 {
+		t.Fatalf("negative HB_BLOCK_PROFILE_RATE exit=%d, want 2 (stderr=%q)", code, errBuf.String())
+	}
+
+	// Positive env vars enable both profilers and log info messages.
+	t.Setenv("HB_MUTEX_PROFILE_FRACTION", "7")
+	t.Setenv("HB_BLOCK_PROFILE_RATE", "1000")
+	out.Reset()
+	errBuf.Reset()
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	code = runServeContext(ctx2, []string{
+		"-addr", "127.0.0.1:0",
+		"-data", dataDir,
+		"-admin-sock", "none",
+		"-disable-remote",
+	}, &out, &errBuf, func(string) { cancel2() })
+	if code != 0 {
+		t.Fatalf("serve positive profile env exit=%d stderr=%s stdout=%s", code, errBuf.String(), out.String())
+	}
+	if got := runtime.SetMutexProfileFraction(-1); got != 7 {
+		t.Fatalf("expected mutex profile fraction 7, got %d", got)
+	}
+	logs := out.String()
+	for _, want := range []string{"mutex profiling enabled", "fraction=7", "block profiling enabled", "rate=1000"} {
+		if !strings.Contains(logs, want) {
+			t.Errorf("expected startup log to contain %q, got:\n%s", want, logs)
+		}
+	}
+
+	// Direct helper test with positive flag values.
+	var helperBuf bytes.Buffer
+	helperLogger := slog.New(slog.NewTextHandler(&helperBuf, nil))
+	applyRuntimeProfileConfig(11, 250, helperLogger)
+	if got := runtime.SetMutexProfileFraction(-1); got != 11 {
+		t.Fatalf("expected mutex profile fraction 11 after helper, got %d", got)
+	}
+	// Calling with 0 leaves existing setting untouched.
+	applyRuntimeProfileConfig(0, 0, helperLogger)
+	if got := runtime.SetMutexProfileFraction(-1); got != 11 {
+		t.Fatalf("expected mutex profile fraction to stay 11 when helper called with 0, got %d", got)
 	}
 }

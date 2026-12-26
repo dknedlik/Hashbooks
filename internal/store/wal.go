@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"time"
 
 	"hashbooks/internal/model"
 )
@@ -1194,7 +1195,12 @@ func (s *Store) flushWAL(frame []byte) error {
 		err = s.fault("wal.sync")
 	}
 	if err == nil && !s.opts.DisableSync {
+		start := time.Now()
 		err = s.wal.Sync()
+		if err == nil {
+			s.walSyncsTotal.Add(1)
+			s.walSyncNsTotal.Add(uint64(max(time.Since(start).Nanoseconds(), 0)))
+		}
 	}
 	if err != nil {
 		// A failed sync can leave complete, replayable frames in the page

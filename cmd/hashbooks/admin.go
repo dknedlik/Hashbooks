@@ -99,6 +99,8 @@ type adminHistogramSummary struct {
 type adminMetricsResponse struct {
 	Goroutines            int                   `json:"goroutines"`
 	GCHeapLiveBytes       uint64                `json:"gc_heap_live_bytes"`
+	GCHeapObjects         uint64                `json:"gc_heap_objects"`
+	GCCyclesTotal         uint64                `json:"gc_cycles_total"`
 	MutexWaitTotalSeconds float64               `json:"mutex_wait_total_seconds"`
 	GCPausesTotal         adminHistogramSummary `json:"gc_pauses_total"`
 	SchedLatency          adminHistogramSummary `json:"sched_latency"`
@@ -518,6 +520,8 @@ func collectAdminMetrics(st *store.Store) adminMetricsResponse {
 		{Name: "/gc/heap/live:bytes"},
 		{Name: "/sync/mutex/wait/total:seconds"},
 		{Name: "/sched/latencies:seconds"},
+		{Name: "/gc/heap/objects:objects"},
+		{Name: "/gc/cycles/total:gc-cycles"},
 	}
 	metrics.Read(samples)
 
@@ -538,6 +542,12 @@ func collectAdminMetrics(st *store.Store) adminMetricsResponse {
 	}
 	if samples[3].Value.Kind() == metrics.KindFloat64Histogram {
 		resp.SchedLatency = summarizeFloat64Histogram(samples[3].Value.Float64Histogram())
+	}
+	if samples[4].Value.Kind() == metrics.KindUint64 {
+		resp.GCHeapObjects = samples[4].Value.Uint64()
+	}
+	if samples[5].Value.Kind() == metrics.KindUint64 {
+		resp.GCCyclesTotal = samples[5].Value.Uint64()
 	}
 	if st != nil {
 		resp.Store = st.Stats()

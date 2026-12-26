@@ -345,6 +345,7 @@ func (s *Store) hydrateUserFromDisk(userID uint32) (*userLibrary, error) {
 	if refErr != nil {
 		return nil, refErr
 	}
+	s.hydrationsTotal.Add(1)
 	return lib, nil
 }
 
@@ -372,6 +373,7 @@ func (s *Store) hydrateColdSlotForRecovery(userID uint32) error {
 			}
 			return err
 		}
+		s.hydrationsTotal.Add(1)
 	}
 	slot.lib = lib
 	slot.state = stateHot
@@ -714,6 +716,7 @@ func (s *Store) flushSlot(slot *userSlot, prePinned bool, evictIfClean bool, use
 			s.lruRemove(slot)
 			slot.lib = nil
 			slot.state = stateCold
+			s.cleanEvictionsTotal.Add(1)
 		}
 		slot.stateMu.Unlock()
 		return userGenDesc{}, nil
@@ -860,6 +863,7 @@ func (s *Store) flushSlot(slot *userSlot, prePinned bool, evictIfClean bool, use
 			s.lruRemove(slot)
 			slot.lib = nil
 			slot.state = stateCold
+			s.dirtyEvictionsTotal.Add(1)
 		}
 	} else {
 		raced = true
@@ -889,6 +893,7 @@ func (s *Store) evictCleanSlot(slot *userSlot) bool {
 	slot.lib = nil
 	slot.state = stateCold
 	slot.stateMu.Unlock()
+	s.cleanEvictionsTotal.Add(1)
 	return true
 }
 
@@ -1017,6 +1022,7 @@ func (s *Store) evictSweep() {
 				slot.lib = nil
 				slot.state = stateCold
 				slot.stateMu.Unlock()
+				s.cleanEvictionsTotal.Add(1)
 				cleanEvicted++
 				if remainingExcess > 0 {
 					remainingExcess--

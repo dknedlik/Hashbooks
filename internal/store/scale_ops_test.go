@@ -622,6 +622,120 @@ func TestM12StoreStatsStrictlyLockFree(t *testing.T) {
 	equal(t, stRecovered.LSN, stAfterCompact.LSN)
 }
 
+func TestM12StoreStatsCumulativeCounters(t *testing.T) {
+	waitForStats := func(t *testing.T, s *Store, pred func(StoreStats) bool, desc string) StoreStats {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			st := s.Stats()
+			if pred(st) {
+				return st
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		st := s.Stats()
+		t.Fatalf("timed out waiting for %s; last stats=%+v", desc, st)
+		return st
+	}
+
+	// With DisableSync: true, writes never record WAL syncs or sync time, and
+	// new user creation never counts as a disk hydration.
+	noSyncDir := t.TempDir()
+	sNoSync := capture(Open(noSyncDir, Options{DisableSync: true})).must(t)
+	w0 := capture(sNoSync.PutWork(model.Work{Key: "m12c-ns-w1", Title: "NoSync Work"})).must(t)
+	u0 := capture(sNoSync.CreateUser(model.User{Key: "m12c-ns-u1", Handle: "m12cnsu1", DisplayName: "NoSync User"})).must(t)
+	capture(sNoSync.PutUserBook(u0.ID, model.UserBook{WorkID: w0.ID, Status: model.StatusReading})).must(t)
+	stNoSync := sNoSync.Stats()
+	equal(t, stNoSync.WALSyncsTotal, uint64(0))
+	equal(t, stNoSync.WALSyncNsTotal, uint64(0))
+	equal(t, stNoSync.HydrationsTotal, uint64(0))
+	check(t, sNoSync.Close())
+
+	// With DisableSync: false and MaxResidentUsers: 1, exercise WAL syncs,
+	// dirty eviction, disk hydration, clean eviction, and resident cache hits.
+	dir := t.TempDir()
+	s := capture(Open(dir, Options{
+		DisableSync:      false,
+		MaxResidentUsers: 1,
+		EvictInterval:    time.Hour,
+	})).must(t)
+	defer func() {
+		if s != nil {
+			check(t, s.Close())
+		}
+	}()
+
+	st0 := s.Stats()
+	equal(t, st0.WALSyncsTotal, uint64(0))
+	equal(t, st0.WALSyncNsTotal, uint64(0))
+	equal(t, st0.HydrationsTotal, uint64(0))
+	equal(t, st0.CleanEvictionsTotal, uint64(0))
+	equal(t, st0.DirtyEvictionsTotal, uint64(0))
+
+	w1 := capture(s.PutWork(model.Work{Key: "m12c-w1", Title: "Cumulative Stats Work"})).must(t)
+	u1 := capture(s.CreateUser(model.User{Key: "m12c-u1", Handle: "m12cu1", DisplayName: "User 1"})).must(t)
+	capture(s.PutUserBook(u1.ID, model.UserBook{WorkID: w1.ID, Status: model.StatusReading})).must(t)
+
+	stAfterWrite := s.Stats()
+	if stAfterWrite.WALSyncsTotal == 0 {
+		t.Fatalf("expected WALSyncsTotal > 0 after synced writes, got %d", stAfterWrite.WALSyncsTotal)
+	}
+	if stAfterWrite.WALSyncNsTotal == 0 {
+		t.Fatalf("expected WALSyncNsTotal > 0 after synced writes, got %d", stAfterWrite.WALSyncNsTotal)
+	}
+	equal(t, stAfterWrite.HydrationsTotal, uint64(0))
+	equal(t, stAfterWrite.CleanEvictionsTotal, uint64(0))
+	equal(t, stAfterWrite.DirtyEvictionsTotal, uint64(0))
+	equal(t, stAfterWrite.ResidentUsers, int64(1))
+	equal(t, stAfterWrite.DirtyUsers, int64(1))
+
+	// Creating u2 exceeds MaxResidentUsers (1) and triggers a dirty eviction of u1.
+	_ = capture(s.CreateUser(model.User{Key: "m12c-u2", Handle: "m12cu2", DisplayName: "User 2"})).must(t)
+	stAfterDirtyEvict := waitForStats(t, s, func(st StoreStats) bool {
+		return st.ResidentUsers == 1 && st.DirtyUsers == 0
+	}, "dirty eviction of u1")
+	if stAfterDirtyEvict.WALSyncsTotal <= stAfterWrite.WALSyncsTotal {
+		t.Fatalf("expected WALSyncsTotal to increase after CreateUser: before=%d after=%d",
+			stAfterWrite.WALSyncsTotal, stAfterDirtyEvict.WALSyncsTotal)
+	}
+	if stAfterDirtyEvict.WALSyncNsTotal < stAfterWrite.WALSyncNsTotal {
+		t.Fatalf("expected WALSyncNsTotal to be monotonic: before=%d after=%d",
+			stAfterWrite.WALSyncNsTotal, stAfterDirtyEvict.WALSyncNsTotal)
+	}
+	equal(t, stAfterDirtyEvict.DirtyEvictionsTotal, uint64(1))
+	equal(t, stAfterDirtyEvict.CleanEvictionsTotal, uint64(0))
+	equal(t, stAfterDirtyEvict.HydrationsTotal, uint64(0))
+
+	// Re-reading evicted u1 hydrates it from its PZU1 file on disk and then
+	// triggers a clean eviction of u2.
+	check(t, s.ViewLibrary(u1.ID, func(v LibraryView) error {
+		if _, ok := v.GetBook(w1.ID); !ok {
+			t.Fatalf("expected book for work %d after re-hydrating u1", w1.ID)
+		}
+		return nil
+	}))
+	stAfterHydrate := waitForStats(t, s, func(st StoreStats) bool {
+		return st.ResidentUsers == 1
+	}, "clean eviction of u2")
+	equal(t, stAfterHydrate.HydrationsTotal, uint64(1))
+	equal(t, stAfterHydrate.CleanEvictionsTotal, uint64(1))
+	equal(t, stAfterHydrate.DirtyEvictionsTotal, uint64(1))
+
+	// Repeated reads of already-resident u1 must NOT increment HydrationsTotal.
+	for range 5 {
+		check(t, s.ViewLibrary(u1.ID, func(v LibraryView) error {
+			if _, ok := v.GetBook(w1.ID); !ok {
+				t.Fatalf("expected book for work %d on resident read", w1.ID)
+			}
+			return nil
+		}))
+	}
+	stAfterCacheHits := s.Stats()
+	equal(t, stAfterCacheHits.HydrationsTotal, uint64(1))
+	equal(t, stAfterCacheHits.CleanEvictionsTotal, uint64(1))
+	equal(t, stAfterCacheHits.DirtyEvictionsTotal, uint64(1))
+}
+
 func makeRawWALFrame(op byte, lsn uint64, payload []byte) []byte {
 	frame := make([]byte, walHeader+len(payload)+crcSize)
 	copy(frame[:4], walMagic)

@@ -78,6 +78,11 @@ type Store struct {
 	dirtyUsersAtomic        atomic.Int64
 	activeImportUsersAtomic atomic.Int64
 	bgErrsAtomic            atomic.Uint64
+	hydrationsTotal         atomic.Uint64
+	cleanEvictionsTotal     atomic.Uint64
+	dirtyEvictionsTotal     atomic.Uint64
+	walSyncsTotal           atomic.Uint64
+	walSyncNsTotal          atomic.Uint64
 
 	totpMu           sync.Mutex
 	totpKeySynced    bool

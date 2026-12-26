@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -163,6 +164,29 @@ func parseUserEvictionConfig(idleTTLStr, maxResidentStr string) (time.Duration, 
 	return idleTTL, maxRes, nil
 }
 
+func parseNonNegativeInt(raw, flagName string) (int, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" || s == "0" {
+		return 0, nil
+	}
+	v, err := strconv.Atoi(s)
+	if err != nil || v < 0 {
+		return 0, fmt.Errorf("invalid -%s %q (must be a non-negative integer)", flagName, raw)
+	}
+	return v, nil
+}
+
+func applyRuntimeProfileConfig(mutexFraction, blockRate int, logger *slog.Logger) {
+	if mutexFraction > 0 {
+		runtime.SetMutexProfileFraction(mutexFraction)
+		logger.Info("mutex profiling enabled", "fraction", mutexFraction)
+	}
+	if blockRate > 0 {
+		runtime.SetBlockProfileRate(blockRate)
+		logger.Info("block profiling enabled", "rate", blockRate)
+	}
+}
+
 func runServe(args []string, stdout, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -188,6 +212,8 @@ func runServeContext(ctx context.Context, args []string, stdout, stderr io.Write
 	compactWALStr := fs.String("compact-wal-bytes", envString("HB_COMPACT_WAL_BYTES", "", defaultCompactWALSize), "Compact WAL once it reaches this size (0 disables)")
 	userIdleTTLStr := fs.String("user-idle-ttl", envString("HB_USER_IDLE_TTL", "", defaultUserIdleTTL.String()), "Idle TTL before evicting resident per-user libraries (0 disables)")
 	maxResidentStr := fs.String("max-resident-users", envString("HB_MAX_RESIDENT_USERS", "", "0"), "Maximum number of resident per-user libraries (0 unlimited)")
+	mutexProfileFractionStr := fs.String("mutex-profile-fraction", envString("HB_MUTEX_PROFILE_FRACTION", "", "0"), "Fraction of mutex contention events reported in pprof (0 disables)")
+	blockProfileRateStr := fs.String("block-profile-rate", envString("HB_BLOCK_PROFILE_RATE", "", "0"), "Fraction of goroutine blocking events reported in pprof, in nanoseconds (0 disables)")
 
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -217,6 +243,16 @@ func runServeContext(ctx context.Context, args []string, stdout, stderr io.Write
 		return 2
 	}
 	userIdleTTL, maxResidentUsers, err := parseUserEvictionConfig(*userIdleTTLStr, *maxResidentStr)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
+		return 2
+	}
+	mutexProfileFraction, err := parseNonNegativeInt(*mutexProfileFractionStr, "mutex-profile-fraction")
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
+		return 2
+	}
+	blockProfileRate, err := parseNonNegativeInt(*blockProfileRateStr, "block-profile-rate")
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
 		return 2
@@ -268,6 +304,8 @@ func runServeContext(ctx context.Context, args []string, stdout, stderr io.Write
 		_, _ = fmt.Fprintln(stderr, "error: -disable-local-auth requires at least one configured OAuth provider (Google, GitHub, or Apple)")
 		return 2
 	}
+
+	applyRuntimeProfileConfig(mutexProfileFraction, blockProfileRate, logger)
 
 	st, err := store.Open(*dataDir, store.Options{
 		UserIdleTTL:      userIdleTTL,
