@@ -730,6 +730,29 @@ func (n ProgressNote) Validate() error {
 	return nil
 }
 
+// ValidBooksSort reports whether s is a supported book listing sort key
+// (including "" for the default sort order).
+func ValidBooksSort(s string) bool {
+	switch s {
+	case "", "added_desc", "updated_desc", "finished_desc",
+		"rating_desc", "rating_asc",
+		"title_asc", "title_desc",
+		"pages_asc", "pages_desc",
+		"pub_year_asc", "pub_year_desc",
+		"deleted_desc", "favorite_rank_asc":
+		return true
+	default:
+		return false
+	}
+}
+
+// ValidSmartShelfSort reports whether s is a supported sort key for a saved
+// SmartShelf. Smart shelves operate on live books only, so "deleted_desc" is
+// disallowed.
+func ValidSmartShelfSort(s string) bool {
+	return s != "deleted_desc" && ValidBooksSort(s)
+}
+
 const MaxSmartShelves = 32
 
 type SmartShelf struct {
@@ -755,6 +778,12 @@ type SmartShelf struct {
 	Series       string
 	Query        string
 	Sort         string
+	FavoriteOnly bool
+	Contributor  string
+	DNFKind      DNFKind
+	Abridged     AbridgedState
+	HasNotes     bool
+	HasQuote     bool
 }
 
 func (s SmartShelf) Validate() error {
@@ -768,7 +797,8 @@ func (s SmartShelf) Validate() error {
 	if s.HasStatus && !s.Status.Valid() {
 		return errors.New("invalid smart shelf status")
 	}
-	if !s.Format.Valid() || !s.Mood.Valid() || !s.Pace.Valid() || !s.Focus.Valid() || !s.GenreTheme.Valid() {
+	if !s.Format.Valid() || !s.Mood.Valid() || !s.Pace.Valid() || !s.Focus.Valid() || !s.GenreTheme.Valid() ||
+		!s.DNFKind.Valid() || !s.Abridged.Valid() {
 		return errors.New("invalid smart shelf facet filter")
 	}
 	if s.YearFinished > 9999 {
@@ -783,8 +813,11 @@ func (s SmartShelf) Validate() error {
 	if s.MinPubYear != 0 && s.MaxPubYear != 0 && s.MinPubYear > s.MaxPubYear {
 		return errors.New("invalid smart shelf publication year range")
 	}
-	if len(s.Author) > 128 || len(s.Series) > 128 || len(s.Query) > 128 || len(s.Sort) > 32 {
+	if len(s.Author) > 128 || len(s.Series) > 128 || len(s.Contributor) > 128 || len(s.Query) > 128 || len(s.Sort) > 32 {
 		return errors.New("smart shelf text filter too long")
 	}
+	// Sort is intentionally only length-checked here so legacy WAL/PZU1 stores
+	// with older or custom sort keys still recover; mutation boundaries enforce
+	// ValidSmartShelfSort.
 	return nil
 }

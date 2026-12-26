@@ -419,6 +419,7 @@ func TestZeroJSGunzippedAllRoutes(t *testing.T) {
 		{"/", false},
 		{"/login", false},
 		{"/shelf", true},
+		{"/shelf?favorite_only=1&has_notes=1&has_quote=1&abridged=unabridged&dnf_kind=hard&contributor=Le+Guin&sort=title_desc", true},
 		{"/shelf?show=removed", true},
 		{fmt.Sprintf("/book/%d", work.ID), true},
 		{"/stats", true},

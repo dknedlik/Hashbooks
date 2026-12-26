@@ -476,7 +476,8 @@ func encodeUserGenStream(dst io.Writer, userID uint32, gen uint64, includedLSN u
 				w.c.fields(&uid, &sh.ID, &sh.Name, &sh.HasStatus, (*uint8)(&sh.Status), &sh.ShelfSlot,
 					(*uint8)(&sh.Format), &sh.YearFinished, (*uint64)(&sh.Mood), (*uint8)(&sh.Pace), (*uint8)(&sh.Focus),
 					(*uint64)(&sh.GenreTheme), (*uint8)(&sh.MinRating), (*uint8)(&sh.MaxRating), &sh.OwnedOnly,
-					&sh.MinPages, &sh.MaxPages, &sh.MinPubYear, &sh.MaxPubYear, &sh.Author, &sh.Series, &sh.Query, &sh.Sort)
+					&sh.MinPages, &sh.MaxPages, &sh.MinPubYear, &sh.MaxPubYear, &sh.Author, &sh.Series, &sh.Query, &sh.Sort,
+					&sh.FavoriteOnly, &sh.Contributor, (*uint8)(&sh.DNFKind), (*uint8)(&sh.Abridged), &sh.HasNotes, &sh.HasQuote)
 				w.finishRecord(opSmartShelf)
 			}
 		} else {
@@ -847,7 +848,7 @@ func pzu1KnownTagLimit(op byte) int {
 	case opProgressNote:
 		return 6
 	case opSmartShelf:
-		return 23
+		return 29
 	case opImportJob:
 		return 11
 	case opImportRow:
@@ -934,12 +935,31 @@ func validatePZU1RecordStructural(op byte, src []byte, smartShelfNext uint32, la
 				}
 			}
 		case opSmartShelf:
-			if tag == 2 {
+			switch tag {
+			case 2:
 				num, n := binary.Uvarint(value)
 				if n <= 0 || n != len(value) || num > math.MaxUint32 {
 					return false
 				}
 				smartID = uint32(num)
+			case 24, 28, 29: // FavoriteOnly, HasNotes, HasQuote (bool)
+				if len(value) != 1 || value[0] > 1 {
+					return false
+				}
+			case 25: // Contributor (string <= 128 bytes)
+				if len(value) > 128 {
+					return false
+				}
+			case 26: // DNFKind (uint8 <= DNFSoft)
+				num, n := binary.Uvarint(value)
+				if n <= 0 || n != len(value) || num > uint64(model.DNFSoft) {
+					return false
+				}
+			case 27: // Abridged (uint8 <= AbridgedYes)
+				num, n := binary.Uvarint(value)
+				if n <= 0 || n != len(value) || num > uint64(model.AbridgedYes) {
+					return false
+				}
 			}
 		case opImportJob:
 			if tag == 4 {
@@ -1361,7 +1381,8 @@ func decodeUserGenReader(
 			c.fieldsUnique(&uid, &sh.ID, &sh.Name, &sh.HasStatus, (*uint8)(&sh.Status), &sh.ShelfSlot,
 				(*uint8)(&sh.Format), &sh.YearFinished, (*uint64)(&sh.Mood), (*uint8)(&sh.Pace), (*uint8)(&sh.Focus),
 				(*uint64)(&sh.GenreTheme), (*uint8)(&sh.MinRating), (*uint8)(&sh.MaxRating), &sh.OwnedOnly,
-				&sh.MinPages, &sh.MaxPages, &sh.MinPubYear, &sh.MaxPubYear, &sh.Author, &sh.Series, &sh.Query, &sh.Sort)
+				&sh.MinPages, &sh.MaxPages, &sh.MinPubYear, &sh.MaxPubYear, &sh.Author, &sh.Series, &sh.Query, &sh.Sort,
+				&sh.FavoriteOnly, &sh.Contributor, (*uint8)(&sh.DNFKind), (*uint8)(&sh.Abridged), &sh.HasNotes, &sh.HasQuote)
 			if c.bad || len(c.src) != 0 || uid != userID || sh.ID == 0 || sh.ID <= lastSmartID || sh.ID > smartShelfNext {
 				return nil, userGenDesc{}, fmt.Errorf("%w: PZU1 invalid smart shelf", ErrCorrupt)
 			}

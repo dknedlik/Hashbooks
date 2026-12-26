@@ -74,7 +74,14 @@ var (
 		{"updated_desc", "Recently Updated"},
 		{"finished_desc", "Recently Finished"},
 		{"rating_desc", "Highest Rated"},
+		{"rating_asc", "Lowest Rated"},
 		{"title_asc", "Title A–Z"},
+		{"title_desc", "Title Z–A"},
+		{"pages_asc", "Shortest First"},
+		{"pages_desc", "Longest First"},
+		{"pub_year_asc", "Oldest First"},
+		{"pub_year_desc", "Newest First"},
+		{"favorite_rank_asc", "Favorite Rank"},
 	}
 	trashSortOptions = []optionItem{
 		{"deleted_desc", "Recently Deleted"},
@@ -82,7 +89,14 @@ var (
 		{"updated_desc", "Recently Updated"},
 		{"finished_desc", "Recently Finished"},
 		{"rating_desc", "Highest Rated"},
+		{"rating_asc", "Lowest Rated"},
 		{"title_asc", "Title A–Z"},
+		{"title_desc", "Title Z–A"},
+		{"pages_asc", "Shortest First"},
+		{"pages_desc", "Longest First"},
+		{"pub_year_asc", "Oldest First"},
+		{"pub_year_desc", "Newest First"},
+		{"favorite_rank_asc", "Favorite Rank"},
 	}
 )
 
@@ -328,6 +342,28 @@ func abridgedLabel(a model.AbridgedState) string {
 	}
 }
 
+func abridgedKey(a model.AbridgedState) string {
+	switch a {
+	case model.AbridgedUnabridged:
+		return "unabridged"
+	case model.AbridgedYes:
+		return "abridged"
+	default:
+		return ""
+	}
+}
+
+func parseAbridged(s string) (model.AbridgedState, bool) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "unabridged":
+		return model.AbridgedUnabridged, true
+	case "abridged":
+		return model.AbridgedYes, true
+	default:
+		return model.AbridgedUnknown, false
+	}
+}
+
 func dnfKindLabel(k model.DNFKind) string {
 	switch k {
 	case model.DNFHard:
@@ -336,6 +372,45 @@ func dnfKindLabel(k model.DNFKind) string {
 		return "Soft DNF"
 	default:
 		return ""
+	}
+}
+
+func dnfKindKey(k model.DNFKind) string {
+	switch k {
+	case model.DNFHard:
+		return "hard"
+	case model.DNFSoft:
+		return "soft"
+	default:
+		return ""
+	}
+}
+
+func parseOwnedFormatName(s string) (model.OwnedFormats, bool) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "print":
+		return model.OwnPrint, true
+	case "hardcover":
+		return model.OwnHardcover, true
+	case "paperback":
+		return model.OwnPaperback, true
+	case "ebook":
+		return model.OwnEbook, true
+	case "audiobook":
+		return model.OwnAudiobook, true
+	default:
+		return 0, false
+	}
+}
+
+func parseStrictBool(s string) (bool, bool) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "1", "true":
+		return true, true
+	case "0", "false":
+		return false, true
+	default:
+		return false, false
 	}
 }
 
@@ -1006,6 +1081,7 @@ func (s *Server) handleShelf(w http.ResponseWriter, r *http.Request) {
 	var activeStatus, shelfParam, formatParam, yearParam, moodParam, paceParam, focusParam, genreParam string
 	var minRatingParam, maxRatingParam, ownedParam, minPagesParam, maxPagesParam, minPubYearParam, maxPubYearParam string
 	var authorParam, seriesParam string
+	var favoriteOnlyParam, contributorParam, dnfKindParam, abridgedParam, hasNotesParam, hasQuoteParam string
 
 	if activeSmart.ID != 0 {
 		filter = service.SmartShelfFilter(activeSmart)
@@ -1045,6 +1121,9 @@ func (s *Server) handleShelf(w http.ResponseWriter, r *http.Request) {
 		if activeSmart.OwnedOnly {
 			ownedParam = "1"
 		}
+		if activeSmart.FavoriteOnly {
+			favoriteOnlyParam = "1"
+		}
 		if activeSmart.MinPages > 0 {
 			minPagesParam = strconv.FormatUint(uint64(activeSmart.MinPages), 10)
 		}
@@ -1059,6 +1138,19 @@ func (s *Server) handleShelf(w http.ResponseWriter, r *http.Request) {
 		}
 		authorParam = activeSmart.Author
 		seriesParam = activeSmart.Series
+		contributorParam = activeSmart.Contributor
+		if activeSmart.DNFKind != model.DNFUnspecified {
+			dnfKindParam = dnfKindKey(activeSmart.DNFKind)
+		}
+		if activeSmart.Abridged != model.AbridgedUnknown {
+			abridgedParam = abridgedKey(activeSmart.Abridged)
+		}
+		if activeSmart.HasNotes {
+			hasNotesParam = "1"
+		}
+		if activeSmart.HasQuote {
+			hasQuoteParam = "1"
+		}
 	} else {
 		filter = service.BooksFilter{
 			ShelfSlot: -1,
@@ -1173,6 +1265,32 @@ func (s *Server) handleShelf(w http.ResponseWriter, r *http.Request) {
 		filter.Author = authorParam
 		seriesParam = strings.TrimSpace(q.Get("series"))
 		filter.Series = seriesParam
+		favRaw := strings.TrimSpace(q.Get("favorite_only"))
+		if favRaw == "" {
+			favRaw = strings.TrimSpace(q.Get("fav"))
+		}
+		if favRaw == "1" || strings.EqualFold(favRaw, "true") {
+			filter.FavoriteOnly = true
+			favoriteOnlyParam = "1"
+		}
+		contributorParam = strings.TrimSpace(q.Get("contributor"))
+		filter.Contributor = contributorParam
+		if dk, valid := parseDNFKind(q.Get("dnf_kind")); valid && dk != model.DNFUnspecified {
+			filter.DNFKind = dk
+			dnfKindParam = dnfKindKey(dk)
+		}
+		if ab, valid := parseAbridged(q.Get("abridged")); valid {
+			filter.Abridged = ab
+			abridgedParam = abridgedKey(ab)
+		}
+		if hn := strings.TrimSpace(q.Get("has_notes")); hn == "1" || strings.EqualFold(hn, "true") {
+			filter.HasNotes = true
+			hasNotesParam = "1"
+		}
+		if hq := strings.TrimSpace(q.Get("has_quote")); hq == "1" || strings.EqualFold(hq, "true") {
+			filter.HasQuote = true
+			hasQuoteParam = "1"
+		}
 	}
 
 	showParam := strings.ToLower(strings.TrimSpace(q.Get("show")))
@@ -1423,9 +1541,11 @@ func (s *Server) handleShelf(w http.ResponseWriter, r *http.Request) {
 	}
 	hasFilters := filter.Query != "" || filter.ShelfSlot != -1 || filter.Format != 0 || filter.YearFinished != 0 ||
 		filter.Mood != 0 || filter.Pace != 0 || filter.Focus != 0 || filter.GenreTheme != 0 ||
-		filter.MinRating != 0 || filter.MaxRating != 0 || filter.OwnedOnly ||
+		filter.MinRating != 0 || filter.MaxRating != 0 || filter.OwnedOnly || filter.FavoriteOnly ||
 		filter.MinPages > 0 || filter.MaxPages > 0 || filter.MinPubYear != 0 || filter.MaxPubYear != 0 ||
-		filter.Author != "" || filter.Series != ""
+		filter.Author != "" || filter.Series != "" || filter.Contributor != "" ||
+		filter.DNFKind != model.DNFUnspecified || filter.Abridged != model.AbridgedUnknown ||
+		filter.HasNotes || filter.HasQuote
 	var smartIDStr string
 	if activeSmart.ID != 0 {
 		smartIDStr = strconv.FormatUint(uint64(activeSmart.ID), 10)
@@ -1439,6 +1559,7 @@ func (s *Server) handleShelf(w http.ResponseWriter, r *http.Request) {
 		LogoutCSRF:      service.SignCSRF(sess.CSRFSecret, "logout"),
 		SmartCreateCSRF: service.SignCSRF(sess.CSRFSecret, "shelf:smart"),
 		SmartDeleteCSRF: service.SignCSRF(sess.CSRFSecret, "shelf:smart:delete"),
+		BulkCSRF:        service.SignCSRF(sess.CSRFSecret, "shelf:bulk"),
 		FlashMsg:        msg,
 		FlashErr:        errMsg,
 		Cards:           cards,
@@ -1463,27 +1584,33 @@ func (s *Server) handleShelf(w http.ResponseWriter, r *http.Request) {
 		Focuses:         allFocusOptions,
 		Sorts:           sortOptions,
 		Params: shelfQueryParams{
-			Smart:      smartIDStr,
-			Q:          filter.Query,
-			Status:     activeStatus,
-			Shelf:      shelfParam,
-			Format:     formatParam,
-			Year:       yearParam,
-			Mood:       moodParam,
-			Pace:       paceParam,
-			Focus:      focusParam,
-			Genre:      genreParam,
-			MinRating:  minRatingParam,
-			MaxRating:  maxRatingParam,
-			Owned:      ownedParam,
-			MinPages:   minPagesParam,
-			MaxPages:   maxPagesParam,
-			MinPubYear: minPubYearParam,
-			MaxPubYear: maxPubYearParam,
-			Author:     authorParam,
-			Series:     seriesParam,
-			Sort:       filter.Sort,
-			Show:       showParam,
+			Smart:        smartIDStr,
+			Q:            filter.Query,
+			Status:       activeStatus,
+			Shelf:        shelfParam,
+			Format:       formatParam,
+			Year:         yearParam,
+			Mood:         moodParam,
+			Pace:         paceParam,
+			Focus:        focusParam,
+			Genre:        genreParam,
+			MinRating:    minRatingParam,
+			MaxRating:    maxRatingParam,
+			Owned:        ownedParam,
+			MinPages:     minPagesParam,
+			MaxPages:     maxPagesParam,
+			MinPubYear:   minPubYearParam,
+			MaxPubYear:   maxPubYearParam,
+			Author:       authorParam,
+			Series:       seriesParam,
+			FavoriteOnly: favoriteOnlyParam,
+			Contributor:  contributorParam,
+			DNFKind:      dnfKindParam,
+			Abridged:     abridgedParam,
+			HasNotes:     hasNotesParam,
+			HasQuote:     hasQuoteParam,
+			Sort:         filter.Sort,
+			Show:         showParam,
 		},
 		HasAnyFilters: hasFilters,
 		StrictZeroJS:  s.isStrictZeroJS(r),
@@ -1495,6 +1622,160 @@ func (s *Server) handleShelf(w http.ResponseWriter, r *http.Request) {
 	renderShelfFast(w, &data)
 }
 
+const maxBulkWorkIDs = 1000
+
+func safeShelfReturnPath(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || !isSafeRelativeURL(raw) {
+		return "/shelf"
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "" || u.Host != "" || u.User != nil || u.Opaque != "" {
+		return "/shelf"
+	}
+	if u.Path != "/shelf" {
+		return "/shelf"
+	}
+	if u.RawQuery == "" {
+		return "/shelf"
+	}
+	return "/shelf?" + u.RawQuery
+}
+
+func pluralBooks(n int) string {
+	if n == 1 {
+		return "book"
+	}
+	return "books"
+}
+
+func (s *Server) handleShelfBulk(w http.ResponseWriter, r *http.Request) {
+	sess, user, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	if !s.requireCSRF(w, r, sess, "shelf:bulk") {
+		return
+	}
+	ret := safeShelfReturnPath(r.FormValue("return"))
+
+	rawIDs := r.Form["work_ids"]
+	if len(rawIDs) == 0 {
+		s.setFlash(w, "err", "Select at least one book.")
+		http.Redirect(w, r, ret, http.StatusSeeOther)
+		return
+	}
+	if len(rawIDs) > maxBulkWorkIDs {
+		s.setFlash(w, "err", fmt.Sprintf("Select at most %d books at once.", maxBulkWorkIDs))
+		http.Redirect(w, r, ret, http.StatusSeeOther)
+		return
+	}
+	workIDs := make([]uint32, 0, len(rawIDs))
+	for _, raw := range rawIDs {
+		id, err := strconv.ParseUint(strings.TrimSpace(raw), 10, 32)
+		if err != nil || id == 0 {
+			s.setFlash(w, "err", "Invalid book selection.")
+			http.Redirect(w, r, ret, http.StatusSeeOther)
+			return
+		}
+		workIDs = append(workIDs, uint32(id))
+	}
+
+	action := service.BulkEditAction(strings.TrimSpace(r.FormValue("action")))
+	if !action.Valid() {
+		s.setFlash(w, "err", "Invalid bulk action.")
+		http.Redirect(w, r, ret, http.StatusSeeOther)
+		return
+	}
+
+	in := service.BulkEditInput{
+		WorkIDs:   workIDs,
+		Action:    action,
+		ShelfSlot: -1,
+	}
+
+	switch action {
+	case service.BulkActionSetStatus:
+		st, valid := parseStatus(r.FormValue("status"))
+		if !valid {
+			s.setFlash(w, "err", "Select a valid reading status.")
+			http.Redirect(w, r, ret, http.StatusSeeOther)
+			return
+		}
+		dnfKind, ok := parseDNFKind(r.FormValue("dnf_kind"))
+		if !ok || (st != model.StatusDNF && dnfKind != model.DNFUnspecified) {
+			s.setFlash(w, "err", "Invalid DNF kind for the selected status.")
+			http.Redirect(w, r, ret, http.StatusSeeOther)
+			return
+		}
+		in.Status = &st
+		in.DNFKind = dnfKind
+	case service.BulkActionAddShelf, service.BulkActionRemoveShelf:
+		slotStr := strings.TrimSpace(r.FormValue("shelf_slot"))
+		slot, err := strconv.Atoi(slotStr)
+		if err != nil || slot < 0 || slot >= 64 {
+			s.setFlash(w, "err", "Select a valid shelf.")
+			http.Redirect(w, r, ret, http.StatusSeeOther)
+			return
+		}
+		in.ShelfSlot = slot
+	case service.BulkActionSetFavorite:
+		fav, valid := parseStrictBool(r.FormValue("favorite"))
+		if !valid {
+			s.setFlash(w, "err", "Select favorite or not favorite.")
+			http.Redirect(w, r, ret, http.StatusSeeOther)
+			return
+		}
+		in.Favorite = &fav
+	case service.BulkActionAddOwnedFormat, service.BulkActionRemoveOwnedFormat, service.BulkActionSetOwnedFormats:
+		var owned model.OwnedFormats
+		for _, raw := range r.Form["owned_formats"] {
+			if strings.TrimSpace(raw) == "" {
+				continue
+			}
+			bit, valid := parseOwnedFormatName(raw)
+			if !valid {
+				s.setFlash(w, "err", "Invalid owned format.")
+				http.Redirect(w, r, ret, http.StatusSeeOther)
+				return
+			}
+			owned |= bit
+		}
+		if action != service.BulkActionSetOwnedFormats && owned == 0 {
+			s.setFlash(w, "err", "Select at least one owned format.")
+			http.Redirect(w, r, ret, http.StatusSeeOther)
+			return
+		}
+		in.OwnedFormats = &owned
+	case service.BulkActionRemoveBook, service.BulkActionRestoreBook:
+	}
+
+	res, err := s.svc.BulkEditBooks(user.ID, in)
+	if err != nil {
+		switch {
+		case len(res.CommittedIDs) > 0 || len(res.UnattemptedIDs) > 0:
+			s.setFlash(w, "err", fmt.Sprintf("Bulk edit stopped after %d updated (%d skipped, %d not attempted).", len(res.CommittedIDs), len(res.Rejected), len(res.UnattemptedIDs)))
+		case errors.Is(err, service.ErrInvalid):
+			s.setFlash(w, "err", "Invalid bulk edit request.")
+		default:
+			s.setFlash(w, "err", "Could not apply bulk edit.")
+		}
+		http.Redirect(w, r, ret, http.StatusSeeOther)
+		return
+	}
+
+	if len(res.Rejected) > 0 {
+		if len(res.CommittedIDs) == 0 {
+			s.setFlash(w, "err", fmt.Sprintf("No books updated (%d skipped).", len(res.Rejected)))
+		} else {
+			s.setFlash(w, "msg", fmt.Sprintf("Updated %d %s (%d skipped).", len(res.CommittedIDs), pluralBooks(len(res.CommittedIDs)), len(res.Rejected)))
+		}
+	} else {
+		s.setFlash(w, "msg", fmt.Sprintf("Updated %d %s.", len(res.CommittedIDs), pluralBooks(len(res.CommittedIDs))))
+	}
+	http.Redirect(w, r, ret, http.StatusSeeOther)
+}
+
 func (s *Server) handleSmartShelfCreate(w http.ResponseWriter, r *http.Request) {
 	sess, user, ok := s.requireSession(w, r)
 	if !ok {
@@ -1504,12 +1785,18 @@ func (s *Server) handleSmartShelfCreate(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	sh := model.SmartShelf{
-		Name:      strings.TrimSpace(r.FormValue("name")),
-		ShelfSlot: -1,
-		Query:     strings.TrimSpace(r.FormValue("q")),
-		Author:    strings.TrimSpace(r.FormValue("author")),
-		Series:    strings.TrimSpace(r.FormValue("series")),
-		Sort:      strings.TrimSpace(r.FormValue("sort")),
+		Name:        strings.TrimSpace(r.FormValue("name")),
+		ShelfSlot:   -1,
+		Query:       strings.TrimSpace(r.FormValue("q")),
+		Author:      strings.TrimSpace(r.FormValue("author")),
+		Series:      strings.TrimSpace(r.FormValue("series")),
+		Contributor: strings.TrimSpace(r.FormValue("contributor")),
+		Sort:        strings.TrimSpace(r.FormValue("sort")),
+	}
+	if !model.ValidSmartShelfSort(sh.Sort) {
+		s.setFlash(w, "err", "Could not save smart shelf. Check name and filter values.")
+		http.Redirect(w, r, "/shelf", http.StatusSeeOther)
+		return
 	}
 	if st, valid := parseStatus(r.FormValue("status")); valid {
 		sh.HasStatus = true
@@ -1552,6 +1839,25 @@ func (s *Server) handleSmartShelfCreate(w http.ResponseWriter, r *http.Request) 
 	}
 	if owned := strings.TrimSpace(r.FormValue("owned")); owned == "1" || strings.EqualFold(owned, "true") {
 		sh.OwnedOnly = true
+	}
+	favRaw := strings.TrimSpace(r.FormValue("favorite_only"))
+	if favRaw == "" {
+		favRaw = strings.TrimSpace(r.FormValue("fav"))
+	}
+	if favRaw == "1" || strings.EqualFold(favRaw, "true") {
+		sh.FavoriteOnly = true
+	}
+	if dk, valid := parseDNFKind(r.FormValue("dnf_kind")); valid && dk != model.DNFUnspecified {
+		sh.DNFKind = dk
+	}
+	if ab, valid := parseAbridged(r.FormValue("abridged")); valid {
+		sh.Abridged = ab
+	}
+	if hn := strings.TrimSpace(r.FormValue("has_notes")); hn == "1" || strings.EqualFold(hn, "true") {
+		sh.HasNotes = true
+	}
+	if hq := strings.TrimSpace(r.FormValue("has_quote")); hq == "1" || strings.EqualFold(hq, "true") {
+		sh.HasQuote = true
 	}
 	if raw := strings.TrimSpace(r.FormValue("min_pages")); raw != "" {
 		if v, err := strconv.ParseUint(raw, 10, 32); err == nil {
@@ -2343,17 +2649,8 @@ func (s *Server) handleBookShelves(w http.ResponseWriter, r *http.Request) {
 
 	var owned model.OwnedFormats
 	for _, name := range r.Form["owned"] {
-		switch name {
-		case "print":
-			owned |= model.OwnPrint
-		case "hardcover":
-			owned |= model.OwnHardcover
-		case "paperback":
-			owned |= model.OwnPaperback
-		case "ebook":
-			owned |= model.OwnEbook
-		case "audiobook":
-			owned |= model.OwnAudiobook
+		if bit, valid := parseOwnedFormatName(name); valid {
+			owned |= bit
 		}
 	}
 	_, _ = s.svc.SetOwnedFormats(user.ID, workID, owned)

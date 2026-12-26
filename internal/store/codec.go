@@ -235,7 +235,11 @@ func (c *codec) record(record any) {
 		c.fields(&v.user, &s.ID, &s.Name, &s.HasStatus, (*uint8)(&s.Status), &s.ShelfSlot,
 			(*uint8)(&s.Format), &s.YearFinished, (*uint64)(&s.Mood), (*uint8)(&s.Pace), (*uint8)(&s.Focus),
 			(*uint64)(&s.GenreTheme), (*uint8)(&s.MinRating), (*uint8)(&s.MaxRating), &s.OwnedOnly,
-			&s.MinPages, &s.MaxPages, &s.MinPubYear, &s.MaxPubYear, &s.Author, &s.Series, &s.Query, &s.Sort)
+			&s.MinPages, &s.MaxPages, &s.MinPubYear, &s.MaxPubYear, &s.Author, &s.Series, &s.Query, &s.Sort,
+			&s.FavoriteOnly, &s.Contributor, (*uint8)(&s.DNFKind), (*uint8)(&s.Abridged), &s.HasNotes, &s.HasQuote)
+		if c.decoding && (!s.DNFKind.Valid() || !s.Abridged.Valid() || len(s.Contributor) > 128) {
+			c.bad = true
+		}
 	case *smartShelfDelete:
 		c.fields(&v.user, &v.id)
 	case *smartShelfSeq:

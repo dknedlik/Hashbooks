@@ -1903,14 +1903,10 @@ func (s *Service) SaveSmartShelf(userID uint32, shelf model.SmartShelf) (model.S
 	shelf.Name = model.NormalizeWhitespace(shelf.Name)
 	shelf.Author = model.NormalizeWhitespace(shelf.Author)
 	shelf.Series = model.NormalizeWhitespace(shelf.Series)
+	shelf.Contributor = model.NormalizeWhitespace(shelf.Contributor)
 	shelf.Query = model.NormalizeWhitespace(shelf.Query)
 	shelf.Sort = strings.TrimSpace(shelf.Sort)
-	if err := shelf.Validate(); err != nil {
-		return model.SmartShelf{}, ErrInvalid
-	}
-	switch shelf.Sort {
-	case "", "added_desc", "updated_desc", "finished_desc", "rating_desc", "title_asc":
-	default:
+	if !model.ValidSmartShelfSort(shelf.Sort) || shelf.Validate() != nil {
 		return model.SmartShelf{}, ErrInvalid
 	}
 	return s.st.PutSmartShelf(userID, shelf)
@@ -1937,12 +1933,18 @@ func SmartShelfFilter(s model.SmartShelf) BooksFilter {
 		MinRating:    s.MinRating,
 		MaxRating:    s.MaxRating,
 		OwnedOnly:    s.OwnedOnly,
+		FavoriteOnly: s.FavoriteOnly,
 		MinPages:     s.MinPages,
 		MaxPages:     s.MaxPages,
 		MinPubYear:   s.MinPubYear,
 		MaxPubYear:   s.MaxPubYear,
 		Author:       s.Author,
 		Series:       s.Series,
+		Contributor:  s.Contributor,
+		DNFKind:      s.DNFKind,
+		Abridged:     s.Abridged,
+		HasNotes:     s.HasNotes,
+		HasQuote:     s.HasQuote,
 		Query:        s.Query,
 		Sort:         s.Sort,
 	}
@@ -1972,8 +1974,21 @@ type BooksFilter struct {
 	MaxPubYear           int16
 	Author               string
 	Series               string
-	Query, Sort          string
-	Limit, Offset        int
+	// Contributor matches case-insensitively against any contributor name on the
+	// book's selected EditionID (max 128 bytes).
+	Contributor string
+	// DNFKind, when non-zero, matches books with Status == StatusDNF whose
+	// latest OutcomeDNF read-through has that DNFKind (matching GetStats).
+	DNFKind model.DNFKind
+	// Abridged, when non-zero, matches books whose selected edition's Abridged
+	// state equals Abridged.
+	Abridged model.AbridgedState
+	// HasNotes matches books with at least one non-empty ProgressNote (Thought or Quote).
+	HasNotes bool
+	// HasQuote matches books with at least one non-empty ProgressNote of Kind == NoteQuote.
+	HasQuote      bool
+	Query, Sort   string
+	Limit, Offset int
 }
 
 type BookSummary struct {
@@ -2201,18 +2216,18 @@ func (s *Service) ListBooks(userID uint32, f BooksFilter) (BooksPage, error) {
 		(f.MinPages > 0 && f.MaxPages > 0 && f.MinPages > f.MaxPages) ||
 		(f.MinPubYear != 0 && f.MaxPubYear != 0 && f.MinPubYear > f.MaxPubYear) ||
 		(f.Status != nil && !f.Status.Valid()) ||
-		(f.IncludeRemoved && f.RemovedOnly) {
-		return BooksPage{}, ErrInvalid
-	}
-	switch f.Sort {
-	case "", "added_desc", "updated_desc", "finished_desc", "rating_desc", "title_asc", "deleted_desc", "favorite_rank_asc":
-	default:
+		!f.DNFKind.Valid() || !f.Abridged.Valid() ||
+		len(f.Contributor) > 128 ||
+		(f.IncludeRemoved && f.RemovedOnly) ||
+		!model.ValidBooksSort(f.Sort) {
 		return BooksPage{}, ErrInvalid
 	}
 
 	// Step 1: scan compact pointer-free user candidates inside ViewLibrary
 	// (no Shelves slice, no ReadThroughDetail slice allocations).
-	needReads := f.YearFinished != 0 || f.Sort == "finished_desc"
+	needReads := f.YearFinished != 0 || f.Sort == "finished_desc" ||
+		f.DNFKind != model.DNFUnspecified || f.HasNotes || f.HasQuote
+	needScanAllReads := f.YearFinished != 0 || f.Sort == "finished_desc" || f.DNFKind != model.DNFUnspecified
 	candsPtr := shelfCandPool.Get().(*[]shelfCandidate)
 	cands := (*candsPtr)[:0]
 	defer func() {
@@ -2233,6 +2248,9 @@ func (s *Service) ListBooks(userID uint32, f BooksFilter) (BooksPage, error) {
 			if f.FavoriteOnly && !b.Favorite {
 				return true
 			}
+			if f.DNFKind != model.DNFUnspecified && b.Status != model.StatusDNF {
+				return true
+			}
 			if (f.Status != nil && b.Status != *f.Status) ||
 				b.Rating < f.MinRating ||
 				(f.MaxRating != 0 && b.Rating > f.MaxRating) {
@@ -2247,6 +2265,10 @@ func (s *Service) ListBooks(userID uint32, f BooksFilter) (BooksPage, error) {
 			var lastFinished model.Date
 			if needReads {
 				yearMatch := f.YearFinished == 0
+				var latestDNF model.ReadThrough
+				hasDNF := false
+				hasNote := !f.HasNotes
+				hasQuote := !f.HasQuote
 				v.ReadThroughs(b.ID, func(r model.ReadThrough) bool {
 					if r.Outcome == model.OutcomeFinished {
 						if r.EndedDate > lastFinished {
@@ -2256,9 +2278,37 @@ func (s *Service) ListBooks(userID uint32, f BooksFilter) (BooksPage, error) {
 							yearMatch = true
 						}
 					}
+					if f.DNFKind != model.DNFUnspecified && r.Outcome == model.OutcomeDNF {
+						if !hasDNF || isMoreRecentRead(r, latestDNF) {
+							latestDNF = r
+							hasDNF = true
+						}
+					}
+					if !hasNote || !hasQuote {
+						v.ProgressLogs(r.ID, func(p model.ProgressLog) bool {
+							note, ok := v.ProgressNoteRecord(p.ID)
+							if !ok || strings.TrimSpace(note.Text) == "" {
+								return true
+							}
+							hasNote = true
+							if note.Kind == model.NoteQuote {
+								hasQuote = true
+							}
+							return !hasNote || !hasQuote
+						})
+					}
+					if !needScanAllReads && hasNote && hasQuote {
+						return false
+					}
 					return true
 				})
 				if !yearMatch {
+					return true
+				}
+				if f.DNFKind != model.DNFUnspecified && (!hasDNF || latestDNF.DNFKind != f.DNFKind) {
+					return true
+				}
+				if !hasNote || !hasQuote {
 					return true
 				}
 			}
@@ -2286,18 +2336,26 @@ func (s *Service) ListBooks(userID uint32, f BooksFilter) (BooksPage, error) {
 	if f.Series != "" {
 		seriesFilter = strings.ToLower(strings.TrimSpace(f.Series))
 	}
+	var contributorFilter string
+	if f.Contributor != "" {
+		contributorFilter = strings.ToLower(strings.TrimSpace(f.Contributor))
+	}
 	seriesSort := seriesFilter != "" && f.Sort == ""
 	needWorkNum := f.Mood != 0 || f.Pace != 0 || f.Focus != 0 || f.GenreTheme != 0 ||
-		f.MinPages > 0 || f.MaxPages > 0 || f.MinPubYear != 0 || f.MaxPubYear != 0 || seriesSort
-	needEdNum := f.Format != 0 || f.MinPages > 0 || f.MaxPages > 0 || f.MinPubYear != 0 || f.MaxPubYear != 0
+		f.MinPages > 0 || f.MaxPages > 0 || f.MinPubYear != 0 || f.MaxPubYear != 0 || seriesSort ||
+		f.Sort == "pages_asc" || f.Sort == "pages_desc" ||
+		f.Sort == "pub_year_asc" || f.Sort == "pub_year_desc"
+	needEdNum := f.Format != 0 || f.Abridged != model.AbridgedUnknown ||
+		f.MinPages > 0 || f.MaxPages > 0 || f.MinPubYear != 0 || f.MaxPubYear != 0 ||
+		f.Sort == "pages_asc" || f.Sort == "pages_desc" ||
+		f.Sort == "pub_year_asc" || f.Sort == "pub_year_desc"
 
 	// Step 2: filter, sort compact pointer-free keys, slice [start:end], and
 	// materialize Work/Edition ONLY for visible rows inside one ViewCatalog call.
 	var rows []BookSummary
 	var total int
 	s.st.ViewCatalog(func(cv store.CatalogView) {
-		filterCand := func(b model.UserBook) (wn store.WorkNumericInfo, seriesPos string, ok bool) {
-			var en store.EditionNumericInfo
+		filterCand := func(b model.UserBook) (wn store.WorkNumericInfo, en store.EditionNumericInfo, seriesPos string, ok bool) {
 			if needWorkNum {
 				wn, _ = cv.WorkNumeric(b.WorkID)
 			}
@@ -2305,27 +2363,30 @@ func (s *Service) ListBooks(userID uint32, f BooksFilter) (BooksPage, error) {
 				en, _ = cv.EditionNumeric(b.EditionID)
 			}
 			if f.Format != 0 && en.Format != f.Format {
-				return wn, "", false
+				return wn, en, "", false
+			}
+			if f.Abridged != model.AbridgedUnknown && en.Abridged != f.Abridged {
+				return wn, en, "", false
 			}
 			if f.Mood != 0 && !model.EffectiveMoods(wn.Moods, b).Has(f.Mood) {
-				return wn, "", false
+				return wn, en, "", false
 			}
 			if f.Pace != 0 && model.EffectivePace(wn.Pace, b) != f.Pace {
-				return wn, "", false
+				return wn, en, "", false
 			}
 			if f.Focus != 0 && model.EffectiveFocus(wn.Focus, b) != f.Focus {
-				return wn, "", false
+				return wn, en, "", false
 			}
 			if f.GenreTheme != 0 && !wn.GenreThemes.Has(f.GenreTheme) {
-				return wn, "", false
+				return wn, en, "", false
 			}
 			if f.MinPages > 0 || f.MaxPages > 0 {
 				pages := firstID(en.PageCount, wn.MedianPages)
 				if f.MinPages > 0 && pages < f.MinPages {
-					return wn, "", false
+					return wn, en, "", false
 				}
 				if f.MaxPages > 0 && (pages == 0 || pages > f.MaxPages) {
-					return wn, "", false
+					return wn, en, "", false
 				}
 			}
 			if f.MinPubYear != 0 || f.MaxPubYear != 0 {
@@ -2334,24 +2395,27 @@ func (s *Service) ListBooks(userID uint32, f BooksFilter) (BooksPage, error) {
 					pubYear = en.PublishYear
 				}
 				if pubYear == 0 || (f.MinPubYear != 0 && pubYear < f.MinPubYear) || (f.MaxPubYear != 0 && pubYear > f.MaxPubYear) {
-					return wn, "", false
+					return wn, en, "", false
 				}
 			}
 			if authorFilter != "" && !cv.WorkAnyAuthorContainsFold(b.WorkID, authorFilter) {
-				return wn, "", false
+				return wn, en, "", false
+			}
+			if contributorFilter != "" && !cv.EditionAnyContributorContainsFold(b.EditionID, contributorFilter) {
+				return wn, en, "", false
 			}
 			if seriesFilter != "" {
 				var seriesName string
 				var metaOK bool
 				seriesName, seriesPos, metaOK = cv.WorkMetaSeries(b.WorkID)
 				if !metaOK || !strings.Contains(strings.ToLower(seriesName), seriesFilter) {
-					return wn, "", false
+					return wn, en, "", false
 				}
 			}
 			if len(tokens) != 0 && !matchesQueryCatalog(cv, b.WorkID, b.EditionID, tokens) {
-				return wn, "", false
+				return wn, en, "", false
 			}
-			return wn, seriesPos, true
+			return wn, en, seriesPos, true
 		}
 
 		switch {
@@ -2359,7 +2423,7 @@ func (s *Service) ListBooks(userID uint32, f BooksFilter) (BooksPage, error) {
 			entries := make([]seriesSortEntry, 0, len(cands))
 			for i := range cands {
 				b := cands[i].book
-				wn, seriesPos, ok := filterCand(b)
+				wn, _, seriesPos, ok := filterCand(b)
 				if !ok {
 					continue
 				}
@@ -2405,11 +2469,12 @@ func (s *Service) ListBooks(userID uint32, f BooksFilter) (BooksPage, error) {
 			for i, e := range entries[start:end] {
 				rows[i] = materializeSummary(cv, cands[e.candIdx])
 			}
-		case f.Sort == "title_asc":
+		case f.Sort == "title_asc" || f.Sort == "title_desc":
+			desc := f.Sort == "title_desc"
 			entries := make([]titleSortEntry, 0, len(cands))
 			for i := range cands {
 				b := cands[i].book
-				if _, _, ok := filterCand(b); !ok {
+				if _, _, _, ok := filterCand(b); !ok {
 					continue
 				}
 				entries = append(entries, titleSortEntry{
@@ -2425,7 +2490,11 @@ func (s *Service) ListBooks(userID uint32, f BooksFilter) (BooksPage, error) {
 				return
 			}
 			slices.SortFunc(entries, func(a, b titleSortEntry) int {
-				if order := cv.CompareWorkTitlePrelowered(a.workID, a.lowerTitle, b.workID, b.lowerTitle); order != 0 {
+				order := cv.CompareWorkTitlePrelowered(a.workID, a.lowerTitle, b.workID, b.lowerTitle)
+				if desc {
+					order = -order
+				}
+				if order != 0 {
 					return order
 				}
 				return cmp.Compare(a.bookID, b.bookID)
@@ -2447,7 +2516,8 @@ func (s *Service) ListBooks(userID uint32, f BooksFilter) (BooksPage, error) {
 			for i := range cands {
 				cand := cands[i]
 				b := cand.book
-				if _, _, ok := filterCand(b); !ok {
+				wn, en, _, ok := filterCand(b)
+				if !ok {
 					continue
 				}
 				var primary int64
@@ -2458,6 +2528,36 @@ func (s *Service) ListBooks(userID uint32, f BooksFilter) (BooksPage, error) {
 					primary = int64(cand.lastFinished)
 				case "rating_desc":
 					primary = int64(b.Rating)
+				case "rating_asc":
+					if b.Rating > 0 {
+						primary = 21 - int64(b.Rating)
+					}
+				case "pages_asc":
+					if pages := firstID(en.PageCount, wn.MedianPages); pages > 0 {
+						primary = int64(math.MaxUint32) + 1 - int64(pages)
+					}
+				case "pages_desc":
+					primary = int64(firstID(en.PageCount, wn.MedianPages))
+				case "pub_year_asc":
+					pubYear := wn.Year
+					if pubYear == 0 {
+						pubYear = en.PublishYear
+					}
+					if pubYear != 0 {
+						primary = -int64(pubYear)
+					} else {
+						primary = math.MinInt64
+					}
+				case "pub_year_desc":
+					pubYear := wn.Year
+					if pubYear == 0 {
+						pubYear = en.PublishYear
+					}
+					if pubYear != 0 {
+						primary = int64(pubYear)
+					} else {
+						primary = math.MinInt64
+					}
 				case "deleted_desc":
 					primary = b.DeletedAt
 				case "favorite_rank_asc":

@@ -22,8 +22,10 @@ const (
 	maxListLimit           = 200
 	maxLongText            = 64 << 10
 	maxShortText           = 4 << 10
+	maxContributorLen      = 128
 	maxProgressLogsPerRead = 100
 	maxGoals               = 100
+	maxBulkWorkIDs         = 256
 )
 
 type toolDef struct {
@@ -39,17 +41,30 @@ type toolSpec struct {
 }
 
 var (
-	statusNames   = [...]string{"tbr", "reading", "finished", "dnf", "paused"}
-	formatNames   = [...]string{"unknown", "print", "ebook", "audiobook", "hardcover", "paperback"}
-	paceNames     = [...]string{"unknown", "slow", "medium", "fast"}
-	focusNames    = [...]string{"unknown", "character", "plot", "balanced"}
-	unitNames     = [...]string{"pages", "percent", "audio_seconds", "annotation"}
-	dnfKindNames  = [...]string{"unspecified", "hard", "soft"}
-	noteKindNames = [...]string{"thought", "quote"}
-	outNames      = [...]string{"in_progress", "finished", "dnf"}
-	triStateNames = [...]string{"unset", "yes", "no", "complicated"}
-	sortNames     = [...]string{"added_desc", "updated_desc", "finished_desc", "rating_desc", "title_asc", "deleted_desc", "favorite_rank_asc"}
-	ownedNames    = [...]struct {
+	statusNames     = [...]string{"tbr", "reading", "finished", "dnf", "paused"}
+	formatNames     = [...]string{"unknown", "print", "ebook", "audiobook", "hardcover", "paperback"}
+	paceNames       = [...]string{"unknown", "slow", "medium", "fast"}
+	focusNames      = [...]string{"unknown", "character", "plot", "balanced"}
+	unitNames       = [...]string{"pages", "percent", "audio_seconds", "annotation"}
+	dnfKindNames    = [...]string{"unspecified", "hard", "soft"}
+	abridgedNames   = [...]string{"unknown", "unabridged", "abridged"}
+	noteKindNames   = [...]string{"thought", "quote"}
+	outNames        = [...]string{"in_progress", "finished", "dnf"}
+	triStateNames   = [...]string{"unset", "yes", "no", "complicated"}
+	bulkActionNames = [...]string{
+		"set_status", "add_shelf", "remove_shelf", "set_favorite",
+		"add_owned_format", "remove_owned_format", "set_owned_formats",
+		"remove_book", "restore_book",
+	}
+	sortNames = [...]string{
+		"added_desc", "updated_desc", "finished_desc",
+		"rating_desc", "rating_asc",
+		"title_asc", "title_desc",
+		"pages_asc", "pages_desc",
+		"pub_year_asc", "pub_year_desc",
+		"deleted_desc", "favorite_rank_asc",
+	}
+	ownedNames = [...]struct {
 		name string
 		bit  model.OwnedFormats
 	}{
@@ -75,9 +90,14 @@ var tools = []toolSpec{
 		"min_pages":     pInt("Minimum page count."), "max_pages": pInt("Maximum page count."),
 		"min_pub_year": pInt("Minimum publication year."), "max_pub_year": pInt("Maximum publication year."),
 		"author": pStr("Author substring filter."), "series": pStr("Series name substring filter."),
-		"query": pStr("Search title, edition, authors."),
-		"sort":  pEnum(sortNames[:]),
-		"limit": pInt("Max results."), "offset": pInt("Result offset."),
+		"contributor": pStr("Edition contributor substring filter (max 128 bytes)."),
+		"dnf_kind":    pEnum(dnfKindNames[1:]),
+		"abridged":    pEnum(abridgedNames[1:]),
+		"has_notes":   pBool("Only books with at least one reading note or quote."),
+		"has_quote":   pBool("Only books with at least one quote note."),
+		"query":       pStr("Search title, edition, authors."),
+		"sort":        pEnum(sortNames[:]),
+		"limit":       pInt("Max results."), "offset": pInt("Result offset."),
 	}), model.ScopeRead, (*Server).handleListBooks},
 	{def("get_book", "Return book details, reading history, progress logs, and similar works.", map[string]any{
 		"work_id": pInt("Catalog work ID."),
@@ -128,6 +148,15 @@ var tools = []toolSpec{
 	{def("restore_book", "Restore a soft-deleted book to the user's library.", map[string]any{
 		"work_id": pInt("Catalog work ID."),
 	}, "work_id"), model.ScopeWrite, (*Server).handleRestoreBook},
+	{def("bulk_edit_books", "Apply one mutation action to a batch of library books inside a single atomic WAL batch (max 256 sub-ops / 16 MiB).", map[string]any{
+		"work_ids":      pArr("integer", "Non-empty list of catalog work IDs."),
+		"action":        pEnum(bulkActionNames[:]),
+		"status":        pEnum(statusNames[:]),
+		"dnf_kind":      pEnum(dnfKindNames[:]),
+		"shelf_slot":    pInt("Shelf slot (0-63)."),
+		"favorite":      pBool("Favorite flag."),
+		"owned_formats": pArr("string", "Owned formats."),
+	}, "work_ids", "action"), model.ScopeWrite, (*Server).handleBulkEditBooks},
 	{def("start_reread", "Start a new in-progress read-through for a book in the user's library.", map[string]any{
 		"work_id": pInt("Catalog work ID."), "edition_id": pInt("Edition ID."),
 		"started_date": pStr("Start date (YYYY-MM-DD)."),
@@ -201,11 +230,17 @@ var tools = []toolSpec{
 		"mood": pStr("Mood filter."), "pace": pStr("Pace filter or '' for any."), "focus": pStr("Focus filter or '' for any."),
 		"genre_theme": pStr("Genre or theme filter."),
 		"min_rating":  pAny("Minimum rating (0.25-5.00 or 'unrated')."), "max_rating": pAny("Maximum rating."),
-		"owned_only": pBool("Only books with an owned format."),
-		"min_pages":  pInt("Minimum page count."), "max_pages": pInt("Maximum page count."),
+		"owned_only":    pBool("Only books with an owned format."),
+		"favorite_only": pBool("Only favorited books."),
+		"min_pages":     pInt("Minimum page count."), "max_pages": pInt("Maximum page count."),
 		"min_pub_year": pInt("Minimum publication year."), "max_pub_year": pInt("Maximum publication year."),
 		"author": pStr("Author substring filter."), "series": pStr("Series name substring filter."),
-		"query": pStr("Search query filter."), "sort": pStr("Sort order."),
+		"contributor": pStr("Edition contributor substring filter (max 128 bytes)."),
+		"dnf_kind":    pStr("DNF kind filter ('hard', 'soft', or '' for any)."),
+		"abridged":    pStr("Abridged filter ('unabridged', 'abridged', or '' for any)."),
+		"has_notes":   pBool("Only books with at least one reading note or quote."),
+		"has_quote":   pBool("Only books with at least one quote note."),
+		"query":       pStr("Search query filter."), "sort": pStr("Sort order (disallows 'deleted_desc')."),
 	}, "name"), model.ScopeWrite, (*Server).handleSaveSmartShelf},
 	{def("delete_smart_shelf", "Delete a saved smart shelf by ID.", map[string]any{
 		"id": pInt("Smart shelf ID."),
@@ -498,6 +533,11 @@ func (s *Server) handleListBooks(_ context.Context, user model.User, raw json.Ra
 		MaxPubYear   int16           `json:"max_pub_year"`
 		Author       string          `json:"author"`
 		Series       string          `json:"series"`
+		Contributor  string          `json:"contributor"`
+		DNFKind      string          `json:"dnf_kind"`
+		Abridged     string          `json:"abridged"`
+		HasNotes     bool            `json:"has_notes"`
+		HasQuote     bool            `json:"has_quote"`
 		Query        string          `json:"query"`
 		Sort         string          `json:"sort"`
 		Limit        int             `json:"limit"`
@@ -509,14 +549,21 @@ func (s *Server) handleListBooks(_ context.Context, user model.User, raw json.Ra
 	if args.Offset < 0 {
 		return nil, invalidParams("offset must be non-negative")
 	}
-	for _, tf := range []struct{ name, val string }{
-		{"author", args.Author},
-		{"series", args.Series},
-		{"query", args.Query},
+	for _, tf := range []struct {
+		name, val string
+		limit     int
+	}{
+		{"author", args.Author, maxShortText},
+		{"series", args.Series, maxShortText},
+		{"contributor", args.Contributor, maxContributorLen},
+		{"query", args.Query, maxShortText},
 	} {
-		if err := checkTextLen(tf.name, tf.val, maxShortText); err != nil {
+		if err := checkTextLen(tf.name, tf.val, tf.limit); err != nil {
 			return nil, err
 		}
+	}
+	if !model.ValidBooksSort(args.Sort) {
+		return nil, invalidParams(fmt.Sprintf("invalid sort: %q", args.Sort))
 	}
 	limit := args.Limit
 	if limit <= 0 {
@@ -533,6 +580,7 @@ func (s *Server) handleListBooks(_ context.Context, user model.User, raw json.Ra
 		GenreTheme: genre, OwnedOnly: args.OwnedOnly, FavoriteOnly: args.FavoriteOnly, RemovedOnly: args.RemovedOnly,
 		MinPages: args.MinPages, MaxPages: args.MaxPages,
 		MinPubYear: args.MinPubYear, MaxPubYear: args.MaxPubYear, Author: args.Author, Series: args.Series,
+		Contributor: args.Contributor, HasNotes: args.HasNotes, HasQuote: args.HasQuote,
 		Query: args.Query, Sort: args.Sort, Limit: limit, Offset: args.Offset,
 	}
 	if args.ShelfSlot != nil {
@@ -545,6 +593,20 @@ func (s *Server) handleListBooks(_ context.Context, user model.User, raw json.Ra
 		}
 		st := model.Status(idx)
 		f.Status = &st
+	}
+	if args.DNFKind != "" {
+		idx, err := parseEnum(args.DNFKind, dnfKindNames[:], 1, "dnf_kind")
+		if err != nil {
+			return nil, err
+		}
+		f.DNFKind = model.DNFKind(idx)
+	}
+	if args.Abridged != "" {
+		idx, err := parseEnum(args.Abridged, abridgedNames[:], 1, "abridged")
+		if err != nil {
+			return nil, err
+		}
+		f.Abridged = model.AbridgedState(idx)
 	}
 	if hasValue(args.MinRating) {
 		if f.MinRating, err = parseRating(args.MinRating); err != nil {
@@ -820,16 +882,26 @@ func (s *Server) handleListSmartShelves(_ context.Context, user model.User, raw 
 		if sh.HasStatus {
 			status = statusNames[sh.Status]
 		}
-		out = append(out, map[string]any{
+		item := map[string]any{
 			"id": sh.ID, "name": sh.Name, "status": status, "shelf_slot": sh.ShelfSlot,
 			"format": formatNames[sh.Format], "year_finished": sh.YearFinished,
 			"moods": orEmpty(sh.Mood.Strings()), "pace": paceNames[sh.Pace], "focus": focusNames[sh.Focus],
 			"genre_themes": orEmpty(sh.GenreTheme.Strings()),
 			"min_rating":   sh.MinRating.String(), "max_rating": sh.MaxRating.String(),
-			"owned_only": sh.OwnedOnly, "min_pages": sh.MinPages, "max_pages": sh.MaxPages,
+			"owned_only": sh.OwnedOnly, "favorite_only": sh.FavoriteOnly,
+			"min_pages": sh.MinPages, "max_pages": sh.MaxPages,
 			"min_pub_year": sh.MinPubYear, "max_pub_year": sh.MaxPubYear,
-			"author": sh.Author, "series": sh.Series, "query": sh.Query, "sort": sh.Sort,
-		})
+			"author": sh.Author, "series": sh.Series, "contributor": sh.Contributor,
+			"has_notes": sh.HasNotes, "has_quote": sh.HasQuote,
+			"query": sh.Query, "sort": sh.Sort,
+		}
+		if sh.DNFKind != model.DNFUnspecified {
+			item["dnf_kind"] = sh.DNFKind.String()
+		}
+		if sh.Abridged != model.AbridgedUnknown {
+			item["abridged"] = sh.Abridged.String()
+		}
+		out = append(out, item)
 	}
 	return map[string]any{
 		"untrusted_content_notice": untrustedContentNotice,
@@ -1166,6 +1238,115 @@ func (s *Server) handleRestoreBook(_ context.Context, user model.User, raw json.
 		return nil, err
 	}
 	return map[string]any{"ok": true, "work_id": args.WorkID}, nil
+}
+
+func (s *Server) handleBulkEditBooks(_ context.Context, user model.User, raw json.RawMessage) (any, error) {
+	var args struct {
+		WorkIDs      []uint32  `json:"work_ids"`
+		Action       string    `json:"action"`
+		Status       *string   `json:"status"`
+		DNFKind      *string   `json:"dnf_kind"`
+		ShelfSlot    *int      `json:"shelf_slot"`
+		Favorite     *bool     `json:"favorite"`
+		OwnedFormats *[]string `json:"owned_formats"`
+	}
+	if err := decodeArgs(raw, &args); err != nil {
+		return nil, err
+	}
+	if len(args.WorkIDs) == 0 {
+		return nil, invalidParams("work_ids must be non-empty")
+	}
+	if len(args.WorkIDs) > maxBulkWorkIDs {
+		return nil, invalidParams(fmt.Sprintf("work_ids exceeds maximum of %d", maxBulkWorkIDs))
+	}
+	actionIdx, err := parseEnum(args.Action, bulkActionNames[:], 0, "action")
+	if err != nil {
+		return nil, err
+	}
+	in := service.BulkEditInput{
+		WorkIDs:         args.WorkIDs,
+		Action:          service.BulkEditAction(bulkActionNames[actionIdx]),
+		SingleBatchOnly: true,
+	}
+	switch in.Action {
+	case service.BulkActionSetStatus:
+		if args.Status == nil {
+			return nil, invalidParams("status is required for set_status")
+		}
+		stIdx, err := parseEnum(*args.Status, statusNames[:], 0, "status")
+		if err != nil {
+			return nil, err
+		}
+		st := model.Status(stIdx)
+		in.Status = &st
+		if args.DNFKind != nil {
+			dkIdx, err := parseEnum(*args.DNFKind, dnfKindNames[:], 0, "dnf_kind")
+			if err != nil {
+				return nil, err
+			}
+			in.DNFKind = model.DNFKind(dkIdx)
+		}
+		if st != model.StatusDNF && in.DNFKind != model.DNFUnspecified {
+			return nil, invalidParams("dnf_kind is only valid when status is 'dnf'")
+		}
+	case service.BulkActionAddShelf, service.BulkActionRemoveShelf:
+		if args.ShelfSlot == nil {
+			return nil, invalidParams("shelf_slot is required for " + string(in.Action))
+		}
+		if *args.ShelfSlot < 0 || *args.ShelfSlot >= 64 {
+			return nil, invalidParams("shelf_slot must be between 0 and 63")
+		}
+		in.ShelfSlot = *args.ShelfSlot
+	case service.BulkActionSetFavorite:
+		if args.Favorite == nil {
+			return nil, invalidParams("favorite is required for set_favorite")
+		}
+		in.Favorite = args.Favorite
+	case service.BulkActionAddOwnedFormat, service.BulkActionRemoveOwnedFormat:
+		if args.OwnedFormats == nil {
+			return nil, invalidParams("owned_formats is required for " + string(in.Action))
+		}
+		owned, err := parseOwnedFormats(*args.OwnedFormats)
+		if err != nil {
+			return nil, err
+		}
+		if owned == 0 {
+			return nil, invalidParams("owned_formats must be non-empty for " + string(in.Action))
+		}
+		in.OwnedFormats = &owned
+	case service.BulkActionSetOwnedFormats:
+		if args.OwnedFormats == nil {
+			return nil, invalidParams("owned_formats is required for set_owned_formats")
+		}
+		owned, err := parseOwnedFormats(*args.OwnedFormats)
+		if err != nil {
+			return nil, err
+		}
+		in.OwnedFormats = &owned
+	case service.BulkActionRemoveBook, service.BulkActionRestoreBook:
+	}
+	res, err := s.svc.BulkEditBooks(user.ID, in)
+	if err != nil {
+		if errors.Is(err, service.ErrInvalid) && len(res.UnattemptedIDs) > 0 {
+			return nil, errors.New("bulk edit exceeds single atomic batch limit (256 sub-ops or 16 MiB); split work_ids into smaller chunks and retry")
+		}
+		return nil, err
+	}
+	rejected := make([]map[string]any, 0, len(res.Rejected))
+	for _, rej := range res.Rejected {
+		rejected = append(rejected, map[string]any{
+			"work_id": rej.WorkID,
+			"reason":  rej.Reason,
+		})
+	}
+	return map[string]any{
+		"ok":                true,
+		"batches":           res.Batches,
+		"committed_count":   len(res.CommittedIDs),
+		"rejected_count":    len(res.Rejected),
+		"unattempted_count": len(res.UnattemptedIDs),
+		"rejected":          rejected,
+	}, nil
 }
 
 func (s *Server) handleStartReread(_ context.Context, user model.User, raw json.RawMessage) (any, error) {
@@ -1698,12 +1879,18 @@ func (s *Server) handleSaveSmartShelf(_ context.Context, user model.User, raw js
 		MinRating    json.RawMessage `json:"min_rating"`
 		MaxRating    json.RawMessage `json:"max_rating"`
 		OwnedOnly    bool            `json:"owned_only"`
+		FavoriteOnly bool            `json:"favorite_only"`
 		MinPages     uint32          `json:"min_pages"`
 		MaxPages     uint32          `json:"max_pages"`
 		MinPubYear   int16           `json:"min_pub_year"`
 		MaxPubYear   int16           `json:"max_pub_year"`
 		Author       string          `json:"author"`
 		Series       string          `json:"series"`
+		Contributor  string          `json:"contributor"`
+		DNFKind      string          `json:"dnf_kind"`
+		Abridged     string          `json:"abridged"`
+		HasNotes     bool            `json:"has_notes"`
+		HasQuote     bool            `json:"has_quote"`
 		Query        string          `json:"query"`
 		Sort         string          `json:"sort"`
 	}
@@ -1712,6 +1899,9 @@ func (s *Server) handleSaveSmartShelf(_ context.Context, user model.User, raw js
 	}
 	if args.YearFinished < 0 || args.YearFinished > 9999 {
 		return nil, invalidParams("year_finished must be between 0 and 9999")
+	}
+	if err := checkTextLen("contributor", args.Contributor, maxContributorLen); err != nil {
+		return nil, err
 	}
 	slot := -1
 	if args.ShelfSlot != nil {
@@ -1735,12 +1925,16 @@ func (s *Server) handleSaveSmartShelf(_ context.Context, user model.User, raw js
 		Focus:        focus,
 		GenreTheme:   genre,
 		OwnedOnly:    args.OwnedOnly,
+		FavoriteOnly: args.FavoriteOnly,
 		MinPages:     args.MinPages,
 		MaxPages:     args.MaxPages,
 		MinPubYear:   args.MinPubYear,
 		MaxPubYear:   args.MaxPubYear,
 		Author:       args.Author,
 		Series:       args.Series,
+		Contributor:  args.Contributor,
+		HasNotes:     args.HasNotes,
+		HasQuote:     args.HasQuote,
 		Query:        args.Query,
 		Sort:         args.Sort,
 	}
@@ -1752,6 +1946,20 @@ func (s *Server) handleSaveSmartShelf(_ context.Context, user model.User, raw js
 		shelf.HasStatus = true
 		shelf.Status = model.Status(idx)
 	}
+	if args.DNFKind != "" {
+		idx, err := parseEnum(args.DNFKind, dnfKindNames[:], 1, "dnf_kind")
+		if err != nil {
+			return nil, err
+		}
+		shelf.DNFKind = model.DNFKind(idx)
+	}
+	if args.Abridged != "" {
+		idx, err := parseEnum(args.Abridged, abridgedNames[:], 1, "abridged")
+		if err != nil {
+			return nil, err
+		}
+		shelf.Abridged = model.AbridgedState(idx)
+	}
 	if hasValue(args.MinRating) {
 		if shelf.MinRating, err = parseRating(args.MinRating); err != nil {
 			return nil, err
@@ -1762,10 +1970,8 @@ func (s *Server) handleSaveSmartShelf(_ context.Context, user model.User, raw js
 			return nil, err
 		}
 	}
-	if shelf.Sort != "" {
-		if _, err := parseEnum(shelf.Sort, sortNames[:], 0, "sort"); err != nil {
-			return nil, err
-		}
+	if !model.ValidSmartShelfSort(shelf.Sort) {
+		return nil, invalidParams(fmt.Sprintf("invalid sort: %q", shelf.Sort))
 	}
 	saved, err := s.svc.SaveSmartShelf(user.ID, shelf)
 	if err != nil {

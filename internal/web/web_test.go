@@ -363,6 +363,8 @@ func TestZeroJSAndStrictCSPAllRoutes(t *testing.T) {
 	authRoutes := []string{
 		"/shelf",
 		"/shelf?status=reading&mood=dark&sort=title_asc",
+		"/shelf?favorite_only=1&has_notes=1&has_quote=1&abridged=unabridged&contributor=Frank&sort=pages_desc",
+		"/shelf?status=dnf&dnf_kind=hard&sort=pub_year_asc",
 		"/shelf?show=removed",
 		fmt.Sprintf("/book/%d", work.ID),
 		"/add",

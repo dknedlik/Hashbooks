@@ -577,6 +577,7 @@ func (s *Server) registerRoutes() {
 
 	// Reading App
 	s.mux.HandleFunc("GET /shelf", s.handleShelf)
+	s.mux.HandleFunc("POST /shelf/bulk", s.handleShelfBulk)
 	s.mux.HandleFunc("POST /shelf/smart", s.handleSmartShelfCreate)
 	s.mux.HandleFunc("POST /shelf/smart/{id}/delete", s.handleSmartShelfDelete)
 	s.mux.HandleFunc("GET /book/{id}", s.handleBookGet)

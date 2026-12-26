@@ -3,6 +3,7 @@ package model
 import (
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"unsafe"
 )
@@ -282,5 +283,87 @@ func TestLayer2Values(t *testing.T) {
 	}
 	if got := NormalizeWhitespace("  one\n two\u00a0 three  "); got != "one two three" {
 		t.Errorf("NormalizeWhitespace = %q", got)
+	}
+}
+
+func TestValidBooksSortAndSmartShelfValidation(t *testing.T) {
+	allBooksSorts := []string{
+		"", "added_desc", "updated_desc", "finished_desc",
+		"rating_desc", "rating_asc",
+		"title_asc", "title_desc",
+		"pages_asc", "pages_desc",
+		"pub_year_asc", "pub_year_desc",
+		"deleted_desc", "favorite_rank_asc",
+	}
+	for _, s := range allBooksSorts {
+		if !ValidBooksSort(s) {
+			t.Errorf("ValidBooksSort(%q) = false, want true", s)
+		}
+		wantSmart := s != "deleted_desc"
+		if ValidSmartShelfSort(s) != wantSmart {
+			t.Errorf("ValidSmartShelfSort(%q) = %v, want %v", s, !wantSmart, wantSmart)
+		}
+	}
+	for _, bad := range []string{"bogus", "ADDED_DESC", "title", "pages", "pub_year", "favorite_rank_desc", "deleted_asc", " "} {
+		if ValidBooksSort(bad) {
+			t.Errorf("ValidBooksSort(%q) = true, want false", bad)
+		}
+		if ValidSmartShelfSort(bad) {
+			t.Errorf("ValidSmartShelfSort(%q) = true, want false", bad)
+		}
+	}
+
+	valid := []SmartShelf{
+		{
+			Name:         "Translated Favorites",
+			ShelfSlot:    -1,
+			FavoriteOnly: true,
+			Contributor:  "Bill Johnston",
+			DNFKind:      DNFSoft,
+			Abridged:     AbridgedUnabridged,
+			HasNotes:     true,
+			HasQuote:     true,
+			Sort:         "favorite_rank_asc",
+		},
+		{
+			Name:        "Max Contributor Length",
+			ShelfSlot:   0,
+			Contributor: strings.Repeat("a", 128),
+			DNFKind:     DNFHard,
+			Abridged:    AbridgedYes,
+			Sort:        "pub_year_desc",
+		},
+		{
+			Name:      "Pages Asc",
+			ShelfSlot: 63,
+			Sort:      "pages_asc",
+		},
+		{
+			Name:      "Legacy Deleted Sort",
+			ShelfSlot: -1,
+			Sort:      "deleted_desc",
+		},
+		{
+			Name:      "Legacy Custom 32B Sort",
+			ShelfSlot: -1,
+			Sort:      strings.Repeat("s", 32),
+		},
+	}
+	for _, sh := range valid {
+		if err := sh.Validate(); err != nil {
+			t.Errorf("SmartShelf %+v rejected: %v", sh, err)
+		}
+	}
+
+	invalid := []SmartShelf{
+		{Name: "Bad DNFKind", ShelfSlot: -1, DNFKind: DNFSoft + 1},
+		{Name: "Bad Abridged", ShelfSlot: -1, Abridged: AbridgedYes + 1},
+		{Name: "Too Long Contributor", ShelfSlot: -1, Contributor: strings.Repeat("a", 129)},
+		{Name: "Too Long Sort", ShelfSlot: -1, Sort: strings.Repeat("s", 33)},
+	}
+	for _, sh := range invalid {
+		if err := sh.Validate(); err == nil {
+			t.Errorf("SmartShelf %+v accepted, want error", sh)
+		}
 	}
 }

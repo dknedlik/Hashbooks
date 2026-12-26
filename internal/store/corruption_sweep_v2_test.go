@@ -166,7 +166,7 @@ var expectedPZU1MaxTags = map[byte]int{
 	opReadThroughReason: 3,
 	opProgressNote:      6,
 	opUserShelf:         3,
-	opSmartShelf:        23,
+	opSmartShelf:        29,
 	opImportJob:         11,
 	opImportRow:         12,
 }
@@ -1460,6 +1460,17 @@ func TestCorruptionSweepV2UserFile(t *testing.T) {
 		{"smartShelf_wrong_userID", opSmartShelf, 0, func(_ *testing.T, t []rawTLV) []rawTLV { return setTLV(t, 1, encodeUvarintBytes(2)) }},
 		{"smartShelf_id_gt_next", opSmartShelf, 1, func(_ *testing.T, t []rawTLV) []rawTLV { return setTLV(t, 2, encodeUvarintBytes(99)) }},
 		{"smartShelf_duplicate_name", opSmartShelf, 1, func(_ *testing.T, t []rawTLV) []rawTLV { return setTLV(t, 3, []byte("long classics")) }},
+		{"smartShelf_sort_too_long", opSmartShelf, 0, func(_ *testing.T, t []rawTLV) []rawTLV { return setTLV(t, 23, bytes.Repeat([]byte("s"), 33)) }},
+		{"smartShelf_invalid_favorite_only", opSmartShelf, 0, func(_ *testing.T, t []rawTLV) []rawTLV { return setTLV(t, 24, []byte{2}) }},
+		{"smartShelf_contributor_too_long", opSmartShelf, 0, func(_ *testing.T, t []rawTLV) []rawTLV { return setTLV(t, 25, bytes.Repeat([]byte("a"), 129)) }},
+		{"smartShelf_invalid_dnf_kind", opSmartShelf, 0, func(_ *testing.T, t []rawTLV) []rawTLV {
+			return setTLV(t, 26, encodeUvarintBytes(uint64(model.DNFSoft+1)))
+		}},
+		{"smartShelf_invalid_abridged", opSmartShelf, 0, func(_ *testing.T, t []rawTLV) []rawTLV {
+			return setTLV(t, 27, encodeUvarintBytes(uint64(model.AbridgedYes+1)))
+		}},
+		{"smartShelf_invalid_has_notes", opSmartShelf, 0, func(_ *testing.T, t []rawTLV) []rawTLV { return setTLV(t, 28, []byte{2}) }},
+		{"smartShelf_invalid_has_quote", opSmartShelf, 0, func(_ *testing.T, t []rawTLV) []rawTLV { return setTLV(t, 29, []byte{2}) }},
 		{"importJob_wrong_userID", opImportJob, 0, func(_ *testing.T, t []rawTLV) []rawTLV { return setTLV(t, 2, encodeUvarintBytes(2)) }},
 		{"importJob_invalid_source", opImportJob, 0, func(_ *testing.T, t []rawTLV) []rawTLV { return setTLV(t, 3, encodeUvarintBytes(99)) }},
 		{"importJob_invalid_status", opImportJob, 0, func(_ *testing.T, t []rawTLV) []rawTLV { return setTLV(t, 4, encodeUvarintBytes(99)) }},
@@ -1475,6 +1486,12 @@ func TestCorruptionSweepV2UserFile(t *testing.T) {
 		c := sc
 		structural := c.name == "log_wal_only_tag_6" ||
 			c.name == "smartShelf_id_gt_next" ||
+			c.name == "smartShelf_invalid_favorite_only" ||
+			c.name == "smartShelf_contributor_too_long" ||
+			c.name == "smartShelf_invalid_dnf_kind" ||
+			c.name == "smartShelf_invalid_abridged" ||
+			c.name == "smartShelf_invalid_has_notes" ||
+			c.name == "smartShelf_invalid_has_quote" ||
 			c.name == "importJob_invalid_status" ||
 			c.name == "book_invalid_favorite_bool" ||
 			c.name == "book_negative_deleted_at" ||

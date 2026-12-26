@@ -372,7 +372,7 @@ func TestProtocolLifecycleAndErrors(t *testing.T) {
 		t.Fatalf("ping resp = %+v result=%s", resp, resp.Result)
 	}
 
-	// tools/list -> exact 23 canonical tools and no admin/secret tools.
+	// tools/list -> exact 24 canonical tools and no admin/secret tools.
 	resp = e.rpc(t, e.aliceRO, map[string]any{"jsonrpc": "2.0", "id": 10, "method": "tools/list"})
 	var listOut struct {
 		Tools []struct {
@@ -382,7 +382,7 @@ func TestProtocolLifecycleAndErrors(t *testing.T) {
 	noErr(t, json.Unmarshal(resp.Result, &listOut))
 	wantTools := []string{
 		"get_reading_profile", "list_books", "get_book", "get_journal", "search_catalog", "list_smart_shelves", "list_notes",
-		"add_book", "update_book", "remove_book", "restore_book", "start_reread", "change_edition",
+		"add_book", "update_book", "remove_book", "restore_book", "bulk_edit_books", "start_reread", "change_edition",
 		"log_progress", "add_note", "update_read_through", "finish_book", "mark_dnf",
 		"rate_and_review", "manage_shelves", "save_smart_shelf", "delete_smart_shelf", "update_goals",
 	}
@@ -432,7 +432,7 @@ func TestAuthScopesRevocationAndLSN(t *testing.T) {
 		t.Fatalf("store LSN changed on read-only calls: before=%d after=%d", lsnBefore, got)
 	}
 
-	// Read-only token blocked with -32003 on all 16 write tools.
+	// Read-only token blocked with -32003 on all 17 write tools.
 	writeCalls := []struct {
 		name string
 		args map[string]any
@@ -441,6 +441,7 @@ func TestAuthScopesRevocationAndLSN(t *testing.T) {
 		{"update_book", map[string]any{"work_id": e.work1.ID}},
 		{"remove_book", map[string]any{"work_id": e.work1.ID}},
 		{"restore_book", map[string]any{"work_id": e.work1.ID}},
+		{"bulk_edit_books", map[string]any{"work_ids": []uint32{e.work1.ID}, "action": "remove_book"}},
 		{"start_reread", map[string]any{"work_id": e.work1.ID}},
 		{"change_edition", map[string]any{"work_id": e.work1.ID, "edition_id": e.ed1.ID}},
 		{"log_progress", map[string]any{"work_id": e.work1.ID, "unit": "pages", "value": 10}},
@@ -1531,6 +1532,15 @@ func TestNewToolsAndFiltersParity(t *testing.T) {
 		!ssList.SmartShelves[0].OwnedOnly || len(ssList.SmartShelves[0].GenreThemes) != 1 {
 		t.Fatalf("list_smart_shelves = %+v", ssList)
 	}
+	var ssRaw struct {
+		SmartShelves []map[string]any `json:"smart_shelves"`
+	}
+	noErr(t, json.Unmarshal(res.StructuredContent, &ssRaw))
+	for _, k := range []string{"dnf_kind", "abridged"} {
+		if v, exists := ssRaw.SmartShelves[0][k]; exists {
+			t.Fatalf("list_smart_shelves should omit unset %q, got %v", k, v)
+		}
+	}
 	res = e.callTool(t, e.aliceRW, "delete_smart_shelf", map[string]any{"id": ssCreated.ID})
 	if res.IsError {
 		t.Fatalf("delete_smart_shelf: %s", res.Content[0].Text)
@@ -2297,3 +2307,398 @@ func TestNoteAnchorUnitRoundTrip(t *testing.T) {
 		}
 	}
 }
+
+func TestPhase3Slice3CMCP(t *testing.T) {
+	t.Run("bulk_edit_books_actions_ack_and_validation", func(t *testing.T) {
+		e := newEnv(t, nil)
+		aliceWO, _ := check2(e.svc.CreateAccessToken(e.alice.ID, "wo-bulk", model.ScopeWrite))(t)
+		shelf := check(e.svc.CreateShelf(e.alice.ID, "SECRET_SHELF_NAME"))(t)
+		check(e.svc.AddBook(e.alice.ID, service.AddBookInput{WorkID: e.work1.ID, EditionID: e.ed1.ID, Status: model.StatusTBR}))(t)
+		check(e.svc.AddBook(e.alice.ID, service.AddBookInput{WorkID: e.work2.ID, Status: model.StatusTBR}))(t)
+		check(e.svc.RateAndReview(e.alice.ID, e.work1.ID, service.RateReviewInput{
+			Rating: 16, ReviewText: "SECRET_REVIEW_TEXT", PrivateNotes: "SECRET_PRIVATE_NOTE",
+		}))(t)
+		missingID := uint32(999999)
+
+		// Unknown field and invalid args rejected with -32602.
+		for _, args := range []map[string]any{
+			{"work_ids": []uint32{e.work1.ID}, "action": "remove_book", "single_batch_only": false},
+			{"work_ids": []uint32{}, "action": "remove_book"},
+			{"work_ids": []uint32{e.work1.ID}, "action": "set_status"},
+			{"work_ids": []uint32{e.work1.ID}, "action": "set_status", "status": "reading", "dnf_kind": "hard"},
+			{"work_ids": []uint32{e.work1.ID}, "action": "add_shelf"},
+			{"work_ids": []uint32{e.work1.ID}, "action": "add_shelf", "shelf_slot": 64},
+			{"work_ids": []uint32{e.work1.ID}, "action": "remove_shelf"},
+			{"work_ids": []uint32{e.work1.ID}, "action": "set_favorite"},
+			{"work_ids": []uint32{e.work1.ID}, "action": "add_owned_format"},
+			{"work_ids": []uint32{e.work1.ID}, "action": "add_owned_format", "owned_formats": []string{}},
+			{"work_ids": []uint32{e.work1.ID}, "action": "remove_owned_format", "owned_formats": []string{}},
+			{"work_ids": []uint32{e.work1.ID}, "action": "set_owned_formats"},
+			{"work_ids": []uint32{e.work1.ID}, "action": "bogus_action"},
+		} {
+			resp := e.rpc(t, aliceWO, map[string]any{
+				"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+				"params": map[string]any{"name": "bulk_edit_books", "arguments": args},
+			})
+			if resp.Error == nil || resp.Error.Code != -32602 {
+				t.Fatalf("bulk_edit_books(%v) resp = %+v, want -32602", args, resp)
+			}
+		}
+
+		// Helper asserting exact minimal write-only ack keys and zero secret leakage.
+		callBulk := func(args map[string]any, wantCommitted, wantRejected int) {
+			t.Helper()
+			res := e.callTool(t, aliceWO, "bulk_edit_books", args)
+			if res.IsError {
+				t.Fatalf("bulk_edit_books(%v) error: %s", args, res.Content[0].Text)
+			}
+			raw := string(res.StructuredContent)
+			for _, secret := range []string{"SECRET_SHELF_NAME", "SECRET_REVIEW_TEXT", "SECRET_PRIVATE_NOTE", "Quiet Harbor", "Harbor Storms"} {
+				if strings.Contains(raw, secret) {
+					t.Fatalf("bulk_edit_books leaked %q in ack: %s", secret, raw)
+				}
+			}
+			var ack map[string]any
+			noErr(t, json.Unmarshal(res.StructuredContent, &ack))
+			wantKeys := map[string]bool{
+				"ok": true, "batches": true, "committed_count": true,
+				"rejected_count": true, "unattempted_count": true, "rejected": true,
+			}
+			if len(ack) != len(wantKeys) {
+				t.Fatalf("ack keys = %v, want exact %v", ack, wantKeys)
+			}
+			for k := range wantKeys {
+				if _, ok := ack[k]; !ok {
+					t.Fatalf("ack missing key %q: %s", k, raw)
+				}
+			}
+			if okv, _ := ack["ok"].(bool); !okv {
+				t.Fatalf("ack ok = %v", ack["ok"])
+			}
+			if got := int(ack["committed_count"].(float64)); got != wantCommitted {
+				t.Fatalf("bulk_edit_books(%v) committed_count = %d, want %d", args["action"], got, wantCommitted)
+			}
+			if got := int(ack["rejected_count"].(float64)); got != wantRejected {
+				t.Fatalf("bulk_edit_books(%v) rejected_count = %d, want %d", args["action"], got, wantRejected)
+			}
+			if got := int(ack["unattempted_count"].(float64)); got != 0 {
+				t.Fatalf("bulk_edit_books(%v) unattempted_count = %d, want 0", args["action"], got)
+			}
+			wantBatches := 0
+			if wantCommitted > 0 {
+				wantBatches = 1
+			}
+			if got := int(ack["batches"].(float64)); got != wantBatches {
+				t.Fatalf("bulk_edit_books(%v) batches = %d, want %d", args["action"], got, wantBatches)
+			}
+			rejs, ok := ack["rejected"].([]any)
+			if !ok || len(rejs) != wantRejected {
+				t.Fatalf("ack rejected = %#v, want len %d", ack["rejected"], wantRejected)
+			}
+			for _, item := range rejs {
+				rm := item.(map[string]any)
+				if len(rm) != 2 {
+					t.Fatalf("rejected item keys = %v, want only work_id & reason", rm)
+				}
+				if _, ok := rm["work_id"]; !ok {
+					t.Fatalf("rejected item missing work_id: %v", rm)
+				}
+				if _, ok := rm["reason"]; !ok {
+					t.Fatalf("rejected item missing reason: %v", rm)
+				}
+			}
+		}
+
+		// 1. set_status (dnf + hard) with one missing work ID.
+		callBulk(map[string]any{"work_ids": []uint32{e.work1.ID, e.work2.ID, missingID}, "action": "set_status", "status": "dnf", "dnf_kind": "hard"}, 2, 1)
+		d1 := check(e.svc.GetBookDetail(e.alice.ID, e.work1.ID))(t)
+		if d1.UserBook.Status != model.StatusDNF || d1.ReadThroughs[0].DNFKind != model.DNFHard {
+			t.Fatalf("set_status dnf mismatch: status=%v rt=%+v", d1.UserBook.Status, d1.ReadThroughs[0])
+		}
+
+		// 2. add_shelf (slot 0 — exercises pointer handling for zero value).
+		callBulk(map[string]any{"work_ids": []uint32{e.work1.ID, e.work2.ID}, "action": "add_shelf", "shelf_slot": int(shelf.Slot)}, 2, 0)
+		d1 = check(e.svc.GetBookDetail(e.alice.ID, e.work1.ID))(t)
+		if d1.UserBook.Shelves&(uint64(1)<<shelf.Slot) == 0 {
+			t.Fatalf("add_shelf did not set slot %d", shelf.Slot)
+		}
+
+		// 3. remove_shelf
+		callBulk(map[string]any{"work_ids": []uint32{e.work1.ID}, "action": "remove_shelf", "shelf_slot": int(shelf.Slot)}, 1, 0)
+		d1 = check(e.svc.GetBookDetail(e.alice.ID, e.work1.ID))(t)
+		d2 := check(e.svc.GetBookDetail(e.alice.ID, e.work2.ID))(t)
+		if d1.UserBook.Shelves&(uint64(1)<<shelf.Slot) != 0 || d2.UserBook.Shelves&(uint64(1)<<shelf.Slot) == 0 {
+			t.Fatalf("remove_shelf mismatch: w1=%d w2=%d", d1.UserBook.Shelves, d2.UserBook.Shelves)
+		}
+
+		// 4. set_favorite
+		callBulk(map[string]any{"work_ids": []uint32{e.work1.ID, e.work2.ID}, "action": "set_favorite", "favorite": true}, 2, 0)
+		d1 = check(e.svc.GetBookDetail(e.alice.ID, e.work1.ID))(t)
+		if !d1.UserBook.Favorite {
+			t.Fatalf("set_favorite true did not persist")
+		}
+		callBulk(map[string]any{"work_ids": []uint32{e.work2.ID}, "action": "set_favorite", "favorite": false}, 1, 0)
+		d2 = check(e.svc.GetBookDetail(e.alice.ID, e.work2.ID))(t)
+		if d2.UserBook.Favorite {
+			t.Fatalf("set_favorite false did not persist")
+		}
+
+		// 5. add_owned_format
+		callBulk(map[string]any{"work_ids": []uint32{e.work1.ID, e.work2.ID}, "action": "add_owned_format", "owned_formats": []string{"ebook", "print"}}, 2, 0)
+		d1 = check(e.svc.GetBookDetail(e.alice.ID, e.work1.ID))(t)
+		if d1.UserBook.OwnedFormats != (model.OwnEbook | model.OwnPrint) {
+			t.Fatalf("add_owned_format = %v", d1.UserBook.OwnedFormats)
+		}
+
+		// 6. remove_owned_format
+		callBulk(map[string]any{"work_ids": []uint32{e.work1.ID}, "action": "remove_owned_format", "owned_formats": []string{"print"}}, 1, 0)
+		d1 = check(e.svc.GetBookDetail(e.alice.ID, e.work1.ID))(t)
+		if d1.UserBook.OwnedFormats != model.OwnEbook {
+			t.Fatalf("remove_owned_format = %v", d1.UserBook.OwnedFormats)
+		}
+
+		// 7. set_owned_formats (including empty slice to clear)
+		callBulk(map[string]any{"work_ids": []uint32{e.work1.ID}, "action": "set_owned_formats", "owned_formats": []string{"audiobook"}}, 1, 0)
+		callBulk(map[string]any{"work_ids": []uint32{e.work2.ID}, "action": "set_owned_formats", "owned_formats": []string{}}, 1, 0)
+		d1 = check(e.svc.GetBookDetail(e.alice.ID, e.work1.ID))(t)
+		d2 = check(e.svc.GetBookDetail(e.alice.ID, e.work2.ID))(t)
+		if d1.UserBook.OwnedFormats != model.OwnAudiobook || d2.UserBook.OwnedFormats != 0 {
+			t.Fatalf("set_owned_formats mismatch: w1=%v w2=%v", d1.UserBook.OwnedFormats, d2.UserBook.OwnedFormats)
+		}
+
+		// 8. remove_book (and verify via removed_only list_books + GetBookDetail hides it).
+		callBulk(map[string]any{"work_ids": []uint32{e.work1.ID}, "action": "remove_book"}, 1, 0)
+		d1 = check(e.svc.GetBookDetail(e.alice.ID, e.work1.ID))(t)
+		if d1.HasUserBook {
+			t.Fatalf("remove_book did not soft-delete w1: HasUserBook=true ub=%+v", d1.UserBook)
+		}
+		removed := check(e.svc.ListBooks(e.alice.ID, service.BooksFilter{RemovedOnly: true, ShelfSlot: -1}))(t)
+		if removed.Total != 1 || removed.Books[0].Work.ID != e.work1.ID {
+			t.Fatalf("remove_book removed_only list = %+v, want [w1]", removed)
+		}
+
+		// 9. restore_book (w1 restored, w2 rejected as not removed)
+		callBulk(map[string]any{"work_ids": []uint32{e.work1.ID, e.work2.ID}, "action": "restore_book"}, 1, 1)
+		d1 = check(e.svc.GetBookDetail(e.alice.ID, e.work1.ID))(t)
+		if !d1.HasUserBook || d1.UserBook.DeletedAt != 0 {
+			t.Fatalf("restore_book did not restore w1: HasUserBook=%v ub=%+v", d1.HasUserBook, d1.UserBook)
+		}
+	})
+
+	t.Run("bulk_edit_books_single_batch_only_fail_fast", func(t *testing.T) {
+		e := newEnv(t, nil)
+		const n = 140
+		wids := make([]uint32, 0, n)
+		for i := range n {
+			w := check(e.st.PutWork(model.Work{
+				Key: fmt.Sprintf("bulk-%d", i), Title: fmt.Sprintf("Bulk Book %03d", i), Authors: []string{"Batch Author"},
+			}))(t)
+			check(e.svc.AddBook(e.alice.ID, service.AddBookInput{WorkID: w.ID, Status: model.StatusTBR}))(t)
+			wids = append(wids, w.ID)
+		}
+		lsnBefore := e.st.LSN()
+		// 140 set_status -> reading books = 280 sub-ops (> 256 SingleBatchOnly limit).
+		res := e.callTool(t, e.aliceRW, "bulk_edit_books", map[string]any{
+			"work_ids": wids, "action": "set_status", "status": "reading",
+		})
+		if !res.IsError {
+			t.Fatalf("expected SingleBatchOnly error for 140 set_status books, got: %s", res.StructuredContent)
+		}
+		msg := res.Content[0].Text
+		if !strings.Contains(strings.ToLower(msg), "chunk") {
+			t.Fatalf("expected chunking guidance in error, got: %q", msg)
+		}
+		if strings.Contains(msg, fmt.Sprintf("%d", wids[0])) {
+			t.Fatalf("error message should not leak work IDs: %q", msg)
+		}
+		if got := e.st.LSN(); got != lsnBefore {
+			t.Fatalf("store LSN changed on fail-fast SingleBatchOnly: before=%d after=%d", lsnBefore, got)
+		}
+		for _, wid := range wids {
+			d := check(e.svc.GetBookDetail(e.alice.ID, wid))(t)
+			if d.UserBook.Status != model.StatusTBR {
+				t.Fatalf("book %d mutated to %v despite fail-fast", wid, d.UserBook.Status)
+			}
+		}
+		// 257 work_ids (including nonexistent IDs) rejected upfront with -32602 without mutating state.
+		tooMany := make([]uint32, 257)
+		tooMany[0] = wids[0]
+		for i := 1; i < len(tooMany); i++ {
+			tooMany[i] = uint32(900000 + i)
+		}
+		resp := e.rpc(t, e.aliceRW, map[string]any{
+			"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+			"params": map[string]any{
+				"name": "bulk_edit_books",
+				"arguments": map[string]any{
+					"work_ids": tooMany, "action": "set_favorite", "favorite": true,
+				},
+			},
+		})
+		if resp.Error == nil || resp.Error.Code != -32602 {
+			t.Fatalf("bulk_edit_books(257 work_ids) resp = %+v, want -32602", resp)
+		}
+		if got := e.st.LSN(); got != lsnBefore {
+			t.Fatalf("store LSN changed on 257 work_ids rejection: before=%d after=%d", lsnBefore, got)
+		}
+		if d := check(e.svc.GetBookDetail(e.alice.ID, wids[0]))(t); d.UserBook.Favorite {
+			t.Fatalf("book %d mutated despite upfront work_ids limit rejection", wids[0])
+		}
+	})
+
+	t.Run("list_books_filters_and_sorts_and_smart_shelves", func(t *testing.T) {
+		e := newEnv(t, nil)
+		wA := check(e.st.PutWork(model.Work{Key: "f-a", Title: "Alpha", Authors: []string{"Auth A"}, Year: 1990}))(t)
+		wB := check(e.st.PutWork(model.Work{Key: "f-b", Title: "Beta", Authors: []string{"Auth B"}, Year: 2010}))(t)
+		wC := check(e.st.PutWork(model.Work{Key: "f-c", Title: "Gamma", Authors: []string{"Auth C"}, Year: 2020}))(t)
+		edA := check(e.st.PutEdition(model.Edition{
+			WorkID: wA.ID, Title: "Alpha Audio", Format: model.FormatAudiobook,
+			Abridged: model.AbridgedYes, PageCount: 500, PublishYear: 1995,
+			Contributors: []model.Contributor{{Name: "Jane Narrator", Role: "narrator"}},
+		}))(t)
+		edB := check(e.st.PutEdition(model.Edition{
+			WorkID: wB.ID, Title: "Beta Unabridged", Format: model.FormatAudiobook,
+			Abridged: model.AbridgedUnabridged, PageCount: 150, PublishYear: 2015,
+			Contributors: []model.Contributor{{Name: "Bob Translator", Role: "translator"}},
+		}))(t)
+		edC := check(e.st.PutEdition(model.Edition{
+			WorkID: wC.ID, Title: "Gamma Print", Format: model.FormatPrint,
+			PageCount: 300, PublishYear: 2025,
+		}))(t)
+
+		check(e.svc.AddBook(e.alice.ID, service.AddBookInput{WorkID: wA.ID, EditionID: edA.ID, Status: model.StatusReading}))(t)
+		check(e.svc.PatchRateReviewAndOverrides(e.alice.ID, wA.ID, service.PatchBookInput{Rating: ptrRating(12), Favorite: ptrBool(true)}))(t)
+		check(e.svc.AddNote(e.alice.ID, service.AddNoteInput{WorkID: wA.ID, Kind: model.NoteThought, Text: "A thought"}))(t)
+		check2(e.svc.MarkDNF(e.alice.ID, wA.ID, service.MarkDNFInput{DNFKind: model.DNFHard}))(t)
+
+		check(e.svc.AddBook(e.alice.ID, service.AddBookInput{WorkID: wB.ID, EditionID: edB.ID, Status: model.StatusReading}))(t)
+		check(e.svc.RateAndReview(e.alice.ID, wB.ID, service.RateReviewInput{Rating: 20}))(t)
+		check(e.svc.AddNote(e.alice.ID, service.AddNoteInput{WorkID: wB.ID, Kind: model.NoteQuote, Text: "A memorable quote"}))(t)
+		check2(e.svc.MarkDNF(e.alice.ID, wB.ID, service.MarkDNFInput{DNFKind: model.DNFSoft}))(t)
+
+		check(e.svc.AddBook(e.alice.ID, service.AddBookInput{WorkID: wC.ID, EditionID: edC.ID, Status: model.StatusTBR}))(t)
+		check(e.svc.RateAndReview(e.alice.ID, wC.ID, service.RateReviewInput{Rating: 8}))(t)
+
+		listIDs := func(args map[string]any) []uint32 {
+			t.Helper()
+			res := e.callTool(t, e.aliceRO, "list_books", args)
+			if res.IsError {
+				t.Fatalf("list_books(%v): %s", args, res.Content[0].Text)
+			}
+			var out struct {
+				Books []struct {
+					WorkID uint32 `json:"work_id"`
+				} `json:"books"`
+			}
+			noErr(t, json.Unmarshal(res.StructuredContent, &out))
+			ids := make([]uint32, len(out.Books))
+			for i, b := range out.Books {
+				ids[i] = b.WorkID
+			}
+			return ids
+		}
+		sameIDs := func(got, want []uint32) bool {
+			if len(got) != len(want) {
+				return false
+			}
+			for i := range got {
+				if got[i] != want[i] {
+					return false
+				}
+			}
+			return true
+		}
+
+		for _, tc := range []struct {
+			name string
+			args map[string]any
+			want []uint32
+		}{
+			{"contributor", map[string]any{"contributor": "narrator"}, []uint32{wA.ID}},
+			{"dnf_hard", map[string]any{"dnf_kind": "hard"}, []uint32{wA.ID}},
+			{"dnf_soft", map[string]any{"dnf_kind": "soft"}, []uint32{wB.ID}},
+			{"abridged_yes", map[string]any{"abridged": "abridged"}, []uint32{wA.ID}},
+			{"abridged_unabridged", map[string]any{"abridged": "unabridged"}, []uint32{wB.ID}},
+			{"has_notes", map[string]any{"has_notes": true, "sort": "title_asc"}, []uint32{wA.ID, wB.ID}},
+			{"has_quote", map[string]any{"has_quote": true}, []uint32{wB.ID}},
+			{"sort_title_desc", map[string]any{"sort": "title_desc"}, []uint32{wC.ID, wB.ID, wA.ID}},
+			{"sort_rating_asc", map[string]any{"sort": "rating_asc"}, []uint32{wC.ID, wA.ID, wB.ID}},
+			{"sort_pages_asc", map[string]any{"sort": "pages_asc"}, []uint32{wB.ID, wC.ID, wA.ID}},
+			{"sort_pages_desc", map[string]any{"sort": "pages_desc"}, []uint32{wA.ID, wC.ID, wB.ID}},
+			{"sort_pub_year_asc", map[string]any{"sort": "pub_year_asc"}, []uint32{wA.ID, wB.ID, wC.ID}},
+			{"sort_pub_year_desc", map[string]any{"sort": "pub_year_desc"}, []uint32{wC.ID, wB.ID, wA.ID}},
+		} {
+			if got := listIDs(tc.args); !sameIDs(got, tc.want) {
+				t.Fatalf("list_books(%s) = %v, want %v", tc.name, got, tc.want)
+			}
+		}
+
+		// Invalid filter/sort values rejected with -32602.
+		for _, tc := range []struct {
+			tool string
+			args map[string]any
+		}{
+			{"list_books", map[string]any{"contributor": strings.Repeat("c", 129)}},
+			{"list_books", map[string]any{"dnf_kind": "unspecified"}},
+			{"list_books", map[string]any{"abridged": "yes"}},
+			{"list_books", map[string]any{"abridged": "unknown"}},
+			{"list_books", map[string]any{"sort": "bogus_sort"}},
+			{"save_smart_shelf", map[string]any{"name": "Bad Sort", "sort": "deleted_desc"}},
+			{"save_smart_shelf", map[string]any{"name": "Bad Contrib", "contributor": strings.Repeat("c", 129)}},
+			{"save_smart_shelf", map[string]any{"name": "Bad DNF", "dnf_kind": "unspecified"}},
+			{"save_smart_shelf", map[string]any{"name": "Bad Abridged", "abridged": "yes"}},
+		} {
+			resp := e.rpc(t, e.aliceRW, map[string]any{
+				"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+				"params": map[string]any{"name": tc.tool, "arguments": tc.args},
+			})
+			if resp.Error == nil || resp.Error.Code != -32602 {
+				t.Fatalf("%s(%v) resp = %+v, want -32602", tc.tool, tc.args, resp)
+			}
+		}
+
+		// save_smart_shelf + list_smart_shelves round-trip all 6 new fields + new sort.
+		res := e.callTool(t, e.aliceRW, "save_smart_shelf", map[string]any{
+			"name":          "Phase 3 Shelf",
+			"favorite_only": true,
+			"contributor":   "Jane Narrator",
+			"dnf_kind":      "hard",
+			"abridged":      "abridged",
+			"has_notes":     true,
+			"has_quote":     true,
+			"sort":          "pub_year_desc",
+		})
+		if res.IsError {
+			t.Fatalf("save_smart_shelf: %s", res.Content[0].Text)
+		}
+		res = e.callTool(t, e.aliceRO, "list_smart_shelves", nil)
+		if res.IsError {
+			t.Fatalf("list_smart_shelves: %s", res.Content[0].Text)
+		}
+		var ssOut struct {
+			SmartShelves []struct {
+				Name         string `json:"name"`
+				FavoriteOnly bool   `json:"favorite_only"`
+				Contributor  string `json:"contributor"`
+				DNFKind      string `json:"dnf_kind"`
+				Abridged     string `json:"abridged"`
+				HasNotes     bool   `json:"has_notes"`
+				HasQuote     bool   `json:"has_quote"`
+				Sort         string `json:"sort"`
+			} `json:"smart_shelves"`
+		}
+		noErr(t, json.Unmarshal(res.StructuredContent, &ssOut))
+		if len(ssOut.SmartShelves) != 1 {
+			t.Fatalf("smart_shelves count = %d, want 1", len(ssOut.SmartShelves))
+		}
+		sh := ssOut.SmartShelves[0]
+		if sh.Name != "Phase 3 Shelf" || !sh.FavoriteOnly || sh.Contributor != "Jane Narrator" ||
+			sh.DNFKind != "hard" || sh.Abridged != "abridged" || !sh.HasNotes || !sh.HasQuote ||
+			sh.Sort != "pub_year_desc" {
+			t.Fatalf("smart shelf round-trip mismatch: %+v", sh)
+		}
+	})
+}
+
+func ptrBool(b bool) *bool                   { return &b }
+func ptrRating(r model.Rating) *model.Rating { return &r }

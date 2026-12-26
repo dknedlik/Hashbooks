@@ -791,16 +791,31 @@ func TestCatalogViewListEditionsAndContributorFold(t *testing.T) {
 		WorkID:       w.ID,
 		Title:        "Solaris (Paperback)",
 		Format:       model.FormatPaperback,
+		Abridged:     model.AbridgedUnabridged,
 		Contributors: []model.Contributor{{Name: "Bill Johnston", Role: "translator"}, {Name: "Łukasz Nowak", Role: "editor"}},
 	})).must(t)
 	e2 := capture(s.PutEdition(model.Edition{
-		WorkID: w.ID,
-		Title:  "Solaris (Ebook)",
-		Format: model.FormatEbook,
+		WorkID:   w.ID,
+		Title:    "Solaris (Ebook)",
+		Format:   model.FormatEbook,
+		Abridged: model.AbridgedYes,
+	})).must(t)
+	longName := strings.Repeat("x", 270) + "Narrator Name"
+	e3 := capture(s.PutEdition(model.Edition{
+		WorkID:       w.ID,
+		Title:        "Solaris (Audio)",
+		Format:       model.FormatAudiobook,
+		Contributors: []model.Contributor{{Name: longName, Role: "narrator"}},
+	})).must(t)
+	e4 := capture(s.PutEdition(model.Edition{
+		WorkID:       w.ID,
+		Title:        "Solaris (Hardcover)",
+		Format:       model.FormatHardcover,
+		Contributors: []model.Contributor{{Name: "Bill Johnston", Role: "translator"}, {Name: "Jane Doe", Role: "editor"}},
 	})).must(t)
 
 	want := s.ListEditions(w.ID)
-	equal(t, len(want), 2)
+	equal(t, len(want), 4)
 
 	var got []model.Edition
 	s.ViewCatalog(func(cv CatalogView) {
@@ -808,6 +823,14 @@ func TestCatalogViewListEditionsAndContributorFold(t *testing.T) {
 		equal(t, cv.ListEditions(999), []model.Edition(nil))
 		got = cv.ListEditions(w.ID)
 		equal(t, got, want)
+
+		// EditionNumeric reports Abridged alongside Format/PageCount/PublishYear.
+		en1, ok := cv.EditionNumeric(e1.ID)
+		equal(t, ok, true)
+		equal(t, en1.Abridged, model.AbridgedUnabridged)
+		en2, ok := cv.EditionNumeric(e2.ID)
+		equal(t, ok, true)
+		equal(t, en2.Abridged, model.AbridgedYes)
 
 		// Mutating returned edition contributors must not mutate store state.
 		got[0].Contributors[0].Name = "mutated"
@@ -818,6 +841,21 @@ func TestCatalogViewListEditionsAndContributorFold(t *testing.T) {
 		equal(t, cv.EditionHasContributorFold(e2.ID, "translator", "bill johnston"), false)
 		equal(t, cv.EditionHasContributorFold(0, "translator", "bill johnston"), false)
 		equal(t, cv.EditionHasContributorFold(999, "translator", "bill johnston"), false)
+
+		// EditionAnyContributorContainsFold matches substrings across any role.
+		equal(t, cv.EditionAnyContributorContainsFold(e1.ID, "johnston"), true)
+		equal(t, cv.EditionAnyContributorContainsFold(e1.ID, "bill"), true)
+		equal(t, cv.EditionAnyContributorContainsFold(e1.ID, "łukasz"), true)
+		equal(t, cv.EditionAnyContributorContainsFold(e1.ID, "nowak"), true)
+		equal(t, cv.EditionAnyContributorContainsFold(e1.ID, ""), true)
+		equal(t, cv.EditionAnyContributorContainsFold(e1.ID, "JOHNSTON"), false)
+		equal(t, cv.EditionAnyContributorContainsFold(e1.ID, "translator"), false)
+		equal(t, cv.EditionAnyContributorContainsFold(e1.ID, "missing"), false)
+		equal(t, cv.EditionAnyContributorContainsFold(e2.ID, ""), false)
+		equal(t, cv.EditionAnyContributorContainsFold(e2.ID, "bill"), false)
+		equal(t, cv.EditionAnyContributorContainsFold(e3.ID, "narrator name"), true)
+		equal(t, cv.EditionAnyContributorContainsFold(0, "bill"), false)
+		equal(t, cv.EditionAnyContributorContainsFold(999, "bill"), false)
 	})
 
 	allocs := testing.AllocsPerRun(50, func() {
@@ -832,5 +870,22 @@ func TestCatalogViewListEditionsAndContributorFold(t *testing.T) {
 	})
 	if allocs != 0 {
 		t.Fatalf("EditionHasContributorFold allocated %.1f times/run, want 0", allocs)
+	}
+
+	containsAllocs := testing.AllocsPerRun(50, func() {
+		s.ViewCatalog(func(cv CatalogView) {
+			if !cv.EditionAnyContributorContainsFold(e4.ID, "johnston") {
+				t.Fatal("expected contributor substring match")
+			}
+			if !cv.EditionAnyContributorContainsFold(e4.ID, "doe") {
+				t.Fatal("expected second contributor substring match")
+			}
+			if cv.EditionAnyContributorContainsFold(e4.ID, "missing") {
+				t.Fatal("unexpected contributor substring match")
+			}
+		})
+	})
+	if containsAllocs != 0 {
+		t.Fatalf("EditionAnyContributorContainsFold allocated %.1f times/run, want 0", containsAllocs)
 	}
 }

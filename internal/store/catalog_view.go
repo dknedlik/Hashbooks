@@ -24,6 +24,7 @@ type WorkNumericInfo struct {
 // EditionNumericInfo holds the pointer-free numeric fields of an edition.
 type EditionNumericInfo struct {
 	Format      model.Format
+	Abridged    model.AbridgedState
 	PageCount   uint32
 	PublishYear int16
 }
@@ -67,6 +68,7 @@ func (cv CatalogView) EditionNumeric(id uint32) (EditionNumericInfo, bool) {
 	e := cv.s.editions[id]
 	return EditionNumericInfo{
 		Format:      e.format,
+		Abridged:    e.abridged,
 		PageCount:   e.pageCount,
 		PublishYear: e.publishYear,
 	}, true
@@ -259,6 +261,30 @@ func (cv CatalogView) EditionHasContributorFold(editionID uint32, role, name str
 		}
 	}
 	return false
+}
+
+// EditionAnyContributorContainsFold reports whether editionID has any
+// contributor whose Name satisfies strings.Contains(strings.ToLower(name), needleLower),
+// without allocating when contributor names are pure ASCII and <= 256 bytes.
+func (cv CatalogView) EditionAnyContributorContainsFold(editionID uint32, needleLower string) bool {
+	if !exists(editionID, len(cv.s.editions)) {
+		return false
+	}
+	for _, c := range cv.s.editionContribs[editionID] {
+		if containsFoldString(c.Name, needleLower) {
+			return true
+		}
+	}
+	return false
+}
+
+func containsFoldString(haystack, lowerNeedle string) bool {
+	if len(haystack) <= 256 {
+		var buf [256]byte
+		copy(buf[:], haystack)
+		return containsFoldBytes(buf[:len(haystack)], lowerNeedle)
+	}
+	return containsFoldBytes([]byte(haystack), lowerNeedle)
 }
 
 func asciiLowerByte(b byte) byte {
