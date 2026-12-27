@@ -1,0 +1,100 @@
+{{define "share"}}<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="robots" content="noindex, nofollow, noarchive">
+  <meta name="referrer" content="no-referrer">
+  <meta name="theme-color" content="#2C5530">
+  <title>{{.PageTitle}}</title>
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="{{.Heading}}">
+  <meta property="og:description" content="{{.Description}}">{{if .CanonicalURL}}
+  <meta property="og:url" content="{{.CanonicalURL}}">{{end}}{{if .OGImageURL}}
+  <meta property="og:image" content="{{.OGImageURL}}">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">{{end}}
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="{{.Heading}}">
+  <meta name="twitter:description" content="{{.Description}}">{{if .OGImageURL}}
+  <meta name="twitter:image" content="{{.OGImageURL}}">{{end}}
+  <link rel="icon" type="image/svg+xml" href="/static/icon.svg">
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="container nav-bar">
+      <a class="brand" href="/">
+        <span class="brand-mark" aria-hidden="true">#</span>
+        <span>HashBooks</span>
+      </a>
+      <span class="badge">{{.KindBadge}}</span>
+    </div>
+  </header>
+
+  <main>
+    <div class="container stack">
+      <section class="card stack">
+        <div class="row-between">
+          <div>
+            <h1>{{.Heading}}</h1>
+            {{if .OwnerHandle}}<p class="small muted">@{{.OwnerHandle}}</p>{{end}}
+          </div>
+          <a class="btn btn-primary btn-sm" href="{{.CardPath}}" download="hashbooks-share-card.jpg">Download card image</a>
+        </div>
+
+        <div class="row">
+          {{if .IsFavorites}}
+            <span class="badge">{{.TotalBooks}} favorite{{if ne .TotalBooks 1}}s{{end}}</span>
+          {{else}}
+            <span class="badge">{{.BooksFinished}} finished</span>
+            {{if .PagesFormatted}}<span class="badge">{{.PagesFormatted}} pages</span>{{end}}
+            {{if .AudioFormatted}}<span class="badge">{{.AudioFormatted}} audio</span>{{end}}
+          {{end}}
+          {{if .AvgRating}}<span class="badge">Avg {{.AvgRating}} / 5 ({{.RatedCount}} rated)</span>{{end}}
+        </div>
+
+        <figure>
+          <img src="{{.CardPath}}" alt="{{.Heading}} share card" width="1200" height="630">
+        </figure>
+      </section>
+
+      <section class="card stack">
+        <h2>Books ({{.TotalBooks}})</h2>
+        {{if .Books}}
+          <div class="grid-2">
+            {{range .Books}}
+              <article class="card row">
+                {{if .CoverURL}}
+                  <img src="{{.CoverURL}}" alt="{{.Title}}" width="72" height="108" loading="lazy">
+                {{else}}
+                  <div class="badge" aria-hidden="true">{{.FallbackTag}}</div>
+                {{end}}
+                <div>
+                  <h3>{{.Title}}</h3>
+                  {{if .Authors}}<p class="small muted">{{.Authors}}</p>{{end}}
+                  <p class="small muted">
+                    {{if .Year}}{{.Year}}{{end}}
+                    {{if .Format}} · {{.Format}}{{end}}
+                    {{if .Rating}} · {{.Rating}} / 5{{end}}
+                  </p>
+                </div>
+              </article>
+            {{end}}
+          </div>
+        {{else}}
+          <p class="small muted">No books in this share yet.</p>
+        {{end}}
+      </section>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <span>Shared via HashBooks — private by default.</span>
+      <span>Reflects the owner's current finished or favorite books; no reviews or notes are shared.</span>
+    </div>
+  </footer>
+</body>
+</html>
+{{end}}

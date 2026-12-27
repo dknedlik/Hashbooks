@@ -2,6 +2,7 @@
 package store
 
 import (
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"os"
@@ -23,11 +24,12 @@ type Options struct {
 }
 
 var (
-	ErrNotFound  = errors.New("not found")
-	ErrConflict  = errors.New("conflict")
-	ErrInvalid   = errors.New("invalid record")
-	ErrForbidden = errors.New("forbidden")
-	ErrCorrupt   = errors.New("corrupt store")
+	ErrNotFound    = errors.New("not found")
+	ErrConflict    = errors.New("conflict")
+	ErrInvalid     = errors.New("invalid record")
+	ErrForbidden   = errors.New("forbidden")
+	ErrCorrupt     = errors.New("corrupt store")
+	ErrBarrierSync = errors.New("store: erasure barrier sync failed")
 )
 
 // A directory is owned by one open Store. Canonical lock hierarchy:
@@ -84,6 +86,10 @@ type Store struct {
 	walSyncsTotal           atomic.Uint64
 	walSyncNsTotal          atomic.Uint64
 
+	// Share-card cache invalidation & process boot identity.
+	catalogRev   atomic.Uint64
+	serverBootID [16]byte
+
 	totpMu           sync.Mutex
 	totpKeySynced    bool
 	accountsMu       sync.RWMutex
@@ -97,6 +103,10 @@ type Store struct {
 	tokens           []*accessTokenState
 	tokensByUser     map[uint32][]uint32
 	tokenIDs         map[[32]byte]uint32
+	shareLinks       map[[32]byte]model.ShareLink
+	shareLinksByID   map[uint32][32]byte
+	shareLinksByUser map[uint32][]uint32
+	shareLinkSeq     uint32
 
 	libsMu sync.RWMutex
 	libs   []*userSlot
@@ -172,6 +182,18 @@ type Store struct {
 	maxReadIDAtomic atomic.Uint32
 	maxLogIDAtomic  atomic.Uint32
 	maxJobIDAtomic  atomic.Uint32
+
+	// Retired primary ID counts for erased users (sum(live) + erased == max).
+	erasedBooks uint64
+	erasedReads uint64
+	erasedLogs  uint64
+	erasedJobs  uint64
+
+	// Durable erasure barrier state defeating pre-erasure snapshot.prev.bin resurrection.
+	barrierMu           sync.Mutex
+	lastErasureLSN      atomic.Uint64
+	persistedBarrierLSN atomic.Uint64
+	lastSnapshotLSN     uint64
 
 	// Lifecycle gate: enterOp takes opMu.RLock to check closing + opWG.Add(1);
 	// Close takes opMu.Lock briefly to set closing before draining opWG.
@@ -283,7 +305,7 @@ func Open(dir string, opts Options) (*Store, error) {
 	if _, err := checkRealDir(filepath.Join(dir, "users")); err != nil {
 		return nil, err
 	}
-	for _, name := range []string{"snapshot.tmp", "snapshot.prev.tmp", "wal.compact.tmp"} {
+	for _, name := range []string{"snapshot.tmp", "snapshot.prev.tmp", "wal.compact.tmp", erasureBarrierTmp} {
 		if err := os.Remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return nil, err
 		}
@@ -294,7 +316,18 @@ func Open(dir string, opts Options) (*Store, error) {
 	if err := cleanupUserGenTemps(dir); err != nil {
 		return nil, err
 	}
+	barrierLSN, hasBarrier, err := readErasureBarrier(dir)
+	if err != nil {
+		return nil, err
+	}
 	s := newStore(dir)
+	if _, err := rand.Read(s.serverBootID[:]); err != nil {
+		return nil, err
+	}
+	if hasBarrier {
+		s.lastErasureLSN.Store(barrierLSN)
+		s.persistedBarrierLSN.Store(barrierLSN)
+	}
 	s.opts, s.lock = opts, lock
 	s.flushSem = make(chan struct{}, s.maxConcurrentFlushes())
 	s.legacyReadOwner = make([]uint32, 1)
@@ -304,6 +337,7 @@ func Open(dir string, opts Options) (*Store, error) {
 	if err != nil && !snapMissing {
 		return nil, err
 	}
+	s.lastSnapshotLSN = snapMeta.lsn
 	var usersPresentWithoutSnap bool
 	if snapMissing {
 		// Fail closed BEFORE WAL creation or GC if snapshot.bin is missing while
@@ -325,6 +359,8 @@ func Open(dir string, opts Options) (*Store, error) {
 	}
 	// Inspect snapshot.prev.bin (if valid v2) so prevGens are preserved by GC and
 	// s.lastGen advances past any preserved generations. Fail closed on operational I/O errors (B8).
+	// If snapshot.bin already reflects a durable erasure barrier and snapshot.prev.bin predates
+	// it, remove snapshot.prev.bin now so pre-erasure generations can be unlinked.
 	if err := s.loadPrevSnapshotGens(); err != nil {
 		return nil, err
 	}
@@ -354,6 +390,16 @@ func Open(dir string, opts Options) (*Store, error) {
 		return nil, err
 	}
 	s.legacyReadOwner = nil
+	if hasBarrier && s.lsn.Load() < barrierLSN {
+		_ = f.Close()
+		return nil, fmt.Errorf("%w: recovered LSN %d predates erasure barrier LSN %d", ErrCorrupt, s.lsn.Load(), barrierLSN)
+	}
+	if pendingBarrier := s.lastErasureLSN.Load(); pendingBarrier > s.persistedBarrierLSN.Load() {
+		if err := s.syncErasureBarrier(pendingBarrier); err != nil {
+			_ = f.Close()
+			return nil, err
+		}
+	}
 	if usersPresentWithoutSnap {
 		// Ensure every user present in users/ was actually reconstructed by the WAL
 		// before allowing startup GC to delete disposable runtime generations (B9).
@@ -403,8 +449,11 @@ func newStore(dir string) *Store {
 		tokens: make([]*accessTokenState, 1),
 		emails: make(map[string]uint32), identities: make(map[identityKey]model.AuthIdentity), identitiesByUser: make(map[uint32][]identityKey),
 		sessions: make(map[[32]byte]*sessionState), tokenIDs: make(map[[32]byte]uint32),
-		tokensByUser: make(map[uint32][]uint32),
-		userKeys:     make(map[string]uint32), handles: make(map[string]uint32),
+		tokensByUser:     make(map[uint32][]uint32),
+		shareLinks:       make(map[[32]byte]model.ShareLink),
+		shareLinksByID:   make(map[uint32][32]byte),
+		shareLinksByUser: make(map[uint32][]uint32),
+		userKeys:         make(map[string]uint32), handles: make(map[string]uint32),
 	}
 }
 
@@ -457,6 +506,18 @@ func (s *Store) LSN() uint64 {
 	return s.lsn.Load()
 }
 
+// CatalogRevision reports a monotonic revision counter incremented whenever
+// catalog works, editions, work metadata, or classifications are mutated.
+func (s *Store) CatalogRevision() uint64 {
+	return s.catalogRev.Load()
+}
+
+// ServerBootID returns the unique 16-byte CSPRNG identity generated for this
+// open Store instance.
+func (s *Store) ServerBootID() [16]byte {
+	return s.serverBootID
+}
+
 // WALBytes reports the committed byte length of the active WAL.
 func (s *Store) WALBytes() int64 {
 	return s.walBytes.Load()
@@ -485,6 +546,10 @@ func (s *Store) putForUser(op byte, record any, user uint32) error {
 		return os.ErrClosed
 	}
 	defer s.leaveOp()
+	return s.putForUserAdmitted(op, record, user)
+}
+
+func (s *Store) putForUserAdmitted(op byte, record any, user uint32) error {
 	u, isLib := recordUser(op, record, user)
 	if isLib {
 		if user != 0 && u == 0 {
@@ -506,6 +571,9 @@ func (s *Store) putForUser(op byte, record any, user uint32) error {
 			if err != nil {
 				if !errors.Is(err, ErrNotFound) {
 					return err
+				}
+				if s.isUserErased(user) {
+					return ErrNotFound
 				}
 				slot = nil
 			}
@@ -543,6 +611,9 @@ func (s *Store) putBatchForUser(user uint32, ops []batchSubOp) error {
 			if !errors.Is(err, ErrNotFound) {
 				return err
 			}
+			if s.isUserErased(user) {
+				return ErrNotFound
+			}
 			slot = nil
 		}
 		if !s.opts.DisableSync {
@@ -566,8 +637,16 @@ func (s *Store) directCommit(op byte, record any, user uint32, isLib bool, slot 
 	if err := s.writable(); err != nil {
 		return err
 	}
-	if isLib && user != 0 && slot == nil && exists(user, len(s.libs)) {
-		return errRetryPin
+	if isLib && user != 0 {
+		if s.userErased(user) {
+			return ErrNotFound
+		}
+		if slot == nil && exists(user, len(s.libs)) {
+			if s.libs[user].erasedAtomic.Load() {
+				return ErrNotFound
+			}
+			return errRetryPin
+		}
 	}
 	return s.mutate(op, record, mutation{user: user, slot: slot})
 }
@@ -587,6 +666,8 @@ type mutation struct {
 	added                int
 	slot                 *userSlot
 	lsn                  uint64
+	fromSnapshot         bool
+	fromSnapshotV2       bool
 	requireCommittedBook bool
 	batchLocked          bool
 	activeDelta          *int32
@@ -610,6 +691,8 @@ func (s *Store) mutateStaged(op byte, record any, m mutation, stage *batchStage)
 		return s.putUser(op, v, m)
 	case *model.AuthIdentity:
 		return s.putIdentity(v, m)
+	case *authIdentityDelete:
+		return s.deleteAuthIdentity(v, m)
 	case *model.Session:
 		return s.putSession(v, m)
 	case *sessionDelete:
@@ -618,6 +701,18 @@ func (s *Store) mutateStaged(op byte, record any, m mutation, stage *batchStage)
 		return s.putToken(v, m)
 	case *tokenRevocation:
 		return s.revokeToken(v, m)
+	case *tokenScrub:
+		return s.scrubToken(v, m)
+	case *model.ShareLink:
+		return s.putShareLink(v, 0, m)
+	case *shareLinkPut:
+		return s.putShareLink(&v.link, v.now, m)
+	case *shareLinkRegenerate:
+		return s.regenerateShareLink(v, m)
+	case *shareLinkDelete:
+		return s.deleteShareLink(v, m)
+	case *userErase:
+		return s.eraseUser(v, m)
 	case *bookTextRecord:
 		return s.putBookText(v, m, stage)
 	case *dnfReasonRecord:

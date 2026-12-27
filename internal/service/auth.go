@@ -17,11 +17,13 @@ import (
 	"fmt"
 	"net/mail"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"hashbooks/internal/model"
+	"hashbooks/internal/store"
 )
 
 const maxPasswordIterations = 10_000_000
@@ -189,7 +191,7 @@ func (s *Service) newUser(handle, name, email string) (model.User, error) {
 func (s *Service) RegisterLocal(in RegisterInput) (model.User, error) {
 	handle := strings.ToLower(strings.TrimSpace(in.Handle))
 	email := strings.ToLower(strings.TrimSpace(in.Email))
-	if handle == "" || handle != handleSlug(handle) || !validEmail(email) {
+	if handle == "" || handle != handleSlug(handle) || model.IsReservedHandle(handle) || !validEmail(email) {
 		return model.User{}, ErrInvalid
 	}
 	hash, err := s.HashPassword(in.Password)
@@ -213,7 +215,7 @@ func (s *Service) LoginLocal(emailOrHandle, password, totpCode string) (AuthResu
 		find = s.st.FindUserByEmail
 	}
 	u, ok := find(emailOrHandle)
-	if !ok {
+	if !ok || u.Erased {
 		s.verifyPassword(s.dummyHash, password)
 		return AuthResult{}, ErrUnauthorized
 	}
@@ -247,9 +249,6 @@ func (s *Service) EnableTOTP(userID uint32, secret []byte, verifyCode string) er
 	if len(secret) != 20 {
 		return ErrInvalid
 	}
-	if !s.acceptTOTP(userID, secret, verifyCode) {
-		return ErrUnauthorized
-	}
 	defer s.lockUser(userID)()
 	u, err := s.user(userID)
 	if err != nil {
@@ -257,6 +256,9 @@ func (s *Service) EnableTOTP(userID uint32, secret []byte, verifyCode string) er
 	}
 	if len(u.TOTPSecretEnc) != 0 {
 		return ErrConflict
+	}
+	if !s.acceptTOTP(userID, secret, verifyCode) {
+		return ErrUnauthorized
 	}
 	aead, err := s.totpCipher()
 	if err != nil {
@@ -339,7 +341,7 @@ func (s *Service) DisableTOTPWithCode(userID uint32, totpCode string) error {
 func (s *Service) UpdateProfile(userID uint32, in UpdateProfileInput) (model.User, error) {
 	handle := strings.ToLower(strings.TrimSpace(in.Handle))
 	email := strings.ToLower(strings.TrimSpace(in.Email))
-	if handle == "" || handle != handleSlug(handle) || (email != "" && !validEmail(email)) {
+	if handle == "" || handle != handleSlug(handle) || model.IsReservedHandle(handle) || (email != "" && !validEmail(email)) {
 		return model.User{}, ErrInvalid
 	}
 	years := make(map[uint16]bool, len(in.YearlyGoals))
@@ -356,11 +358,15 @@ func (s *Service) UpdateProfile(userID uint32, in UpdateProfileInput) (model.Use
 	if err != nil {
 		return model.User{}, err
 	}
+	oldHandle := u.Handle
 	if !strings.EqualFold(u.Email, email) {
 		u.EmailVerified = false
 	}
 	u.Handle, u.DisplayName, u.Email, u.YearlyGoals = handle, strings.TrimSpace(in.DisplayName), email, in.YearlyGoals
 	u, err = s.st.UpdateUser(u)
+	if err == nil && !strings.EqualFold(oldHandle, u.Handle) {
+		s.handleRev.Add(1)
+	}
 	return publicUser(u), err
 }
 
@@ -452,11 +458,11 @@ func (s *Service) LoginOrRegisterOAuth(in OAuthProfile) (AuthResult, error) {
 		email = ""
 	}
 	base := handleSlug(in.DisplayName)
-	if base == "" {
+	if base == "" || model.IsReservedHandle(base) {
 		local, _, _ := strings.Cut(email, "@")
 		base = handleSlug(local)
 	}
-	if base == "" {
+	if base == "" || model.IsReservedHandle(base) {
 		base = "reader"
 	}
 	u, err := s.newUser(base, in.DisplayName, email)
@@ -502,6 +508,7 @@ func (s *Service) LoginOrRegisterOAuth(in OAuthProfile) (AuthResult, error) {
 func (s *Service) LinkOAuthIdentity(userID uint32, in OAuthProfile) error {
 	s.signup.Lock()
 	defer s.signup.Unlock()
+	defer s.lockUser(userID)()
 	if _, err := s.user(userID); err != nil {
 		return err
 	}
@@ -535,6 +542,9 @@ func (s *Service) authResult(u model.User) (AuthResult, error) {
 
 func (s *Service) CreateSession(userID uint32) (string, model.Session, error) {
 	defer s.lockUser(userID)()
+	if _, err := s.user(userID); err != nil {
+		return "", model.Session{}, err
+	}
 	return s.createSession(userID)
 }
 
@@ -579,6 +589,9 @@ func (s *Service) Logout(rawToken string) error {
 
 func (s *Service) LogoutAll(userID uint32) error {
 	defer s.lockUser(userID)()
+	if _, err := s.user(userID); err != nil {
+		return err
+	}
 	return s.st.DeleteUserSessions(userID)
 }
 
@@ -614,8 +627,15 @@ func VerifyCSRF(csrfSecret [32]byte, action, token string) bool {
 }
 
 func (s *Service) CreateAccessToken(userID uint32, label string, scopes model.TokenScope) (string, model.AccessToken, error) {
+	if scopes == 0 || scopes & ^(model.ScopeRead|model.ScopeWrite|model.ScopeShare) != 0 {
+		return "", model.AccessToken{}, ErrInvalid
+	}
 	raw, err := randomToken("hb_")
 	if err != nil {
+		return "", model.AccessToken{}, err
+	}
+	defer s.lockUser(userID)()
+	if _, err := s.user(userID); err != nil {
 		return "", model.AccessToken{}, err
 	}
 	token, err := s.st.PutAccessToken(model.AccessToken{
@@ -634,15 +654,15 @@ func (s *Service) AuthenticateToken(rawToken string, required model.TokenScope) 
 	}
 	hash := sha256.Sum256([]byte(rawToken))
 	token, ok := s.st.GetAccessToken(hash)
-	if !ok || token.RevokedAt != 0 {
+	if !ok || token.RevokedAt != 0 || token.IsScrubbed() {
 		return model.AccessToken{}, model.User{}, ErrUnauthorized
-	}
-	if token.Scopes&required != required {
-		return model.AccessToken{}, model.User{}, ErrScopeDenied
 	}
 	u, err := s.user(token.UserID)
 	if err != nil {
 		return model.AccessToken{}, model.User{}, ErrUnauthorized
+	}
+	if token.Scopes&required != required {
+		return model.AccessToken{}, model.User{}, ErrScopeDenied
 	}
 	at := s.now().Unix()
 	s.st.TouchAccessToken(hash, at)
@@ -658,8 +678,84 @@ func (s *Service) ListAccessTokens(userID uint32) ([]model.AccessToken, error) {
 }
 
 func (s *Service) RevokeAccessToken(userID, tokenID uint32) error {
+	defer s.lockUser(userID)()
 	if _, err := s.user(userID); err != nil {
 		return err
 	}
 	return s.st.RevokeAccessToken(userID, tokenID, s.now().Unix())
+}
+
+// ReverifyPassword validates a live user's current password for sensitive
+// operations such as single-use account erasure re-authentication.
+func (s *Service) ReverifyPassword(userID uint32, password string) error {
+	u, err := s.user(userID)
+	if err != nil {
+		return err
+	}
+	if len(u.PasswordHash) == 0 {
+		s.verifyPassword(s.dummyHash, password)
+		return ErrUnauthorized
+	}
+	if !s.verifyPassword(u.PasswordHash, password) {
+		return ErrUnauthorized
+	}
+	defer s.lockUser(userID)()
+	current, err := s.user(userID)
+	if err != nil {
+		return err
+	}
+	if subtle.ConstantTimeCompare(current.PasswordHash, u.PasswordHash) != 1 {
+		return ErrUnauthorized
+	}
+	return nil
+}
+
+// UserImportJobIDs returns the sorted import job IDs belonging to userID so
+// callers (such as web's importQueue) can cancel and purge staged CSV files
+// outside s.lockUser before invoking EraseAccount. Returns nil for unknown or
+// erased users without hydrating erased slots.
+func (s *Service) UserImportJobIDs(userID uint32) []uint32 {
+	if _, err := s.user(userID); err != nil {
+		return nil
+	}
+	var ids []uint32
+	_ = s.st.ViewLibrary(userID, func(v store.LibraryView) error {
+		v.ImportJobs(func(j model.ImportJob) bool {
+			ids = append(ids, j.ID)
+			return true
+		})
+		return nil
+	})
+	slices.Sort(ids)
+	return ids
+}
+
+// EraseAccount irreversibly erases userID in a single atomic store operation
+// (opEraseUser) and purges in-memory TOTP replay state for the user.
+// Callers MUST drain any active importQueue workers for userID before calling
+// EraseAccount to avoid deadlocking against s.lockUser.
+func (s *Service) EraseAccount(userID uint32) error {
+	s.signup.Lock()
+	defer s.signup.Unlock()
+	defer s.lockUser(userID)()
+	if _, err := s.user(userID); err != nil {
+		return err
+	}
+	err := s.st.EraseUser(userID, s.now().Unix())
+	if err != nil {
+		// EraseUser commits opEraseUser and tombstones the user before
+		// persisting erasure.barrier. Still purge in-memory state if erasure
+		// itself already committed before returning the error.
+		if u, ok := s.st.GetUser(userID); !ok || !u.Erased {
+			return err
+		}
+	}
+	s.totpMu.Lock()
+	delete(s.totpSteps, userID)
+	s.totpMu.Unlock()
+	s.handleRev.Add(1)
+	if err != nil {
+		return fmt.Errorf("erase account %d: %w", userID, err)
+	}
+	return nil
 }

@@ -532,9 +532,14 @@ func TestExports(t *testing.T) {
 		}
 	}
 	wantErr(t, json.Unmarshal(output.Bytes(), &data), nil)
-	if len(data.User) != 6 || len(data.SmartShelves) != 1 || data.SmartShelves[0].Name != "Owned Classics" ||
+	if len(data.User) != 9 ||
+		string(data.User["email_verified"]) != "false" ||
+		string(data.User["has_password"]) != "true" ||
+		string(data.User["totp_enabled"]) != "true" ||
+		len(data.SmartShelves) != 1 || data.SmartShelves[0].Name != "Owned Classics" ||
 		len(data.Books) != 1 || data.Books[0].Work.ID != wid ||
-		strings.Contains(strings.ToLower(output.String()), "password") || strings.Contains(strings.ToLower(output.String()), "totp") ||
+		strings.Contains(strings.ToLower(output.String()), "password_hash") ||
+		strings.Contains(strings.ToLower(output.String()), "totp_secret") ||
 		data.Books[0].ReadThroughs[0].ProgressLogs[0].Note != "log note" ||
 		data.Books[0].ReadThroughs[1].DNFReason != "=DNF reason" {
 		t.Fatalf("unexpected JSON export %s", &output)

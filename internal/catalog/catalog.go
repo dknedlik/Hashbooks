@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"hashbooks/internal/model"
@@ -73,6 +74,7 @@ type Catalog struct {
 	coverRefreshActive  bool
 	coverExists         map[[32]byte]uint64
 	coverDeleted        map[[32]byte]uint64
+	coverAvailRev       atomic.Uint64
 	coverNeg            ttlCache[string]
 
 	metaBG workMetaBG

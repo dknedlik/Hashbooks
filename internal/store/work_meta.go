@@ -49,6 +49,7 @@ func (s *Store) putWorkMeta(meta *model.WorkMeta, m mutation) error {
 	next := *meta
 	next.Classification = s.workMeta[meta.WorkID].Classification
 	s.saveWorkMeta(next)
+	s.catalogRev.Add(1)
 	s.applied(m)
 	return nil
 }
@@ -74,6 +75,7 @@ func (s *Store) putClassification(record *classificationRecord, m mutation) erro
 	slot.setPace(c.Pace)
 	slot.setFocus(c.Focus)
 	slot.setClassified(true)
+	s.catalogRev.Add(1)
 	s.applied(m)
 	return nil
 }

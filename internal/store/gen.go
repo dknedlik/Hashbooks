@@ -450,10 +450,13 @@ func (s *Store) snapshotActiveGenList(pin bool) []userGenDesc {
 }
 
 // promoteCurrentGens updates currentGens (and optionally moves old currentGens
-// into prevGens) atomically under genMu.
-func (s *Store) promoteCurrentGens(next map[uint32]userGenDesc, preservePrev bool) {
+// into prevGens, or clears prevGens when snapshot.prev.bin was invalidated by
+// an erasure barrier) atomically under genMu.
+func (s *Store) promoteCurrentGens(next map[uint32]userGenDesc, preservePrev bool, clearPrev bool) {
 	s.genMu.Lock()
-	if preservePrev {
+	if clearPrev {
+		s.prevGens = nil
+	} else if preservePrev {
 		s.prevGens = s.currentGens
 	}
 	s.currentGens = next

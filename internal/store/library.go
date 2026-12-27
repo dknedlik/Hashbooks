@@ -92,7 +92,7 @@ func (s *Store) UserLibraryVersion(userID uint32) uint64 {
 		slot = s.libs[userID]
 	}
 	s.libsMu.RUnlock()
-	if slot == nil {
+	if slot == nil || slot.erasedAtomic.Load() {
 		return 0
 	}
 	return slot.lastMutLSN.Load()
@@ -188,6 +188,9 @@ func (s *Store) ViewLibrary(userID uint32, fn func(LibraryView) error) error {
 
 	slot.mu.RLock()
 	defer slot.mu.RUnlock()
+	if slot.erasedAtomic.Load() {
+		return ErrNotFound
+	}
 	return fn(LibraryView{UserID: userID, lib: slot.lib, version: slot.lastMutLSN.Load()})
 }
 
@@ -975,6 +978,9 @@ func (s *Store) checkWorkEdition(work, edition uint32) error {
 }
 
 func (s *Store) putBook(op byte, b *model.UserBook, m mutation, stage *batchStage) error {
+	if s.userErased(b.UserID) {
+		return erasedOwnerErr(m)
+	}
 	slot := s.slotFor(b.UserID, m)
 	if slot == nil {
 		return ErrNotFound
@@ -1053,6 +1059,9 @@ func (s *Store) putBook(op byte, b *model.UserBook, m mutation, stage *batchStag
 }
 
 func (s *Store) putRead(op byte, r *model.ReadThrough, m mutation, stage *batchStage) error {
+	if s.userErased(r.UserID) {
+		return erasedOwnerErr(m)
+	}
 	slot := s.slotFor(r.UserID, m)
 	if slot == nil {
 		return ErrNotFound
@@ -1170,6 +1179,9 @@ func (s *Store) putLogValue(p *model.ProgressLog, user uint32, hasUser bool, exi
 		}
 	} else if !hasUser {
 		return ErrNotFound
+	}
+	if s.userErased(user) {
+		return erasedOwnerErr(m)
 	}
 	slot := s.slotFor(user, m)
 	if slot == nil {

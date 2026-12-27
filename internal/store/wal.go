@@ -669,7 +669,7 @@ func (s *Store) flushGroupLocked(batch []*commitReq, directBatch *batchCommit) i
 			reqBatch = directBatch
 		}
 		if reqBatch != nil {
-			if r.user == 0 {
+			if r.user == 0 || s.userErased(r.user) {
 				r.err = ErrNotFound
 				continue
 			}
@@ -680,14 +680,21 @@ func (s *Store) flushGroupLocked(batch []*commitReq, directBatch *batchCommit) i
 			}
 			if r.slot == nil && exists(r.user, len(s.libs)) {
 				slot := s.libs[r.user]
+				var erased bool
 				slot.stateMu.Lock()
-				if slot.state == stateHot {
+				if slot.erased {
+					erased = true
+				} else if slot.state == stateHot {
 					slot.pins++
 					slot.pinsAtomic.Store(slot.pins)
 					r.slot = slot
 					tempPinned = append(tempPinned, tempPin{idx: i, slot: slot})
 				}
 				slot.stateMu.Unlock()
+				if erased {
+					r.err = ErrNotFound
+					continue
+				}
 				if r.slot == nil {
 					r.err = errRetryPin
 					continue
@@ -906,16 +913,27 @@ func (s *Store) flushGroupLocked(batch []*commitReq, directBatch *batchCommit) i
 				continue
 			}
 			r.user = u
+			if r.user != 0 && s.userErased(r.user) {
+				r.err = ErrNotFound
+				continue
+			}
 			if r.user != 0 && r.slot == nil && exists(r.user, len(s.libs)) {
 				slot := s.libs[r.user]
+				var erased bool
 				slot.stateMu.Lock()
-				if slot.state == stateHot {
+				if slot.erased {
+					erased = true
+				} else if slot.state == stateHot {
 					slot.pins++
 					slot.pinsAtomic.Store(slot.pins)
 					r.slot = slot
 					tempPinned = append(tempPinned, tempPin{idx: i, slot: slot})
 				}
 				slot.stateMu.Unlock()
+				if erased {
+					r.err = ErrNotFound
+					continue
+				}
 				if r.slot == nil {
 					r.err = errRetryPin
 					continue
@@ -938,10 +956,15 @@ func (s *Store) flushGroupLocked(batch []*commitReq, directBatch *batchCommit) i
 		}
 		if r.err == nil {
 			rec := r.record
-			if r.op == opLog {
-				if p, ok := r.record.(*model.ProgressLog); ok {
-					rec = &logRecord{ProgressLog: *p, user: r.user}
+			switch v := r.record.(type) {
+			case *model.ProgressLog:
+				if r.op == opLog {
+					rec = &logRecord{ProgressLog: *v, user: r.user}
 				}
+			case *shareLinkPut:
+				rec = &v.link
+			case *shareLinkRegenerate:
+				rec = &v.result
 			}
 			next, err := encodeFrame(buf, r.op, rec, lsn+uint64(n))
 			// Encoded frames bound the additions to catalog arenas. Near the
@@ -1092,6 +1115,10 @@ func recordAllocationID(op byte, record any) *uint32 {
 		return &v.ID
 	case *model.AccessToken:
 		return &v.ID
+	case *shareLinkPut:
+		return &v.link.ID
+	case *model.ShareLink:
+		return &v.ID
 	case *model.ImportJob:
 		return &v.ID
 	case *smartShelfRecord:
@@ -1158,6 +1185,11 @@ func (s *Store) recordGroupAccesses(op byte, record any, user uint32, slot *user
 	case *model.AuthIdentity:
 		addID(opUser, v.UserID, false)
 		add(groupKey{op: opAuthIdentity, text: v.Provider, subject: v.SubjectID}, true)
+	case *authIdentityDelete:
+		add(groupKey{op: opAuthIdentity, text: v.provider, subject: v.subject}, true)
+		if old, ok := s.identities[identityKey{v.provider, v.subject}]; ok {
+			addID(opUser, old.UserID, false)
+		}
 	case *model.Session:
 		addID(opUser, v.UserID, false)
 		addID(opDeleteUserSessions, v.UserID, false)
@@ -1169,18 +1201,104 @@ func (s *Store) recordGroupAccesses(op byte, record any, user uint32, slot *user
 		} else {
 			add(groupKey{op: opSessionPut, hash: v.hash}, true)
 			if old, _, ok := s.session(v.hash); ok {
+				addID(opUser, old.UserID, false)
 				addID(opDeleteUserSessions, old.UserID, false)
 			}
 		}
 	case *model.AccessToken:
 		addID(opUser, v.UserID, false)
 		addID(opAccessToken, v.ID, true)
-		add(groupKey{op: opAccessToken, hash: v.TokenHash}, true)
-		if exists(v.ID, len(s.tokens)) {
+		if v.TokenHash != [32]byte{} {
+			add(groupKey{op: opAccessToken, hash: v.TokenHash}, true)
+		}
+		if exists(v.ID, len(s.tokens)) && s.tokens[v.ID] != nil && s.tokens[v.ID].TokenHash != [32]byte{} {
 			add(groupKey{op: opAccessToken, hash: s.tokens[v.ID].TokenHash}, true)
 		}
 	case *tokenRevocation:
+		addID(opUser, v.user, false)
 		addID(opAccessToken, v.id, true)
+	case *tokenScrub:
+		addID(opUser, v.user, false)
+		addID(opAccessToken, v.id, true)
+		if exists(v.id, len(s.tokens)) && s.tokens[v.id] != nil && s.tokens[v.id].TokenHash != [32]byte{} {
+			add(groupKey{op: opAccessToken, hash: s.tokens[v.id].TokenHash}, true)
+		}
+	case *shareLinkPut:
+		link := &v.link
+		addID(opUser, link.UserID, false)
+		addID(opDeleteShareLink, link.UserID, false)
+		add(groupKey{op: opShareLink, id: 0, sub: 1}, true) // global cap + shareLinkSeq sentinel
+		add(groupKey{op: opShareLink, id: link.UserID, sub: 2}, true)
+		addID(opShareLink, link.ID, true)
+		if link.TokenHash != [32]byte{} {
+			add(groupKey{op: opShareLink, hash: link.TokenHash}, true)
+		}
+		if oldHash, ok := s.shareLinksByID[link.ID]; ok && oldHash != [32]byte{} {
+			add(groupKey{op: opShareLink, hash: oldHash}, true)
+		}
+	case *model.ShareLink:
+		addID(opUser, v.UserID, false)
+		addID(opDeleteShareLink, v.UserID, false)
+		add(groupKey{op: opShareLink, id: 0, sub: 1}, true)
+		add(groupKey{op: opShareLink, id: v.UserID, sub: 2}, true)
+		addID(opShareLink, v.ID, true)
+		if v.TokenHash != [32]byte{} {
+			add(groupKey{op: opShareLink, hash: v.TokenHash}, true)
+		}
+		if oldHash, ok := s.shareLinksByID[v.ID]; ok && oldHash != [32]byte{} {
+			add(groupKey{op: opShareLink, hash: oldHash}, true)
+		}
+	case *shareLinkRegenerate:
+		addID(opUser, v.user, false)
+		addID(opDeleteShareLink, v.user, false)
+		add(groupKey{op: opShareLink, id: 0, sub: 1}, true)
+		add(groupKey{op: opShareLink, id: v.user, sub: 2}, true)
+		addID(opShareLink, v.id, true)
+		if v.newHash != [32]byte{} {
+			add(groupKey{op: opShareLink, hash: v.newHash}, true)
+		}
+		if oldHash, ok := s.shareLinksByID[v.id]; ok && oldHash != [32]byte{} {
+			add(groupKey{op: opShareLink, hash: oldHash}, true)
+		}
+	case *shareLinkDelete:
+		addID(opUser, v.user, false)
+		add(groupKey{op: opShareLink, id: 0, sub: 1}, true)
+		add(groupKey{op: opShareLink, id: v.user, sub: 2}, true)
+		if v.id == 0 {
+			addID(opDeleteShareLink, v.user, true)
+		} else {
+			addID(opShareLink, v.id, true)
+			if oldHash, ok := s.shareLinksByID[v.id]; ok && oldHash != [32]byte{} {
+				add(groupKey{op: opShareLink, hash: oldHash}, true)
+			}
+		}
+	case *userErase:
+		addID(opUser, v.user, true)
+		addID(opDeleteUserSessions, v.user, true)
+		addID(opDeleteShareLink, v.user, true)
+		add(groupKey{op: opShareLink, id: 0, sub: 1}, true)
+		add(groupKey{op: opShareLink, id: v.user, sub: 2}, true)
+		if exists(v.user, len(s.users)) {
+			old := s.users[v.user]
+			addKey(opUser, 0, old.Key)
+			addKey(opUser, 1, normalizeName(old.Handle))
+			addKey(opUser, 2, normalizeName(old.Email))
+		}
+		for _, k := range s.identitiesByUser[v.user] {
+			add(groupKey{op: opAuthIdentity, text: k.provider, subject: k.subject}, true)
+		}
+		for _, tid := range s.tokensByUser[v.user] {
+			addID(opAccessToken, tid, true)
+			if exists(tid, len(s.tokens)) && s.tokens[tid] != nil && s.tokens[tid].TokenHash != [32]byte{} {
+				add(groupKey{op: opAccessToken, hash: s.tokens[tid].TokenHash}, true)
+			}
+		}
+		for _, sid := range s.shareLinksByUser[v.user] {
+			addID(opShareLink, sid, true)
+			if hash, ok := s.shareLinksByID[sid]; ok && hash != [32]byte{} {
+				add(groupKey{op: opShareLink, hash: hash}, true)
+			}
+		}
 	case *model.UserBook:
 		addID(opBook, v.ID, true)
 		addID(opUser, v.UserID, false)
@@ -1208,12 +1326,15 @@ func (s *Store) recordGroupAccesses(op byte, record any, user uint32, slot *user
 		addID(opRead, v.ReadThroughID, false)
 		addID(opUser, user, false)
 	case *bookTextRecord:
+		addID(opUser, v.user, false)
 		addID(opBook, v.UserBookID, false)
 		addID(opUserBookText, v.UserBookID, true)
 	case *dnfReasonRecord:
+		addID(opUser, v.user, false)
 		addID(opRead, v.id, false)
 		addID(opReadThroughReason, v.id, true)
 	case *progressNoteRecord:
+		addID(opUser, v.user, false)
 		addID(opLog, v.id, false)
 		addID(opProgressNote, v.id, true)
 	case *shelfRecord:
@@ -1239,6 +1360,7 @@ func (s *Store) recordGroupAccesses(op byte, record any, user uint32, slot *user
 		addID(opUser, v.UserID, false)
 		addID(opImportJob, v.ID, true)
 	case *model.ImportRow:
+		addID(opUser, v.UserID, false)
 		addID(opImportJob, v.JobID, false)
 		addID(opWork, v.ResolvedWorkID, false)
 		addID(opEdition, v.ResolvedEditionID, false)

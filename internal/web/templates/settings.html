@@ -173,6 +173,7 @@
       <input name="label" type="text" required placeholder="Claude Desktop">
       <label class="check-row"><input type="checkbox" name="scopes" value="read" checked><span>Read</span></label>
       <label class="check-row"><input type="checkbox" name="scopes" value="write"><span>Write</span></label>
+      <label class="check-row"><input type="checkbox" name="scopes" value="share"><span>Share</span></label>
       <button class="btn btn-primary btn-sm" type="submit">Create token</button>
     </form>
     {{if .Tokens}}
@@ -205,6 +206,96 @@
     {{end}}
   </section>
 
+  <section class="card stack">
+    <h2>Public Share Links</h2>
+    <p class="small muted">Create optional, unlisted share cards for a yearly wrap, monthly wrap, or your favorite books. Reviews, private notes, content warnings, and DNF reasons are never shared. Wraps and favorites reflect your current reading list.</p>
+    {{if .NewShareURL}}
+      <div class="token-reveal" role="alert">
+        <strong>Copy your share link now ({{.NewShareLabel}}) — the secret URL will not be shown again:</strong>
+        <div class="row">
+          <code>{{.NewShareURL}}</code>
+          {{if not .StrictZeroJS}}<button type="button" class="btn btn-sm" data-copy="{{.NewShareURL}}">Copy</button>{{end}}
+        </div>
+      </div>
+    {{end}}
+    {{if .ShareBaseURLReady}}
+      <form method="post" action="/share" class="stack">
+        <input type="hidden" name="csrf" value="{{index .CSRF "share:create"}}">
+        <input type="hidden" name="action" value="create">
+        <div class="grid-2">
+          <div class="field">
+            <label for="sh-kind">Share kind</label>
+            <select id="sh-kind" name="kind">
+              <option value="wrap_year">Yearly Wrap</option>
+              <option value="wrap_month">Monthly Wrap</option>
+              <option value="favorites">Favorite Books</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="sh-title">Custom title (optional, max 80 chars)</label>
+            <input id="sh-title" name="title" type="text" maxlength="80" placeholder="My 2026 Reading Wrap">
+          </div>
+          <div class="field">
+            <label for="sh-year">Year (for wraps)</label>
+            <input id="sh-year" name="year" type="number" min="1" max="9999" value="{{.CurrentYear}}">
+          </div>
+          <div class="field">
+            <label for="sh-month">Month (1–12, for monthly wrap)</label>
+            <input id="sh-month" name="month" type="number" min="1" max="12" value="{{.CurrentMonth}}">
+          </div>
+          <div class="field">
+            <label for="sh-exp">Expires in days (optional)</label>
+            <input id="sh-exp" name="expires_days" type="number" min="0" max="3650" placeholder="Never">
+          </div>
+          <div class="field">
+            <label class="check-row"><input type="checkbox" name="show_handle" value="1"><span>Show @{{.User.Handle}} on share card</span></label>
+          </div>
+        </div>
+        <div>
+          <button class="btn btn-primary btn-sm" type="submit">Create share link</button>
+        </div>
+      </form>
+    {{else}}
+      <p class="small muted">Public share link creation is unavailable until the server is configured with a canonical <code>-base-url</code>.</p>
+    {{end}}
+    {{if .ShareLinks}}
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Title</th><th>Type</th><th>Handle</th><th>Created</th><th>Expires</th><th></th></tr>
+          </thead>
+          <tbody>
+            {{range .ShareLinks}}
+              <tr>
+                <td>{{.Label}}</td>
+                <td>{{.KindLabel}}</td>
+                <td>{{if .ShowHandle}}Shown{{else}}Hidden{{end}}</td>
+                <td>{{timeStr .CreatedAt}}</td>
+                <td>{{if .ExpiresAt}}{{timeStr .ExpiresAt}}{{else}}Never{{end}}</td>
+                <td class="row">
+                  {{if $.ShareBaseURLReady}}
+                    <form method="post" action="/share">
+                      <input type="hidden" name="csrf" value="{{index $.CSRF "share:regenerate"}}">
+                      <input type="hidden" name="action" value="regenerate">
+                      <input type="hidden" name="id" value="{{.ID}}">
+                      <button class="btn btn-sm" type="submit">Regenerate</button>
+                    </form>
+                  {{end}}
+                  <form method="post" action="/share">
+                    <input type="hidden" name="csrf" value="{{index $.CSRF "share:revoke"}}">
+                    <input type="hidden" name="action" value="revoke">
+                    <input type="hidden" name="id" value="{{.ID}}">
+                    <button class="btn btn-danger btn-sm" type="submit">Revoke</button>
+                  </form>
+                </td>
+              </tr>
+            {{end}}
+          </tbody>
+        </table>
+      </div>
+    {{end}}
+  </section>
+
   {{if .Providers}}
   <section class="card stack">
     <h2>Connected Accounts</h2>
@@ -224,13 +315,43 @@
   </section>
   {{end}}
 
-  <section class="card">
+  <section class="card stack">
     <h2>Export Your Library</h2>
-    <p class="small muted">Download your complete library, read-throughs, progress logs, reviews, and custom shelves anytime.</p>
+    <p class="small muted">Download your complete library, read-throughs, notes, progress logs, reviews, and custom shelves anytime.</p>
     <div class="row">
       <a class="btn btn-sm" href="/settings/export.json">Download JSON</a>
-      <a class="btn btn-sm" href="/settings/export.csv">Download CSV</a>
+      <a class="btn btn-sm" href="/settings/export.json?include_removed=1">Download JSON (incl. removed)</a>
+      <a class="btn btn-sm" href="/settings/export.csv">Download Books CSV</a>
+      <a class="btn btn-sm" href="/export/reads.csv">Download Reads CSV</a>
+      <a class="btn btn-sm" href="/export/notes.csv">Download Notes CSV</a>
     </div>
+  </section>
+
+  <section class="card stack">
+    <h2>Delete Account</h2>
+    <p class="small muted">Permanently erase your account, sessions, access tokens, share links, OAuth links, and private reading library. This action is irreversible.</p>
+    <form method="post" action="/settings/delete-account" class="stack">
+      <input type="hidden" name="csrf" value="{{index .CSRF "settings:delete-account"}}">
+      <input type="hidden" name="reauth_token" value="{{.DeleteReauthToken}}">
+      <div class="field">
+        <label for="del-handle">Type your handle (<code>{{.User.Handle}}</code>) to confirm</label>
+        <input id="del-handle" name="confirm_handle" type="text" required autocomplete="off">
+      </div>
+      {{if .HasPassword}}
+        <div class="field">
+          <label for="del-pw">Confirm current password</label>
+          <input id="del-pw" name="password" type="password" required autocomplete="current-password">
+        </div>
+      {{else}}
+        <label class="check-row">
+          <input type="checkbox" name="confirm_delete" value="1" required>
+          <span>I understand my account and private reading library will be permanently erased.</span>
+        </label>
+      {{end}}
+      <div>
+        <button class="btn btn-danger btn-sm" type="submit">Permanently delete account</button>
+      </div>
+    </form>
   </section>
 </div>
 {{end}}

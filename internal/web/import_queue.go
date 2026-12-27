@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -26,9 +27,10 @@ const (
 )
 
 var (
-	errImportQueueClosed = errors.New("import queue is shutting down")
-	errImportQueueFull   = errors.New("import queue is full")
-	errCSVTooLarge       = errors.New("CSV file exceeds size limit")
+	errImportQueueClosed  = errors.New("import queue is shutting down")
+	errImportQueueFull    = errors.New("import queue is full")
+	errImportQueueBlocked = errors.New("imports are disabled for this account")
+	errCSVTooLarge        = errors.New("CSV file exceeds size limit")
 )
 
 type importLiveState struct {
@@ -54,6 +56,7 @@ type importQueue struct {
 	dir       string
 	workers   int
 	now       func() time.Time
+	syncDir   func(string) error
 	tasks     chan importTask
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -67,6 +70,12 @@ type importQueue struct {
 	activeProgress map[uint32]importLiveState
 	userActive     map[uint32]uint32 // userID -> jobID (0 means slot reserved before job creation)
 	userTaskCount  map[uint32]int    // userID -> queued or running tasks
+	blockedUsers   map[uint32]bool
+	userReserving  map[uint32]int
+	userRunning    map[uint32]int
+	userCancels    map[uint32]map[uint32]context.CancelFunc
+	userSeenJobs   map[uint32]map[uint32]struct{}
+	userDone       *sync.Cond
 }
 
 func defaultImportDir() string {
@@ -95,13 +104,20 @@ func newImportQueue(st *store.Store, cat *catalog.Catalog, dir string, workers, 
 		dir:            dir,
 		workers:        workers,
 		now:            now,
+		syncDir:        syncImportDir,
 		tasks:          make(chan importTask, queueSize),
 		ctx:            ctx,
 		cancel:         cancel,
 		activeProgress: make(map[uint32]importLiveState),
 		userActive:     make(map[uint32]uint32),
 		userTaskCount:  make(map[uint32]int),
+		blockedUsers:   make(map[uint32]bool),
+		userReserving:  make(map[uint32]int),
+		userRunning:    make(map[uint32]int),
+		userCancels:    make(map[uint32]map[uint32]context.CancelFunc),
+		userSeenJobs:   make(map[uint32]map[uint32]struct{}),
 	}
+	q.userDone = sync.NewCond(&q.mu)
 	return q, nil
 }
 
@@ -164,13 +180,14 @@ func (q *importQueue) stageCSVFromReader(jobID uint32, r io.Reader, maxBytes int
 func (q *importQueue) tryReserveUser(userID uint32) (existingJobID uint32, ok bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if q.closed {
+	if q.closed || q.blockedUsers[userID] {
 		return 0, false
 	}
 	if id, exists := q.userActive[userID]; exists {
 		return id, false
 	}
 	q.userActive[userID] = 0
+	q.userReserving[userID]++
 	return 0, true
 }
 
@@ -180,16 +197,134 @@ func (q *importQueue) releaseUser(userID, expectedJobID uint32) {
 	if id, exists := q.userActive[userID]; exists && id == expectedJobID {
 		delete(q.userActive, userID)
 	}
+	if expectedJobID == 0 && q.userReserving[userID] > 0 {
+		q.userReserving[userID]--
+		if q.userReserving[userID] == 0 {
+			delete(q.userReserving, userID)
+		}
+		q.userDone.Broadcast()
+	}
+}
+
+func (q *importQueue) recordSeenJob(userID, jobID uint32) {
+	if q == nil || userID == 0 || jobID == 0 {
+		return
+	}
+	q.mu.Lock()
+	q.recordSeenJobLocked(userID, jobID)
+	q.mu.Unlock()
+}
+
+func (q *importQueue) recordSeenJobLocked(userID, jobID uint32) {
+	if userID == 0 || jobID == 0 {
+		return
+	}
+	seen := q.userSeenJobs[userID]
+	if seen == nil {
+		seen = make(map[uint32]struct{})
+		q.userSeenJobs[userID] = seen
+	}
+	seen[jobID] = struct{}{}
+}
+
+func (q *importQueue) forgetSeenJob(userID, jobID uint32) {
+	if q == nil || userID == 0 || jobID == 0 {
+		return
+	}
+	q.mu.Lock()
+	if !q.blockedUsers[userID] {
+		q.forgetSeenJobLocked(userID, jobID)
+	}
+	q.mu.Unlock()
+}
+
+func (q *importQueue) forgetSeenJobLocked(userID, jobID uint32) {
+	seen := q.userSeenJobs[userID]
+	if seen == nil {
+		return
+	}
+	delete(seen, jobID)
+	if len(seen) == 0 {
+		delete(q.userSeenJobs, userID)
+	}
+}
+
+func (q *importQueue) syncDirFn(dir string) error {
+	if q != nil && q.syncDir != nil {
+		return q.syncDir(dir)
+	}
+	return syncImportDir(dir)
+}
+
+func (q *importQueue) removeJobFiles(jobID uint32, csvPath string) error {
+	var errs []error
+	removedAny := false
+	tryRemove := func(path string) {
+		if path == "" {
+			return
+		}
+		if err := os.Remove(path); err == nil {
+			removedAny = true
+		} else if !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, err)
+		}
+	}
+	tryRemove(csvPath)
+	if q != nil && q.dir != "" && jobID != 0 {
+		defaultCSV := q.csvPath(jobID)
+		if defaultCSV != csvPath {
+			tryRemove(defaultCSV)
+		}
+		entries, err := os.ReadDir(q.dir)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				errs = append(errs, fmt.Errorf("read import dir: %w", err))
+			}
+		} else {
+			prefix := fmt.Sprintf(".job-%d-", jobID)
+			for _, entry := range entries {
+				name := entry.Name()
+				if strings.HasPrefix(name, prefix) && strings.HasSuffix(name, ".tmp") {
+					tryRemove(filepath.Join(q.dir, name))
+				}
+			}
+		}
+		if removedAny {
+			if err := q.syncDirFn(q.dir); err != nil && !errors.Is(err, os.ErrNotExist) {
+				errs = append(errs, fmt.Errorf("sync import dir: %w", err))
+			}
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func (q *importQueue) enqueueReserved(task importTask) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	// Always record the staged job ID BEFORE releasing the reservation — including
+	// on rejected enqueues (closed, blocked, or full) — so a concurrent
+	// CancelAndPurgeUser waiting on userReserving observes and purges it.
+	q.recordSeenJobLocked(task.userID, task.jobID)
+	defer func() {
+		if q.userReserving[task.userID] > 0 {
+			q.userReserving[task.userID]--
+			if q.userReserving[task.userID] == 0 {
+				delete(q.userReserving, task.userID)
+			}
+			q.userDone.Broadcast()
+		}
+	}()
 	if q.closed {
 		if id, exists := q.userActive[task.userID]; exists && id == 0 {
 			delete(q.userActive, task.userID)
 		}
 		return errImportQueueClosed
+	}
+	if q.blockedUsers[task.userID] {
+		if id, exists := q.userActive[task.userID]; exists && id == 0 {
+			delete(q.userActive, task.userID)
+		}
+		return errImportQueueBlocked
 	}
 	select {
 	case q.tasks <- task:
@@ -203,6 +338,122 @@ func (q *importQueue) enqueueReserved(task importTask) error {
 		}
 		return errImportQueueFull
 	}
+}
+
+func (q *importQueue) isUserBlocked(userID uint32) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.blockedUsers[userID]
+}
+
+// UnblockUser clears the import admission block for userID when an account
+// erasure is aborted before commit and no pending unpurged jobs remain.
+func (q *importQueue) UnblockUser(userID uint32) {
+	if q == nil || userID == 0 {
+		return
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(q.userSeenJobs[userID]) > 0 {
+		return
+	}
+	delete(q.blockedUsers, userID)
+}
+
+// CancelAndPurgeUser blocks new import admissions for userID, cancels any active
+// import context for userID, waits for active workers and in-flight staging
+// reservations for userID to drain, and durably removes staged CSV and temp
+// files for the user's jobs. Any non-ErrNotExist cleanup error is returned and
+// pending job IDs and blocked state are retained so cleanup can be retried
+// before confirming account erasure. Callers MUST invoke this OUTSIDE
+// service.lockUser.
+func (q *importQueue) CancelAndPurgeUser(userID uint32, jobIDs []uint32) error {
+	if q == nil || userID == 0 {
+		return nil
+	}
+	q.mu.Lock()
+	q.blockedUsers[userID] = true
+	for _, cancel := range q.userCancels[userID] {
+		cancel()
+	}
+	for q.userRunning[userID] > 0 || q.userReserving[userID] > 0 {
+		q.userDone.Wait()
+	}
+	for _, id := range jobIDs {
+		q.recordSeenJobLocked(userID, id)
+	}
+	purgeSet := make(map[uint32]struct{}, len(q.userSeenJobs[userID]))
+	for id := range q.userSeenJobs[userID] {
+		if id != 0 {
+			purgeSet[id] = struct{}{}
+		}
+	}
+	q.mu.Unlock()
+
+	if len(purgeSet) == 0 || q.dir == "" {
+		q.mu.Lock()
+		for id := range purgeSet {
+			q.forgetSeenJobLocked(userID, id)
+		}
+		q.mu.Unlock()
+		return nil
+	}
+	var errs []error
+	removedAny := false
+	for id := range purgeSet {
+		if err := os.Remove(q.csvPath(id)); err == nil {
+			removedAny = true
+		} else if !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, fmt.Errorf("remove staged csv for job %d: %w", id, err))
+		}
+	}
+	entries, err := os.ReadDir(q.dir)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, fmt.Errorf("read import dir: %w", err))
+		}
+	} else {
+		for _, entry := range entries {
+			name := entry.Name()
+			if !strings.HasPrefix(name, ".job-") || !strings.HasSuffix(name, ".tmp") {
+				continue
+			}
+			for id := range purgeSet {
+				prefix := fmt.Sprintf(".job-%d-", id)
+				if strings.HasPrefix(name, prefix) {
+					if err := os.Remove(filepath.Join(q.dir, name)); err == nil {
+						removedAny = true
+					} else if !errors.Is(err, os.ErrNotExist) {
+						errs = append(errs, fmt.Errorf("remove temp import file %q: %w", name, err))
+					}
+					break
+				}
+			}
+		}
+	}
+	if removedAny {
+		if err := q.syncDirFn(q.dir); err != nil && !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, fmt.Errorf("sync import dir: %w", err))
+		}
+	}
+	if len(errs) > 0 {
+		// Retain userSeenJobs[userID] and blockedUsers[userID] so cleanup can be retried.
+		return errors.Join(errs...)
+	}
+	q.mu.Lock()
+	for id := range purgeSet {
+		q.forgetSeenJobLocked(userID, id)
+	}
+	q.mu.Unlock()
+	return nil
+}
+
+func syncImportDir(dir string) error {
+	f, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	return errors.Join(f.Sync(), f.Close())
 }
 
 func (q *importQueue) status(jobID uint32) (queuePos int, live importLiveState) {
@@ -220,13 +471,21 @@ func (q *importQueue) status(jobID uint32) (queuePos int, live importLiveState) 
 func (q *importQueue) worker() {
 	defer q.wg.Done()
 	for task := range q.tasks {
-		if q.ctx.Err() != nil {
-			q.clearTask(task)
+		taskCtx, ok := q.startTask(task)
+		if !ok {
+			if q.isUserBlocked(task.userID) {
+				csvPath := task.csvPath
+				if csvPath == "" && task.jobID != 0 {
+					csvPath = q.csvPath(task.jobID)
+				}
+				if csvPath != "" {
+					_ = os.Remove(csvPath)
+				}
+			}
 			continue
 		}
-		q.markRunning(task)
-		q.runTask(task)
-		q.clearTask(task)
+		csvRemoved := q.runTaskWithContext(taskCtx, task)
+		q.finishTask(task, csvRemoved)
 	}
 }
 
@@ -241,6 +500,55 @@ func (q *importQueue) markRunning(task importTask) {
 		st.Total = task.unresolvedTotal
 	}
 	q.activeProgress[task.jobID] = st
+}
+
+func (q *importQueue) startTask(task importTask) (context.Context, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.ctx.Err() != nil || q.blockedUsers[task.userID] {
+		q.clearTaskLocked(task)
+		return nil, false
+	}
+	if idx := slices.Index(q.pendingOrder, task.jobID); idx >= 0 {
+		q.pendingOrder = slices.Delete(q.pendingOrder, idx, idx+1)
+	}
+	st := importLiveState{Running: true}
+	if task.rematch {
+		st.Total = task.unresolvedTotal
+	}
+	q.activeProgress[task.jobID] = st
+	taskCtx, cancel := context.WithCancel(q.ctx)
+	if q.userCancels[task.userID] == nil {
+		q.userCancels[task.userID] = make(map[uint32]context.CancelFunc)
+	}
+	q.userCancels[task.userID][task.jobID] = cancel
+	q.userRunning[task.userID]++
+	return taskCtx, true
+}
+
+func (q *importQueue) finishTask(task importTask, csvRemoved bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if cancels := q.userCancels[task.userID]; cancels != nil {
+		if cancel, ok := cancels[task.jobID]; ok {
+			cancel()
+			delete(cancels, task.jobID)
+		}
+		if len(cancels) == 0 {
+			delete(q.userCancels, task.userID)
+		}
+	}
+	if q.userRunning[task.userID] > 0 {
+		q.userRunning[task.userID]--
+		if q.userRunning[task.userID] == 0 {
+			delete(q.userRunning, task.userID)
+		}
+	}
+	if csvRemoved && !q.blockedUsers[task.userID] {
+		q.forgetSeenJobLocked(task.userID, task.jobID)
+	}
+	q.clearTaskLocked(task)
+	q.userDone.Broadcast()
 }
 
 func (q *importQueue) updateProgress(jobID uint32, p catalog.ImportProgress) {
@@ -272,6 +580,10 @@ func (q *importQueue) updateRematchProgress(jobID, processed, total uint32, p ca
 func (q *importQueue) clearTask(task importTask) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	q.clearTaskLocked(task)
+}
+
+func (q *importQueue) clearTaskLocked(task importTask) {
 	if idx := slices.Index(q.pendingOrder, task.jobID); idx >= 0 {
 		q.pendingOrder = slices.Delete(q.pendingOrder, idx, idx+1)
 	}
@@ -287,14 +599,18 @@ func (q *importQueue) clearTask(task importTask) {
 }
 
 func (q *importQueue) runTask(task importTask) {
+	_ = q.runTaskWithContext(q.ctx, task)
+}
+
+func (q *importQueue) runTaskWithContext(ctx context.Context, task importTask) (csvRemoved bool) {
 	if task.rematch {
 		var processed uint32
 		rematchProgress := func(p catalog.ImportProgress) {
 			processed++
 			q.updateRematchProgress(task.jobID, processed, task.unresolvedTotal, p)
 		}
-		_, _ = q.cat.ReRunImportReview(q.ctx, task.userID, task.jobID, rematchProgress)
-		return
+		_, _ = q.cat.ReRunImportReview(ctx, task.userID, task.jobID, rematchProgress)
+		return true
 	}
 	onProgress := func(p catalog.ImportProgress) {
 		q.updateProgress(task.jobID, p)
@@ -306,32 +622,48 @@ func (q *importQueue) runTask(task importTask) {
 	f, err := os.Open(csvPath)
 	if err != nil {
 		_ = q.failJob(task.userID, task.jobID, err.Error())
-		return
+		return errors.Is(err, os.ErrNotExist)
 	}
 	defer func() { _ = f.Close() }()
-	job, err := q.cat.RunImportForJob(q.ctx, task.userID, task.jobID, f, onProgress)
+	job, err := q.cat.RunImportForJob(ctx, task.userID, task.jobID, f, onProgress)
 	if err == nil {
 		if job.Status == model.ImportCompleted || job.Status == model.ImportNeedsReview || job.Status == model.ImportFailed {
-			_ = os.Remove(csvPath)
+			if rmErr := os.Remove(csvPath); rmErr == nil || errors.Is(rmErr, os.ErrNotExist) {
+				return true
+			}
 		}
-		return
+		return false
+	}
+	if errors.Is(err, store.ErrNotFound) {
+		if rmErr := os.Remove(csvPath); rmErr == nil || errors.Is(rmErr, os.ErrNotExist) {
+			return true
+		}
+		return false
 	}
 	if errors.Is(err, context.Canceled) {
-		// Job never started before shutdown or was canceled; preserve staged CSV.
-		return
+		if q.isUserBlocked(task.userID) {
+			if rmErr := os.Remove(csvPath); rmErr == nil || errors.Is(rmErr, os.ErrNotExist) {
+				return true
+			}
+		}
+		// Otherwise job was canceled by server shutdown; preserve staged CSV for recovery.
+		return false
 	}
 	if errors.Is(err, store.ErrConflict) {
 		q.handleConflict(task, csvPath)
-		return
+		return false
 	}
 	if job.ID == 0 {
 		// Hydration/store/lookup error before job started (including raw I/O errors); preserve staged CSV for recovery.
-		return
+		return false
 	}
 	// Only remove the staged CSV once a terminal status is durably persisted in the store.
 	if q.failJob(task.userID, task.jobID, err.Error()) == nil && !errors.Is(err, store.ErrCorrupt) && !errors.Is(err, os.ErrClosed) {
-		_ = os.Remove(csvPath)
+		if rmErr := os.Remove(csvPath); rmErr == nil || errors.Is(rmErr, os.ErrNotExist) {
+			return true
+		}
 	}
+	return false
 }
 
 func (q *importQueue) recountJob(userID uint32, job *model.ImportJob) error {
@@ -499,6 +831,7 @@ func (q *importQueue) recoverPendingImports() error {
 		}
 		q.userTaskCount[task.userID]++
 		q.pendingOrder = append(q.pendingOrder, task.jobID)
+		q.recordSeenJobLocked(task.userID, task.jobID)
 	}
 	q.feederWG.Add(1)
 	q.mu.Unlock()

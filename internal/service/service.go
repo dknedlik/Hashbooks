@@ -5,6 +5,7 @@ import (
 	"errors"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"hashbooks/internal/model"
@@ -37,6 +38,7 @@ type Service struct {
 	hashSem   chan struct{}
 	totpMu    sync.Mutex
 	totpSteps map[uint32]int64
+	handleRev atomic.Uint64
 	// Serialize service-level read/modify/write sequences independently of store locks.
 	users  [512]sync.Mutex
 	signup sync.Mutex
@@ -88,9 +90,13 @@ func (s *Service) lockUser(id uint32) func() {
 
 func (s *Service) now() time.Time { return s.opts.Now().UTC() }
 
+// HandleRevision returns a monotonically increasing revision bumped whenever
+// any user handle changes via UpdateProfile (used for share-card cache keying).
+func (s *Service) HandleRevision() uint64 { return s.handleRev.Load() }
+
 func (s *Service) user(id uint32) (model.User, error) {
 	u, ok := s.st.GetUser(id)
-	if !ok {
+	if !ok || u.Erased {
 		return model.User{}, ErrNotFound
 	}
 	return u, nil

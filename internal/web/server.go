@@ -52,6 +52,9 @@ const (
 	stagedLinkTTL       = 2 * time.Minute
 	maxStagedLinks      = 2048
 	oneTimeTokenTTL     = 5 * time.Minute
+	deleteReauthTTL     = 10 * time.Minute
+	maxDeleteReauth     = 2048
+	freshSessionMaxAge  = 15 * time.Minute
 	maxRateLimitEntries = 8192
 )
 
@@ -95,7 +98,8 @@ type Server struct {
 	htmlCSP       string
 	strictHTMLCSP string
 
-	imports *importQueue
+	imports    *importQueue
+	shareCards *shareCardCache
 
 	oauthKey  [32]byte
 	appleJWKS appleJWKSCache
@@ -112,8 +116,16 @@ type Server struct {
 	tokFlashMu sync.Mutex
 	tokFlash   map[string]oneTimeToken
 
-	genLimit  *ipLimiter
-	authLimit *ipLimiter
+	deleteReauthMu sync.Mutex
+	deleteReauth   map[string]deleteReauthProof
+
+	deleteInFlightMu sync.Mutex
+	deleteInFlight   map[uint32]int
+
+	genLimit       *ipLimiter
+	authLimit      *ipLimiter
+	shareLimit     *ipLimiter
+	shareCardLimit *ipLimiter
 }
 
 type staticAsset struct {
@@ -250,6 +262,7 @@ type stagedOAuthLink struct {
 }
 
 type pendingTOTP struct {
+	userID  uint32
 	secret  []byte
 	uri     string
 	base32  string
@@ -257,10 +270,17 @@ type pendingTOTP struct {
 }
 
 type oneTimeToken struct {
+	kind    string // "token" or "share"
 	userID  uint32
 	label   string
 	raw     string
 	expires time.Time
+}
+
+type deleteReauthProof struct {
+	userID      uint32
+	sessionHash [32]byte
+	expires     time.Time
 }
 
 type rateBucket struct {
@@ -396,15 +416,20 @@ func New(st *store.Store, svc *service.Service, cat *catalog.Catalog, mcpSrv *mc
 		staticAssets:    assets,
 		htmlCSP:         buildCSP(opts),
 		strictHTMLCSP:   buildCSPWithPrefix(strictZeroJSCSPPrefix, opts),
+		shareCards:      newShareCardCache(),
 		oauthKey:        oauthKey,
 		oauth2FAPending: make(map[string]pendingOAuth2FA),
 		stagedLinks:     make(map[string]stagedOAuthLink),
 		totpPending:     make(map[[32]byte]pendingTOTP),
 		tokFlash:        make(map[string]oneTimeToken),
+		deleteReauth:    make(map[string]deleteReauthProof),
+		deleteInFlight:  make(map[uint32]int),
 	}
 	if !opts.DisableRateLimit {
 		s.genLimit = newIPLimiter(20, 60, opts.Now)
 		s.authLimit = newIPLimiter(2, 10, opts.Now)
+		s.shareLimit = newIPLimiter(5, 20, opts.Now)
+		s.shareCardLimit = newIPLimiter(1, 5, opts.Now)
 	}
 	hadExplicitImportDir := opts.ImportDir != ""
 	importDir := opts.ImportDir
@@ -550,6 +575,12 @@ func (s *Server) parseTemplates() error {
 		dedentTemplateSet(t)
 		s.pages[name] = t
 	}
+	shareTmpl, err := template.New("share.html").Funcs(funcs).ParseFS(templateFS, "templates/share.html")
+	if err != nil {
+		return fmt.Errorf("parse template share.html: %w", err)
+	}
+	dedentTemplateSet(shareTmpl)
+	s.pages["share.html"] = shareTmpl
 	return nil
 }
 
@@ -627,6 +658,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /settings/shelves/delete", s.handleShelfDelete)
 	s.mux.HandleFunc("POST /settings/tokens/create", s.handleTokenCreate)
 	s.mux.HandleFunc("POST /settings/tokens/revoke", s.handleTokenRevoke)
+	s.mux.HandleFunc("POST /share", s.handleSharePost)
+	s.mux.HandleFunc("POST /settings/delete-account", s.handleSettingsDeleteAccount)
 	s.mux.HandleFunc("POST /settings/link/{provider}", s.handleOAuthLinkStart)
 	s.mux.HandleFunc("GET /settings/link/complete", s.handleOAuthLinkCompleteGet)
 	s.mux.HandleFunc("POST /settings/link/complete", s.handleOAuthLinkCompletePost)
@@ -638,6 +671,13 @@ func (s *Server) registerRoutes() {
 
 // ServeHTTP applies global security headers, body limits, and rate limiting before routing.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// Public share cards (/s, /s/*) are strictly isolated BEFORE cookie inspection,
+	// general rate limiting, or mux routing.
+	if r.URL.Path == "/s" || strings.HasPrefix(r.URL.Path, "/s/") {
+		s.servePublicShare(w, r)
+		return
+	}
+
 	csp := s.htmlCSP
 	if s.isStrictZeroJS(r) {
 		csp = s.strictHTMLCSP
@@ -988,22 +1028,33 @@ func (s *Server) tokFlashCookieName() string {
 	return "__Host-hb_newtok"
 }
 
-func (s *Server) storeOneTimeToken(w http.ResponseWriter, userID uint32, label, raw string) {
+func (s *Server) shareFlashCookieName() string {
+	if s.opts.InsecureHTTP {
+		return "hb_newshare"
+	}
+	return "__Host-hb_newshare"
+}
+
+func (s *Server) storeOneTimeFlash(w http.ResponseWriter, cookieName, kind string, userID uint32, label, raw string) {
 	id, err := randomURLString(16)
 	if err != nil {
 		return
 	}
 	now := s.now()
 	s.tokFlashMu.Lock()
+	if u, ok := s.st.GetUser(userID); !ok || u.Erased {
+		s.tokFlashMu.Unlock()
+		return
+	}
 	for k, v := range s.tokFlash {
 		if now.After(v.expires) {
 			delete(s.tokFlash, k)
 		}
 	}
-	s.tokFlash[id] = oneTimeToken{userID: userID, label: label, raw: raw, expires: now.Add(oneTimeTokenTTL)}
+	s.tokFlash[id] = oneTimeToken{kind: kind, userID: userID, label: label, raw: raw, expires: now.Add(oneTimeTokenTTL)}
 	s.tokFlashMu.Unlock()
 	http.SetCookie(w, &http.Cookie{
-		Name:     s.tokFlashCookieName(),
+		Name:     cookieName,
 		Value:    id,
 		Path:     "/",
 		MaxAge:   int(oneTimeTokenTTL.Seconds()),
@@ -1013,14 +1064,13 @@ func (s *Server) storeOneTimeToken(w http.ResponseWriter, userID uint32, label, 
 	})
 }
 
-func (s *Server) popOneTimeToken(w http.ResponseWriter, r *http.Request, userID uint32) (label, raw string) {
-	name := s.tokFlashCookieName()
-	c, err := r.Cookie(name)
+func (s *Server) popOneTimeFlash(w http.ResponseWriter, r *http.Request, cookieName, kind string, userID uint32) (label, raw string) {
+	c, err := r.Cookie(cookieName)
 	if err != nil || c.Value == "" {
 		return "", ""
 	}
 	http.SetCookie(w, &http.Cookie{
-		Name:     name,
+		Name:     cookieName,
 		Value:    "",
 		Path:     "/",
 		MaxAge:   -1,
@@ -1032,10 +1082,152 @@ func (s *Server) popOneTimeToken(w http.ResponseWriter, r *http.Request, userID 
 	tok, ok := s.tokFlash[c.Value]
 	delete(s.tokFlash, c.Value)
 	s.tokFlashMu.Unlock()
-	if !ok || tok.userID != userID || s.now().After(tok.expires) {
+	if !ok || tok.kind != kind || tok.userID != userID || s.now().After(tok.expires) {
 		return "", ""
 	}
 	return tok.label, tok.raw
+}
+
+func (s *Server) storeOneTimeToken(w http.ResponseWriter, userID uint32, label, raw string) {
+	s.storeOneTimeFlash(w, s.tokFlashCookieName(), "token", userID, label, raw)
+}
+
+func (s *Server) popOneTimeToken(w http.ResponseWriter, r *http.Request, userID uint32) (label, raw string) {
+	return s.popOneTimeFlash(w, r, s.tokFlashCookieName(), "token", userID)
+}
+
+func (s *Server) storeOneTimeShareURL(w http.ResponseWriter, userID uint32, label, rawURL string) {
+	s.storeOneTimeFlash(w, s.shareFlashCookieName(), "share", userID, label, rawURL)
+}
+
+func (s *Server) popOneTimeShareURL(w http.ResponseWriter, r *http.Request, userID uint32) (label, rawURL string) {
+	return s.popOneTimeFlash(w, r, s.shareFlashCookieName(), "share", userID)
+}
+
+func (s *Server) issueDeleteReauthToken(userID uint32, sessHash [32]byte) string {
+	tok, err := randomURLString(24)
+	if err != nil {
+		return ""
+	}
+	now := s.now()
+	s.deleteReauthMu.Lock()
+	defer s.deleteReauthMu.Unlock()
+	if u, ok := s.st.GetUser(userID); !ok || u.Erased {
+		return ""
+	}
+	if len(s.deleteReauth) >= maxDeleteReauth {
+		for k, v := range s.deleteReauth {
+			if now.After(v.expires) {
+				delete(s.deleteReauth, k)
+			}
+		}
+		if len(s.deleteReauth) >= maxDeleteReauth {
+			var oldestKey string
+			var oldestExp time.Time
+			for k, v := range s.deleteReauth {
+				if oldestKey == "" || v.expires.Before(oldestExp) {
+					oldestKey, oldestExp = k, v.expires
+				}
+			}
+			delete(s.deleteReauth, oldestKey)
+		}
+	}
+	s.deleteReauth[tok] = deleteReauthProof{
+		userID:      userID,
+		sessionHash: sessHash,
+		expires:     now.Add(deleteReauthTTL),
+	}
+	return tok
+}
+
+func (s *Server) consumeDeleteReauthToken(tok string, userID uint32, sessHash [32]byte) bool {
+	tok = strings.TrimSpace(tok)
+	if tok == "" {
+		return false
+	}
+	now := s.now()
+	s.deleteReauthMu.Lock()
+	proof, ok := s.deleteReauth[tok]
+	if ok && (proof.userID == userID || now.After(proof.expires)) {
+		delete(s.deleteReauth, tok)
+	}
+	s.deleteReauthMu.Unlock()
+	if !ok || now.After(proof.expires) {
+		return false
+	}
+	return proof.userID == userID && subtle.ConstantTimeCompare(proof.sessionHash[:], sessHash[:]) == 1
+}
+
+func (s *Server) beginDeleteAccount(userID uint32) {
+	s.deleteInFlightMu.Lock()
+	s.deleteInFlight[userID]++
+	s.deleteInFlightMu.Unlock()
+}
+
+func (s *Server) endDeleteAccount(userID uint32, unblockIfSole bool) {
+	s.deleteInFlightMu.Lock()
+	defer s.deleteInFlightMu.Unlock()
+	remaining := s.deleteInFlight[userID] - 1
+	if remaining <= 0 {
+		delete(s.deleteInFlight, userID)
+		remaining = 0
+	} else {
+		s.deleteInFlight[userID] = remaining
+	}
+	if unblockIfSole && remaining == 0 {
+		if u, ok := s.st.GetUser(userID); ok && !u.Erased {
+			s.imports.UnblockUser(userID)
+		}
+	}
+}
+
+// purgeUserTransientState removes all in-memory transient auth/flash/share-card
+// entries belonging to userID (called on account erasure).
+func (s *Server) purgeUserTransientState(userID uint32) {
+	if userID == 0 {
+		return
+	}
+	s.totpMu.Lock()
+	for k, v := range s.totpPending {
+		if v.userID == userID {
+			delete(s.totpPending, k)
+		}
+	}
+	s.totpMu.Unlock()
+
+	s.oauth2FAMu.Lock()
+	for k, v := range s.oauth2FAPending {
+		if v.userID == userID {
+			delete(s.oauth2FAPending, k)
+		}
+	}
+	s.oauth2FAMu.Unlock()
+
+	s.stagedLinksMu.Lock()
+	for k, v := range s.stagedLinks {
+		if v.expectedUserID == userID {
+			delete(s.stagedLinks, k)
+		}
+	}
+	s.stagedLinksMu.Unlock()
+
+	s.tokFlashMu.Lock()
+	for k, v := range s.tokFlash {
+		if v.userID == userID {
+			delete(s.tokFlash, k)
+		}
+	}
+	s.tokFlashMu.Unlock()
+
+	s.deleteReauthMu.Lock()
+	for k, v := range s.deleteReauth {
+		if v.userID == userID {
+			delete(s.deleteReauth, k)
+		}
+	}
+	s.deleteReauthMu.Unlock()
+
+	s.shareCards.purgeUser(userID)
 }
 
 func (s *Server) noJSCookieName() string {

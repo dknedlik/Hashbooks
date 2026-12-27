@@ -145,6 +145,7 @@ func (s *Store) putEdition(op byte, e *model.Edition, m mutation) error {
 		}
 		s.editionContribs[e.ID] = e.Contributors
 	}
+	s.catalogRev.Add(1)
 	s.applied(m)
 	s.catalogMu.Unlock()
 	if searchChanged {

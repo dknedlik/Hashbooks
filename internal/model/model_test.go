@@ -367,3 +367,102 @@ func TestValidBooksSortAndSmartShelfValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestPhase4AccountModels(t *testing.T) {
+	if ScopeShare != 4 {
+		t.Fatalf("ScopeShare = %d, want 4", ScopeShare)
+	}
+	if !IsReservedHandle("~deleted-1") || !IsReservedHandle(" ~DELETED-42 ") {
+		t.Fatal("IsReservedHandle rejected reserved prefix")
+	}
+	if IsReservedHandle("deleted-1") || IsReservedHandle("alice") {
+		t.Fatal("IsReservedHandle flagged normal handle")
+	}
+	if got := ErasedHandle(7); got != "~deleted-7" {
+		t.Fatalf("ErasedHandle(7) = %q, want ~deleted-7", got)
+	}
+
+	// AccessToken ScopeShare + scrubbed tombstone validation.
+	hash := [32]byte{1}
+	validTokens := []AccessToken{
+		{UserID: 1, TokenHash: hash, Scopes: ScopeShare},
+		{UserID: 1, TokenHash: hash, Scopes: ScopeRead | ScopeWrite | ScopeShare},
+		{UserID: 1, Scopes: ScopeRead, RevokedAt: 100}, // scrubbed tombstone
+	}
+	for _, tok := range validTokens {
+		if err := tok.Validate(); err != nil {
+			t.Errorf("AccessToken %+v rejected: %v", tok, err)
+		}
+	}
+	invalidTokens := []AccessToken{
+		{UserID: 1, TokenHash: hash, Scopes: 1 << 3},                       // unknown scope bit
+		{UserID: 1, Scopes: ScopeRead},                                     // zero hash, not revoked
+		{UserID: 1, Scopes: ScopeRead, RevokedAt: 100, Label: "still-set"}, // zero hash with label
+		{UserID: 1, Scopes: ScopeRead, RevokedAt: 100, LastUsedAt: 50},     // zero hash with last_used
+	}
+	for _, tok := range invalidTokens {
+		if err := tok.Validate(); err == nil {
+			t.Errorf("AccessToken %+v accepted, want error", tok)
+		}
+	}
+
+	// User erased validation.
+	erasedOK := User{Key: "usr_1", Handle: ErasedHandle(1), Erased: true, ErasedAt: 1000}
+	if err := erasedOK.Validate(); err != nil {
+		t.Fatalf("valid erased user rejected: %v", err)
+	}
+	invalidUsers := []User{
+		{Key: "u", Handle: "a", Erased: false, ErasedAt: 10},
+		{Key: "u", Handle: "a", Erased: true, ErasedAt: -1},
+		{Key: "u", Handle: "~deleted-1", Erased: true, ErasedAt: 1, Email: "a@b.c"},
+		{Key: "u", Handle: "~deleted-1", Erased: true, ErasedAt: 1, EmailVerified: true},
+		{Key: "u", Handle: "~deleted-1", Erased: true, ErasedAt: 1, DisplayName: "Alice"},
+		{Key: "u", Handle: "~deleted-1", Erased: true, ErasedAt: 1, PasswordHash: []byte{1}},
+		{Key: "u", Handle: "~deleted-1", Erased: true, ErasedAt: 1, TOTPSecretEnc: []byte{1}},
+		{Key: "u", Handle: "~deleted-1", Erased: true, ErasedAt: 1, YearlyGoals: []YearlyGoal{{Year: 2025, Books: 12}}},
+	}
+	for _, u := range invalidUsers {
+		if err := u.Validate(); err == nil {
+			t.Errorf("invalid User %+v accepted, want error", u)
+		}
+	}
+
+	// ShareKind & ShareLink validation.
+	if ShareKind(0).Valid() || !ShareKindWrapYear.Valid() || !ShareKindWrapMonth.Valid() || !ShareKindFavorites.Valid() || ShareKind(4).Valid() {
+		t.Fatal("ShareKind.Valid() mismatch")
+	}
+	if ShareKindWrapYear.String() != "wrap_year" || ShareKindWrapMonth.String() != "wrap_month" || ShareKindFavorites.String() != "favorites" {
+		t.Fatal("ShareKind.String() mismatch")
+	}
+	validLinks := []ShareLink{
+		{UserID: 1, TokenHash: hash, Kind: ShareKindWrapYear, Year: 2025, Title: "My 2025", CreatedAt: 100, Rev: 1},
+		{UserID: 1, TokenHash: hash, Kind: ShareKindWrapMonth, Year: 2025, Month: 12, CreatedAt: 100, ExpiresAt: 200, Rev: 2},
+		{UserID: 1, TokenHash: hash, Kind: ShareKindFavorites, Title: strings.Repeat("x", MaxShareTitleBytes), ShowHandle: true, CreatedAt: 100, Rev: 1},
+	}
+	for _, l := range validLinks {
+		if err := l.Validate(); err != nil {
+			t.Errorf("ShareLink %+v rejected: %v", l, err)
+		}
+	}
+	invalidLinks := []ShareLink{
+		{UserID: 0, TokenHash: hash, Kind: ShareKindFavorites, Rev: 1},
+		{UserID: 1, Kind: ShareKindFavorites, Rev: 1},
+		{UserID: 1, TokenHash: hash, Kind: ShareKind(0), Rev: 1},
+		{UserID: 1, TokenHash: hash, Kind: ShareKind(4), Rev: 1},
+		{UserID: 1, TokenHash: hash, Kind: ShareKindFavorites, Rev: 0},
+		{UserID: 1, TokenHash: hash, Kind: ShareKindFavorites, Title: strings.Repeat("x", MaxShareTitleBytes+1), Rev: 1},
+		{UserID: 1, TokenHash: hash, Kind: ShareKindFavorites, CreatedAt: -1, Rev: 1},
+		{UserID: 1, TokenHash: hash, Kind: ShareKindFavorites, CreatedAt: 100, ExpiresAt: 100, Rev: 1},
+		{UserID: 1, TokenHash: hash, Kind: ShareKindWrapYear, Year: 0, Rev: 1},
+		{UserID: 1, TokenHash: hash, Kind: ShareKindWrapYear, Year: 2025, Month: 1, Rev: 1},
+		{UserID: 1, TokenHash: hash, Kind: ShareKindWrapMonth, Year: 2025, Month: 0, Rev: 1},
+		{UserID: 1, TokenHash: hash, Kind: ShareKindWrapMonth, Year: 2025, Month: 13, Rev: 1},
+		{UserID: 1, TokenHash: hash, Kind: ShareKindFavorites, Year: 2025, Rev: 1},
+		{UserID: 1, TokenHash: hash, Kind: ShareKindFavorites, Month: 1, Rev: 1},
+	}
+	for _, l := range invalidLinks {
+		if err := l.Validate(); err == nil {
+			t.Errorf("ShareLink %+v accepted, want error", l)
+		}
+	}
+}

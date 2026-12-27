@@ -3,10 +3,12 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -225,6 +227,15 @@ func TestCLIOfflineCompact(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "Compaction complete:") || !strings.Contains(out.String(), "-> 0 bytes") {
 		t.Fatalf("unexpected compact output:\n%s", out.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"compact", "-force", "-data", dataDir}, &out, &errBuf); code != 0 {
+		t.Fatalf("compact -force on idle WAL exit=%d stderr=%s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "Compaction complete:") || !strings.Contains(out.String(), "WAL 0 -> 0 bytes") {
+		t.Fatalf("unexpected compact -force output:\n%s", out.String())
 	}
 
 	out.Reset()
@@ -792,5 +803,80 @@ func TestCLIServeEvictionFlagsAndInspectV2(t *testing.T) {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("startup log missing %q:\n%s", want, out.String())
 		}
+	}
+}
+
+func TestAdminCompactForceOnIdleWAL(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "data")
+	sockPath := shortTempSock(t)
+	st, err := store.Open(dataDir, store.Options{})
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	if _, err := st.PutWork(model.Work{Key: "w:1", Title: "Dune"}); err != nil {
+		t.Fatalf("put work: %v", err)
+	}
+	if err := st.Compact(); err != nil {
+		t.Fatalf("initial compact: %v", err)
+	}
+	if got := st.WALBytes(); got != 0 {
+		t.Fatalf("expected idle WAL (0 bytes) before forced compact, got %d", got)
+	}
+	wantLSN := st.LSN()
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+	adminSrv, err := startAdminServer(sockPath, dataDir, st, logger)
+	if err != nil {
+		t.Fatalf("startAdminServer: %v", err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = adminSrv.Close(ctx)
+	}()
+
+	reqBody, err := json.Marshal(adminCompactRequest{DataDir: dataDir})
+	if err != nil {
+		t.Fatalf("marshal compact request: %v", err)
+	}
+	client := newUnixHTTPClient(sockPath)
+	defer client.CloseIdleConnections()
+
+	resp, err := client.Post("http://unix/compact?force=1", "application/json", bytes.NewReader(reqBody))
+	if err != nil {
+		t.Fatalf("POST /compact?force=1: %v", err)
+	}
+	raw, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read /compact?force=1 response: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /compact?force=1 status=%d body=%s, want 200", resp.StatusCode, string(raw))
+	}
+	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+		t.Fatalf("POST /compact?force=1 Content-Type=%q, want application/json", ct)
+	}
+	var got adminCompactResponse
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("unmarshal /compact?force=1 response %q: %v", string(raw), err)
+	}
+	if got.LSN != wantLSN || got.WALBytesBefore != 0 || got.WALBytesAfter != 0 {
+		t.Fatalf("unexpected /compact?force=1 summary: %+v (want LSN=%d WAL 0->0)", got, wantLSN)
+	}
+	if !strings.Contains(logBuf.String(), "force=true") {
+		t.Errorf("expected compaction log to contain force=true, got:\n%s", logBuf.String())
+	}
+
+	// CLI `compact -force` against the live admin socket succeeds on the idle WAL.
+	var out, errBuf bytes.Buffer
+	if code := run([]string{"compact", "-force", "-data", dataDir, "-admin-sock", sockPath}, &out, &errBuf); code != 0 {
+		t.Fatalf("online compact -force exit=%d stderr=%s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "Compaction complete (online):") || !strings.Contains(out.String(), "WAL 0 -> 0 bytes") {
+		t.Fatalf("unexpected online compact -force output:\n%s", out.String())
 	}
 }

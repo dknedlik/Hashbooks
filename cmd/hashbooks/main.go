@@ -372,6 +372,7 @@ func runServeContext(ctx context.Context, args []string, stdout, stderr io.Write
 		}
 	}()
 	mcpSrv := mcp.New(svc, cat)
+	mcpSrv.SetBaseURL(strings.TrimSpace(*baseURL))
 	webSrv, err := web.New(st, svc, cat, mcpSrv, web.Options{
 		InsecureHTTP:     *insecureHTTP,
 		BaseURL:          strings.TrimSpace(*baseURL),
@@ -558,6 +559,7 @@ func runCompact(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	dataDir := fs.String("data", envString("HB_DATA", "PZ_DATA", "./data"), "Store directory to compact")
 	adminSockFlag := fs.String("admin-sock", envString("HB_ADMIN_SOCK", "", ""), "Unix socket path of running server (default <data>/admin.sock, \"none\" for offline only)")
+	force := fs.Bool("force", false, "Force full compaction even on an idle WAL and report generation GC errors")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -568,9 +570,13 @@ func runCompact(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
+	endpoint := "/compact"
+	if *force {
+		endpoint = "/compact?force=1"
+	}
 	adminSock := resolveAdminSock(*dataDir, *adminSockFlag)
 	var liveResp adminCompactResponse
-	reached, err := tryAdminPost(adminSock, "/compact", adminCompactRequest{DataDir: absData}, &liveResp)
+	reached, err := tryAdminPost(adminSock, endpoint, adminCompactRequest{DataDir: absData}, &liveResp)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "error running online compaction: %v\n", err)
 		return 1
@@ -587,7 +593,12 @@ func runCompact(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	walBefore := st.WALBytes()
-	compactErr := st.Compact()
+	var compactErr error
+	if *force {
+		compactErr = st.CompactForce()
+	} else {
+		compactErr = st.Compact()
+	}
 	lsn := st.LSN()
 	walAfter := st.WALBytes()
 	closeErr := st.Close()

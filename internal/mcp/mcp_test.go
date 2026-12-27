@@ -372,7 +372,7 @@ func TestProtocolLifecycleAndErrors(t *testing.T) {
 		t.Fatalf("ping resp = %+v result=%s", resp, resp.Result)
 	}
 
-	// tools/list -> exact 24 canonical tools and no admin/secret tools.
+	// tools/list -> exact 27 canonical tools and no admin/secret/erasure tools.
 	resp = e.rpc(t, e.aliceRO, map[string]any{"jsonrpc": "2.0", "id": 10, "method": "tools/list"})
 	var listOut struct {
 		Tools []struct {
@@ -385,6 +385,7 @@ func TestProtocolLifecycleAndErrors(t *testing.T) {
 		"add_book", "update_book", "remove_book", "restore_book", "bulk_edit_books", "start_reread", "change_edition",
 		"log_progress", "add_note", "update_read_through", "finish_book", "mark_dnf",
 		"rate_and_review", "manage_shelves", "save_smart_shelf", "delete_smart_shelf", "update_goals",
+		"list_share_links", "create_share_link", "revoke_share_link",
 	}
 	if len(listOut.Tools) != len(wantTools) {
 		t.Fatalf("tools/list count = %d, want %d", len(listOut.Tools), len(wantTools))
@@ -396,6 +397,11 @@ func TestProtocolLifecycleAndErrors(t *testing.T) {
 	for _, name := range wantTools {
 		if !gotSet[name] {
 			t.Fatalf("tools/list missing expected tool %q", name)
+		}
+	}
+	for _, forbidden := range []string{"erase_account", "delete_account", "purge_account", "regenerate_share_link"} {
+		if gotSet[forbidden] {
+			t.Fatalf("tools/list exposed forbidden tool %q", forbidden)
 		}
 	}
 }
@@ -432,7 +438,7 @@ func TestAuthScopesRevocationAndLSN(t *testing.T) {
 		t.Fatalf("store LSN changed on read-only calls: before=%d after=%d", lsnBefore, got)
 	}
 
-	// Read-only token blocked with -32003 on all 17 write tools.
+	// Read-only token blocked with -32003 on all 17 write tools and all 3 share tools.
 	writeCalls := []struct {
 		name string
 		args map[string]any
@@ -455,7 +461,30 @@ func TestAuthScopesRevocationAndLSN(t *testing.T) {
 		{"delete_smart_shelf", map[string]any{"id": 1}},
 		{"update_goals", map[string]any{"goals": []any{}}},
 	}
-	for _, tc := range writeCalls {
+	shareCalls := []struct {
+		name string
+		args map[string]any
+	}{
+		{"list_share_links", map[string]any{}},
+		{"create_share_link", map[string]any{"kind": "favorites"}},
+		{"revoke_share_link", map[string]any{"id": 1}},
+	}
+	readCalls := []struct {
+		name string
+		args map[string]any
+	}{
+		{"get_reading_profile", map[string]any{}},
+		{"list_books", map[string]any{}},
+		{"get_book", map[string]any{"work_id": e.work1.ID}},
+		{"get_journal", map[string]any{}},
+		{"search_catalog", map[string]any{"query": "Harbor"}},
+		{"list_smart_shelves", map[string]any{}},
+		{"list_notes", map[string]any{}},
+	}
+	for _, tc := range append(append([]struct {
+		name string
+		args map[string]any
+	}{}, writeCalls...), shareCalls...) {
 		resp := e.rpc(t, e.aliceRO, map[string]any{
 			"jsonrpc": "2.0", "id": 1, "method": "tools/call",
 			"params": map[string]any{"name": tc.name, "arguments": tc.args},
@@ -472,7 +501,7 @@ func TestAuthScopesRevocationAndLSN(t *testing.T) {
 		t.Fatalf("revoked token status = %d, want 401", rec.Code)
 	}
 
-	// Write-only token allowed on lifecycle and write tools, blocked with -32003 on all 7 read tools.
+	// Write-only token allowed on lifecycle and write tools, blocked with -32003 on all 7 read tools and all 3 share tools.
 	aliceWO, _ := check2(e.svc.CreateAccessToken(e.alice.ID, "wo", model.ScopeWrite))(t)
 	if resp := e.rpc(t, aliceWO, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{}}); resp.Error != nil {
 		t.Fatalf("WO initialize failed: %+v", resp.Error)
@@ -489,24 +518,52 @@ func TestAuthScopesRevocationAndLSN(t *testing.T) {
 	if res := e.callTool(t, aliceWO, "add_book", map[string]any{"work_id": e.work1.ID}); res.IsError {
 		t.Fatalf("WO add_book failed: %s", res.Content[0].Text)
 	}
-	for _, tc := range []struct {
+	for _, tc := range append(append([]struct {
 		name string
 		args map[string]any
-	}{
-		{"get_reading_profile", map[string]any{}},
-		{"list_books", map[string]any{}},
-		{"get_book", map[string]any{"work_id": e.work1.ID}},
-		{"get_journal", map[string]any{}},
-		{"search_catalog", map[string]any{"query": "Harbor"}},
-		{"list_smart_shelves", map[string]any{}},
-		{"list_notes", map[string]any{}},
-	} {
+	}{}, readCalls...), shareCalls...) {
 		resp := e.rpc(t, aliceWO, map[string]any{
 			"jsonrpc": "2.0", "id": 4, "method": "tools/call",
 			"params": map[string]any{"name": tc.name, "arguments": tc.args},
 		})
 		if resp.Error == nil || resp.Error.Code != -32003 {
 			t.Fatalf("WO token calling %s got %+v, want -32003", tc.name, resp)
+		}
+	}
+
+	// Share-only token allowed on lifecycle and all 3 share tools, blocked with -32003 on all 7 read and 17 write tools.
+	e.srv.SetBaseURL("https://books.example.com")
+	aliceShare, _ := check2(e.svc.CreateAccessToken(e.alice.ID, "share", model.ScopeShare))(t)
+	if resp := e.rpc(t, aliceShare, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{}}); resp.Error != nil {
+		t.Fatalf("Share initialize failed: %+v", resp.Error)
+	}
+	if resp := e.rpc(t, aliceShare, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "ping"}); resp.Error != nil {
+		t.Fatalf("Share ping failed: %+v", resp.Error)
+	}
+	if res := e.callTool(t, aliceShare, "list_share_links", nil); res.IsError {
+		t.Fatalf("Share list_share_links failed: %s", res.Content[0].Text)
+	}
+	created := e.callTool(t, aliceShare, "create_share_link", map[string]any{"kind": "favorites"})
+	if created.IsError {
+		t.Fatalf("Share create_share_link failed: %s", created.Content[0].Text)
+	}
+	var createdOut struct {
+		ID uint32 `json:"id"`
+	}
+	noErr(t, json.Unmarshal(created.StructuredContent, &createdOut))
+	if res := e.callTool(t, aliceShare, "revoke_share_link", map[string]any{"id": createdOut.ID}); res.IsError {
+		t.Fatalf("Share revoke_share_link failed: %s", res.Content[0].Text)
+	}
+	for _, tc := range append(append([]struct {
+		name string
+		args map[string]any
+	}{}, readCalls...), writeCalls...) {
+		resp := e.rpc(t, aliceShare, map[string]any{
+			"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+			"params": map[string]any{"name": tc.name, "arguments": tc.args},
+		})
+		if resp.Error == nil || resp.Error.Code != -32003 {
+			t.Fatalf("Share token calling %s got %+v, want -32003", tc.name, resp)
 		}
 	}
 }
@@ -2702,3 +2759,321 @@ func TestPhase3Slice3CMCP(t *testing.T) {
 
 func ptrBool(b bool) *bool                   { return &b }
 func ptrRating(r model.Rating) *model.Rating { return &r }
+
+func TestPhase4Slice4CShareToolsAndBaseURL(t *testing.T) {
+	e := newEnv(t, nil)
+	aliceShare, _ := check2(e.svc.CreateAccessToken(e.alice.ID, "alice-share", model.ScopeShare))(t)
+	bobShare, _ := check2(e.svc.CreateAccessToken(e.bob.ID, "bob-share", model.ScopeShare))(t)
+
+	// Missing BaseURL must fail with tool error and NO r.Host fallback or persisted link.
+	reqBody := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"create_share_link","arguments":{"kind":"favorites"}}}`)
+	req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(reqBody))
+	req.Host = "evil.example.com"
+	req.Header.Set("Authorization", "Bearer "+aliceShare)
+	rec := httptest.NewRecorder()
+	e.srv.ServeHTTP(rec, req)
+	assertSecurityHeaders(t, rec)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("missing BaseURL HTTP %d: %s", rec.Code, rec.Body.String())
+	}
+	var noBaseResp rpcResp
+	noErr(t, json.Unmarshal(rec.Body.Bytes(), &noBaseResp))
+	if noBaseResp.Error != nil {
+		t.Fatalf("missing BaseURL returned RPC error %+v, want tool error", noBaseResp.Error)
+	}
+	var noBaseRes callRes
+	noErr(t, json.Unmarshal(noBaseResp.Result, &noBaseRes))
+	if !noBaseRes.IsError {
+		t.Fatalf("missing BaseURL unexpectedly succeeded: %s", noBaseResp.Result)
+	}
+	if strings.Contains(noBaseResp.ResultString(), "evil.example.com") {
+		t.Fatalf("missing BaseURL fell back to r.Host: %s", noBaseResp.Result)
+	}
+	if links := check(e.svc.ListShareLinks(e.alice.ID))(t); len(links) != 0 {
+		t.Fatalf("expected 0 share links when BaseURL unset, got %d", len(links))
+	}
+
+	// Invalid BaseURL strings must leave BaseURL cleared.
+	for _, bad := range []string{
+		"", "   ", "not-a-url", "javascript:alert(1)", "ftp://books.example.com",
+		"https://user:pass@books.example.com", "https://books.example.com?x=1", "https://books.example.com#frag",
+	} {
+		e.srv.SetBaseURL(bad)
+		res := e.callTool(t, aliceShare, "create_share_link", map[string]any{"kind": "favorites"})
+		if !res.IsError {
+			t.Fatalf("SetBaseURL(%q) unexpectedly allowed create_share_link: %s", bad, res.StructuredContent)
+		}
+	}
+
+	// Valid canonical BaseURL is normalized (lowercase scheme, trimmed trailing slashes).
+	e.srv.SetBaseURL("  HTTPS://Books.Example.com/// ")
+
+	// Validation errors -> -32602.
+	for _, args := range []map[string]any{
+		{"kind": "invalid"},
+		{"kind": "wrap_year"},
+		{"kind": "wrap_year", "year": 2025, "month": 1},
+		{"kind": "wrap_year", "year": -1},
+		{"kind": "wrap_year", "year": 10000},
+		{"kind": "wrap_month", "year": 2025},
+		{"kind": "wrap_month", "year": 2025, "month": 13},
+		{"kind": "favorites", "year": 2025},
+		{"kind": "favorites", "month": 3},
+		{"kind": "favorites", "title": strings.Repeat("a", model.MaxShareTitleBytes+1)},
+		{"kind": "favorites", "title": "bad\ntitle"},
+		{"kind": "favorites", "expires_at": -5},
+	} {
+		resp := e.rpc(t, aliceShare, map[string]any{
+			"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+			"params": map[string]any{"name": "create_share_link", "arguments": args},
+		})
+		if resp.Error == nil || resp.Error.Code != -32602 {
+			t.Fatalf("create_share_link(%+v) got %+v, want -32602", args, resp)
+		}
+	}
+
+	// Create wrap_year, wrap_month, and favorites share links.
+	exp := e.now.Add(24 * time.Hour).Unix()
+	createCases := []struct {
+		args      map[string]any
+		wantKind  string
+		wantYear  float64
+		wantMonth float64
+		wantTitle string
+		wantShow  bool
+		wantExp   float64
+	}{
+		{
+			args:      map[string]any{"kind": "wrap_year", "year": 2025, "title": "  My 2025  ", "show_handle": true, "expires_at": exp},
+			wantKind:  "wrap_year",
+			wantYear:  2025,
+			wantTitle: "My 2025",
+			wantShow:  true,
+			wantExp:   float64(exp),
+		},
+		{
+			args:      map[string]any{"kind": "wrap_month", "year": 2026, "month": 4},
+			wantKind:  "wrap_month",
+			wantYear:  2026,
+			wantMonth: 4,
+		},
+		{
+			args:     map[string]any{"kind": "favorites", "title": "All-time"},
+			wantKind: "favorites",
+		},
+	}
+	var ids []uint32
+	var rawTokens []string
+	for _, tc := range createCases {
+		res := e.callTool(t, aliceShare, "create_share_link", tc.args)
+		if res.IsError {
+			t.Fatalf("create_share_link(%+v) failed: %s", tc.args, res.Content[0].Text)
+		}
+		var out map[string]any
+		noErr(t, json.Unmarshal(res.StructuredContent, &out))
+		rawURL, ok := out["url"].(string)
+		if !ok || !strings.HasPrefix(rawURL, "https://Books.Example.com/s/") {
+			t.Fatalf("unexpected share url %q in %+v", rawURL, out)
+		}
+		tok := strings.TrimPrefix(rawURL, "https://Books.Example.com/s/")
+		if strings.Contains(string(res.StructuredContent), "token_hash") {
+			t.Fatalf("create_share_link leaked token_hash: %s", res.StructuredContent)
+		}
+		if _, hasToken := out["token"]; hasToken {
+			t.Fatalf("create_share_link duplicated raw token field: %s", res.StructuredContent)
+		}
+		if _, hasUserID := out["user_id"]; hasUserID {
+			t.Fatalf("create_share_link leaked user_id: %s", res.StructuredContent)
+		}
+		if got := strings.Count(string(res.StructuredContent), rawURL); got != 1 {
+			t.Fatalf("structuredContent contains raw URL %d times, want 1", got)
+		}
+		if _, ok := e.svc.ResolveShareLink(tok); !ok {
+			t.Fatalf("created share token %q failed ResolveShareLink", tok)
+		}
+		if out["kind"] != tc.wantKind || out["year"] != tc.wantYear || out["month"] != tc.wantMonth {
+			t.Fatalf("unexpected create metadata: %+v", out)
+		}
+		if tc.wantTitle != "" && out["title"] != tc.wantTitle {
+			t.Fatalf("title = %v, want %q", out["title"], tc.wantTitle)
+		}
+		if out["show_handle"] != tc.wantShow || out["expires_at"] != tc.wantExp {
+			t.Fatalf("show_handle/expires_at mismatch: %+v", out)
+		}
+		ids = append(ids, uint32(out["id"].(float64)))
+		rawTokens = append(rawTokens, tok)
+	}
+
+	// list_share_links is read-only (no LSN bump) and returns exact metadata fields only.
+	lsnBefore := e.st.LSN()
+	listRes := e.callTool(t, aliceShare, "list_share_links", nil)
+	if listRes.IsError {
+		t.Fatalf("list_share_links failed: %s", listRes.Content[0].Text)
+	}
+	if got := e.st.LSN(); got != lsnBefore {
+		t.Fatalf("list_share_links bumped LSN: before=%d after=%d", lsnBefore, got)
+	}
+	rawList := string(listRes.StructuredContent)
+	if strings.Contains(rawList, "token_hash") || strings.Contains(rawList, "/s/") {
+		t.Fatalf("list_share_links leaked secret/URL: %s", rawList)
+	}
+	for _, tok := range rawTokens {
+		if strings.Contains(rawList, tok) {
+			t.Fatalf("list_share_links leaked raw token %q", tok)
+		}
+	}
+	var listOut struct {
+		ShareLinks []map[string]any `json:"share_links"`
+	}
+	noErr(t, json.Unmarshal(listRes.StructuredContent, &listOut))
+	if len(listOut.ShareLinks) != 3 {
+		t.Fatalf("list_share_links count = %d, want 3", len(listOut.ShareLinks))
+	}
+	wantKeys := []string{"id", "kind", "year", "month", "title", "show_handle", "created_at", "expires_at", "rev"}
+	for _, item := range listOut.ShareLinks {
+		if len(item) != len(wantKeys) {
+			t.Fatalf("share link metadata keys = %+v, want exact %v", item, wantKeys)
+		}
+		for _, k := range wantKeys {
+			if _, ok := item[k]; !ok {
+				t.Fatalf("share link metadata missing key %q: %+v", k, item)
+			}
+		}
+	}
+
+	// Cross-user isolation: Bob sees 0 links and cannot revoke Alice's link.
+	bobList := e.callTool(t, bobShare, "list_share_links", nil)
+	var bobListOut struct {
+		ShareLinks []map[string]any `json:"share_links"`
+	}
+	noErr(t, json.Unmarshal(bobList.StructuredContent, &bobListOut))
+	if len(bobListOut.ShareLinks) != 0 {
+		t.Fatalf("Bob saw Alice's share links: %+v", bobListOut.ShareLinks)
+	}
+	if res := e.callTool(t, bobShare, "revoke_share_link", map[string]any{"id": ids[0]}); !res.IsError {
+		t.Fatalf("Bob revoked Alice's share link: %s", res.StructuredContent)
+	}
+
+	// revoke_share_link rejects id == 0 with -32602.
+	resp := e.rpc(t, aliceShare, map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+		"params": map[string]any{"name": "revoke_share_link", "arguments": map[string]any{"id": 0}},
+	})
+	if resp.Error == nil || resp.Error.Code != -32602 {
+		t.Fatalf("revoke_share_link(0) got %+v, want -32602", resp)
+	}
+
+	// Revoke Alice's first share link -> minimal ack {ok: true, id}.
+	revRes := e.callTool(t, aliceShare, "revoke_share_link", map[string]any{"id": ids[0]})
+	if revRes.IsError {
+		t.Fatalf("revoke_share_link failed: %s", revRes.Content[0].Text)
+	}
+	var revOut map[string]any
+	noErr(t, json.Unmarshal(revRes.StructuredContent, &revOut))
+	if len(revOut) != 2 || revOut["ok"] != true || uint32(revOut["id"].(float64)) != ids[0] {
+		t.Fatalf("unexpected revoke ack: %+v", revOut)
+	}
+	if _, ok := e.svc.ResolveShareLink(rawTokens[0]); ok {
+		t.Fatal("revoked share link still resolves")
+	}
+}
+
+func (r rpcResp) ResultString() string { return string(r.Result) }
+
+func TestBatchMidBatchRevocationAndErasure(t *testing.T) {
+	cases := []struct {
+		name   string
+		action func(e *env, tokID uint32)
+	}{
+		{
+			name: "mid_batch_revocation",
+			action: func(e *env, tokID uint32) {
+				if err := e.svc.RevokeAccessToken(e.alice.ID, tokID); err != nil {
+					t.Errorf("RevokeAccessToken: %v", err)
+				}
+			},
+		},
+		{
+			name: "mid_batch_erasure",
+			action: func(e *env, _ uint32) {
+				if err := e.svc.EraseAccount(e.alice.ID); err != nil {
+					t.Errorf("EraseAccount: %v", err)
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				e     *env
+				tokID uint32
+				once  sync.Once
+			)
+			olHandler := func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/isbn/9780316769488.json" {
+					once.Do(func() { tc.action(e, tokID) })
+				}
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/isbn/9780316769488.json":
+					_, _ = w.Write([]byte(`{"key":"/books/OL999M","title":"Remote Echo","works":[{"key":"/works/OL888W"}],"isbn_13":["9780316769488"],"number_of_pages":210,"publish_date":"2023"}`))
+				case "/works/OL888W.json":
+					_, _ = w.Write([]byte(`{"key":"/works/OL888W","title":"Remote Echo","authors":[{"author":{"key":"/authors/OL777A"}}],"subjects":["science fiction"]}`))
+				case "/authors/OL777A.json":
+					_, _ = w.Write([]byte(`{"name":"A. Remote"}`))
+				default:
+					http.NotFound(w, r)
+				}
+			}
+			e = newEnv(t, olHandler)
+			e.srv.SetBaseURL("https://books.example.com")
+			allTok, tokMeta := check2(e.svc.CreateAccessToken(e.alice.ID, "all", model.ScopeRead|model.ScopeWrite|model.ScopeShare))(t)
+			tokID = tokMeta.ID
+
+			batch := []map[string]any{
+				{
+					"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+					"params": map[string]any{"name": "add_book", "arguments": map[string]any{"isbn": "9780316769488"}},
+				},
+				{
+					"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+					"params": map[string]any{"name": "create_share_link", "arguments": map[string]any{"kind": "favorites"}},
+				},
+				{
+					"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+					"params": map[string]any{"name": "list_share_links", "arguments": map[string]any{}},
+				},
+				{
+					"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+					"params": map[string]any{"name": "list_books", "arguments": map[string]any{}},
+				},
+			}
+			body, err := json.Marshal(batch)
+			noErr(t, err)
+			rec := e.doRaw(t, http.MethodPost, "Bearer "+allTok, body)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("batch HTTP %d: %s", rec.Code, rec.Body.String())
+			}
+			var resps []rpcResp
+			noErr(t, json.Unmarshal(rec.Body.Bytes(), &resps))
+			if len(resps) != 4 {
+				t.Fatalf("batch response len = %d, want 4", len(resps))
+			}
+			for _, idx := range []int{1, 2, 3} {
+				if resps[idx].Error == nil || resps[idx].Error.Code != -32001 {
+					t.Fatalf("batch call id=%s got %+v, want auth error -32001", resps[idx].ID, resps[idx])
+				}
+			}
+			if tc.name == "mid_batch_revocation" {
+				if links := check(e.svc.ListShareLinks(e.alice.ID))(t); len(links) != 0 {
+					t.Fatalf("create_share_link executed after mid-batch revocation: %+v", links)
+				}
+			} else {
+				if _, err := e.svc.ListShareLinks(e.alice.ID); err == nil {
+					t.Fatal("expected erased user ListShareLinks error")
+				}
+			}
+		})
+	}
+}

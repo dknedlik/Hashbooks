@@ -792,7 +792,9 @@ func TestImportQueueRejectionPreservesCSVUntilFailurePersisted(t *testing.T) {
 		t.Fatalf("expected staged CSV for persisted ImportFailed job %d to be removed, stat err=%v", failedJob.ID, err)
 	}
 
-	// Part 2: PutImportJob persistence failure -> staged CSV must be preserved on disk.
+	// Part 2: PutImportJob persistence failure -> abortRejectedImport still deletes
+	// the staged CSV (and any .tmp files) so rejected uploads cannot leak PII on disk
+	// during concurrent account erasure; restart recovery handles pending jobs without CSVs.
 	pendingJob, err := st.PutImportJob(u.ID, model.ImportJob{
 		UserID:    u.ID,
 		Source:    model.ImportGoodreadsCSV,
@@ -803,7 +805,11 @@ func TestImportQueueRejectionPreservesCSVUntilFailurePersisted(t *testing.T) {
 		t.Fatal(err)
 	}
 	pendingCSV := filepath.Join(importDir, fmt.Sprintf("job-%d.csv", pendingJob.ID))
+	pendingTmp := filepath.Join(importDir, fmt.Sprintf(".job-%d-part.tmp", pendingJob.ID))
 	if err := os.WriteFile(pendingCSV, []byte(csvBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pendingTmp, []byte("partial"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.Close(); err != nil {
@@ -812,12 +818,11 @@ func TestImportQueueRejectionPreservesCSVUntilFailurePersisted(t *testing.T) {
 	if err := srv.abortRejectedImport(u.ID, pendingJob, pendingCSV); err == nil {
 		t.Fatal("expected abortRejectedImport to fail on closed store")
 	}
-	gotCSV, err := os.ReadFile(pendingCSV)
-	if err != nil {
-		t.Fatalf("staged CSV %q was removed despite PutImportJob failure: %v", pendingCSV, err)
+	if _, err := os.Stat(pendingCSV); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected staged CSV %q to be deleted despite PutImportJob failure, stat err=%v", pendingCSV, err)
 	}
-	if string(gotCSV) != csvBody {
-		t.Fatalf("staged CSV contents mutated: got %q, want %q", gotCSV, csvBody)
+	if _, err := os.Stat(pendingTmp); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected staged temp file %q to be deleted despite PutImportJob failure, stat err=%v", pendingTmp, err)
 	}
 
 	// Reopen store and confirm the job is still pending for restart recovery.

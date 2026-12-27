@@ -430,7 +430,7 @@ func (s *Server) handleOAuthCallback(w http.ResponseWriter, r *http.Request) {
 
 	// Enforce TOTP MFA for existing OAuth-linked accounts before issuing a session.
 	if existingID, found := s.st.FindAuthIdentity(profile.Provider, profile.SubjectID); found {
-		if fullUser, ok := s.st.GetUser(existingID.UserID); ok && len(fullUser.TOTPSecretEnc) != 0 {
+		if fullUser, ok := s.st.GetUser(existingID.UserID); ok && !fullUser.Erased && len(fullUser.TOTPSecretEnc) != 0 {
 			nonce, err := s.storePendingOAuth2FA(fullUser.ID)
 			if err != nil {
 				s.renderError(w, r, http.StatusInternalServerError, "Could not start two-factor verification.")
@@ -451,7 +451,7 @@ func (s *Server) handleOAuthCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Defense in depth in case TOTP was enrolled concurrently.
-	if fullUser, ok := s.st.GetUser(res.User.ID); ok && len(fullUser.TOTPSecretEnc) != 0 {
+	if fullUser, ok := s.st.GetUser(res.User.ID); ok && !fullUser.Erased && len(fullUser.TOTPSecretEnc) != 0 {
 		_ = s.svc.Logout(res.SessionToken)
 		nonce, err := s.storePendingOAuth2FA(fullUser.ID)
 		if err != nil {
@@ -473,6 +473,9 @@ func (s *Server) storePendingOAuth2FA(userID uint32) (string, error) {
 	now := s.now()
 	s.oauth2FAMu.Lock()
 	defer s.oauth2FAMu.Unlock()
+	if u, ok := s.st.GetUser(userID); !ok || u.Erased {
+		return "", service.ErrNotFound
+	}
 	if len(s.oauth2FAPending) >= maxPendingOAuth2FA {
 		for k, v := range s.oauth2FAPending {
 			if now.After(v.expires) {
@@ -502,6 +505,9 @@ func (s *Server) stageOAuthLink(entry stagedOAuthLink) (string, error) {
 	now := s.now()
 	s.stagedLinksMu.Lock()
 	defer s.stagedLinksMu.Unlock()
+	if u, ok := s.st.GetUser(entry.expectedUserID); !ok || u.Erased {
+		return "", service.ErrNotFound
+	}
 	if len(s.stagedLinks) >= maxStagedLinks {
 		for k, v := range s.stagedLinks {
 			if now.After(v.expires) {

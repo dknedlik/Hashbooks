@@ -32,13 +32,16 @@ type userSlot struct {
 
 	// stateMu is a leaf lock (may nest ONLY into pure leaf locks: genMu, dirtyMu,
 	// lruMu, or activeImportsMu — never reversed, never nested among leaves, never across I/O).
-	stateMu sync.Mutex
-	state   uint8
-	loading *loadAttempt
-	pins    int32
-	dirty   bool
+	stateMu  sync.Mutex
+	state    uint8
+	loading  *loadAttempt
+	pins     int32
+	dirty    bool
+	erased   bool
+	flushSeq uint64
 
 	// Lock-free atomic metadata readable without acquiring stateMu.
+	erasedAtomic      atomic.Bool   // mirror of erased (mutated under stateMu)
 	pinsAtomic        atomic.Int32  // mirror of pins (mutated under stateMu)
 	lastMutLSN        atomic.Uint64 // updated monotonically under slot.mu + stateMu (or single-threaded restore)
 	lastAccess        atomic.Int64  // monotonic nanoseconds since Store.startTime
@@ -228,6 +231,10 @@ func (s *Store) pinHotLibrary(userID uint32) (*userSlot, error) {
 
 	for {
 		slot.stateMu.Lock()
+		if slot.erased {
+			slot.stateMu.Unlock()
+			return nil, ErrNotFound
+		}
 		switch slot.state {
 		case stateHot:
 			slot.pins++
@@ -269,6 +276,17 @@ func (s *Store) pinHotLibrary(userID uint32) (*userSlot, error) {
 			}
 
 			slot.stateMu.Lock()
+			if slot.erased {
+				slot.state = stateCold
+				slot.lib = nil
+				slot.loading = nil
+				slot.pins--
+				slot.pinsAtomic.Store(slot.pins)
+				slot.stateMu.Unlock()
+				attempt.err = ErrNotFound
+				close(attempt.done)
+				return nil, ErrNotFound
+			}
 			slot.lib = lib
 			slot.state = stateHot
 			slot.loading = nil
@@ -292,6 +310,15 @@ func (s *Store) unpinLibrary(slot *userSlot) {
 	slot.stateMu.Lock()
 	slot.pins--
 	slot.pinsAtomic.Store(slot.pins)
+	if slot.erased {
+		if slot.pins == 0 && slot.state == stateHot {
+			s.lruRemove(slot)
+			slot.lib = nil
+			slot.state = stateCold
+		}
+		slot.stateMu.Unlock()
+		return
+	}
 	touch := s.opts.UserIdleTTL > 0
 	if touch {
 		slot.lastAccess.Store(s.nowMono())
@@ -356,6 +383,9 @@ func (s *Store) hydrateColdSlotForRecovery(userID uint32) error {
 		return ErrNotFound
 	}
 	slot := s.libs[userID]
+	if s.users[userID].Erased || slot.erased {
+		return ErrCorrupt
+	}
 	if slot.state == stateHot {
 		return nil
 	}
@@ -697,6 +727,20 @@ func (s *Store) flushSlot(slot *userSlot, prePinned bool, evictIfClean bool, use
 	defer slot.flushMu.Unlock()
 
 	slot.stateMu.Lock()
+	if slot.erased {
+		if pinned {
+			slot.pins--
+			slot.pinsAtomic.Store(slot.pins)
+			pinned = false
+			if slot.pins == 0 && slot.state == stateHot {
+				s.lruRemove(slot)
+				slot.lib = nil
+				slot.state = stateCold
+			}
+		}
+		slot.stateMu.Unlock()
+		return userGenDesc{}, nil
+	}
 	if !pinned {
 		if slot.state != stateHot || !slot.dirty {
 			slot.stateMu.Unlock()
@@ -730,21 +774,28 @@ func (s *Store) flushSlot(slot *userSlot, prePinned bool, evictIfClean bool, use
 
 	// Check emptiness first under slot.mu.RLock() so empty libraries do zero disk I/O.
 	var (
-		snapLSN uint64
-		empty   bool
-		gen     uint64
-		desc    userGenDesc
-		tmp     *os.File
-		tmpName string
-		keepTmp bool
-		err     error
+		snapLSN       uint64
+		startFlushSeq uint64
+		erased        bool
+		empty         bool
+		gen           uint64
+		desc          userGenDesc
+		tmp           *os.File
+		tmpName       string
+		keepTmp       bool
+		err           error
 	)
 	slot.mu.RLock()
 	slot.stateMu.Lock()
 	snapLSN = slot.lastMutLSN.Load()
+	startFlushSeq = slot.flushSeq
+	erased = slot.erased
 	slot.stateMu.Unlock()
-	empty = !slot.lib.hasPersistedState()
+	empty = erased || !slot.lib.hasPersistedState()
 	slot.mu.RUnlock()
+	if erased {
+		return userGenDesc{}, nil
+	}
 
 	if !empty {
 		if _, err = ensureUserDir(usersDir); err != nil {
@@ -776,8 +827,10 @@ func (s *Store) flushSlot(slot *userSlot, prePinned bool, evictIfClean bool, use
 		slot.mu.RLock()
 		slot.stateMu.Lock()
 		snapLSN = slot.lastMutLSN.Load()
+		startFlushSeq = slot.flushSeq
+		erased = slot.erased
 		slot.stateMu.Unlock()
-		empty = !slot.lib.hasPersistedState()
+		empty = erased || !slot.lib.hasPersistedState()
 		if !empty {
 			desc, err = encodeUserGenStream(tmp, slot.id, gen, snapLSN, slot.lib)
 		}
@@ -788,6 +841,9 @@ func (s *Store) flushSlot(slot *userSlot, prePinned bool, evictIfClean bool, use
 			s.unpinGen(slot.id, gen)
 			if err != nil {
 				return userGenDesc{}, err
+			}
+			if erased {
+				return userGenDesc{}, nil
 			}
 			// Became empty between checks; proceed with empty publish below.
 			gen = 0
@@ -845,7 +901,7 @@ func (s *Store) flushSlot(slot *userSlot, prePinned bool, evictIfClean bool, use
 	slot.pins--
 	slot.pinsAtomic.Store(slot.pins)
 	pinned = false
-	if slot.lastMutLSN.Load() == snapLSN {
+	if !slot.erased && slot.flushSeq == startFlushSeq && slot.lastMutLSN.Load() == snapLSN {
 		if empty {
 			s.publishActiveGenOpts(userGenDesc{userID: slot.id, gen: 0}, false, false)
 		} else {
@@ -867,11 +923,16 @@ func (s *Store) flushSlot(slot *userSlot, prePinned bool, evictIfClean bool, use
 		}
 	} else {
 		raced = true
+		if slot.erased && slot.pins == 0 && slot.state == stateHot {
+			s.lruRemove(slot)
+			slot.lib = nil
+			slot.state = stateCold
+		}
 	}
 	slot.stateMu.Unlock()
 
 	if raced && !empty {
-		// Concurrent mutation raced with flush: keep slot hot+dirty, unpin and remove unused runtime file.
+		// Concurrent mutation or erasure raced with flush: unpin and remove orphan runtime file.
 		s.unpinGen(slot.id, gen)
 		_ = os.Remove(userGenPath(s.dir, slot.id, gen))
 		return userGenDesc{}, nil
@@ -1007,6 +1068,16 @@ func (s *Store) evictSweep() {
 			}
 
 			slot.stateMu.Lock()
+			// Drop erased unpinned slots directly without flushing.
+			if slot.erased {
+				if slot.pins == 0 && slot.state == stateHot {
+					s.lruRemove(slot)
+					slot.lib = nil
+					slot.state = stateCold
+				}
+				slot.stateMu.Unlock()
+				continue
+			}
 			// Re-verify eligibility (state, pins, and fresh lastAccess) under stateMu (P12).
 			if slot.state != stateHot || slot.pins != 0 {
 				slot.stateMu.Unlock()

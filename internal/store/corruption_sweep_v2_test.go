@@ -173,16 +173,17 @@ var expectedPZU1MaxTags = map[byte]int{
 
 var expectedSnapshotV2MaxTags = map[byte]int{
 	recCounts:        6,
-	recGlobalSeq:     5,
+	recGlobalSeq:     10,
 	recUserGen:       10,
 	opWork:           11,
 	opEdition:        18,
 	opWorkMeta:       7,
 	opClassification: 2,
-	opUser:           10,
+	opUser:           12,
 	opAuthIdentity:   6,
 	opSessionPut:     6,
 	opAccessToken:    8,
+	opShareLink:      11,
 }
 
 func encodeUvarintBytes(v uint64) []byte {
@@ -703,7 +704,7 @@ func TestCorruptionSweepV2Snapshot(t *testing.T) {
 		recCounts, opBook, opRead, opLog, opUserBookText, opReadThroughReason, opProgressNote,
 		opUserShelf, opDeleteUserShelf, opSmartShelf, opDeleteSmartShelf, opSmartShelfSeq,
 		opImportJob, opImportRow, opUpdateUser, opSessionDelete, opDeleteUserSessions, opRevokeAccessToken,
-		opBatch,
+		opBatch, opDeleteAuthIdentity, opScrubAccessToken, opDeleteShareLink, opEraseUser,
 	}
 	for _, op := range disallowedOps {
 		o := op
@@ -1314,6 +1315,7 @@ func TestCorruptionSweepV2UserFile(t *testing.T) {
 		0, 0xff, opWork, opEdition, opUser, opWorkMeta, opClassification,
 		opAuthIdentity, opSessionPut, opAccessToken, recCounts, recGlobalSeq, recUserGen,
 		opUpdateUser, opDeleteUserShelf, opDeleteSmartShelf, opSmartShelfSeq, opBatch,
+		opDeleteAuthIdentity, opScrubAccessToken, opShareLink, opDeleteShareLink, opEraseUser,
 	} {
 		o := op
 		cases = append(cases, sweepCase{

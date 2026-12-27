@@ -160,6 +160,9 @@ func hasProgressNote(v model.ProgressNote) bool {
 }
 
 func (s *Store) putBookText(v *bookTextRecord, m mutation, stage *batchStage) error {
+	if s.userErased(v.user) {
+		return erasedOwnerErr(m)
+	}
 	if m.mode == staging && stage != nil && !m.requireCommittedBook {
 		if sb, ok := stage.findBook(v.UserBookID); ok {
 			if sb.UserID != v.user {
@@ -187,6 +190,9 @@ func (s *Store) putBookText(v *bookTextRecord, m mutation, stage *batchStage) er
 }
 
 func (s *Store) putDNFReason(v *dnfReasonRecord, m mutation, stage *batchStage) error {
+	if s.userErased(v.user) {
+		return erasedOwnerErr(m)
+	}
 	if m.mode == staging && stage != nil {
 		if sr, ok := stage.findRead(v.id); ok {
 			if sr.UserID != v.user {
@@ -214,6 +220,9 @@ func (s *Store) putDNFReason(v *dnfReasonRecord, m mutation, stage *batchStage) 
 }
 
 func (s *Store) putProgressNote(v *progressNoteRecord, m mutation, stage *batchStage) error {
+	if s.userErased(v.user) {
+		return erasedOwnerErr(m)
+	}
 	if err := v.note.Validate(); err != nil {
 		return invalid(err)
 	}
@@ -265,6 +274,9 @@ func (lib *userLibrary) listSmartShelves() []model.SmartShelf {
 }
 
 func (s *Store) putSmartShelf(v *smartShelfRecord, m mutation, stage *batchStage) error {
+	if s.userErased(v.user) {
+		return erasedOwnerErr(m)
+	}
 	slot := s.slotFor(v.user, m)
 	if slot == nil {
 		return ErrNotFound
@@ -350,6 +362,9 @@ func (s *Store) putSmartShelf(v *smartShelfRecord, m mutation, stage *batchStage
 }
 
 func (s *Store) deleteSmartShelf(v *smartShelfDelete, m mutation, stage *batchStage) error {
+	if s.userErased(v.user) {
+		return erasedOwnerErr(m)
+	}
 	slot := s.slotFor(v.user, m)
 	if slot == nil {
 		return ErrNotFound
@@ -392,6 +407,9 @@ func (s *Store) deleteSmartShelf(v *smartShelfDelete, m mutation, stage *batchSt
 }
 
 func (s *Store) putSmartShelfSeq(v *smartShelfSeq, m mutation) error {
+	if s.userErased(v.user) {
+		return erasedOwnerErr(m)
+	}
 	slot := s.slotFor(v.user, m)
 	if slot == nil {
 		return ErrNotFound
@@ -413,6 +431,9 @@ func (s *Store) putSmartShelfSeq(v *smartShelfSeq, m mutation) error {
 }
 
 func (s *Store) putShelf(op byte, v *shelfRecord, m mutation, stage *batchStage) error {
+	if s.userErased(v.user) {
+		return erasedOwnerErr(m)
+	}
 	slot := s.slotFor(v.user, m)
 	if slot == nil {
 		return ErrNotFound
@@ -465,6 +486,9 @@ func (s *Store) putShelf(op byte, v *shelfRecord, m mutation, stage *batchStage)
 }
 
 func (s *Store) putImportJob(v *model.ImportJob, m mutation, stage *batchStage) error {
+	if s.userErased(v.UserID) {
+		return erasedOwnerErr(m)
+	}
 	slot := s.slotFor(v.UserID, m)
 	if slot == nil {
 		return ErrNotFound
@@ -539,6 +563,9 @@ func (lib *userLibrary) importRows(jobID uint32, fn func(model.ImportRow) bool) 
 }
 
 func (s *Store) putImportRow(v *model.ImportRow, m mutation, stage *batchStage) error {
+	if s.userErased(v.UserID) {
+		return erasedOwnerErr(m)
+	}
 	if m.mode == staging && stage != nil {
 		if sj, ok := stage.findJob(v.JobID); ok {
 			if sj.UserID != v.UserID {

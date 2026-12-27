@@ -40,6 +40,7 @@ func (s *Store) Backup(destDir string) error {
 	for _, name := range []string{
 		"LOCK", "snapshot.bin", "snapshot.prev.bin", "wal.log", "totp.key",
 		"users", backupIncompleteMarker, "snapshot.tmp", "snapshot.bin.tmp", "wal.tmp",
+		erasureBarrierFile, erasureBarrierTmp,
 	} {
 		path := filepath.Join(dest, name)
 		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
@@ -68,6 +69,7 @@ func (s *Store) Backup(destDir string) error {
 	for _, name := range []string{
 		"snapshot.bin", "snapshot.prev.bin", "wal.log", "totp.key",
 		"users", backupIncompleteMarker, "snapshot.tmp", "snapshot.bin.tmp", "wal.tmp",
+		erasureBarrierFile, erasureBarrierTmp,
 	} {
 		path := filepath.Join(dest, name)
 		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
@@ -636,6 +638,10 @@ func VerifyBackup(dir string) (uint64, error) {
 	if _, err := checkRealDir(filepath.Join(dir, "users")); err != nil {
 		return 0, err
 	}
+	barrierLSN, hasBarrier, err := readErasureBarrier(dir)
+	if err != nil {
+		return 0, err
+	}
 	s := newStore(dir)
 	s.legacyReadOwner = make([]uint32, 1)
 	defer func() { s.legacyReadOwner = nil }()
@@ -672,6 +678,9 @@ func VerifyBackup(dir string) (uint64, error) {
 		return 0, err
 	}
 	s.legacyReadOwner = nil
+	if hasBarrier && s.LSN() < barrierLSN {
+		return 0, fmt.Errorf("%w: store LSN %d predates erasure barrier LSN %d", ErrCorrupt, s.LSN(), barrierLSN)
+	}
 	if err := s.rebuildSearch(); err != nil {
 		return 0, err
 	}
@@ -715,6 +724,10 @@ func VerifyBackupStructural(dir string) (uint64, error) {
 		return 0, err
 	}
 	if _, err := checkRealDir(filepath.Join(dir, "users")); err != nil {
+		return 0, err
+	}
+	barrierLSN, hasBarrier, err := readErasureBarrier(dir)
+	if err != nil {
 		return 0, err
 	}
 	var needsTOTP bool
@@ -792,7 +805,11 @@ func VerifyBackupStructural(dir string) (uint64, error) {
 	if err := verifyTOTPKeyFile(dir, needsTOTP); err != nil {
 		return 0, err
 	}
-	return max(snapMeta.lsn, walLSN), nil
+	finalLSN := max(snapMeta.lsn, walLSN)
+	if hasBarrier && finalLSN < barrierLSN {
+		return 0, fmt.Errorf("%w: store LSN %d predates erasure barrier LSN %d", ErrCorrupt, finalLSN, barrierLSN)
+	}
+	return finalLSN, nil
 }
 
 type DirReport struct {
@@ -944,7 +961,10 @@ type SalvageReport struct {
 // trySalvageCheckpoint loads a checkpoint, eagerly validates every referenced
 // PZU1 file, replays the longest valid WAL prefix, rebuilds search, and runs
 // full VerifyInvariants() BEFORE accepting the candidate (M2).
-func trySalvageCheckpoint(srcDir, snapName string) (*Store, walScan, int64, int64, error) {
+// If minSnapLSN > 0, checkpoints whose own LSN < minSnapLSN are refused (used
+// to prevent falling back to a pre-erasure snapshot.prev.bin).
+// If barrierLSN > 0, recovered state with LSN < barrierLSN is refused.
+func trySalvageCheckpoint(srcDir, snapName string, minSnapLSN, barrierLSN uint64) (*Store, walScan, int64, int64, error) {
 	s := newStore(srcDir)
 	s.legacyReadOwner = make([]uint32, 1)
 	meta, err := readSnapshotMeta(filepath.Join(srcDir, snapName), snapshotReadOpts{store: s})
@@ -952,9 +972,16 @@ func trySalvageCheckpoint(srcDir, snapName string) (*Store, walScan, int64, int6
 		s.legacyReadOwner = nil
 		return nil, walScan{}, -1, 0, err
 	}
+	if minSnapLSN > 0 && meta.lsn < minSnapLSN {
+		s.legacyReadOwner = nil
+		return nil, walScan{}, -1, 0, fmt.Errorf("%w: %s LSN %d predates erasure barrier LSN %d", ErrCorrupt, snapName, meta.lsn, minSnapLSN)
+	}
 	if meta.version == snapVersionV2 {
 		s.legacyReadOwner = nil
 		for uid := uint32(1); int(uid) < len(s.libs); uid++ {
+			if s.users[uid].Erased {
+				continue
+			}
 			if err := s.hydrateColdSlotForRecovery(uid); err != nil {
 				return nil, walScan{}, -1, 0, err
 			}
@@ -975,6 +1002,9 @@ func trySalvageCheckpoint(srcDir, snapName string) (*Store, walScan, int64, int6
 		dropped = scan.end - scan.offset
 	} else if walErr != nil {
 		return nil, walScan{}, -1, 0, walErr
+	}
+	if barrierLSN > 0 && s.LSN() < barrierLSN {
+		return nil, walScan{}, -1, 0, fmt.Errorf("%w: recovered LSN %d predates erasure barrier LSN %d", ErrCorrupt, s.LSN(), barrierLSN)
 	}
 	if err := s.rebuildSearch(); err != nil {
 		return nil, walScan{}, -1, 0, err
@@ -1001,14 +1031,18 @@ func SalvageDir(srcDir, destDir string) (SalvageReport, error) {
 			return report, merr
 		}
 	}
+	barrierLSN, hasBarrier, err := readErasureBarrier(srcDir)
+	if err != nil {
+		return report, err
+	}
 
-	s, scan, stoppedAt, dropped, currentErr := trySalvageCheckpoint(srcDir, "snapshot.bin")
+	s, scan, stoppedAt, dropped, currentErr := trySalvageCheckpoint(srcDir, "snapshot.bin", 0, barrierLSN)
 	if currentErr != nil {
 		if !errors.Is(currentErr, os.ErrNotExist) && !errors.Is(currentErr, ErrCorrupt) {
 			return report, currentErr
 		}
 		var prevErr error
-		s, scan, stoppedAt, dropped, prevErr = trySalvageCheckpoint(srcDir, "snapshot.prev.bin")
+		s, scan, stoppedAt, dropped, prevErr = trySalvageCheckpoint(srcDir, "snapshot.prev.bin", barrierLSN, barrierLSN)
 		switch {
 		case prevErr == nil:
 			report.UsedPrevSnapshot = true
@@ -1034,6 +1068,9 @@ func SalvageDir(srcDir, destDir string) (SalvageReport, error) {
 				dropped = scan.end - scan.offset
 			} else if walErr != nil {
 				return report, walErr
+			}
+			if hasBarrier && s.LSN() < barrierLSN {
+				return report, fmt.Errorf("%w: recovered LSN %d predates erasure barrier LSN %d", ErrCorrupt, s.LSN(), barrierLSN)
 			}
 			if hasUsers {
 				if err := s.verifyUsersDirCoveredByStore(srcDir); err != nil {
@@ -1154,6 +1191,9 @@ func (s *Store) writeSelfContainedV2(srcDir, dest string) error {
 	var manifest []userGenDesc
 	lsn := s.LSN()
 	for uid := uint32(1); int(uid) < len(s.libs); uid++ {
+		if s.users[uid].Erased {
+			continue
+		}
 		slot := s.libs[uid]
 		if slot == nil || slot.lib == nil || !slot.lib.hasPersistedState() {
 			continue

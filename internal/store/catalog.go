@@ -269,6 +269,7 @@ func (s *Store) putWork(op byte, w *model.Work, m mutation) error {
 		s.workKeyCount++
 		s.workKeyHash = s.workKeyHash.insert(w.ID, w.Key, s.workKeyCount, s.workKeyBytes)
 	}
+	s.catalogRev.Add(1)
 	s.applied(m)
 	s.catalogMu.Unlock()
 	if searchChanged {

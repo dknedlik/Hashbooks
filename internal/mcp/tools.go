@@ -51,6 +51,7 @@ var (
 	noteKindNames   = [...]string{"thought", "quote"}
 	outNames        = [...]string{"in_progress", "finished", "dnf"}
 	triStateNames   = [...]string{"unset", "yes", "no", "complicated"}
+	shareKindNames  = [...]string{"", "wrap_year", "wrap_month", "favorites"}
 	bulkActionNames = [...]string{
 		"set_status", "add_shelf", "remove_shelf", "set_favorite",
 		"add_owned_format", "remove_owned_format", "set_owned_formats",
@@ -261,6 +262,18 @@ var tools = []toolSpec{
 			},
 		},
 	}, "goals"), model.ScopeWrite, (*Server).handleUpdateGoals},
+	{def("list_share_links", "List active public share link metadata (omitting token hashes and URLs).", map[string]any{}), model.ScopeShare, (*Server).handleListShareLinks},
+	{def("create_share_link", "Create an opt-in public share link and return its one-time URL.", map[string]any{
+		"kind":        pEnum(shareKindNames[1:]),
+		"year":        pInt("Calendar year (1-9999; required for wrap_year and wrap_month)."),
+		"month":       pInt("Calendar month (1-12; required for wrap_month)."),
+		"title":       pStr("Optional title (max 80 bytes)."),
+		"show_handle": pBool("Optionally display the owner's handle on the shared page."),
+		"expires_at":  pInt("Optional future Unix timestamp for expiration (0 for no expiry)."),
+	}, "kind"), model.ScopeShare, (*Server).handleCreateShareLink},
+	{def("revoke_share_link", "Revoke a single share link by ID.", map[string]any{
+		"id": pInt("Share link ID (must be greater than 0)."),
+	}, "id"), model.ScopeShare, (*Server).handleRevokeShareLink},
 }
 
 var toolSchemas = func() []toolDef {
@@ -2035,6 +2048,105 @@ func (s *Server) handleUpdateGoals(_ context.Context, user model.User, raw json.
 	return map[string]any{"ok": true, "count": len(goals)}, nil
 }
 
+func (s *Server) handleListShareLinks(_ context.Context, user model.User, raw json.RawMessage) (any, error) {
+	var args struct{}
+	if err := decodeArgs(raw, &args); err != nil {
+		return nil, err
+	}
+	links, err := s.svc.ListShareLinks(user.ID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]map[string]any, 0, len(links))
+	for _, l := range links {
+		out = append(out, shareLinkOut(l))
+	}
+	return map[string]any{"share_links": out}, nil
+}
+
+func (s *Server) handleCreateShareLink(_ context.Context, user model.User, raw json.RawMessage) (any, error) {
+	var args struct {
+		Kind       string `json:"kind"`
+		Year       int    `json:"year"`
+		Month      int    `json:"month"`
+		Title      string `json:"title"`
+		ShowHandle bool   `json:"show_handle"`
+		ExpiresAt  int64  `json:"expires_at"`
+	}
+	if err := decodeArgs(raw, &args); err != nil {
+		return nil, err
+	}
+	kindVal, err := parseEnum(args.Kind, shareKindNames[:], 1, "kind")
+	if err != nil {
+		return nil, err
+	}
+	kind := model.ShareKind(kindVal)
+	if args.Year < 0 || args.Year > 9999 {
+		return nil, invalidParams("year must be between 0 and 9999")
+	}
+	if args.Month < 0 || args.Month > 12 {
+		return nil, invalidParams("month must be between 0 and 12")
+	}
+	switch kind {
+	case model.ShareKindWrapYear:
+		if args.Year == 0 || args.Month != 0 {
+			return nil, invalidParams("wrap_year requires year (1-9999) and month 0")
+		}
+	case model.ShareKindWrapMonth:
+		if args.Year == 0 || args.Month < 1 || args.Month > 12 {
+			return nil, invalidParams("wrap_month requires year (1-9999) and month (1-12)")
+		}
+	case model.ShareKindFavorites:
+		if args.Year != 0 || args.Month != 0 {
+			return nil, invalidParams("favorites must omit year and month")
+		}
+	}
+	title := strings.TrimSpace(args.Title)
+	if err := checkTextLen("title", title, model.MaxShareTitleBytes); err != nil {
+		return nil, err
+	}
+	if strings.ContainsAny(title, "\x00\r\n") {
+		return nil, invalidParams("title must not contain control characters")
+	}
+	if args.ExpiresAt < 0 {
+		return nil, invalidParams("expires_at must be non-negative")
+	}
+	baseURL := s.getBaseURL()
+	if baseURL == "" {
+		return nil, errors.New("canonical BaseURL is not configured")
+	}
+	link, rawToken, err := s.svc.CreateShareLink(user.ID, service.CreateShareLinkInput{
+		Kind:       kind,
+		Year:       uint16(args.Year),
+		Month:      uint8(args.Month),
+		Title:      title,
+		ShowHandle: args.ShowHandle,
+		ExpiresAt:  args.ExpiresAt,
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := shareLinkOut(link)
+	out["url"] = baseURL + "/s/" + rawToken
+	return out, nil
+}
+
+func (s *Server) handleRevokeShareLink(_ context.Context, user model.User, raw json.RawMessage) (any, error) {
+	var args struct {
+		ID uint32 `json:"id"`
+	}
+	if err := decodeArgs(raw, &args); err != nil {
+		return nil, err
+	}
+	if args.ID == 0 {
+		return nil, invalidParams("id must be greater than 0")
+	}
+	if err := s.svc.RevokeShareLink(user.ID, args.ID); err != nil {
+		return nil, err
+	}
+	return map[string]any{"ok": true, "id": args.ID}, nil
+}
+
 // --- Parsing & formatting helpers ---
 
 func hasValue(raw json.RawMessage) bool {
@@ -2194,6 +2306,20 @@ func coverHex(sum [32]byte) string {
 		return ""
 	}
 	return hex.EncodeToString(sum[:])
+}
+
+func shareLinkOut(l service.ShareLinkView) map[string]any {
+	return map[string]any{
+		"id":          l.ID,
+		"kind":        l.Kind.String(),
+		"year":        l.Year,
+		"month":       l.Month,
+		"title":       l.Title,
+		"show_handle": l.ShowHandle,
+		"created_at":  l.CreatedAt,
+		"expires_at":  l.ExpiresAt,
+		"rev":         l.Rev,
+	}
 }
 
 func shelvesOut(shelves []model.UserShelf) []map[string]any {

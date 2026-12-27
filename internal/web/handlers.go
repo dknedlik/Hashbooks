@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/base32"
 	"encoding/hex"
 	"errors"
@@ -314,6 +315,9 @@ func scopeLabel(sc model.TokenScope) string {
 	}
 	if sc&model.ScopeWrite != 0 {
 		parts = append(parts, "write")
+	}
+	if sc&model.ScopeShare != 0 {
+		parts = append(parts, "share")
 	}
 	return strings.Join(parts, ", ")
 }
@@ -839,9 +843,12 @@ func (s *Server) handleLoginGet(w http.ResponseWriter, r *http.Request) {
 		now := s.now()
 		s.oauth2FAMu.Lock()
 		pending, exists := s.oauth2FAPending[nonce]
-		if exists && now.After(pending.expires) {
-			delete(s.oauth2FAPending, nonce)
-			exists = false
+		if exists {
+			u, ok := s.st.GetUser(pending.userID)
+			if now.After(pending.expires) || !ok || u.Erased {
+				delete(s.oauth2FAPending, nonce)
+				exists = false
+			}
 		}
 		s.oauth2FAMu.Unlock()
 		if !exists {
@@ -867,9 +874,12 @@ func (s *Server) handleAuthTOTPPost(w http.ResponseWriter, r *http.Request) {
 	now := s.now()
 	s.oauth2FAMu.Lock()
 	pending, exists := s.oauth2FAPending[nonce]
-	if exists && now.After(pending.expires) {
-		delete(s.oauth2FAPending, nonce)
-		exists = false
+	if exists {
+		u, ok := s.st.GetUser(pending.userID)
+		if now.After(pending.expires) || !ok || u.Erased {
+			delete(s.oauth2FAPending, nonce)
+			exists = false
+		}
 	}
 	s.oauth2FAMu.Unlock()
 	if !exists {
@@ -899,6 +909,16 @@ func (s *Server) handleAuthTOTPPost(w http.ResponseWriter, r *http.Request) {
 	s.oauth2FAMu.Unlock()
 	tok, _, err := s.svc.CreateSession(pending.userID)
 	if err != nil {
+		if errors.Is(err, service.ErrNotFound) {
+			s.render(w, "auth.html", http.StatusUnauthorized, authViewData{
+				pageBase:  s.baseData(w, r, "Sign in — HashBooks", "login", nil, nil),
+				Mode:      "login",
+				AnonCSRF:  s.ensureAnonCSRF(w, r),
+				FormError: "Two-factor verification expired. Please sign in again.",
+				Providers: s.enabledProviders(),
+			})
+			return
+		}
 		s.renderError(w, r, http.StatusInternalServerError, "Could not create session.")
 		return
 	}
@@ -3701,8 +3721,15 @@ func (s *Server) handleImportPost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Track the job ID BEFORE staging/releasing the reservation so a concurrent
+	// CancelAndPurgeUser waiting on userReserving observes and cleans up any files.
+	s.imports.recordSeenJob(user.ID, job.ID)
+
 	csvPath, err := s.imports.stageCSVFromReader(job.ID, file, maxCSVBytes)
 	if err != nil {
+		if cleanupErr := s.imports.removeJobFiles(job.ID, ""); cleanupErr == nil {
+			s.imports.forgetSeenJob(user.ID, job.ID)
+		}
 		s.imports.releaseUser(user.ID, 0)
 		errMsg := "Could not stage uploaded CSV file."
 		if errors.Is(err, errCSVTooLarge) {
@@ -3736,11 +3763,19 @@ func (s *Server) abortRejectedImport(userID uint32, job model.ImportJob, csvPath
 	job.Status = model.ImportFailed
 	job.ErrorText = "Import queue is full; please try again shortly."
 	job.CompletedAt = s.now().Unix()
-	if _, err := s.st.PutImportJob(userID, job); err != nil {
-		return err
+	_, putErr := s.st.PutImportJob(userID, job)
+	var cleanupErr error
+	if s.imports != nil {
+		cleanupErr = s.imports.removeJobFiles(job.ID, csvPath)
+		if cleanupErr == nil {
+			s.imports.forgetSeenJob(userID, job.ID)
+		}
+	} else if csvPath != "" {
+		if err := os.Remove(csvPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			cleanupErr = err
+		}
 	}
-	_ = os.Remove(csvPath)
-	return nil
+	return errors.Join(putErr, cleanupErr)
 }
 
 type importRowView struct {
@@ -4336,6 +4371,15 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 
 // ---------- Settings & Export ----------
 
+type settingsShareLinkView struct {
+	ID         uint32
+	Label      string
+	KindLabel  string
+	ShowHandle bool
+	CreatedAt  int64
+	ExpiresAt  int64
+}
+
 func (s *Server) handleSettingsGet(w http.ResponseWriter, r *http.Request) {
 	sess, user, ok := s.requireSession(w, r)
 	if !ok {
@@ -4348,7 +4392,7 @@ func (s *Server) handleSettingsGet(w http.ResponseWriter, r *http.Request) {
 	var totpQR template.HTML
 	var totpSecretB32 string
 	s.totpMu.Lock()
-	if pending, exists := s.totpPending[sess.TokenHash]; exists && s.now().Before(pending.expires) {
+	if pending, exists := s.totpPending[sess.TokenHash]; exists && pending.userID == user.ID && s.now().Before(pending.expires) {
 		totpSecretB32 = pending.base32
 		if svg, err := RenderQRSVG(pending.uri); err == nil {
 			totpQR = svg
@@ -4366,8 +4410,35 @@ func (s *Server) handleSettingsGet(w http.ResponseWriter, r *http.Request) {
 	tokens, _ := s.svc.ListAccessTokens(user.ID)
 	identities := s.st.ListAuthIdentities(user.ID)
 	newTokLabel, newTokRaw := s.popOneTimeToken(w, r, user.ID)
+	newShareLabel, newShareURL := s.popOneTimeShareURL(w, r, user.ID)
+	_, shareBaseURLReady := s.canonicalBaseURL()
+
+	rawShareLinks, _ := s.svc.ListShareLinks(user.ID)
+	shareLinks := make([]settingsShareLinkView, 0, len(rawShareLinks))
+	for _, l := range rawShareLinks {
+		var kindLabel string
+		switch l.Kind {
+		case model.ShareKindWrapYear:
+			kindLabel = fmt.Sprintf("Year Wrap (%d)", l.Year)
+		case model.ShareKindWrapMonth:
+			kindLabel = fmt.Sprintf("Month Wrap (%s %d)", time.Month(l.Month).String(), l.Year)
+		case model.ShareKindFavorites:
+			kindLabel = "Favorites"
+		default:
+			kindLabel = l.Kind.String()
+		}
+		shareLinks = append(shareLinks, settingsShareLinkView{
+			ID:         l.ID,
+			Label:      shareLinkDisplayLabel(l),
+			KindLabel:  kindLabel,
+			ShowHandle: l.ShowHandle,
+			CreatedAt:  l.CreatedAt,
+			ExpiresAt:  l.ExpiresAt,
+		})
+	}
 
 	currentYear := uint16(s.now().Year())
+	currentMonth := uint8(s.now().Month())
 	var currentGoal model.YearlyGoal
 	currentGoal.Year = currentYear
 	for _, g := range user.YearlyGoals {
@@ -4376,6 +4447,8 @@ func (s *Server) handleSettingsGet(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 	}
+
+	deleteReauthToken := s.issueDeleteReauthToken(user.ID, sess.TokenHash)
 
 	actions := []string{
 		"logout",
@@ -4390,6 +4463,10 @@ func (s *Server) handleSettingsGet(w http.ResponseWriter, r *http.Request) {
 		"settings:shelves:delete",
 		"settings:tokens:create",
 		"settings:tokens:revoke",
+		"share:create",
+		"share:regenerate",
+		"share:revoke",
+		"settings:delete-account",
 		"link:google",
 		"link:github",
 		"link:apple",
@@ -4397,32 +4474,46 @@ func (s *Server) handleSettingsGet(w http.ResponseWriter, r *http.Request) {
 
 	data := struct {
 		pageBase
-		HasPassword   bool
-		TOTPEnabled   bool
-		TOTPPending   bool
-		TOTPQRSVG     template.HTML
-		TOTPSecretB32 string
-		Shelves       []model.UserShelf
-		Tokens        []model.AccessToken
-		NewTokenLabel string
-		NewTokenRaw   string
-		Identities    []model.AuthIdentity
-		Providers     []oauthProviderButton
-		Goal          model.YearlyGoal
+		HasPassword       bool
+		TOTPEnabled       bool
+		TOTPPending       bool
+		TOTPQRSVG         template.HTML
+		TOTPSecretB32     string
+		Shelves           []model.UserShelf
+		Tokens            []model.AccessToken
+		NewTokenLabel     string
+		NewTokenRaw       string
+		ShareLinks        []settingsShareLinkView
+		NewShareLabel     string
+		NewShareURL       string
+		ShareBaseURLReady bool
+		CurrentYear       uint16
+		CurrentMonth      uint8
+		DeleteReauthToken string
+		Identities        []model.AuthIdentity
+		Providers         []oauthProviderButton
+		Goal              model.YearlyGoal
 	}{
-		pageBase:      s.baseData(w, r, "Settings — HashBooks", "settings", &user, &sess, actions...),
-		HasPassword:   hasPassword,
-		TOTPEnabled:   totpEnabled,
-		TOTPPending:   totpSecretB32 != "",
-		TOTPQRSVG:     totpQR,
-		TOTPSecretB32: totpSecretB32,
-		Shelves:       shelves,
-		Tokens:        tokens,
-		NewTokenLabel: newTokLabel,
-		NewTokenRaw:   newTokRaw,
-		Identities:    identities,
-		Providers:     s.enabledProviders(),
-		Goal:          currentGoal,
+		pageBase:          s.baseData(w, r, "Settings — HashBooks", "settings", &user, &sess, actions...),
+		HasPassword:       hasPassword,
+		TOTPEnabled:       totpEnabled,
+		TOTPPending:       totpSecretB32 != "",
+		TOTPQRSVG:         totpQR,
+		TOTPSecretB32:     totpSecretB32,
+		Shelves:           shelves,
+		Tokens:            tokens,
+		NewTokenLabel:     newTokLabel,
+		NewTokenRaw:       newTokRaw,
+		ShareLinks:        shareLinks,
+		NewShareLabel:     newShareLabel,
+		NewShareURL:       newShareURL,
+		ShareBaseURLReady: shareBaseURLReady,
+		CurrentYear:       currentYear,
+		CurrentMonth:      currentMonth,
+		DeleteReauthToken: deleteReauthToken,
+		Identities:        identities,
+		Providers:         s.enabledProviders(),
+		Goal:              currentGoal,
 	}
 	s.render(w, "settings.html", http.StatusOK, data)
 }
@@ -4547,6 +4638,12 @@ func (s *Server) handleTOTPSetup(w http.ResponseWriter, r *http.Request) {
 	b32 := base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(secret)
 	now := s.now()
 	s.totpMu.Lock()
+	if u, ok := s.st.GetUser(user.ID); !ok || u.Erased {
+		s.totpMu.Unlock()
+		s.clearSessionCookie(w)
+		http.Redirect(w, r, "/login", http.StatusSeeOther)
+		return
+	}
 	if len(s.totpPending) >= maxPendingTOTP {
 		for k, v := range s.totpPending {
 			if now.After(v.expires) {
@@ -4566,6 +4663,7 @@ func (s *Server) handleTOTPSetup(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.totpPending[sess.TokenHash] = pendingTOTP{
+		userID:  user.ID,
 		secret:  secret,
 		uri:     uri,
 		base32:  b32,
@@ -4586,7 +4684,7 @@ func (s *Server) handleTOTPEnable(w http.ResponseWriter, r *http.Request) {
 	s.totpMu.Lock()
 	pending, exists := s.totpPending[sess.TokenHash]
 	s.totpMu.Unlock()
-	if !exists || s.now().After(pending.expires) {
+	if !exists || pending.userID != user.ID || s.now().After(pending.expires) {
 		s.totpMu.Lock()
 		delete(s.totpPending, sess.TokenHash)
 		s.totpMu.Unlock()
@@ -4715,6 +4813,8 @@ func (s *Server) handleTokenCreate(w http.ResponseWriter, r *http.Request) {
 			scopes |= model.ScopeRead
 		case "write":
 			scopes |= model.ScopeWrite
+		case "share":
+			scopes |= model.ScopeShare
 		}
 	}
 	if scopes == 0 {
@@ -4758,11 +4858,139 @@ func (s *Server) handleExportJSON(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	var includeRemoved bool
+	q := r.URL.Query()
+	if q.Has("include_removed") {
+		vals := q["include_removed"]
+		if len(vals) != 1 {
+			s.renderError(w, r, http.StatusBadRequest, "Invalid include_removed parameter; expected 0 or 1.")
+			return
+		}
+		switch vals[0] {
+		case "0":
+			includeRemoved = false
+		case "1":
+			includeRemoved = true
+		default:
+			s.renderError(w, r, http.StatusBadRequest, "Invalid include_removed parameter; expected 0 or 1.")
+			return
+		}
+	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Content-Disposition", `attachment; filename="hashbooks-export.json"`)
-	if err := s.svc.ExportJSON(user.ID, w); err != nil {
+	if err := s.svc.ExportJSONWithOptions(user.ID, w, service.ExportJSONOptions{IncludeRemoved: includeRemoved}); err != nil {
 		http.Error(w, "export failed", http.StatusInternalServerError)
 	}
+}
+
+func (s *Server) handleSettingsDeleteAccount(w http.ResponseWriter, r *http.Request) {
+	if !s.allowRate(r, true) {
+		s.renderError(w, r, http.StatusTooManyRequests, "Too many requests. Please wait a minute and try again.")
+		return
+	}
+	sess, user, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	if !s.requireCSRF(w, r, sess, "settings:delete-account") {
+		return
+	}
+	if !s.consumeDeleteReauthToken(r.FormValue("reauth_token"), user.ID, sess.TokenHash) {
+		s.renderError(w, r, http.StatusForbidden, "Account deletion verification expired or already used. Reload Settings and try again.")
+		return
+	}
+	if strings.TrimSpace(r.FormValue("confirm_handle")) != user.Handle {
+		s.renderError(w, r, http.StatusForbidden, "Handle confirmation did not match your account handle.")
+		return
+	}
+	fullUser, found := s.st.GetUser(user.ID)
+	if !found || fullUser.Erased {
+		s.clearSessionCookie(w)
+		s.renderError(w, r, http.StatusNotFound, "Account not found.")
+		return
+	}
+	origPasswordHash := slices.Clone(fullUser.PasswordHash)
+	hasPassword := len(origPasswordHash) != 0
+	if hasPassword {
+		if err := s.svc.ReverifyPassword(user.ID, r.FormValue("password")); err != nil {
+			s.renderError(w, r, http.StatusForbidden, "Password verification failed.")
+			return
+		}
+	} else {
+		if r.FormValue("confirm_delete") != "1" {
+			s.renderError(w, r, http.StatusForbidden, "You must check the permanent deletion confirmation box.")
+			return
+		}
+		if s.now().Sub(time.Unix(sess.CreatedAt, 0)) > freshSessionMaxAge {
+			s.renderError(w, r, http.StatusForbidden, "Please sign in again before deleting your account.")
+			return
+		}
+	}
+
+	// Cancel and drain per-user import workers OUTSIDE service.lockUser to prevent deadlock.
+	s.beginDeleteAccount(user.ID)
+	unblockOnExit := false
+	defer func() {
+		s.endDeleteAccount(user.ID, unblockOnExit)
+	}()
+
+	jobIDs := s.svc.UserImportJobIDs(user.ID)
+	if err := s.imports.CancelAndPurgeUser(user.ID, jobIDs); err != nil {
+		// Retain blockedUsers and pending job IDs so cleanup can be retried before erasure.
+		s.renderError(w, r, http.StatusInternalServerError, "Could not clean up pending import files. Please retry account deletion.")
+		return
+	}
+
+	// Revalidate session and credentials AFTER import drain completes (while userID
+	// remains blocked from new imports) to prevent TOCTOU if the session was revoked
+	// or password/credentials changed mid-drain.
+	curUser, found := s.st.GetUser(user.ID)
+	if !found || curUser.Erased {
+		s.purgeUserTransientState(user.ID)
+		s.clearSessionCookie(w)
+		s.renderError(w, r, http.StatusNotFound, "Account not found.")
+		return
+	}
+	curSess, curPublicUser, sessOK := s.currentSession(r)
+	if !sessOK || curSess.UserID != user.ID || curPublicUser.ID != user.ID || subtle.ConstantTimeCompare(curSess.TokenHash[:], sess.TokenHash[:]) != 1 {
+		unblockOnExit = true
+		s.clearSessionCookie(w)
+		s.renderError(w, r, http.StatusForbidden, "Your session is no longer valid. Please sign in again and retry account deletion.")
+		return
+	}
+	if subtle.ConstantTimeCompare(curUser.PasswordHash, origPasswordHash) != 1 {
+		unblockOnExit = true
+		s.renderError(w, r, http.StatusForbidden, "Account credentials changed during verification. Please reload Settings and try again.")
+		return
+	}
+	if !hasPassword && s.now().Sub(time.Unix(curSess.CreatedAt, 0)) > freshSessionMaxAge {
+		unblockOnExit = true
+		s.renderError(w, r, http.StatusForbidden, "Please sign in again before deleting your account.")
+		return
+	}
+
+	if err := s.svc.EraseAccount(user.ID); err != nil {
+		if errors.Is(err, service.ErrNotFound) {
+			s.purgeUserTransientState(user.ID)
+			s.clearSessionCookie(w)
+			s.renderError(w, r, http.StatusNotFound, "Account not found.")
+			return
+		}
+		if u, ok := s.st.GetUser(user.ID); ok && u.Erased {
+			s.purgeUserTransientState(user.ID)
+			s.clearSessionCookie(w)
+			s.renderError(w, r, http.StatusInternalServerError, "Your account was deleted, but finalizing storage cleanup failed. Please contact the administrator.")
+			return
+		}
+		unblockOnExit = true
+		s.renderError(w, r, http.StatusInternalServerError, "Could not delete account.")
+		return
+	}
+
+	s.purgeUserTransientState(user.ID)
+	s.clearSessionCookie(w)
+	s.setFlash(w, "msg", "Your account and library have been permanently deleted.")
+	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
 func (s *Server) handleExportCSV(w http.ResponseWriter, r *http.Request) {

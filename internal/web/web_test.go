@@ -400,6 +400,16 @@ func TestZeroJSAndStrictCSPAllRoutes(t *testing.T) {
 		t.Errorf("unauth /mcp: expected 401, got %d", mcpRec.Code)
 	}
 	assertStrictZeroJSAndCSP(t, "/mcp", mcpRec, false)
+
+	// Public share /s/* route preserves always-strict script-src 'none' CSP & no Vary: Cookie even on 404.
+	share404 := env.get("/s/invalid-token-0000000", sid)
+	if share404.Code != http.StatusNotFound {
+		t.Errorf("/s/invalid-token-0000000: expected 404, got %d", share404.Code)
+	}
+	assertStrictZeroJSAndCSP(t, "/s/invalid-token-0000000", share404, true)
+	if strings.Contains(strings.ToLower(share404.Header().Get("Vary")), "cookie") {
+		t.Errorf("/s/invalid-token-0000000: unexpected Vary: Cookie (%q)", share404.Header().Get("Vary"))
+	}
 }
 
 func TestCSRFAandDevCookieSecurity(t *testing.T) {

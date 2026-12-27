@@ -27,14 +27,18 @@ func (s *Store) VerifyInvariants() error {
 		}
 	}()
 
+	var nextUID uint32 = 1
 	for {
 		s.libsMu.RLock()
 		n := len(s.libs)
 		s.libsMu.RUnlock()
 
-		for uid := uint32(len(pinned) + 1); int(uid) < n; uid++ {
-			slot, err := s.pinHotLibrary(uid)
+		for ; int(nextUID) < n; nextUID++ {
+			slot, err := s.pinHotLibrary(nextUID)
 			if err != nil {
+				if errors.Is(err, ErrNotFound) && s.isUserErased(nextUID) {
+					continue
+				}
 				return err
 			}
 			pinned = append(pinned, slot)
@@ -44,7 +48,7 @@ func (s *Store) VerifyInvariants() error {
 		s.libsMu.RLock()
 		curN := len(s.libs)
 		s.libsMu.RUnlock()
-		if curN > len(pinned)+1 {
+		if curN > int(nextUID) {
 			s.walMu.Unlock()
 			continue
 		}
@@ -218,21 +222,60 @@ func (s *Store) verifyAccounts() error {
 		return invariant("missing account sentinels")
 	}
 	for i, u := range s.users[1:] {
-		if u.ID != uint32(i+1) {
-			return invariant("user slot %d contains ID %d", i+1, u.ID)
+		uid := uint32(i + 1)
+		if u.ID != uid {
+			return invariant("user slot %d contains ID %d", uid, u.ID)
+		}
+		if err := u.Validate(); err != nil {
+			return invariant("user %d invalid: %v", uid, err)
+		}
+		if u.Erased {
+			if u.ErasedAt <= 0 || u.Handle != model.ErasedHandle(uid) {
+				return invariant("erased user %d has invalid erased metadata", uid)
+			}
+			if u.Email != "" || u.EmailVerified || u.DisplayName != "" ||
+				len(u.PasswordHash) != 0 || len(u.TOTPSecretEnc) != 0 || len(u.YearlyGoals) != 0 {
+				return invariant("erased user %d retains PII or credentials", uid)
+			}
+			if len(s.identitiesByUser[uid]) != 0 {
+				return invariant("erased user %d retains %d auth identities", uid, len(s.identitiesByUser[uid]))
+			}
+			if len(s.shareLinksByUser[uid]) != 0 {
+				return invariant("erased user %d retains %d share links", uid, len(s.shareLinksByUser[uid]))
+			}
+		} else {
+			if u.ErasedAt != 0 || model.IsReservedHandle(u.Handle) {
+				return invariant("live user %d has erased timestamp or reserved handle", uid)
+			}
 		}
 	}
 	for _, idx := range []struct {
-		name string
-		data map[string]uint32
-		key  func(model.User) string
+		name     string
+		data     map[string]uint32
+		key      func(model.User) string
+		optional bool
 	}{
-		{"user key", s.userKeys, func(u model.User) string { return u.Key }},
-		{"handle", s.handles, func(u model.User) string { return normalizeName(u.Handle) }},
-		{"email", s.emails, func(u model.User) string { return normalizeName(u.Email) }},
+		{"user key", s.userKeys, func(u model.User) string { return u.Key }, false},
+		{"handle", s.handles, func(u model.User) string {
+			if u.Erased {
+				return ""
+			}
+			return normalizeName(u.Handle)
+		}, true},
+		{"email", s.emails, func(u model.User) string {
+			if u.Erased {
+				return ""
+			}
+			return normalizeName(u.Email)
+		}, true},
 	} {
-		if err := verifyIndex(idx.name, s.users, idx.data, idx.key, idx.name == "email"); err != nil {
+		if err := verifyIndex(idx.name, s.users, idx.data, idx.key, idx.optional); err != nil {
 			return err
+		}
+	}
+	for hash, sess := range s.sessions {
+		if sess == nil || sess.TokenHash != hash || !exists(sess.UserID, len(s.users)) || s.users[sess.UserID].Erased {
+			return invariant("session references invalid or erased user")
 		}
 	}
 	if err := verifyOwners("identity", s.identitiesByUser, len(s.users), len(s.identities), func(k identityKey) uint32 {
@@ -240,26 +283,81 @@ func (s *Store) verifyAccounts() error {
 		if id.Provider != k.provider || id.SubjectID != k.subject {
 			return 0
 		}
+		if !exists(id.UserID, len(s.users)) || s.users[id.UserID].Erased {
+			return 0
+		}
 		return id.UserID
 	}); err != nil {
 		return err
 	}
+	liveTokenCount := 0
 	for i, token := range s.tokens[1:] {
+		tid := uint32(i + 1)
 		if token == nil {
-			return invariant("token slot %d is nil", i+1)
+			return invariant("token slot %d is nil", tid)
 		}
-		if token.ID != uint32(i+1) {
-			return invariant("token slot %d contains ID %d", i+1, token.ID)
+		if token.ID != tid {
+			return invariant("token slot %d contains ID %d", tid, token.ID)
 		}
+		if !exists(token.UserID, len(s.users)) {
+			return invariant("token %d references unknown user %d", tid, token.UserID)
+		}
+		cur := token.current()
+		if err := cur.Validate(); err != nil {
+			return invariant("token %d invalid: %v", tid, err)
+		}
+		if token.IsScrubbed() {
+			if token.lastUsed.Load() != 0 {
+				return invariant("scrubbed token %d has nonzero atomic lastUsed", tid)
+			}
+			continue
+		}
+		if s.users[token.UserID].Erased {
+			return invariant("erased user %d retains unscrubbed token %d", token.UserID, tid)
+		}
+		if s.tokenIDs[token.TokenHash] != tid {
+			return invariant("token ID index cannot resolve ID %d", tid)
+		}
+		liveTokenCount++
 	}
-	if err := verifyIndex("token ID", s.tokens, s.tokenIDs, func(t *accessTokenState) [32]byte { return t.TokenHash }, false); err != nil {
-		return err
+	if len(s.tokenIDs) != liveTokenCount {
+		return invariant("token ID index count %d, expected %d", len(s.tokenIDs), liveTokenCount)
 	}
-	return verifyOwners("token", s.tokensByUser, len(s.users), len(s.tokens)-1, func(id uint32) uint32 {
+	if err := verifyOwners("token", s.tokensByUser, len(s.users), len(s.tokens)-1, func(id uint32) uint32 {
 		if !exists(id, len(s.tokens)) || s.tokens[id] == nil {
 			return 0
 		}
 		return s.tokens[id].UserID
+	}); err != nil {
+		return err
+	}
+	if len(s.shareLinksByID) != len(s.shareLinks) {
+		return invariant("share link ID index count %d, expected %d", len(s.shareLinksByID), len(s.shareLinks))
+	}
+	for hash, link := range s.shareLinks {
+		if link.ID == 0 || link.ID > s.shareLinkSeq || link.TokenHash != hash {
+			return invariant("share link %d has invalid ID, seq, or hash", link.ID)
+		}
+		if err := link.Validate(); err != nil {
+			return invariant("share link %d invalid: %v", link.ID, err)
+		}
+		if !exists(link.UserID, len(s.users)) || s.users[link.UserID].Erased {
+			return invariant("share link %d references invalid or erased user %d", link.ID, link.UserID)
+		}
+		if s.shareLinksByID[link.ID] != hash {
+			return invariant("share link ID index cannot resolve ID %d", link.ID)
+		}
+	}
+	return verifyOwners("share link", s.shareLinksByUser, len(s.users), len(s.shareLinks), func(id uint32) uint32 {
+		hash, ok := s.shareLinksByID[id]
+		if !ok {
+			return 0
+		}
+		link, ok := s.shareLinks[hash]
+		if !ok || link.ID != id {
+			return 0
+		}
+		return link.UserID
 	})
 }
 
@@ -354,12 +452,34 @@ func (s *Store) verifyLibraries() error {
 	if len(s.libs) != len(s.users) {
 		return invariant("library/user count mismatch")
 	}
+	erased := [4]uint64{s.erasedBooks, s.erasedReads, s.erasedLogs, s.erasedJobs}
+	maxIDs := [4]uint32{s.maxBookID, s.maxReadID, s.maxLogID, s.maxJobID}
+	names := [4]string{"book", "read", "log", "job"}
+	for i := range erased {
+		if erased[i] > uint64(maxIDs[i]) {
+			return invariant("%s erased count %d exceeds maxID %d", names[i], erased[i], maxIDs[i])
+		}
+	}
 	// Pre-check totals before allocating bitsets so a corrupt max*ID cannot OOM.
 	var totals [4]uint64
 	for i, slot := range s.libs[1:] {
 		user := uint32(i + 1)
 		if slot == nil {
 			return invariant("user %d missing slot", user)
+		}
+		if s.users[user].Erased {
+			slot.mu.RLock()
+			slot.stateMu.Lock()
+			slotErased := slot.erased
+			slotDirty := slot.dirty
+			lib := slot.lib
+			slot.stateMu.Unlock()
+			hasState := lib != nil && lib.hasPersistedState()
+			slot.mu.RUnlock()
+			if !slotErased || slotDirty || hasState || slot.activeImportCount.Load() != 0 {
+				return invariant("erased user %d retains library or dirty state", user)
+			}
+			continue
 		}
 		slot.mu.RLock()
 		lib := slot.lib
@@ -373,11 +493,9 @@ func (s *Store) verifyLibraries() error {
 		totals[3] += uint64(len(lib.jobs))
 		slot.mu.RUnlock()
 	}
-	maxIDs := [4]uint32{s.maxBookID, s.maxReadID, s.maxLogID, s.maxJobID}
-	names := [4]string{"book", "read", "log", "job"}
 	for i := range totals {
-		if totals[i] != uint64(maxIDs[i]) {
-			return invariant("%s ID coverage mismatch: %d records, maxID %d", names[i], totals[i], maxIDs[i])
+		if totals[i]+erased[i] != uint64(maxIDs[i]) {
+			return invariant("%s ID coverage mismatch: %d live + %d erased, maxID %d", names[i], totals[i], erased[i], maxIDs[i])
 		}
 	}
 	books := newIDBitset(s.maxBookID)
@@ -386,6 +504,9 @@ func (s *Store) verifyLibraries() error {
 	jobs := newIDBitset(s.maxJobID)
 	for i, slot := range s.libs[1:] {
 		user := uint32(i + 1)
+		if s.users[user].Erased {
+			continue
+		}
 		slot.mu.RLock()
 		err := s.verifyLibrary(user, slot.lib, slot.activeImportCount.Load(), &books, &reads, &logs, &jobs)
 		slot.mu.RUnlock()
@@ -394,8 +515,8 @@ func (s *Store) verifyLibraries() error {
 		}
 	}
 	for i, bs := range []*idBitset{&books, &reads, &logs, &jobs} {
-		if !bs.complete() {
-			return invariant("%s ID coverage incomplete: %d of %d", names[i], bs.count, bs.maxID)
+		if bs.count+erased[i] != uint64(bs.maxID) {
+			return invariant("%s ID coverage incomplete: %d live + %d erased of %d", names[i], bs.count, erased[i], bs.maxID)
 		}
 	}
 	return nil
@@ -407,6 +528,14 @@ func (s *Store) verifyLibrariesStreaming() error {
 	if len(s.libs) != len(s.users) {
 		return invariant("library/user count mismatch")
 	}
+	erased := [4]uint64{s.erasedBooks, s.erasedReads, s.erasedLogs, s.erasedJobs}
+	maxIDs := [4]uint32{s.maxBookID, s.maxReadID, s.maxLogID, s.maxJobID}
+	names := [4]string{"book", "read", "log", "job"}
+	for i := range erased {
+		if erased[i] > uint64(maxIDs[i]) {
+			return invariant("%s erased count %d exceeds maxID %d", names[i], erased[i], maxIDs[i])
+		}
+	}
 	// Pre-check totals and on-disk cold file sizes BEFORE allocating bitsets so a
 	// forged tiny manifest with huge counts or huge byteLen cannot OOM (P9).
 	var totals [4]uint64
@@ -414,6 +543,14 @@ func (s *Store) verifyLibrariesStreaming() error {
 		user := uint32(i + 1)
 		if slot == nil {
 			return invariant("user %d missing slot", user)
+		}
+		// Check Erased FIRST before inspecting s.currentGens[user] so post-erasure
+		// pre-compact VerifyBackup() succeeds without double-counting retired gens.
+		if s.users[user].Erased {
+			if slot.activeImportCount.Load() != 0 || (slot.lib != nil && slot.lib.hasPersistedState()) {
+				return invariant("erased user %d retains library or import state", user)
+			}
+			continue
 		}
 		if slot.state == stateHot {
 			lib := slot.lib
@@ -445,11 +582,9 @@ func (s *Store) verifyLibrariesStreaming() error {
 			totals[3] += uint64(desc.jobCount)
 		}
 	}
-	maxIDs := [4]uint32{s.maxBookID, s.maxReadID, s.maxLogID, s.maxJobID}
-	names := [4]string{"book", "read", "log", "job"}
 	for i := range totals {
-		if totals[i] != uint64(maxIDs[i]) {
-			return invariant("%s ID coverage mismatch: %d records, maxID %d", names[i], totals[i], maxIDs[i])
+		if totals[i]+erased[i] != uint64(maxIDs[i]) {
+			return invariant("%s ID coverage mismatch: %d live + %d erased, maxID %d", names[i], totals[i], erased[i], maxIDs[i])
 		}
 	}
 	books := newIDBitset(s.maxBookID)
@@ -458,6 +593,9 @@ func (s *Store) verifyLibrariesStreaming() error {
 	jobs := newIDBitset(s.maxJobID)
 	for i, slot := range s.libs[1:] {
 		user := uint32(i + 1)
+		if s.users[user].Erased {
+			continue
+		}
 		if slot.state == stateHot {
 			if err := s.verifyLibrary(user, slot.lib, slot.activeImportCount.Load(), &books, &reads, &logs, &jobs); err != nil {
 				return err
@@ -485,8 +623,8 @@ func (s *Store) verifyLibrariesStreaming() error {
 		// lib goes out of scope immediately so GC reclaims it before the next user.
 	}
 	for i, bs := range []*idBitset{&books, &reads, &logs, &jobs} {
-		if !bs.complete() {
-			return invariant("%s ID coverage incomplete: %d of %d", names[i], bs.count, bs.maxID)
+		if bs.count+erased[i] != uint64(bs.maxID) {
+			return invariant("%s ID coverage incomplete: %d live + %d erased of %d", names[i], bs.count, erased[i], bs.maxID)
 		}
 	}
 	return nil

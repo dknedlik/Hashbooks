@@ -44,6 +44,17 @@ type snapshotReadOpts struct {
 }
 
 func (s *Store) Compact() error {
+	return s.compact(false)
+}
+
+// CompactForce runs a full v2 compaction unconditionally (even on an idle WAL),
+// removes any pre-erasure snapshot.prev.bin invalidated by erasure.barrier, and
+// returns any generation GC error directly to the caller.
+func (s *Store) CompactForce() error {
+	return s.compact(true)
+}
+
+func (s *Store) compact(returnGCErr bool) error {
 	if !s.enterOp() {
 		return os.ErrClosed
 	}
@@ -99,8 +110,8 @@ func (s *Store) Compact() error {
 
 	// Phase B (M3/M2 non-blocking split):
 	//  - B1 (metaSnapMu.Lock + brief walMu): flush residual dirty users, validate & pin manifest, capture cut metadata, release walMu.
-	//  - B2 (metaSnapMu.Lock, outside walMu): stream snapshot.tmp (and record cut-expired sessions), release metaSnapMu BEFORE f.Sync()/f.Close()/readSnapshotMeta.
-	//  - B3 (brief walMu): preserve prev, rename snapshot.bin, promote gens, crash-safely trim WAL retaining any concurrent suffix, delete only unchanged cut-expired sessions.
+	//  - B2 (metaSnapMu.Lock, outside walMu): stream snapshot.tmp (and record cut-expired sessions/shares), release metaSnapMu BEFORE f.Sync()/f.Close()/readSnapshotMeta.
+	//  - B3 (brief walMu): preserve prev, rename snapshot.bin, remove pre-erasure prev if barrier crossed, promote gens, crash-safely trim WAL, delete unchanged cut-expired sessions/shares.
 	snapLSN, snapSize, snapCRC, snapWorks, snapEditions, deltaDocs, baseSearch, saveSidecar, err := s.compactLocked(now, verified)
 	if err != nil {
 		return err
@@ -117,6 +128,9 @@ func (s *Store) Compact() error {
 	}
 	if _, gcErr := s.gcUserGenerations(); gcErr != nil {
 		s.recordBgErr(gcErr)
+		if returnGCErr {
+			return gcErr
+		}
 	}
 	return nil
 }
@@ -126,13 +140,14 @@ func (s *Store) compactLocked(now int64, verified map[userGenKey]struct{}) (snap
 	// BEFORE they touch walMu so unrelated user-library writes never stall behind
 	// queued catalog/account writers during Phase B2 (M2).
 	var (
-		walCutOffset int64
-		gseq         globalSeqRecord
-		manifestList []userGenDesc
-		manifestMap  map[uint32]userGenDesc
-		faultFn      func(string) error
-		expiredAtCut map[[32]byte]*sessionState
-		metaLocked   bool
+		walCutOffset       int64
+		gseq               globalSeqRecord
+		manifestList       []userGenDesc
+		manifestMap        map[uint32]userGenDesc
+		faultFn            func(string) error
+		expiredAtCut       map[[32]byte]*sessionState
+		expiredSharesAtCut map[[32]byte]model.ShareLink
+		metaLocked         bool
 	)
 	defer func() {
 		if metaLocked {
@@ -189,11 +204,16 @@ func (s *Store) compactLocked(now int64, verified map[userGenKey]struct{}) (snap
 
 		walCutOffset = s.walEnd
 		gseq = globalSeqRecord{
-			maxBookID: s.maxBookID,
-			maxReadID: s.maxReadID,
-			maxLogID:  s.maxLogID,
-			maxJobID:  s.maxJobID,
-			lastGen:   s.lastGen.Load(),
+			maxBookID:    s.maxBookID,
+			maxReadID:    s.maxReadID,
+			maxLogID:     s.maxLogID,
+			maxJobID:     s.maxJobID,
+			lastGen:      s.lastGen.Load(),
+			erasedBooks:  s.erasedBooks,
+			erasedReads:  s.erasedReads,
+			erasedLogs:   s.erasedLogs,
+			erasedJobs:   s.erasedJobs,
+			shareLinkSeq: s.shareLinkSeq,
 		}
 		snapWorks = uint32(len(s.works) - 1)
 		snapEditions = uint32(len(s.editions) - 1)
@@ -225,7 +245,7 @@ func (s *Store) compactLocked(now int64, verified map[userGenKey]struct{}) (snap
 		err = faultFn("compact.write")
 	}
 	if err == nil {
-		err = s.writeSnapshotV2WithState(f, now, snapLSN, gseq, manifestList, &expiredAtCut)
+		err = s.writeSnapshotV2WithState(f, now, snapLSN, gseq, manifestList, &expiredAtCut, &expiredSharesAtCut)
 	}
 	releaseMetaSnap()
 
@@ -267,24 +287,50 @@ func (s *Store) compactLocked(now int64, verified map[userGenKey]struct{}) (snap
 	if err := os.Rename(tmp, filepath.Join(s.dir, "snapshot.bin")); err != nil {
 		return 0, 0, 0, 0, 0, 0, searchIndex{}, false, err
 	}
-	// Promote manifest generations under genMu immediately upon snapshot publication.
-	s.promoteCurrentGens(manifestMap, preservedPrev)
 	if err := syncDir(s.dir); err != nil {
 		s.failed = err
 		return 0, 0, 0, 0, 0, 0, searchIndex{}, false, err
 	}
+	clearPrev := false
+	if barrierLSN := s.lastErasureLSN.Load(); barrierLSN > 0 && snapLSN >= barrierLSN {
+		if err := s.syncErasureBarrier(barrierLSN); err != nil {
+			s.failed = err
+			return 0, 0, 0, 0, 0, 0, searchIndex{}, false, err
+		}
+		prevPath := filepath.Join(s.dir, "snapshot.prev.bin")
+		prevLSN, prevExists, prevErr := readSnapshotHeaderLSN(prevPath)
+		if prevExists && (prevErr != nil || prevLSN < barrierLSN) {
+			if err := os.Remove(prevPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+				s.failed = err
+				return 0, 0, 0, 0, 0, 0, searchIndex{}, false, err
+			}
+			if err := syncDir(s.dir); err != nil {
+				s.failed = err
+				return 0, 0, 0, 0, 0, 0, searchIndex{}, false, err
+			}
+			clearPrev = true
+		}
+	}
+	// Promote manifest generations under genMu immediately upon snapshot publication.
+	s.promoteCurrentGens(manifestMap, preservedPrev, clearPrev)
+	s.lastSnapshotLSN = snapLSN
 	if err := s.trimWALSuffixLocked(walCutOffset); err != nil {
 		s.failed = err
 		return 0, 0, 0, 0, 0, 0, searchIndex{}, false, err
 	}
-	// H2: delete ONLY sessions that were expired & omitted at the snapshot cut AND
-	// remain that exact unchanged *sessionState (never deleting sessions created or
+	// H2: delete ONLY sessions and share links that were expired & omitted at the
+	// snapshot cut AND remain unchanged (never deleting entries created or
 	// recreated in the retained WAL suffix!).
-	if len(expiredAtCut) > 0 {
+	if len(expiredAtCut) > 0 || len(expiredSharesAtCut) > 0 {
 		s.accountsMu.Lock()
 		for hash, cutSession := range expiredAtCut {
 			if s.sessions[hash] == cutSession {
 				delete(s.sessions, hash)
+			}
+		}
+		for hash, cutShare := range expiredSharesAtCut {
+			if cur, ok := s.shareLinks[hash]; ok && cur.ID == cutShare.ID && cur.Rev == cutShare.Rev && cur.ExpiresAt == cutShare.ExpiresAt {
+				s.deleteShareLinkByIDLocked(cur.ID)
 			}
 		}
 		s.accountsMu.Unlock()
@@ -454,6 +500,9 @@ func (s *Store) validateManifestForPublish(manifest []userGenDesc, snapLSN uint6
 		if d.userID == 0 || !exists(d.userID, len(s.users)) || d.userID <= prevUser {
 			return fmt.Errorf("%w: invalid manifest user %d", ErrCorrupt, d.userID)
 		}
+		if s.users[d.userID].Erased {
+			return fmt.Errorf("%w: manifest includes erased user %d", ErrCorrupt, d.userID)
+		}
 		if d.gen == 0 || d.gen > lastGen || d.includedLSN > snapLSN || !validUserGenByteBounds(d) {
 			return fmt.Errorf("%w: invalid manifest descriptor for user %d", ErrCorrupt, d.userID)
 		}
@@ -466,8 +515,12 @@ func (s *Store) validateManifestForPublish(manifest []userGenDesc, snapLSN uint6
 		sumLogs += uint64(d.logCount)
 		sumJobs += uint64(d.jobCount)
 	}
-	if sumBooks != uint64(s.maxBookID) || sumReads != uint64(s.maxReadID) ||
-		sumLogs != uint64(s.maxLogID) || sumJobs != uint64(s.maxJobID) {
+	if s.erasedBooks > uint64(s.maxBookID) || s.erasedReads > uint64(s.maxReadID) ||
+		s.erasedLogs > uint64(s.maxLogID) || s.erasedJobs > uint64(s.maxJobID) {
+		return fmt.Errorf("%w: erased counts exceed global high-water counters", ErrCorrupt)
+	}
+	if sumBooks+s.erasedBooks != uint64(s.maxBookID) || sumReads+s.erasedReads != uint64(s.maxReadID) ||
+		sumLogs+s.erasedLogs != uint64(s.maxLogID) || sumJobs+s.erasedJobs != uint64(s.maxJobID) {
 		return fmt.Errorf("%w: manifest count totals mismatch global high-water counters", ErrCorrupt)
 	}
 	return nil
@@ -793,11 +846,16 @@ func (s *Store) writeSnapshotV2(f *os.File, now int64, manifest []userGenDesc) e
 		return err
 	}
 	gseq := globalSeqRecord{
-		maxBookID: s.maxBookID,
-		maxReadID: s.maxReadID,
-		maxLogID:  s.maxLogID,
-		maxJobID:  s.maxJobID,
-		lastGen:   s.lastGen.Load(),
+		maxBookID:    s.maxBookID,
+		maxReadID:    s.maxReadID,
+		maxLogID:     s.maxLogID,
+		maxJobID:     s.maxJobID,
+		lastGen:      s.lastGen.Load(),
+		erasedBooks:  s.erasedBooks,
+		erasedReads:  s.erasedReads,
+		erasedLogs:   s.erasedLogs,
+		erasedJobs:   s.erasedJobs,
+		shareLinkSeq: s.shareLinkSeq,
 	}
 	s.catalogMu.RLock()
 	s.accountsMu.RLock()
@@ -805,15 +863,15 @@ func (s *Store) writeSnapshotV2(f *os.File, now int64, manifest []userGenDesc) e
 		s.accountsMu.RUnlock()
 		s.catalogMu.RUnlock()
 	}()
-	return s.writeSnapshotV2WithState(f, now, snapLSN, gseq, manifest, nil)
+	return s.writeSnapshotV2WithState(f, now, snapLSN, gseq, manifest, nil, nil)
 }
 
 // writeSnapshotV2WithState streams a PZS1 v2 snapshot manifest using pre-captured
 // snapLSN, gseq, and manifest. Callers MUST hold either metaSnapMu.Lock() or
 // (walMu + catalogMu.RLock() + accountsMu.RLock()) so catalog & account state is
-// immutable during streaming. If expiredOut is non-nil, sessions omitted due to
-// ExpiresAt <= now are recorded with their exact *sessionState pointer (H2).
-func (s *Store) writeSnapshotV2WithState(f *os.File, now int64, snapLSN uint64, gseq globalSeqRecord, manifest []userGenDesc, expiredOut *map[[32]byte]*sessionState) error {
+// immutable during streaming. If expiredOut / expiredSharesOut are non-nil, entries
+// omitted due to ExpiresAt <= now are recorded for safe Phase B3 pruning (H2).
+func (s *Store) writeSnapshotV2WithState(f *os.File, now int64, snapLSN uint64, gseq globalSeqRecord, manifest []userGenDesc, expiredOut *map[[32]byte]*sessionState, expiredSharesOut *map[[32]byte]model.ShareLink) error {
 	bw := getBufioWriter(f)
 	defer putBufioWriter(bw)
 	w := snapshotWriter{buf: bw, sum: crc32.NewIEEE()}
@@ -857,7 +915,7 @@ func (s *Store) writeSnapshotV2WithState(f *os.File, now int64, snapLSN uint64, 
 	for i := 1; i < len(s.users) && w.err == nil; i++ {
 		w.record(opUser, &s.users[i])
 	}
-	s.writeAccountSnapshotLocked(&w, now, expiredOut)
+	s.writeAccountSnapshotLocked(&w, now, true, expiredOut, expiredSharesOut)
 	for i := range manifest {
 		if w.err != nil {
 			break
@@ -943,12 +1001,12 @@ func (s *Store) writeSnapshotV1(f *os.File, now int64) error {
 func (s *Store) writeAccountSnapshot(w *snapshotWriter, now int64) {
 	s.accountsMu.RLock()
 	defer s.accountsMu.RUnlock()
-	s.writeAccountSnapshotLocked(w, now, nil)
+	s.writeAccountSnapshotLocked(w, now, false, nil, nil)
 }
 
 // writeAccountSnapshotLocked writes account records while caller holds either
 // metaSnapMu.Lock() or accountsMu.RLock().
-func (s *Store) writeAccountSnapshotLocked(w *snapshotWriter, now int64, expiredOut *map[[32]byte]*sessionState) {
+func (s *Store) writeAccountSnapshotLocked(w *snapshotWriter, now int64, v2 bool, expiredOut *map[[32]byte]*sessionState, expiredSharesOut *map[[32]byte]model.ShareLink) {
 	keys := slices.SortedFunc(maps.Keys(s.identities), func(a, b identityKey) int {
 		if order := cmp.Compare(a.provider, b.provider); order != 0 {
 			return order
@@ -983,6 +1041,26 @@ func (s *Store) writeAccountSnapshotLocked(w *snapshotWriter, now int64, expired
 	for i := 1; i < len(s.tokens) && w.err == nil; i++ {
 		tok := s.tokens[i].AccessToken
 		w.record(opAccessToken, &tok)
+	}
+	if v2 && len(s.shareLinksByID) > 0 && w.err == nil {
+		ids := slices.Sorted(maps.Keys(s.shareLinksByID))
+		for _, id := range ids {
+			if w.err != nil {
+				return
+			}
+			hash := s.shareLinksByID[id]
+			link := s.shareLinks[hash]
+			if link.ExpiresAt != 0 && link.ExpiresAt <= now {
+				if expiredSharesOut != nil {
+					if *expiredSharesOut == nil {
+						*expiredSharesOut = make(map[[32]byte]model.ShareLink)
+					}
+					(*expiredSharesOut)[hash] = link
+				}
+				continue
+			}
+			w.record(opShareLink, &link)
+		}
 	}
 }
 
@@ -1105,6 +1183,22 @@ func (s *Store) loadPrevSnapshotGens() error {
 			return nil
 		}
 		return fmt.Errorf("read snapshot.prev.bin: %w", err)
+	}
+	// If snapshot.bin already reflects a durable erasure barrier and snapshot.prev.bin
+	// predates it (e.g. crash between snapshot.bin rename and prev unlink), remove
+	// snapshot.prev.bin now (whether v1 or v2) so pre-erasure data and generations
+	// are eligible for cleanup.
+	if barrierLSN := s.lastErasureLSN.Load(); barrierLSN > 0 && s.lastSnapshotLSN >= barrierLSN && meta.lsn < barrierLSN {
+		_ = rc.Close()
+		if rmErr := os.Remove(prevPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			return fmt.Errorf("remove pre-erasure snapshot.prev.bin: %w", rmErr)
+		}
+		if !s.opts.DisableSync {
+			if syncErr := syncDir(s.dir); syncErr != nil {
+				return fmt.Errorf("sync after removing snapshot.prev.bin: %w", syncErr)
+			}
+		}
+		return nil
 	}
 	if meta.version != snapVersionV2 {
 		return nil
@@ -1318,22 +1412,48 @@ func readSnapshotBodyV2(
 	}
 
 	var (
-		total         counts
-		seen          [3]uint32
-		gseq          globalSeqRecord
-		sparseLast    [2]uint32
-		haveCounts    bool
-		haveGlobalSeq bool
-		seenUserGen   bool
-		lastUserGenID uint32
-		userGenCnt    int
-		sumBooks      uint64
-		sumReads      uint64
-		sumLogs       uint64
-		sumJobs       uint64
-		entry         [recHeader]byte
-		payload       []byte
+		total           counts
+		seen            [3]uint32
+		gseq            globalSeqRecord
+		sparseLast      [2]uint32
+		haveCounts      bool
+		haveGlobalSeq   bool
+		seenUserGen     bool
+		lastUserGenID   uint32
+		userGenCnt      int
+		sumBooks        uint64
+		sumReads        uint64
+		sumLogs         uint64
+		sumJobs         uint64
+		erasedUsers     []uint64
+		erasedUserCount uint32
+		entry           [recHeader]byte
+		payload         []byte
 	)
+
+	markErasedUser := func(uid uint32) {
+		w := int(uid >> 6)
+		if w >= len(erasedUsers) {
+			maxWords := int((uint64(total[2]) + 64) / 64)
+			need := w + 1
+			newLen := min(max(len(erasedUsers)*2, need, 1), maxWords)
+			grown := make([]uint64, newLen)
+			copy(grown, erasedUsers)
+			erasedUsers = grown
+		}
+		bit := uint64(1) << (uid & 63)
+		if erasedUsers[w]&bit == 0 {
+			erasedUsers[w] |= bit
+			erasedUserCount++
+		}
+	}
+	isErasedUser := func(uid uint32) bool {
+		w := int(uid >> 6)
+		if w >= len(erasedUsers) {
+			return false
+		}
+		return erasedUsers[w]&(uint64(1)<<(uid&63)) != 0
+	}
 
 	for body.N != 0 {
 		if _, err := io.ReadFull(reader, entry[:]); err != nil {
@@ -1376,6 +1496,10 @@ func readSnapshotBodyV2(
 			if gseq.maxBookID != total[3] || gseq.maxReadID != total[4] || gseq.maxLogID != total[5] {
 				return snapshotMeta{}, fmt.Errorf("%w: snapshot v2 globalSeq mismatch with counts", ErrCorrupt)
 			}
+			if gseq.erasedBooks > uint64(gseq.maxBookID) || gseq.erasedReads > uint64(gseq.maxReadID) ||
+				gseq.erasedLogs > uint64(gseq.maxLogID) || gseq.erasedJobs > uint64(gseq.maxJobID) {
+				return snapshotMeta{}, fmt.Errorf("%w: snapshot v2 erased counts exceed global max", ErrCorrupt)
+			}
 			haveGlobalSeq = true
 			if s != nil {
 				s.setMaxBookID(gseq.maxBookID)
@@ -1383,6 +1507,11 @@ func readSnapshotBodyV2(
 				s.setMaxLogID(gseq.maxLogID)
 				s.setMaxJobID(gseq.maxJobID)
 				s.advanceLastGen(gseq.lastGen)
+				s.erasedBooks = gseq.erasedBooks
+				s.erasedReads = gseq.erasedReads
+				s.erasedLogs = gseq.erasedLogs
+				s.erasedJobs = gseq.erasedJobs
+				s.shareLinkSeq = gseq.shareLinkSeq
 			}
 			continue
 
@@ -1398,6 +1527,9 @@ func readSnapshotBodyV2(
 			}
 			if desc.userID == 0 || desc.userID > total[2] || desc.userID <= lastUserGenID {
 				return snapshotMeta{}, fmt.Errorf("%w: snapshot v2 invalid or out-of-order userGen user %d", ErrCorrupt, desc.userID)
+			}
+			if isErasedUser(desc.userID) {
+				return snapshotMeta{}, fmt.Errorf("%w: snapshot v2 userGen for erased user %d", ErrCorrupt, desc.userID)
 			}
 			if desc.gen == 0 || desc.gen > gseq.lastGen {
 				return snapshotMeta{}, fmt.Errorf("%w: snapshot v2 invalid generation %d for user %d", ErrCorrupt, desc.gen, desc.userID)
@@ -1455,25 +1587,53 @@ func readSnapshotBodyV2(
 			if err := s.applyPayloadLSN(op, payload, true, &sparseLast, lsn); err != nil {
 				return snapshotMeta{}, fmt.Errorf("%w: snapshot v2 record type %d: %v", ErrCorrupt, op, err)
 			}
-		} else if opts.checkTLV {
-			if op == opUser && opts.needsTOTP != nil {
-				hasTOTP, ok := hasNonEmptyTag(payload, 8)
+			if op == opUser && s.users[seen[2]].Erased {
+				markErasedUser(seen[2])
+			}
+		} else {
+			switch op {
+			case opUser:
+				hasTOTP, isErased, ok := scanSnapshotV2UserFlags(payload)
 				if !ok {
 					return snapshotMeta{}, fmt.Errorf("%w: snapshot v2 record type %d TLV framing", ErrCorrupt, op)
 				}
-				if hasTOTP {
+				if opts.needsTOTP != nil && hasTOTP {
 					*opts.needsTOTP = true
 				}
-			} else if !validateTLVFraming(payload) {
-				return snapshotMeta{}, fmt.Errorf("%w: snapshot v2 record type %d TLV framing", ErrCorrupt, op)
+				if isErased {
+					markErasedUser(seen[2])
+				}
+			case opShareLink:
+				if opts.checkTLV {
+					var link model.ShareLink
+					c := codec{src: payload, decoding: true}
+					c.shareLinkUnique(&link)
+					if c.bad || link.ID == 0 || link.Validate() != nil || link.UserID > total[2] || isErasedUser(link.UserID) {
+						return snapshotMeta{}, fmt.Errorf("%w: snapshot v2 record type %d TLV framing", ErrCorrupt, op)
+					}
+					if gseq.shareLinkSeq > 0 && link.ID > gseq.shareLinkSeq {
+						return snapshotMeta{}, fmt.Errorf("%w: snapshot v2 share link ID %d exceeds seq %d", ErrCorrupt, link.ID, gseq.shareLinkSeq)
+					}
+				}
+			default:
+				if opts.checkTLV && !validateTLVFraming(payload) {
+					return snapshotMeta{}, fmt.Errorf("%w: snapshot v2 record type %d TLV framing", ErrCorrupt, op)
+				}
 			}
 		}
 	}
 
 	if !haveCounts || !haveGlobalSeq ||
-		seen[0] != total[0] || seen[1] != total[1] || seen[2] != total[2] ||
-		sumBooks != uint64(gseq.maxBookID) || sumReads != uint64(gseq.maxReadID) ||
-		sumLogs != uint64(gseq.maxLogID) || sumJobs != uint64(gseq.maxJobID) {
+		seen[0] != total[0] || seen[1] != total[1] || seen[2] != total[2] {
+		return snapshotMeta{}, fmt.Errorf("%w: snapshot v2 record counts", ErrCorrupt)
+	}
+	if erasedUserCount == 0 && (gseq.erasedBooks|gseq.erasedReads|gseq.erasedLogs|gseq.erasedJobs) != 0 {
+		return snapshotMeta{}, fmt.Errorf("%w: snapshot v2 nonzero erased counts with zero erased users", ErrCorrupt)
+	}
+	if sumBooks+gseq.erasedBooks != uint64(gseq.maxBookID) ||
+		sumReads+gseq.erasedReads != uint64(gseq.maxReadID) ||
+		sumLogs+gseq.erasedLogs != uint64(gseq.maxLogID) ||
+		sumJobs+gseq.erasedJobs != uint64(gseq.maxJobID) {
 		return snapshotMeta{}, fmt.Errorf("%w: snapshot v2 record counts", ErrCorrupt)
 	}
 	var trailer [crcSize]byte
@@ -1497,9 +1657,41 @@ func readSnapshotBodyV2(
 	}, nil
 }
 
+func scanSnapshotV2UserFlags(src []byte) (hasTOTP, erased, ok bool) {
+	var seen uint16
+	for len(src) != 0 {
+		tag := src[0]
+		value, rest, valid := lengthValue(src[1:])
+		if !valid || tag == 0 {
+			return false, false, false
+		}
+		if tag <= 12 {
+			bit := uint16(1) << (tag - 1)
+			if seen&bit != 0 {
+				return false, false, false
+			}
+			seen |= bit
+		}
+		switch tag {
+		case 8:
+			if len(value) > 0 {
+				hasTOTP = true
+			}
+		case 11:
+			if len(value) != 1 || value[0] > 1 {
+				return false, false, false
+			}
+			erased = value[0] != 0
+		}
+		src = rest
+	}
+	return hasTOTP, erased, true
+}
+
 func validSnapshotOp(op byte) bool {
 	switch op {
-	case opUpdateUser, opSessionDelete, opDeleteUserSessions, opRevokeAccessToken, opDeleteUserShelf, opDeleteSmartShelf, opBatch:
+	case opUpdateUser, opSessionDelete, opDeleteUserSessions, opRevokeAccessToken, opDeleteUserShelf, opDeleteSmartShelf, opBatch,
+		opDeleteAuthIdentity, opScrubAccessToken, opShareLink, opDeleteShareLink, opEraseUser:
 		return false
 	default:
 		return validOp(op)
@@ -1508,7 +1700,7 @@ func validSnapshotOp(op byte) bool {
 
 func validSnapshotOpV2(op byte) bool {
 	switch op {
-	case opWork, opEdition, opWorkMeta, opClassification, opUser, opAuthIdentity, opSessionPut, opAccessToken:
+	case opWork, opEdition, opWorkMeta, opClassification, opUser, opAuthIdentity, opSessionPut, opAccessToken, opShareLink:
 		return true
 	default:
 		return false

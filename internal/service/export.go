@@ -1,12 +1,15 @@
 package service
 
 import (
+	"cmp"
 	"encoding/csv"
 	"encoding/json"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"hashbooks/internal/model"
 	"hashbooks/internal/store"
@@ -18,12 +21,15 @@ type ExportJSONOptions struct {
 }
 
 type exportUser struct {
-	Key         string       `json:"key"`
-	Handle      string       `json:"handle"`
-	DisplayName string       `json:"display_name"`
-	Email       string       `json:"email"`
-	YearlyGoals []exportGoal `json:"yearly_goals"`
-	CreatedAt   int64        `json:"created_at"`
+	Key           string       `json:"key"`
+	Handle        string       `json:"handle"`
+	DisplayName   string       `json:"display_name"`
+	Email         string       `json:"email"`
+	EmailVerified bool         `json:"email_verified"`
+	HasPassword   bool         `json:"has_password"`
+	TOTPEnabled   bool         `json:"totp_enabled"`
+	YearlyGoals   []exportGoal `json:"yearly_goals"`
+	CreatedAt     int64        `json:"created_at"`
 }
 
 type exportGoal struct {
@@ -33,9 +39,90 @@ type exportGoal struct {
 	AudioMinutes uint32 `json:"audio_minutes"`
 }
 
+type exportAuthIdentity struct {
+	Provider      string `json:"provider"`
+	ProviderEmail string `json:"provider_email"`
+	CreatedAt     int64  `json:"created_at"`
+	LastLoginAt   int64  `json:"last_login_at"`
+}
+
+type exportAccessToken struct {
+	ID         uint32   `json:"id"`
+	Label      string   `json:"label"`
+	Scopes     []string `json:"scopes"`
+	CreatedAt  int64    `json:"created_at"`
+	LastUsedAt int64    `json:"last_used_at"`
+	RevokedAt  int64    `json:"revoked_at"`
+}
+
+type exportShareLink struct {
+	ID         uint32 `json:"id"`
+	Kind       string `json:"kind"`
+	Year       uint16 `json:"year,omitempty"`
+	Month      uint8  `json:"month,omitempty"`
+	Title      string `json:"title,omitempty"`
+	ShowHandle bool   `json:"show_handle"`
+	CreatedAt  int64  `json:"created_at"`
+	ExpiresAt  int64  `json:"expires_at,omitempty"`
+}
+
+type exportImportJob struct {
+	ID              uint32 `json:"id"`
+	Source          string `json:"source"`
+	Status          string `json:"status"`
+	TotalRows       uint32 `json:"total_rows"`
+	MatchedRows     uint32 `json:"matched_rows"`
+	NeedsReviewRows uint32 `json:"needs_review_rows"`
+	SkippedRows     uint32 `json:"skipped_rows"`
+	CreatedAt       int64  `json:"created_at"`
+	CompletedAt     int64  `json:"completed_at"`
+}
+
 type exportProgressLog struct {
 	ProgressResult
 	AnchorUnit *model.ProgressUnit `json:"anchor_unit,omitempty"`
+}
+
+func tokenScopeNames(scopes model.TokenScope) []string {
+	out := make([]string, 0, 3)
+	if scopes&model.ScopeRead != 0 {
+		out = append(out, "read")
+	}
+	if scopes&model.ScopeWrite != 0 {
+		out = append(out, "write")
+	}
+	if scopes&model.ScopeShare != 0 {
+		out = append(out, "share")
+	}
+	return out
+}
+
+func importSourceName(src model.ImportSource) string {
+	switch src {
+	case model.ImportGoodreadsCSV:
+		return "goodreads_csv"
+	case model.ImportStoryGraphCSV:
+		return "storygraph_csv"
+	default:
+		return "unknown"
+	}
+}
+
+func importJobStatusName(st model.ImportJobStatus) string {
+	switch st {
+	case model.ImportPending:
+		return "pending"
+	case model.ImportRunning:
+		return "running"
+	case model.ImportNeedsReview:
+		return "needs_review"
+	case model.ImportCompleted:
+		return "completed"
+	case model.ImportFailed:
+		return "failed"
+	default:
+		return "unknown"
+	}
 }
 
 func (s *Service) ExportJSON(userID uint32, w io.Writer) error {
@@ -47,12 +134,55 @@ func (s *Service) ExportJSONWithOptions(userID uint32, w io.Writer, opts ExportJ
 	if err != nil {
 		return err
 	}
-	ids, shelves, smartShelves, err := s.exportBookIDs(userID, opts.IncludeRemoved)
+	ids, shelves, smartShelves, importJobs, err := s.exportLibraryMeta(userID, opts.IncludeRemoved)
 	if err != nil {
 		return err
 	}
 	if smartShelves == nil {
 		smartShelves = []model.SmartShelf{}
+	}
+	now := s.now()
+	rawIdentities := s.st.ListAuthIdentities(userID)
+	identities := make([]exportAuthIdentity, 0, len(rawIdentities))
+	for _, id := range rawIdentities {
+		identities = append(identities, exportAuthIdentity{
+			Provider:      id.Provider,
+			ProviderEmail: id.ProviderEmail,
+			CreatedAt:     id.CreatedAt,
+			LastLoginAt:   id.LastLoginAt,
+		})
+	}
+	rawTokens := s.st.ListAccessTokens(userID)
+	tokens := make([]exportAccessToken, 0, len(rawTokens))
+	for _, tok := range rawTokens {
+		if tok.IsScrubbed() {
+			continue
+		}
+		tokens = append(tokens, exportAccessToken{
+			ID:         tok.ID,
+			Label:      tok.Label,
+			Scopes:     tokenScopeNames(tok.Scopes),
+			CreatedAt:  tok.CreatedAt,
+			LastUsedAt: tok.LastUsedAt,
+			RevokedAt:  tok.RevokedAt,
+		})
+	}
+	slices.SortFunc(tokens, func(a, b exportAccessToken) int {
+		return cmp.Compare(a.ID, b.ID)
+	})
+	rawLinks := s.st.ListShareLinks(userID, now.Unix())
+	shareLinks := make([]exportShareLink, 0, len(rawLinks))
+	for _, l := range rawLinks {
+		shareLinks = append(shareLinks, exportShareLink{
+			ID:         l.ID,
+			Kind:       l.Kind.String(),
+			Year:       l.Year,
+			Month:      l.Month,
+			Title:      l.Title,
+			ShowHandle: l.ShowHandle,
+			CreatedAt:  l.CreatedAt,
+			ExpiresAt:  l.ExpiresAt,
+		})
 	}
 	goals := make([]exportGoal, 0, len(u.YearlyGoals))
 	for _, g := range u.YearlyGoals {
@@ -62,13 +192,47 @@ func (s *Service) ExportJSONWithOptions(userID uint32, w io.Writer, opts ExportJ
 	if _, err := io.WriteString(w, `{"exported_at":`); err != nil {
 		return err
 	}
-	if err := enc.Encode(s.now()); err != nil {
+	if err := enc.Encode(now); err != nil {
 		return err
 	}
 	if _, err := io.WriteString(w, `,"user":`); err != nil {
 		return err
 	}
-	if err := enc.Encode(exportUser{u.Key, u.Handle, u.DisplayName, u.Email, goals, u.CreatedAt}); err != nil {
+	if err := enc.Encode(exportUser{
+		Key:           u.Key,
+		Handle:        u.Handle,
+		DisplayName:   u.DisplayName,
+		Email:         u.Email,
+		EmailVerified: u.EmailVerified,
+		HasPassword:   len(u.PasswordHash) != 0,
+		TOTPEnabled:   len(u.TOTPSecretEnc) != 0,
+		YearlyGoals:   goals,
+		CreatedAt:     u.CreatedAt,
+	}); err != nil {
+		return err
+	}
+	if _, err := io.WriteString(w, `,"auth_identities":`); err != nil {
+		return err
+	}
+	if err := enc.Encode(identities); err != nil {
+		return err
+	}
+	if _, err := io.WriteString(w, `,"access_tokens":`); err != nil {
+		return err
+	}
+	if err := enc.Encode(tokens); err != nil {
+		return err
+	}
+	if _, err := io.WriteString(w, `,"share_links":`); err != nil {
+		return err
+	}
+	if err := enc.Encode(shareLinks); err != nil {
+		return err
+	}
+	if _, err := io.WriteString(w, `,"import_jobs":`); err != nil {
+		return err
+	}
+	if err := enc.Encode(importJobs); err != nil {
 		return err
 	}
 	if _, err := io.WriteString(w, `,"shelves":`); err != nil {
@@ -88,6 +252,9 @@ func (s *Service) ExportJSONWithOptions(userID uint32, w io.Writer, opts ExportJ
 	}
 	index := 0
 	for start := 0; start < len(ids); start += 64 {
+		if _, err := s.user(userID); err != nil {
+			return err
+		}
 		entries, err := s.exportBookChunk(userID, ids[start:min(start+64, len(ids))], true, true, opts.IncludeRemoved)
 		if err != nil {
 			return err
@@ -172,7 +339,10 @@ func encodeObjectStart(w io.Writer, value any, next string) error {
 }
 
 func (s *Service) ExportCSV(userID uint32, w io.Writer) error {
-	ids, shelves, _, err := s.exportBookIDs(userID, false)
+	if _, err := s.user(userID); err != nil {
+		return err
+	}
+	ids, shelves, _, _, err := s.exportLibraryMeta(userID, false)
 	if err != nil {
 		return err
 	}
@@ -188,6 +358,9 @@ func (s *Service) ExportCSV(userID uint32, w io.Writer) error {
 		return err
 	}
 	for start := 0; start < len(ids); start += 64 {
+		if _, err := s.user(userID); err != nil {
+			return err
+		}
 		entries, err := s.exportBookChunk(userID, ids[start:min(start+64, len(ids))], true, false, false)
 		if err != nil {
 			return err
@@ -287,8 +460,21 @@ func formatCharTraits(traits model.CharTraits) string {
 }
 
 func safeCSVCell(s string) string {
-	if s != "" && strings.ContainsRune("=+-@\t\r", rune(s[0])) {
+	if s == "" {
+		return s
+	}
+	switch s[0] {
+	case '=', '+', '-', '@', '\t', '\r', '\n':
 		return "'" + s
+	}
+	trimmed := strings.TrimLeftFunc(s, func(r rune) bool {
+		return unicode.IsSpace(r) || r == '\ufeff'
+	})
+	if trimmed != "" {
+		switch trimmed[0] {
+		case '=', '+', '-', '@':
+			return "'" + s
+		}
 	}
 	return s
 }
@@ -296,7 +482,10 @@ func safeCSVCell(s string) string {
 // ExportReadsCSV writes one normalized CSV row per ReadThrough belonging to
 // live (non-removed) books in userID's library. Every cell is sanitized via safeCSVCell.
 func (s *Service) ExportReadsCSV(userID uint32, w io.Writer) error {
-	ids, _, _, err := s.exportBookIDs(userID, false)
+	if _, err := s.user(userID); err != nil {
+		return err
+	}
+	ids, _, _, _, err := s.exportLibraryMeta(userID, false)
 	if err != nil {
 		return err
 	}
@@ -312,6 +501,9 @@ func (s *Service) ExportReadsCSV(userID uint32, w io.Writer) error {
 	formatNames := [...]string{"unknown", "print", "ebook", "audiobook", "hardcover", "paperback"}
 	outcomeNames := [...]string{"in_progress", "finished", "dnf"}
 	for start := 0; start < len(ids); start += 64 {
+		if _, err := s.user(userID); err != nil {
+			return err
+		}
 		entries, err := s.exportBookChunk(userID, ids[start:min(start+64, len(ids))], true, false, false)
 		if err != nil {
 			return err
@@ -379,7 +571,10 @@ func (s *Service) ExportReadsCSV(userID uint32, w io.Writer) error {
 // ExportNotesCSV writes one normalized CSV row per ProgressNote belonging to
 // live (non-removed) books in userID's library. Every cell is sanitized via safeCSVCell.
 func (s *Service) ExportNotesCSV(userID uint32, w io.Writer) error {
-	ids, _, _, err := s.exportBookIDs(userID, false)
+	if _, err := s.user(userID); err != nil {
+		return err
+	}
+	ids, _, _, _, err := s.exportLibraryMeta(userID, false)
 	if err != nil {
 		return err
 	}
@@ -392,6 +587,9 @@ func (s *Service) ExportNotesCSV(userID uint32, w io.Writer) error {
 		return err
 	}
 	for start := 0; start < len(ids); start += 64 {
+		if _, err := s.user(userID); err != nil {
+			return err
+		}
 		entries, err := s.exportBookChunk(userID, ids[start:min(start+64, len(ids))], true, true, false)
 		if err != nil {
 			return err
@@ -444,10 +642,11 @@ func (s *Service) ExportNotesCSV(userID uint32, w io.Writer) error {
 	return out.Error()
 }
 
-func (s *Service) exportBookIDs(userID uint32, includeRemoved bool) ([]uint32, []model.UserShelf, []model.SmartShelf, error) {
+func (s *Service) exportLibraryMeta(userID uint32, includeRemoved bool) ([]uint32, []model.UserShelf, []model.SmartShelf, []exportImportJob, error) {
 	var ids []uint32
 	var shelves []model.UserShelf
 	var smartShelves []model.SmartShelf
+	jobs := []exportImportJob{}
 	err := s.st.ViewLibrary(userID, func(v store.LibraryView) error {
 		shelves = v.Shelves()
 		smartShelves = v.SmartShelves()
@@ -458,9 +657,26 @@ func (s *Service) exportBookIDs(userID uint32, includeRemoved bool) ([]uint32, [
 			ids = append(ids, b.ID)
 			return true
 		})
+		v.ImportJobs(func(j model.ImportJob) bool {
+			jobs = append(jobs, exportImportJob{
+				ID:              j.ID,
+				Source:          importSourceName(j.Source),
+				Status:          importJobStatusName(j.Status),
+				TotalRows:       j.TotalRows,
+				MatchedRows:     j.MatchedRows,
+				NeedsReviewRows: j.NeedsReviewRows,
+				SkippedRows:     j.SkippedRows,
+				CreatedAt:       j.CreatedAt,
+				CompletedAt:     j.CompletedAt,
+			})
+			return true
+		})
 		return nil
 	})
-	return ids, shelves, smartShelves, err
+	slices.SortFunc(jobs, func(a, b exportImportJob) int {
+		return cmp.Compare(a.ID, b.ID)
+	})
+	return ids, shelves, smartShelves, jobs, err
 }
 
 func (s *Service) exportBookChunk(userID uint32, ids []uint32, reads, logs, includeRemoved bool) ([]libraryBook, error) {

@@ -2,6 +2,7 @@ package model
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 )
 
@@ -10,6 +11,38 @@ type TokenScope uint8
 const (
 	ScopeRead TokenScope = 1 << iota
 	ScopeWrite
+	ScopeShare
+)
+
+type ShareKind uint8
+
+const (
+	ShareKindWrapYear ShareKind = 1 + iota
+	ShareKindWrapMonth
+	ShareKindFavorites
+)
+
+func (k ShareKind) Valid() bool {
+	return k >= ShareKindWrapYear && k <= ShareKindFavorites
+}
+
+func (k ShareKind) String() string {
+	switch k {
+	case ShareKindWrapYear:
+		return "wrap_year"
+	case ShareKindWrapMonth:
+		return "wrap_month"
+	case ShareKindFavorites:
+		return "favorites"
+	default:
+		return fmt.Sprintf("ShareKind(%d)", k)
+	}
+}
+
+const (
+	MaxUserShareLinks   = 16
+	MaxGlobalShareLinks = 10_000
+	MaxShareTitleBytes  = 80
 )
 
 type YearlyGoal struct {
@@ -30,6 +63,16 @@ type User struct {
 	TOTPSecretEnc []byte
 	YearlyGoals   []YearlyGoal
 	CreatedAt     int64
+	Erased        bool
+	ErasedAt      int64
+}
+
+func IsReservedHandle(h string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(h)), "~deleted-")
+}
+
+func ErasedHandle(userID uint32) string {
+	return fmt.Sprintf("~deleted-%d", userID)
 }
 
 type AuthIdentity struct {
@@ -61,6 +104,24 @@ type AccessToken struct {
 	RevokedAt  int64
 }
 
+func (t AccessToken) IsScrubbed() bool {
+	return t.RevokedAt != 0 && t.TokenHash == [32]byte{} && t.Label == "" && t.LastUsedAt == 0
+}
+
+type ShareLink struct {
+	ID         uint32
+	TokenHash  [32]byte
+	UserID     uint32
+	Kind       ShareKind
+	Year       uint16
+	Month      uint8
+	Title      string
+	ShowHandle bool
+	CreatedAt  int64
+	ExpiresAt  int64
+	Rev        uint32
+}
+
 type UserShelf struct {
 	Slot uint8
 	Name string
@@ -76,6 +137,18 @@ func (g YearlyGoal) Validate() error {
 func (u User) Validate() error {
 	if strings.TrimSpace(u.Key) == "" || strings.TrimSpace(u.Handle) == "" {
 		return errors.New("user key and handle are required")
+	}
+	if u.ErasedAt < 0 {
+		return errors.New("invalid erased timestamp")
+	}
+	if !u.Erased && u.ErasedAt != 0 {
+		return errors.New("erased_at requires erased user")
+	}
+	if u.Erased {
+		if u.Email != "" || u.EmailVerified || u.DisplayName != "" ||
+			len(u.PasswordHash) != 0 || len(u.TOTPSecretEnc) != 0 || len(u.YearlyGoals) != 0 {
+			return errors.New("erased user must have cleared PII and credentials")
+		}
 	}
 	for _, goal := range u.YearlyGoals {
 		if err := goal.Validate(); err != nil {
@@ -100,8 +173,41 @@ func (s Session) Validate() error {
 }
 
 func (t AccessToken) Validate() error {
-	if t.UserID == 0 || t.TokenHash == [32]byte{} || t.Scopes == 0 || t.Scopes & ^(ScopeRead|ScopeWrite) != 0 {
+	if t.UserID == 0 || t.Scopes == 0 || t.Scopes & ^(ScopeRead|ScopeWrite|ScopeShare) != 0 {
 		return errors.New("invalid access token owner, hash, or scope")
+	}
+	if t.TokenHash == [32]byte{} && !t.IsScrubbed() {
+		return errors.New("invalid access token owner, hash, or scope")
+	}
+	return nil
+}
+
+func (l ShareLink) Validate() error {
+	if l.UserID == 0 || l.TokenHash == [32]byte{} || !l.Kind.Valid() || l.Rev == 0 {
+		return errors.New("invalid share link owner, hash, kind, or revision")
+	}
+	if len(l.Title) > MaxShareTitleBytes {
+		return errors.New("share link title exceeds max length")
+	}
+	if l.CreatedAt < 0 || l.ExpiresAt < 0 {
+		return errors.New("invalid share link timestamp")
+	}
+	if l.ExpiresAt != 0 && l.ExpiresAt <= l.CreatedAt {
+		return errors.New("share link expiry must follow creation")
+	}
+	switch l.Kind {
+	case ShareKindWrapYear:
+		if l.Year == 0 || l.Year > 9999 || l.Month != 0 {
+			return errors.New("wrap_year share link requires valid year and zero month")
+		}
+	case ShareKindWrapMonth:
+		if l.Year == 0 || l.Year > 9999 || l.Month < 1 || l.Month > 12 {
+			return errors.New("wrap_month share link requires valid year and month 1..12")
+		}
+	case ShareKindFavorites:
+		if l.Year != 0 || l.Month != 0 {
+			return errors.New("favorites share link must have zero year and month")
+		}
 	}
 	return nil
 }

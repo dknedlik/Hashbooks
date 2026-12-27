@@ -9,10 +9,11 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
+	"sync/atomic"
 
 	"hashbooks/internal/catalog"
-	"hashbooks/internal/model"
 	"hashbooks/internal/service"
 )
 
@@ -29,6 +30,7 @@ const (
 	codeMethodNotFound    = -32601
 	codeInvalidParams     = -32602
 	codeInternalError     = -32603
+	codeUnauthorized      = -32001
 	codeInsufficientScope = -32003
 )
 
@@ -36,14 +38,49 @@ var nullID = json.RawMessage("null")
 
 // Server handles authenticated MCP JSON-RPC 2.0 requests over HTTP POST.
 type Server struct {
-	svc *service.Service
-	cat *catalog.Catalog
+	svc     *service.Service
+	cat     *catalog.Catalog
+	baseURL atomic.Pointer[string]
 }
 
 // New constructs an MCP Server backed by svc and an optional catalog client
 // (used by add_book when materializing remote Open Library entries).
 func New(svc *service.Service, cat *catalog.Catalog) *Server {
 	return &Server{svc: svc, cat: cat}
+}
+
+// SetBaseURL configures the canonical public base URL (http or https origin
+// without userinfo, query, or fragment) used by create_share_link to format
+// returned share URLs. Passing an empty or invalid URL clears it.
+func (s *Server) SetBaseURL(raw string) {
+	norm := normalizeBaseURL(raw)
+	s.baseURL.Store(&norm)
+}
+
+func (s *Server) getBaseURL() string {
+	if p := s.baseURL.Load(); p != nil {
+		return *p
+	}
+	return ""
+}
+
+func normalizeBaseURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if (scheme != "http" && scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return ""
+	}
+	u.Scheme = scheme
+	u.Path = strings.TrimRight(u.Path, "/")
+	u.RawPath = strings.TrimRight(u.RawPath, "/")
+	return u.String()
 }
 
 type rpcRequest struct {
@@ -93,8 +130,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeUnauthorized(w)
 		return
 	}
-	tok, user, err := s.svc.AuthenticateToken(rawToken, 0)
-	if err != nil {
+	if _, _, err := s.svc.AuthenticateToken(rawToken, 0); err != nil {
 		writeUnauthorized(w)
 		return
 	}
@@ -123,7 +159,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		resps := make([]rpcResponse, 0, len(items))
 		for _, item := range items {
-			if resp := s.handleOne(r.Context(), tok, user, item); resp != nil {
+			if resp := s.handleOne(r.Context(), rawToken, item); resp != nil {
 				resps = append(resps, *resp)
 			}
 		}
@@ -134,7 +170,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, resps)
 		return
 	}
-	resp := s.handleOne(r.Context(), tok, user, top)
+	resp := s.handleOne(r.Context(), rawToken, top)
 	if resp == nil {
 		w.WriteHeader(http.StatusAccepted)
 		return
@@ -142,7 +178,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, *resp)
 }
 
-func (s *Server) handleOne(ctx context.Context, tok model.AccessToken, user model.User, raw json.RawMessage) *rpcResponse {
+func (s *Server) handleOne(ctx context.Context, rawToken string, raw json.RawMessage) *rpcResponse {
 	var req rpcRequest
 	if err := decodeSingleJSON(raw, &req, false); err != nil {
 		return &rpcResponse{JSONRPC: "2.0", ID: nullID, Error: &rpcError{codeInvalidRequest, "invalid request"}}
@@ -158,7 +194,7 @@ func (s *Server) handleOne(ctx context.Context, tok model.AccessToken, user mode
 	if isNote {
 		return nil
 	}
-	res, rpcErr := s.dispatch(ctx, tok, user, req)
+	res, rpcErr := s.dispatch(ctx, rawToken, req)
 	return &rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: res, Error: rpcErr}
 }
 
@@ -177,7 +213,7 @@ func decodeTopJSON(raw []byte, dst *json.RawMessage) error {
 	return nil
 }
 
-func (s *Server) dispatch(ctx context.Context, tok model.AccessToken, user model.User, req rpcRequest) (any, *rpcError) {
+func (s *Server) dispatch(ctx context.Context, rawToken string, req rpcRequest) (any, *rpcError) {
 	switch req.Method {
 	case "initialize":
 		return map[string]any{
@@ -190,13 +226,19 @@ func (s *Server) dispatch(ctx context.Context, tok model.AccessToken, user model
 	case "tools/list":
 		return map[string]any{"tools": toolSchemas}, nil
 	case "tools/call":
-		return s.callTool(ctx, tok, user, req.Params)
+		return s.callTool(ctx, rawToken, req.Params)
 	default:
 		return nil, &rpcError{codeMethodNotFound, "method not found"}
 	}
 }
 
-func (s *Server) callTool(ctx context.Context, tok model.AccessToken, user model.User, raw json.RawMessage) (any, *rpcError) {
+func (s *Server) callTool(ctx context.Context, rawToken string, raw json.RawMessage) (any, *rpcError) {
+	// Revalidate token status and live owner before every tools/call invocation
+	// so revocations or account erasures take effect mid-batch.
+	tok, user, err := s.svc.AuthenticateToken(rawToken, 0)
+	if err != nil {
+		return nil, &rpcError{codeUnauthorized, "unauthorized"}
+	}
 	var p struct {
 		Name      string          `json:"name"`
 		Arguments json.RawMessage `json:"arguments"`

@@ -254,10 +254,17 @@ func startAdminServer(sockPath, dataDir string, st *store.Store, logger *slog.Lo
 			writeAdminJSON(w, status, adminErrorResponse{Error: msg})
 			return
 		}
+		force := r.URL.Query().Get("force") == "1"
 		start := time.Now()
 		walBefore := st.WALBytes()
-		if err := st.Compact(); err != nil {
-			logger.Error("online compaction failed", "err", err)
+		var err error
+		if force {
+			err = st.CompactForce()
+		} else {
+			err = st.Compact()
+		}
+		if err != nil {
+			logger.Error("online compaction failed", "force", force, "err", err)
 			writeAdminJSON(w, http.StatusInternalServerError, adminErrorResponse{Error: err.Error()})
 			return
 		}
@@ -267,6 +274,7 @@ func startAdminServer(sockPath, dataDir string, st *store.Store, logger *slog.Lo
 			WALBytesAfter:  st.WALBytes(),
 		}
 		logger.Info("online compaction completed",
+			"force", force,
 			"lsn", resp.LSN,
 			"wal_bytes_before", resp.WALBytesBefore,
 			"wal_bytes_after", resp.WALBytesAfter,

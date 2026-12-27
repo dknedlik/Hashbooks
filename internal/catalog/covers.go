@@ -9,9 +9,10 @@ import (
 	"fmt"
 	"html"
 	"image"
-	"image/color"
 	"image/jpeg"
 	_ "image/png" // Register PNG covers with image.Decode.
+	"io"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -346,10 +347,22 @@ func (c *Catalog) refreshCoverCache(afterScan func()) {
 		}
 	}
 	clear(c.coverDeleted)
+	changed := len(fresh) != len(c.coverExists)
+	if !changed {
+		for sha := range fresh {
+			if _, ok := c.coverExists[sha]; !ok {
+				changed = true
+				break
+			}
+		}
+	}
 	c.coverGen++
 	c.coverLastRefreshGen = c.coverGen
 	c.coverRefreshActive = false
 	c.coverExists = fresh
+	if changed {
+		c.coverAvailRev.Add(1)
+	}
 	c.coverMu.Unlock()
 	published = true
 }
@@ -375,6 +388,15 @@ func (c *Catalog) coverGenSnapshot() uint64 {
 	return gen
 }
 
+// CoverRevision returns a monotonically increasing counter bumped whenever a
+// cover file is newly written, cached, recorded, or removed locally.
+func (c *Catalog) CoverRevision() uint64 {
+	if c == nil {
+		return 0
+	}
+	return c.coverAvailRev.Load()
+}
+
 func (c *Catalog) rememberCover(sha [32]byte) {
 	if sha == [32]byte{} || c.opts.CoverDir == "" {
 		return
@@ -387,6 +409,7 @@ func (c *Catalog) rememberCover(sha [32]byte) {
 	c.coverExists[sha] = c.coverGen
 	delete(c.coverDeleted, sha)
 	c.coverMu.Unlock()
+	c.coverAvailRev.Add(1)
 }
 
 // rememberCoverFromProbe self-heals coverExists after a successful reader probe
@@ -413,6 +436,7 @@ func (c *Catalog) rememberCoverFromProbe(sha [32]byte, preGen uint64) {
 	c.coverGen++
 	c.coverExists[sha] = c.coverGen
 	delete(c.coverDeleted, sha)
+	c.coverAvailRev.Add(1)
 }
 
 func (c *Catalog) forgetCoverIfOlder(sha [32]byte, preGen uint64) {
@@ -431,6 +455,7 @@ func (c *Catalog) forgetCoverIfOlder(sha [32]byte, preGen uint64) {
 			c.coverLastRefreshGen = c.coverGen
 		}
 		c.coverDeleted[sha] = c.coverGen
+		c.coverAvailRev.Add(1)
 	}
 	c.coverMu.Unlock()
 }
@@ -524,6 +549,55 @@ func (c *Catalog) OpenCoverFile(digest string) (*os.File, os.FileInfo, bool) {
 		c.rememberCoverFromProbe(sha, preGen)
 	}
 	return f, fi, true
+}
+
+// OpenCoverImage reads and decodes a locally cached cover image strictly
+// inside CoverDir using OpenCoverFile (never invoking ResolveCover or outbound
+// HTTP). It rejects files exceeding maxBytes and validates image format and
+// dimensions via image.DecodeConfig before calling image.Decode.
+func (c *Catalog) OpenCoverImage(digest string, maxBytes int64, maxDim, maxPixels int) (image.Image, error) {
+	if c == nil {
+		return nil, store.ErrNotFound
+	}
+	if maxBytes <= 0 || maxDim <= 0 || maxPixels <= 0 {
+		return nil, fmt.Errorf("%w: invalid cover image limits", store.ErrInvalid)
+	}
+	f, fi, ok := c.OpenCoverFile(digest)
+	if !ok {
+		return nil, store.ErrNotFound
+	}
+	defer func() { _ = f.Close() }()
+	if fi.Size() > maxBytes {
+		return nil, fmt.Errorf("cover image exceeds %d bytes", maxBytes)
+	}
+	limit := maxBytes
+	if limit < math.MaxInt64 {
+		limit++
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, limit))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) > maxBytes {
+		return nil, fmt.Errorf("cover image exceeds %d bytes", maxBytes)
+	}
+	cfg, format, err := image.DecodeConfig(bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	if format != "jpeg" && format != "png" {
+		return nil, fmt.Errorf("unsupported cover image format %q", format)
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 ||
+		cfg.Width > maxDim || cfg.Height > maxDim ||
+		int64(cfg.Width)*int64(cfg.Height) > int64(maxPixels) {
+		return nil, fmt.Errorf("cover image dimensions %dx%d exceed limit", cfg.Width, cfg.Height)
+	}
+	img, _, err := image.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	return img, nil
 }
 
 func (c *Catalog) CoverFilePath(digest string) (string, bool) {
@@ -772,6 +846,9 @@ func (c *Catalog) recordCover(editionID uint32, path string, digest [32]byte) ([
 		}
 		current.CoverSHA256 = digest
 		_, err := c.st.PutEdition(current)
+		if err == nil {
+			c.coverAvailRev.Add(1)
+		}
 		return digest, err
 	}
 	return digest, nil
@@ -849,37 +926,115 @@ func writeCover(dir, name string, data []byte) error {
 	return os.Rename(f.Name(), filepath.Join(dir, name))
 }
 
-func scaleCover(src image.Image, width, height int) image.Image {
-	dst := image.NewRGBA(image.Rect(0, 0, width, height))
+// ScaleImage resizes src to width×height using clamped bilinear interpolation
+// composited onto an opaque white background. Non-positive target dimensions or
+// a nil/empty source image return an empty *image.RGBA.
+func ScaleImage(src image.Image, width, height int) *image.RGBA {
+	if src == nil || width <= 0 || height <= 0 {
+		return image.NewRGBA(image.Rectangle{})
+	}
 	b := src.Bounds()
-	dx, dy := float64(b.Dx())/float64(width), float64(b.Dy())/float64(height)
+	if b.Empty() {
+		return image.NewRGBA(image.Rectangle{})
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, width, height))
+	ycbcr, isYCbCr := src.(*image.YCbCr)
+	rgba, isRGBA := src.(*image.RGBA)
+	nrgba, isNRGBA := src.(*image.NRGBA)
+	srcW, srcH := b.Dx(), b.Dy()
+	maxX, maxY := float64(srcW-1), float64(srcH-1)
+	dx, dy := float64(srcW)/float64(width), float64(srcH)/float64(height)
 	for y := range height {
-		sy := (float64(y)+0.5)*dy - 0.5
-		y0 := int(sy) + b.Min.Y
-		fy := sy - float64(int(sy))
-		for x := range width {
-			sx := (float64(x)+0.5)*dx - 0.5
-			x0 := int(sx) + b.Min.X
-			fx := sx - float64(int(sx))
-			x1, y1 := min(x0+1, b.Max.X-1), min(y0+1, b.Max.Y-1)
-			r0, g0, b0, a0 := src.At(x0, y0).RGBA()
-			r1, g1, b1, a1 := src.At(x1, y0).RGBA()
-			r2, g2, b2, a2 := src.At(x0, y1).RGBA()
-			r3, g3, b3, a3 := src.At(x1, y1).RGBA()
-			blend := func(a, b, c, d uint32) uint8 {
-				top := float64(a)*(1-fx) + float64(b)*fx
-				bottom := float64(c)*(1-fx) + float64(d)*fx
-				return uint8((top*(1-fy) + bottom*fy) / 257)
+		sy := min(max((float64(y)+0.5)*dy-0.5, 0), maxY)
+		y0f := math.Floor(sy)
+		fy := sy - y0f
+		y0 := int(y0f) + b.Min.Y
+		y1 := min(y0+1, b.Max.Y-1)
+		off := y * dst.Stride
+		switch {
+		case isYCbCr:
+			for x := range width {
+				sx := min(max((float64(x)+0.5)*dx-0.5, 0), maxX)
+				x0f := math.Floor(sx)
+				fx := sx - x0f
+				x0 := int(x0f) + b.Min.X
+				x1 := min(x0+1, b.Max.X-1)
+				r0, g0, b0, a0 := ycbcr.YCbCrAt(x0, y0).RGBA()
+				r1, g1, b1, a1 := ycbcr.YCbCrAt(x1, y0).RGBA()
+				r2, g2, b2, a2 := ycbcr.YCbCrAt(x0, y1).RGBA()
+				r3, g3, b3, a3 := ycbcr.YCbCrAt(x1, y1).RGBA()
+				writeBilinearPixel(dst.Pix[off:off+4], r0, g0, b0, a0, r1, g1, b1, a1, r2, g2, b2, a2, r3, g3, b3, a3, fx, fy)
+				off += 4
 			}
-			dst.SetRGBA(x, y, color.RGBA{
-				R: blend(r0+65535-a0, r1+65535-a1, r2+65535-a2, r3+65535-a3),
-				G: blend(g0+65535-a0, g1+65535-a1, g2+65535-a2, g3+65535-a3),
-				B: blend(b0+65535-a0, b1+65535-a1, b2+65535-a2, b3+65535-a3),
-				A: 255,
-			})
+		case isRGBA:
+			for x := range width {
+				sx := min(max((float64(x)+0.5)*dx-0.5, 0), maxX)
+				x0f := math.Floor(sx)
+				fx := sx - x0f
+				x0 := int(x0f) + b.Min.X
+				x1 := min(x0+1, b.Max.X-1)
+				r0, g0, b0, a0 := rgba.RGBAAt(x0, y0).RGBA()
+				r1, g1, b1, a1 := rgba.RGBAAt(x1, y0).RGBA()
+				r2, g2, b2, a2 := rgba.RGBAAt(x0, y1).RGBA()
+				r3, g3, b3, a3 := rgba.RGBAAt(x1, y1).RGBA()
+				writeBilinearPixel(dst.Pix[off:off+4], r0, g0, b0, a0, r1, g1, b1, a1, r2, g2, b2, a2, r3, g3, b3, a3, fx, fy)
+				off += 4
+			}
+		case isNRGBA:
+			for x := range width {
+				sx := min(max((float64(x)+0.5)*dx-0.5, 0), maxX)
+				x0f := math.Floor(sx)
+				fx := sx - x0f
+				x0 := int(x0f) + b.Min.X
+				x1 := min(x0+1, b.Max.X-1)
+				r0, g0, b0, a0 := nrgba.NRGBAAt(x0, y0).RGBA()
+				r1, g1, b1, a1 := nrgba.NRGBAAt(x1, y0).RGBA()
+				r2, g2, b2, a2 := nrgba.NRGBAAt(x0, y1).RGBA()
+				r3, g3, b3, a3 := nrgba.NRGBAAt(x1, y1).RGBA()
+				writeBilinearPixel(dst.Pix[off:off+4], r0, g0, b0, a0, r1, g1, b1, a1, r2, g2, b2, a2, r3, g3, b3, a3, fx, fy)
+				off += 4
+			}
+		default:
+			for x := range width {
+				sx := min(max((float64(x)+0.5)*dx-0.5, 0), maxX)
+				x0f := math.Floor(sx)
+				fx := sx - x0f
+				x0 := int(x0f) + b.Min.X
+				x1 := min(x0+1, b.Max.X-1)
+				r0, g0, b0, a0 := src.At(x0, y0).RGBA()
+				r1, g1, b1, a1 := src.At(x1, y0).RGBA()
+				r2, g2, b2, a2 := src.At(x0, y1).RGBA()
+				r3, g3, b3, a3 := src.At(x1, y1).RGBA()
+				writeBilinearPixel(dst.Pix[off:off+4], r0, g0, b0, a0, r1, g1, b1, a1, r2, g2, b2, a2, r3, g3, b3, a3, fx, fy)
+				off += 4
+			}
 		}
 	}
 	return dst
+}
+
+func blendChannel(c0, c1, c2, c3 uint32, fx, fy float64) uint8 {
+	top := float64(c0)*(1-fx) + float64(c1)*fx
+	bottom := float64(c2)*(1-fx) + float64(c3)*fx
+	v := (top*(1-fy) + bottom*fy) / 257
+	if v <= 0 {
+		return 0
+	}
+	if v >= 255 {
+		return 255
+	}
+	return uint8(math.Round(v))
+}
+
+func writeBilinearPixel(out []byte, r0, g0, b0, a0, r1, g1, b1, a1, r2, g2, b2, a2, r3, g3, b3, a3 uint32, fx, fy float64) {
+	out[0] = blendChannel(r0+65535-a0, r1+65535-a1, r2+65535-a2, r3+65535-a3, fx, fy)
+	out[1] = blendChannel(g0+65535-a0, g1+65535-a1, g2+65535-a2, g3+65535-a3, fx, fy)
+	out[2] = blendChannel(b0+65535-a0, b1+65535-a1, b2+65535-a2, b3+65535-a3, fx, fy)
+	out[3] = 255
+}
+
+func scaleCover(src image.Image, width, height int) image.Image {
+	return ScaleImage(src, width, height)
 }
 
 func RenderFallbackSVG(title string, authors []string, workID uint32, format model.Format) []byte {

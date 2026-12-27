@@ -43,6 +43,13 @@ const (
 	// WAL-only atomic user-library batch record (never valid in snapshots or PZU1).
 	opBatch
 
+	// Phase 4 account, share-link, and erasure opcodes (30..34).
+	opDeleteAuthIdentity // 30: WAL-only
+	opScrubAccessToken   // 31: WAL-only
+	opShareLink          // 32: WAL + PZS1 v2 snapshot manifest (NOT PZU1)
+	opDeleteShareLink    // 33: WAL-only
+	opEraseUser          // 34: WAL-only single atomic erasure frame
+
 	maxPayload = 16 << 20
 	// maxBatchOps bounds the sub-operation count in a single WAL opBatch frame.
 	// Compatibility note (H3): readers at this version accept older WALs whose
@@ -57,11 +64,16 @@ var byteOrder = binary.LittleEndian
 type counts [6]uint32
 
 type globalSeqRecord struct {
-	maxBookID uint32
-	maxReadID uint32
-	maxLogID  uint32
-	maxJobID  uint32
-	lastGen   uint64
+	maxBookID    uint32
+	maxReadID    uint32
+	maxLogID     uint32
+	maxJobID     uint32
+	lastGen      uint64
+	erasedBooks  uint64
+	erasedReads  uint64
+	erasedLogs   uint64
+	erasedJobs   uint64
+	shareLinkSeq uint32
 }
 
 type codec struct {
@@ -72,7 +84,9 @@ type codec struct {
 }
 
 func validOp(op byte) bool {
-	return (op >= opWork && op <= opSmartShelfSeq && op != recCounts) || op == opBatch
+	return (op >= opWork && op <= opSmartShelfSeq && op != recCounts) ||
+		op == opBatch ||
+		(op >= opDeleteAuthIdentity && op <= opEraseUser)
 }
 
 func validBatchSubOp(op byte) bool {
@@ -211,6 +225,8 @@ func (c *codec) record(record any) {
 		c.user(v)
 	case *model.AuthIdentity:
 		c.fields(&v.Provider, &v.SubjectID, &v.UserID, &v.ProviderEmail, &v.CreatedAt, &v.LastLoginAt)
+	case *authIdentityDelete:
+		c.fieldsUnique(&v.provider, &v.subject)
 	case *model.Session:
 		c.fields(&v.TokenHash, &v.UserID, &v.CSRFSecret, &v.CreatedAt, &v.ExpiresAt, &v.LastSeenAt)
 	case *sessionDelete:
@@ -219,6 +235,14 @@ func (c *codec) record(record any) {
 		c.fields(&v.ID, &v.TokenHash, &v.UserID, &v.Label, (*uint8)(&v.Scopes), &v.CreatedAt, &v.LastUsedAt, &v.RevokedAt)
 	case *tokenRevocation:
 		c.fields(&v.user, &v.id, &v.at)
+	case *tokenScrub:
+		c.fieldsUnique(&v.user, &v.id, &v.at)
+	case *model.ShareLink:
+		c.shareLinkUnique(v)
+	case *shareLinkDelete:
+		c.fieldsUnique(&v.user, &v.id)
+	case *userErase:
+		c.fieldsUnique(&v.user, &v.at)
 	case *bookTextRecord:
 		c.fields(&v.user, &v.UserBookID, &v.ReviewText, &v.PrivateNotes, &v.ContentWarningNote)
 	case *dnfReasonRecord:
@@ -261,7 +285,7 @@ func (c *codec) record(record any) {
 	case *counts:
 		c.counts(v)
 	case *globalSeqRecord:
-		c.fields(&v.maxBookID, &v.maxReadID, &v.maxLogID, &v.maxJobID, &v.lastGen)
+		c.globalSeqUnique(v)
 	case *userGenDesc:
 		c.fields(&v.userID, &v.gen, &v.includedLSN, &v.byteLen, &v.crc32,
 			&v.bookCount, &v.readCount, &v.logCount, &v.jobCount, &v.activeImportCount)
@@ -291,7 +315,19 @@ func (c *codec) edition(v *model.Edition) {
 
 func (c *codec) user(v *model.User) {
 	c.fields(&v.ID, &v.Key, &v.Handle, &v.DisplayName, &v.Email, &v.EmailVerified,
-		&v.PasswordHash, &v.TOTPSecretEnc, &v.YearlyGoals, &v.CreatedAt)
+		&v.PasswordHash, &v.TOTPSecretEnc, &v.YearlyGoals, &v.CreatedAt,
+		&v.Erased, &v.ErasedAt)
+}
+
+func (c *codec) userUnique(v *model.User) {
+	c.fieldsUnique(&v.ID, &v.Key, &v.Handle, &v.DisplayName, &v.Email, &v.EmailVerified,
+		&v.PasswordHash, &v.TOTPSecretEnc, &v.YearlyGoals, &v.CreatedAt,
+		&v.Erased, &v.ErasedAt)
+}
+
+func (c *codec) shareLinkUnique(v *model.ShareLink) {
+	c.fieldsUnique(&v.ID, &v.TokenHash, &v.UserID, (*uint8)(&v.Kind), &v.Year, &v.Month,
+		&v.Title, &v.ShowHandle, &v.CreatedAt, &v.ExpiresAt, &v.Rev)
 }
 
 func (c *codec) book(v *model.UserBook) {
@@ -511,7 +547,8 @@ func (c *codec) readUnique(v *model.ReadThrough) {
 }
 
 func (c *codec) globalSeqUnique(v *globalSeqRecord) {
-	c.fieldsUnique(&v.maxBookID, &v.maxReadID, &v.maxLogID, &v.maxJobID, &v.lastGen)
+	c.fieldsUnique(&v.maxBookID, &v.maxReadID, &v.maxLogID, &v.maxJobID, &v.lastGen,
+		&v.erasedBooks, &v.erasedReads, &v.erasedLogs, &v.erasedJobs, &v.shareLinkSeq)
 }
 
 func (c *codec) userGenDescUnique(v *userGenDesc) {
@@ -723,46 +760,65 @@ func (s *Store) applyPayloadLSN(op byte, payload []byte, snapshot bool, sparseLa
 		return s.putEdition(op, &v, mutation{mode: recovery, lsn: lsn})
 	case opUser:
 		var v model.User
-		c.user(&v)
+		if snapshot && s.loadingSnapshotV2 {
+			c.userUnique(&v)
+		} else {
+			c.user(&v)
+		}
 		if c.bad || (snapshot && uint64(v.ID) != uint64(len(s.users))) {
 			return ErrCorrupt
 		}
-		return s.putUser(op, &v, mutation{mode: recovery, lsn: lsn})
+		return s.putUser(op, &v, mutation{mode: recovery, lsn: lsn, fromSnapshot: snapshot, fromSnapshotV2: snapshot && s.loadingSnapshotV2})
 	case opBook:
 		var v model.UserBook
 		c.book(&v)
 		if c.bad || (snapshot && uint64(v.ID) != uint64(s.maxBookID)+1) {
 			return ErrCorrupt
 		}
-		if !snapshot && exists(v.UserID, len(s.libs)) && s.libs[v.UserID].state == stateCold {
-			if err := s.hydrateColdSlotForRecovery(v.UserID); err != nil {
-				return err
+		if !snapshot && exists(v.UserID, len(s.libs)) {
+			if s.users[v.UserID].Erased {
+				return ErrCorrupt
+			}
+			if s.libs[v.UserID].state == stateCold {
+				if err := s.hydrateColdSlotForRecovery(v.UserID); err != nil {
+					return err
+				}
 			}
 		}
-		return s.putBook(op, &v, mutation{mode: recovery, lsn: lsn}, nil)
+		return s.putBook(op, &v, mutation{mode: recovery, lsn: lsn, fromSnapshot: snapshot}, nil)
 	case opRead:
 		var v model.ReadThrough
 		c.read(&v)
 		if c.bad || (snapshot && uint64(v.ID) != uint64(s.maxReadID)+1) {
 			return ErrCorrupt
 		}
-		if !snapshot && exists(v.UserID, len(s.libs)) && s.libs[v.UserID].state == stateCold {
-			if err := s.hydrateColdSlotForRecovery(v.UserID); err != nil {
-				return err
+		if !snapshot && exists(v.UserID, len(s.libs)) {
+			if s.users[v.UserID].Erased {
+				return ErrCorrupt
+			}
+			if s.libs[v.UserID].state == stateCold {
+				if err := s.hydrateColdSlotForRecovery(v.UserID); err != nil {
+					return err
+				}
 			}
 		}
-		return s.putRead(op, &v, mutation{mode: recovery, lsn: lsn}, nil)
+		return s.putRead(op, &v, mutation{mode: recovery, lsn: lsn, fromSnapshot: snapshot}, nil)
 	case opLog:
 		v, seenUser, err := decodeLogRecord(payload)
 		if err != nil || (snapshot && (seenUser || uint64(v.ID) != uint64(s.maxLogID)+1)) {
 			return ErrCorrupt
 		}
-		if !snapshot && seenUser && exists(v.user, len(s.libs)) && s.libs[v.user].state == stateCold {
-			if err := s.hydrateColdSlotForRecovery(v.user); err != nil {
-				return err
+		if !snapshot && seenUser && exists(v.user, len(s.libs)) {
+			if s.users[v.user].Erased {
+				return ErrCorrupt
+			}
+			if s.libs[v.user].state == stateCold {
+				if err := s.hydrateColdSlotForRecovery(v.user); err != nil {
+					return err
+				}
 			}
 		}
-		return s.putLogValue(&v.ProgressLog, v.user, seenUser, nil, mutation{mode: recovery, lsn: lsn}, nil)
+		return s.putLogValue(&v.ProgressLog, v.user, seenUser, nil, mutation{mode: recovery, lsn: lsn, fromSnapshot: snapshot}, nil)
 	case opWorkMeta:
 		var v model.WorkMeta
 		c.record(&v)
@@ -827,7 +883,7 @@ func (s *Store) applyBatchPayloadLSN(payload []byte, lsn uint64) error {
 		}
 		decoded = append(decoded, decodedSub{op: sub.op, rec: rec})
 	}
-	if batchUser == 0 || !exists(batchUser, len(s.libs)) {
+	if batchUser == 0 || !exists(batchUser, len(s.libs)) || s.users[batchUser].Erased {
 		return ErrCorrupt
 	}
 	if s.libs[batchUser].state == stateCold {
@@ -922,6 +978,8 @@ func (s *Store) applyColdPayload(op byte, c *codec, snapshot bool, lsn uint64) e
 		record = new(model.User)
 	case opAuthIdentity:
 		record = new(model.AuthIdentity)
+	case opDeleteAuthIdentity:
+		record = new(authIdentityDelete)
 	case opSessionPut:
 		record = new(model.Session)
 	case opSessionDelete, opDeleteUserSessions:
@@ -930,6 +988,14 @@ func (s *Store) applyColdPayload(op byte, c *codec, snapshot bool, lsn uint64) e
 		record = new(model.AccessToken)
 	case opRevokeAccessToken:
 		record = new(tokenRevocation)
+	case opScrubAccessToken:
+		record = new(tokenScrub)
+	case opShareLink:
+		record = new(model.ShareLink)
+	case opDeleteShareLink:
+		record = new(shareLinkDelete)
+	case opEraseUser:
+		record = new(userErase)
 	case opUserBookText:
 		record = new(bookTextRecord)
 	case opReadThroughReason:
@@ -956,13 +1022,18 @@ func (s *Store) applyColdPayload(op byte, c *codec, snapshot bool, lsn uint64) e
 		return ErrCorrupt
 	}
 	if !snapshot {
-		if u, isLib := recordUser(op, record, 0); isLib && exists(u, len(s.libs)) && s.libs[u].state == stateCold {
-			if err := s.hydrateColdSlotForRecovery(u); err != nil {
-				return err
+		if u, isLib := recordUser(op, record, 0); isLib && exists(u, len(s.libs)) {
+			if s.users[u].Erased {
+				return ErrCorrupt
+			}
+			if s.libs[u].state == stateCold {
+				if err := s.hydrateColdSlotForRecovery(u); err != nil {
+					return err
+				}
 			}
 		}
 	}
-	return s.mutate(op, record, mutation{mode: recovery, lsn: lsn})
+	return s.mutate(op, record, mutation{mode: recovery, lsn: lsn, fromSnapshot: snapshot, fromSnapshotV2: snapshot && s.loadingSnapshotV2})
 }
 
 func (s *Store) validColdSnapshotRecord(op byte, record any) bool {
@@ -975,6 +1046,23 @@ func (s *Store) validColdSnapshotRecord(op byte, record any) bool {
 		return !found
 	case *model.AccessToken:
 		return uint64(v.ID) == uint64(len(s.tokens))
+	case *model.ShareLink:
+		if op != opShareLink || v.ID == 0 || v.TokenHash == [32]byte{} || v.Validate() != nil {
+			return false
+		}
+		if !exists(v.UserID, len(s.users)) || s.users[v.UserID].Erased {
+			return false
+		}
+		if s.shareLinkSeq > 0 && v.ID > s.shareLinkSeq {
+			return false
+		}
+		if _, found := s.shareLinks[v.TokenHash]; found {
+			return false
+		}
+		if _, found := s.shareLinksByID[v.ID]; found {
+			return false
+		}
+		return true
 	case *bookTextRecord:
 		return exists(v.user, len(s.libs)) && s.libs[v.user].lib != nil && hasBookText(v.UserBookText) && s.libs[v.user].lib.bookText[v.UserBookID].UserBookID == 0
 	case *dnfReasonRecord:
