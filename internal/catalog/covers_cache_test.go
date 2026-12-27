@@ -2,8 +2,11 @@ package catalog
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/xml"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -16,6 +19,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	"hashbooks/internal/model"
 	"hashbooks/internal/service"
@@ -877,4 +881,174 @@ func BenchmarkHasCover(b *testing.B) {
 			}
 		})
 	})
+}
+
+func TestCoverLimiterIsolatedFromAPILimiter(t *testing.T) {
+	img := image.NewRGBA(image.Rect(0, 0, 200, 300))
+	img.SetRGBA(10, 10, color.RGBA{R: 120, G: 60, B: 200, A: 255})
+	var imgBytes bytes.Buffer
+	ok(t, png.Encode(&imgBytes, img))
+
+	client := &http.Client{
+		Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host == "covers.openlibrary.org" {
+				return mockResp(http.StatusOK, "image/png", imgBytes.Bytes()), nil
+			}
+			return mockResp(http.StatusNotFound, "text/plain", nil), nil
+		}),
+	}
+
+	// Default configuration must keep JSON API at 3 req/s and covers at 10 req/s.
+	cat, st, _, _, _ := setup(t, Options{HTTPClient: client})
+	if cat.opts.RemoteRatePerSec != defaultRemoteRatePerSec {
+		t.Fatalf("default RemoteRatePerSec = %v, want %v", cat.opts.RemoteRatePerSec, defaultRemoteRatePerSec)
+	}
+	if cat.coverRatePerSec != defaultCoverRatePerSec {
+		t.Fatalf("default coverRatePerSec = %v, want %v", cat.coverRatePerSec, defaultCoverRatePerSec)
+	}
+
+	// Explicit RemoteRatePerSec override must apply to both limiters.
+	override, _, _, _, _ := setup(t, Options{HTTPClient: client, RemoteRatePerSec: 5})
+	if override.opts.RemoteRatePerSec != 5 || override.coverRatePerSec != 5 {
+		t.Fatalf("override rates = (api=%v, cover=%v), want (5, 5)", override.opts.RemoteRatePerSec, override.coverRatePerSec)
+	}
+
+	// Saturate the JSON API limiter far into the future; cover downloads must proceed immediately.
+	cat.apiRate.mu.Lock()
+	cat.apiRate.next = time.Now().Add(10 * time.Second)
+	cat.apiRate.mu.Unlock()
+
+	work := checked(st.PutWork(model.Work{Title: "Isolated Limiter", Authors: []string{"Author"}}))(t)
+	ed := checked(st.PutEdition(model.Edition{WorkID: work.ID, OpenLibraryCoverID: 777}))(t)
+
+	start := time.Now()
+	res := checked(cat.ResolveCover(t.Context(), ed.ID))(t)
+	elapsed := time.Since(start)
+	if res.ContentType != "image/jpeg" {
+		t.Fatalf("ResolveCover content type = %q, want image/jpeg", res.ContentType)
+	}
+	if elapsed >= time.Second {
+		t.Fatalf("cover download took %v; expected it not to block on apiRate", elapsed)
+	}
+
+	start = time.Now()
+	preview := checked(cat.PreviewCoverByID(t.Context(), 778))(t)
+	elapsed = time.Since(start)
+	if len(preview) == 0 {
+		t.Fatal("PreviewCoverByID returned empty body")
+	}
+	if elapsed >= time.Second {
+		t.Fatalf("cover preview took %v; expected it not to block on apiRate", elapsed)
+	}
+}
+
+func TestCoverTimeoutStartsAfterRateLimitWait(t *testing.T) {
+	img := image.NewRGBA(image.Rect(0, 0, 200, 300))
+	img.SetRGBA(10, 10, color.RGBA{R: 20, G: 180, B: 90, A: 255})
+	var imgBytes bytes.Buffer
+	ok(t, png.Encode(&imgBytes, img))
+
+	client := &http.Client{
+		Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
+			timer := time.NewTimer(40 * time.Millisecond)
+			defer timer.Stop()
+			select {
+			case <-r.Context().Done():
+				return nil, r.Context().Err()
+			case <-timer.C:
+			}
+			return mockResp(http.StatusOK, "image/png", imgBytes.Bytes()), nil
+		}),
+	}
+
+	cat, st, _, _, _ := setup(t, Options{
+		HTTPClient:       client,
+		RemoteRatePerSec: 1000,
+		CoverTimeout:     120 * time.Millisecond,
+	})
+	work := checked(st.PutWork(model.Work{Title: "Post-Wait Timeout", Authors: []string{"Author"}}))(t)
+	ed := checked(st.PutEdition(model.Edition{WorkID: work.ID, OpenLibraryCoverID: 888}))(t)
+
+	// Force a 250ms wait in the cover rate limiter — longer than CoverTimeout (120ms).
+	cat.coverRate.mu.Lock()
+	cat.coverRate.next = time.Now().Add(250 * time.Millisecond)
+	cat.coverRate.mu.Unlock()
+
+	start := time.Now()
+	res := checked(cat.ResolveCover(t.Context(), ed.ID))(t)
+	elapsed := time.Since(start)
+	if res.ContentType != "image/jpeg" {
+		t.Fatalf("ResolveCover content type = %q after rate-limit wait, want image/jpeg", res.ContentType)
+	}
+	if elapsed < 250*time.Millisecond {
+		t.Fatalf("expected wait >= 250ms before download completed, got %v", elapsed)
+	}
+
+	// Queue wait errors from acquireCoverSlot and waitCoverRemote must never be negatively cached.
+	for range cap(cat.coverSlots) {
+		cat.coverSlots <- struct{}{}
+	}
+	expiredQueueCtx, cancelQueue := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancelQueue()
+	_, slotErr := cat.acquireCoverSlot(expiredQueueCtx)
+	for range cap(cat.coverSlots) {
+		<-cat.coverSlots
+	}
+	var rw rateWaitError
+	if !errors.As(slotErr, &rw) || !errors.Is(slotErr, context.DeadlineExceeded) {
+		t.Fatalf("acquireCoverSlot err = %v, want rateWaitError wrapping DeadlineExceeded", slotErr)
+	}
+	if _, record := coverErrorNegTTL(slotErr); record {
+		t.Fatal("acquireCoverSlot timeout must not be negatively cached")
+	}
+
+	// Verify coverErrorNegTTL preserves 24h for 404/410 and 5m for 429/5xx.
+	for _, code := range []int{http.StatusNotFound, http.StatusGone} {
+		if ttl, record := coverErrorNegTTL(remoteStatus(code)); !record || ttl != coverNegTTLNotFound {
+			t.Fatalf("status %d: ttl=%v record=%v, want %v true", code, ttl, record, coverNegTTLNotFound)
+		}
+	}
+	for _, code := range []int{http.StatusTooManyRequests, http.StatusInternalServerError, http.StatusServiceUnavailable} {
+		if ttl, record := coverErrorNegTTL(remoteStatus(code)); !record || ttl != coverNegTTLTransient {
+			t.Fatalf("status %d: ttl=%v record=%v, want %v true", code, ttl, record, coverNegTTLTransient)
+		}
+	}
+}
+
+func TestRenderFallbackSVGValidXML(t *testing.T) {
+	type svgDoc struct {
+		XMLName xml.Name `xml:"svg"`
+		Xmlns   string   `xml:"xmlns,attr"`
+		ViewBox string   `xml:"viewBox,attr"`
+		Label   string   `xml:"aria-label,attr"`
+	}
+	cases := []struct {
+		name    string
+		title   string
+		authors []string
+		workID  uint32
+		format  model.Format
+	}{
+		{"plain", "Dune", []string{"Frank Herbert"}, 1, model.FormatEbook},
+		{"audiobook", "The Hobbit", []string{"J. R. R. Tolkien"}, 2, model.FormatAudiobook},
+		{"xml-escapes", `A <B> & "C" 'D'`, []string{`O'Brien & Co. <Ltd> "UK"`}, 3, model.FormatEbook},
+		{"controls-and-nonchars", "Bad\x00\t\n\r\x1f\x7f\ufffe\uffffTitle", []string{"Auth\x00or"}, 4, model.FormatEbook},
+		{"long-and-unicode", strings.Repeat("こんにちは世界 ", 20), []string{"José María Núñez-Álvarez"}, 5, model.FormatAudiobook},
+		{"empty", "", nil, 6, model.FormatEbook},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := RenderFallbackSVG(tc.title, tc.authors, tc.workID, tc.format)
+			var doc svgDoc
+			if err := xml.Unmarshal(raw, &doc); err != nil {
+				t.Fatalf("xml.Unmarshal failed: %v\nsvg=%s", err, raw)
+			}
+			if doc.Xmlns != "http://www.w3.org/2000/svg" {
+				t.Fatalf("xmlns = %q, want http://www.w3.org/2000/svg", doc.Xmlns)
+			}
+			if doc.ViewBox != "0 0 360 540" {
+				t.Fatalf("viewBox = %q, want 0 0 360 540", doc.ViewBox)
+			}
+		})
+	}
 }

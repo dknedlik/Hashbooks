@@ -35,6 +35,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"hashbooks/internal/catalog"
 	"hashbooks/internal/mcp"
@@ -2980,5 +2981,206 @@ func TestBookDetailOverlaysL2WorkMetaWithoutWALWrites(t *testing.T) {
 	}
 	if meta, ok := st.GetWorkMeta(work.ID); ok && (meta.Description != "" || meta.Subtitle != "" || meta.SeriesName != "") {
 		t.Fatalf("GET /book/%d mutated L1 WorkMeta: %+v", work.ID, meta)
+	}
+}
+
+func TestImportDetailLookupRefinement(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+	st, err := store.Open(dir, store.Options{})
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	svc := service.New(st, service.Options{Now: func() time.Time { return now }})
+
+	var mu sync.Mutex
+	var reqPaths []string
+	var searchQueries []url.Values
+	olClient := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			mu.Lock()
+			reqPaths = append(reqPaths, r.URL.Path)
+			mu.Unlock()
+			if r.URL.Path != "/search.json" {
+				return jsonResponse(http.StatusNotFound, map[string]any{}), nil
+			}
+			mu.Lock()
+			searchQueries = append(searchQueries, r.URL.Query())
+			mu.Unlock()
+			q := r.URL.Query().Get("q")
+			switch q {
+			case "Blood Royal Jeffrey Farnol", "Blood Royal":
+				return jsonResponse(http.StatusOK, map[string]any{
+					"docs": []map[string]any{
+						{"key": "OL901W", "title": "Blood Royal", "author_name": []string{"Jeffrey Farnol"}, "first_publish_year": 1922, "edition_key": []string{"OL901M"}, "edition_count": 2},
+					},
+				}), nil
+			default:
+				return jsonResponse(http.StatusOK, map[string]any{"docs": []any{}}), nil
+			}
+		}),
+	}
+	cat := catalog.New(st, svc, catalog.Options{
+		CoverDir:         filepath.Join(dir, "covers"),
+		HTTPClient:       olClient,
+		RemoteRatePerSec: 1000,
+		Now:              func() time.Time { return now },
+	})
+	srv, err := New(st, svc, cat, nil, Options{
+		InsecureHTTP:     true,
+		Now:              func() time.Time { return now },
+		DisableRateLimit: true,
+		ImportDir:        filepath.Join(dir, "imports"),
+	})
+	if err != nil {
+		t.Fatalf("new server: %v", err)
+	}
+	t.Cleanup(srv.Close)
+	env := &testEnv{t: t, dir: dir, now: now, st: st, svc: svc, cat: cat, srv: srv}
+
+	alice, err := svc.RegisterLocal(service.RegisterInput{Handle: "alice", Email: "alice@example.test", Password: "password123"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliceCookie := findCookie(env.postAnonForm(t, "/login", url.Values{"identifier": {"alice@example.test"}, "password": {"password123"}}), srv.sessionCookieName())
+	nojsCookie := &http.Cookie{Name: srv.noJSCookieName(), Value: "1"}
+
+	job, err := st.PutImportJob(alice.ID, model.ImportJob{
+		UserID: alice.ID, Source: model.ImportGoodreadsCSV, Status: model.ImportNeedsReview, TotalRows: 1, NeedsReviewRows: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawTitle := "Totally Obscure Placeholder Edition"
+	if err := st.PutImportRow(alice.ID, model.ImportRow{
+		UserID: alice.ID, JobID: job.ID, RowIndex: 1, Status: model.ImportRowUnmatched,
+		RawTitle: rawTitle, RawAuthor: "Jeffrey Farnol", RawISBN: "9781234567897",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	deadLink := fmt.Sprintf(`href="/import/%d?lookup=1#row-1"`, job.ID)
+	formAction := fmt.Sprintf(`action="/import/%d#row-1"`, job.ID)
+
+	// 1. Before lookup: shows "Find on Open Library" link and makes no remote call.
+	initial := env.get(fmt.Sprintf("/import/%d", job.ID), aliceCookie, nojsCookie)
+	if initial.Code != http.StatusOK {
+		t.Fatalf("initial GET = %d", initial.Code)
+	}
+	assertStrictZeroJSAndCSP(t, "/import/detail initial", initial, true)
+	if !strings.Contains(initial.Body.String(), "Find on Open Library") || !strings.Contains(initial.Body.String(), deadLink) {
+		t.Fatalf("expected initial Find on Open Library link before lookup")
+	}
+	mu.Lock()
+	if len(searchQueries) != 0 {
+		t.Fatalf("expected 0 Open Library calls before lookup, got %d", len(searchQueries))
+	}
+	mu.Unlock()
+
+	// 2. After initial lookup: dead same-URL <a> link is replaced by an editable GET form.
+	firstLookup := env.get(fmt.Sprintf("/import/%d?lookup=1", job.ID), aliceCookie, nojsCookie)
+	if firstLookup.Code != http.StatusOK {
+		t.Fatalf("first lookup GET = %d", firstLookup.Code)
+	}
+	assertStrictZeroJSAndCSP(t, "/import/detail lookup", firstLookup, true)
+	firstBody := firstLookup.Body.String()
+	if strings.Contains(firstBody, deadLink) {
+		t.Fatalf("expected dead same-URL link %s to be replaced after lookup", deadLink)
+	}
+	for _, want := range []string{
+		`method="get"`,
+		formAction,
+		`<input type="hidden" name="lookup" value="1">`,
+		fmt.Sprintf(`<input type="search" name="q" value="%s"`, html.EscapeString(rawTitle)),
+		`Search again`,
+		`No Open Library matches found.`,
+	} {
+		if !strings.Contains(firstBody, want) {
+			t.Errorf("first lookup body missing %q", want)
+		}
+	}
+	var sawISBN bool
+	mu.Lock()
+	for _, p := range reqPaths {
+		if p == "/isbn/9781234567897.json" {
+			sawISBN = true
+		}
+	}
+	mu.Unlock()
+	if !sawISBN {
+		t.Errorf("expected initial lookup to request /isbn/9781234567897.json, got paths %v", reqPaths)
+	}
+
+	// 3. Refined query overrides raw title and clears ISBN; returns Zero-JS / strict CSP HTML.
+	mu.Lock()
+	reqPaths = nil
+	searchQueries = nil
+	mu.Unlock()
+	refined := env.get(fmt.Sprintf("/import/%d?lookup=1&q=%s", job.ID, url.QueryEscape("  Blood Royal  ")), aliceCookie, nojsCookie)
+	if refined.Code != http.StatusOK {
+		t.Fatalf("refined lookup GET = %d", refined.Code)
+	}
+	assertStrictZeroJSAndCSP(t, "/import/detail refined lookup", refined, true)
+	refinedBody := refined.Body.String()
+	if strings.Contains(refinedBody, deadLink) {
+		t.Fatalf("expected dead same-URL link %s to remain absent after refined lookup", deadLink)
+	}
+	for _, want := range []string{
+		formAction,
+		`<input type="search" name="q" value="Blood Royal"`,
+		`name="work_key" value="/works/OL901W"`,
+		`Jeffrey Farnol`,
+		`Pick this book`,
+	} {
+		if !strings.Contains(refinedBody, want) {
+			t.Errorf("refined lookup body missing %q", want)
+		}
+	}
+	mu.Lock()
+	for _, p := range reqPaths {
+		if strings.HasPrefix(p, "/isbn/") {
+			t.Errorf("expected no /isbn/ request when user overrides q, got %q", p)
+		}
+	}
+	if len(searchQueries) == 0 {
+		t.Fatalf("expected Open Library search call for refined query")
+	}
+	for _, q := range searchQueries {
+		if q.Get("isbn") != "" || strings.Contains(q.Get("q"), "9781234567897") {
+			t.Errorf("expected no isbn search when user overrides q, got %v", q)
+		}
+		if gotQ := q.Get("q"); gotQ != "Blood Royal Jeffrey Farnol" && gotQ != "Blood Royal" {
+			t.Errorf("expected refined override query for %q, got %q (raw=%v)", "Blood Royal", gotQ, q)
+		}
+	}
+	mu.Unlock()
+
+	// 4. Overlong q (> 200 bytes) is trimmed cleanly on a valid UTF-8 boundary.
+	longQ := strings.Repeat("é", 120) // 240 UTF-8 bytes
+	mu.Lock()
+	searchQueries = nil
+	mu.Unlock()
+	longRec := env.get(fmt.Sprintf("/import/%d?lookup=1&q=%s", job.ID, url.QueryEscape(longQ)), aliceCookie, nojsCookie)
+	if longRec.Code != http.StatusOK {
+		t.Fatalf("long q lookup GET = %d", longRec.Code)
+	}
+	assertStrictZeroJSAndCSP(t, "/import/detail long q", longRec, true)
+	mu.Lock()
+	for _, p := range reqPaths {
+		if strings.HasPrefix(p, "/isbn/") {
+			t.Errorf("expected no /isbn/ request when user overrides q, got %q", p)
+		}
+	}
+	if len(searchQueries) == 0 {
+		t.Fatalf("expected Open Library search call for long q")
+	}
+	gotLong := strings.TrimSuffix(searchQueries[0].Get("q"), " Jeffrey Farnol")
+	if gotLong == "" || len(gotLong) > maxImportLookupQueryBytes || !utf8.ValidString(gotLong) {
+		t.Errorf("expected truncated valid UTF-8 query <= %d bytes, got len=%d valid=%v", maxImportLookupQueryBytes, len(gotLong), utf8.ValidString(gotLong))
+	}
+	mu.Unlock()
+	if !strings.Contains(longRec.Body.String(), fmt.Sprintf(`value="%s"`, gotLong)) {
+		t.Errorf("expected form input to reflect truncated query")
 	}
 }

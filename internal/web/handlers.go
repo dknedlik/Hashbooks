@@ -21,6 +21,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"hashbooks/internal/catalog"
 	"hashbooks/internal/model"
@@ -2061,6 +2062,7 @@ func (s *Server) handleBookGet(w http.ResponseWriter, r *http.Request) {
 	if currentEd.ID == 0 && len(detail.Editions) > 0 {
 		currentEd = detail.Editions[0]
 	}
+	bookDisplayTitle := displayTitle(detail.Work.Title, currentEd)
 
 	hasActiveRead := false
 	for _, rt := range detail.ReadThroughs {
@@ -2179,6 +2181,7 @@ func (s *Server) handleBookGet(w http.ResponseWriter, r *http.Request) {
 	data := struct {
 		pageBase
 		Detail             service.BookDetail
+		DisplayTitle       string
 		CurrentEdition     model.Edition
 		CoverURL           string
 		StatusKey          string
@@ -2219,8 +2222,9 @@ func (s *Server) handleBookGet(w http.ResponseWriter, r *http.Request) {
 		CSRFNote           string
 		ReadCSRFs          map[uint32]string
 	}{
-		pageBase:           s.baseData(w, r, detail.Work.Title+" — HashBooks", "shelf", &user, &sess, "logout"),
+		pageBase:           s.baseData(w, r, bookDisplayTitle+" — HashBooks", "shelf", &user, &sess, "logout"),
 		Detail:             detail,
+		DisplayTitle:       bookDisplayTitle,
 		CurrentEdition:     currentEd,
 		CoverURL:           s.coverURL(currentEd),
 		StatusKey:          statusKey(detail.UserBook.Status),
@@ -3784,8 +3788,11 @@ type importRowView struct {
 	Candidates       []model.Work
 	LookupDone       bool
 	LookupErr        string
+	LookupQuery      string
 	RemoteCandidates []catalog.SearchHit
 }
+
+const maxImportLookupQueryBytes = 200
 
 func (s *Server) handleImportDetail(w http.ResponseWriter, r *http.Request) {
 	sess, user, ok := s.requireSession(w, r)
@@ -3802,6 +3809,14 @@ func (s *Server) handleImportDetail(w http.ResponseWriter, r *http.Request) {
 		if v, err := strconv.ParseUint(raw, 10, 32); err == nil {
 			lookupRow = uint32(v)
 		}
+	}
+	lookupQuery := strings.TrimSpace(r.URL.Query().Get("q"))
+	if len(lookupQuery) > maxImportLookupQueryBytes {
+		cut := maxImportLookupQueryBytes
+		for cut > 0 && !utf8.RuneStart(lookupQuery[cut]) {
+			cut--
+		}
+		lookupQuery = strings.TrimSpace(lookupQuery[:cut])
 	}
 	var job model.ImportJob
 	var reviewRows []importRowView
@@ -3825,14 +3840,10 @@ func (s *Server) handleImportDetail(w http.ResponseWriter, r *http.Request) {
 				case model.ImportRowPending:
 					label = "Pending"
 				}
-				var candidates []model.Work
-				if row.RawTitle != "" {
-					candidates = s.st.SearchWorks(row.RawTitle, 5)
-				}
 				reviewRows = append(reviewRows, importRowView{
 					ImportRow:   row,
 					StatusLabel: label,
-					Candidates:  candidates,
+					LookupQuery: row.RawTitle,
 				})
 			}
 			return true
@@ -3857,19 +3868,25 @@ func (s *Server) handleImportDetail(w http.ResponseWriter, r *http.Request) {
 			isRunning = true
 		}
 	}
-	if lookupRow != 0 && !isPending && !isRunning {
+	if !isPending && !isRunning {
 		for i := range reviewRows {
-			if reviewRows[i].RowIndex != lookupRow {
-				continue
+			if reviewRows[i].RawTitle != "" {
+				reviewRows[i].Candidates = s.cat.FindLocalReviewCandidates(reviewRows[i].RawTitle, reviewRows[i].RawAuthor, 5)
 			}
-			hits, err := s.cat.FindRemoteCandidates(r.Context(), reviewRows[i].RawTitle, reviewRows[i].RawAuthor, reviewRows[i].RawISBN, 5)
-			reviewRows[i].LookupDone = true
-			if err != nil {
-				reviewRows[i].LookupErr = "Could not look up candidates on Open Library right now."
-			} else {
-				reviewRows[i].RemoteCandidates = hits
+			if lookupRow != 0 && reviewRows[i].RowIndex == lookupRow {
+				overrideQuery := ""
+				if lookupQuery != "" {
+					overrideQuery = lookupQuery
+					reviewRows[i].LookupQuery = lookupQuery
+				}
+				hits, err := s.cat.FindRemoteCandidatesWithQuery(r.Context(), reviewRows[i].RawTitle, reviewRows[i].RawAuthor, reviewRows[i].RawISBN, overrideQuery, 5)
+				reviewRows[i].LookupDone = true
+				if err != nil {
+					reviewRows[i].LookupErr = "Could not look up candidates on Open Library right now."
+				} else {
+					reviewRows[i].RemoteCandidates = hits
+				}
 			}
-			break
 		}
 	}
 	resolveAction := fmt.Sprintf("import:%d:resolve", job.ID)

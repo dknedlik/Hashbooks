@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -255,6 +256,11 @@ func foldMatch(s string) string {
 	return strings.TrimSpace(b.String())
 }
 
+var (
+	reAltTitleSep     = regexp.MustCompile(`(?i)(?:[:;,]\s*or(?:,|\s+)|\s+or,)`)
+	reDerivativeTitle = regexp.MustCompile(`(?i)\[\s*adaptation\s*\]|\(\s*adaptation\s*\)|\b(?:adapted by|abridged adaptation|retold by|graphic novel adaptation|sparknotes|cliffsnotes|study guide|summary (?:and|&) analysis)\b`)
+)
+
 func mainTitle(s string) string {
 	s = model.NormalizeWhitespace(s)
 	lower := strings.ToLower(s)
@@ -265,6 +271,103 @@ func mainTitle(s string) string {
 		}
 	}
 	return strings.TrimSpace(s[:cut])
+}
+
+// cleanSearchTitle strips trailing parenthetical (...) and bracketed [...]
+// qualifiers from a title while preserving the original core title if stripping
+// would leave it empty.
+func cleanSearchTitle(s string) string {
+	orig := model.NormalizeWhitespace(s)
+	if orig == "" {
+		return ""
+	}
+	cur := orig
+	for len(cur) > 0 {
+		last := cur[len(cur)-1]
+		var openCh byte
+		switch last {
+		case ')':
+			openCh = '('
+		case ']':
+			openCh = '['
+		default:
+			return cur
+		}
+		depth := 0
+		openIdx := -1
+		for i := len(cur) - 1; i >= 0; i-- {
+			switch cur[i] {
+			case last:
+				depth++
+			case openCh:
+				depth--
+				if depth == 0 {
+					openIdx = i
+				}
+			}
+			if openIdx >= 0 {
+				break
+			}
+		}
+		if openIdx <= 0 {
+			break
+		}
+		next := strings.TrimSpace(cur[:openIdx])
+		if next == "" {
+			break
+		}
+		cur = next
+	}
+	return cur
+}
+
+// alternateTitles extracts alternate titles appearing after separators such as
+// ": Or,", ": or ", "; or ", ", or,", or " or,".
+func alternateTitles(s string) []string {
+	cleaned := cleanSearchTitle(s)
+	if cleaned == "" {
+		return nil
+	}
+	matches := reAltTitleSep.FindAllStringIndex(cleaned, -1)
+	if len(matches) == 0 {
+		return nil
+	}
+	mainFold := foldMatch(mainTitle(cleaned))
+	seen := make(map[string]bool, len(matches)+1)
+	if mainFold != "" {
+		seen[mainFold] = true
+	}
+	var out []string
+	for i, loc := range matches {
+		start := loc[1]
+		end := len(cleaned)
+		if i+1 < len(matches) {
+			end = matches[i+1][0]
+		}
+		part := strings.Trim(cleaned[start:end], " \t\r\n,;:-–—")
+		part = cleanSearchTitle(part)
+		part = strings.Trim(part, " \t\r\n,;:-–—")
+		if part == "" {
+			continue
+		}
+		f := foldMatch(part)
+		if f == "" || seen[f] {
+			continue
+		}
+		seen[f] = true
+		out = append(out, part)
+	}
+	return out
+}
+
+// isDerivativeTitle conservatively detects adaptation, study-guide, and summary
+// titles so canonical works are preferred during import matching and review.
+func isDerivativeTitle(s string) bool {
+	s = model.NormalizeWhitespace(s)
+	if s == "" {
+		return false
+	}
+	return reDerivativeTitle.MatchString(s)
 }
 
 func authorPairMatch(a, b string) bool {
@@ -366,7 +469,7 @@ func (c *Catalog) searchStructured(ctx context.Context, title, author string, li
 func (c *Catalog) remoteSearchKey(ctx context.Context, key string, fn func(context.Context) ([]SearchHit, error)) ([]SearchHit, error) {
 	if ctx.Value(importLookup{}) == nil {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, c.opts.SearchTimeout)
+		ctx, cancel = context.WithTimeout(ctx, c.jsonTimeout(ctx))
 		defer cancel()
 	}
 	hits, err := c.searches.do(ctx, key, func(flightCtx context.Context) ([]SearchHit, error) {
@@ -376,11 +479,11 @@ func (c *Catalog) remoteSearchKey(ctx context.Context, key string, fn func(conte
 		searchCtx := flightCtx
 		if flightCtx.Value(importLookup{}) == nil {
 			var cancel context.CancelFunc
-			searchCtx, cancel = context.WithTimeout(flightCtx, c.opts.SearchTimeout)
+			searchCtx, cancel = context.WithTimeout(flightCtx, c.jsonTimeout(flightCtx))
 			defer cancel()
 		}
 		hits, err := fn(searchCtx)
-		if err == nil {
+		if err == nil && len(hits) > 0 {
 			c.remember(key, hits)
 		}
 		return hits, err
@@ -393,28 +496,80 @@ func (c *Catalog) remoteSearchKey(ctx context.Context, key string, fn func(conte
 	return hits, err
 }
 
+func mergeISBNHit(isbnHit, other SearchHit) SearchHit {
+	if other.EditionCount > isbnHit.EditionCount {
+		isbnHit.EditionCount = other.EditionCount
+	}
+	if isbnHit.Work.ID == 0 && other.Work.ID != 0 {
+		isbnHit.Work.ID = other.Work.ID
+	}
+	if isbnHit.Work.Year == 0 && other.Work.Year != 0 {
+		isbnHit.Work.Year = other.Work.Year
+	}
+	if isbnHit.Work.MedianPages == 0 && other.Work.MedianPages != 0 {
+		isbnHit.Work.MedianPages = other.Work.MedianPages
+	}
+	if isbnHit.Work.GenreThemes == 0 && other.Work.GenreThemes != 0 {
+		isbnHit.Work.GenreThemes = other.Work.GenreThemes
+	}
+	if len(isbnHit.Work.Authors) == 0 && len(other.Work.Authors) > 0 {
+		isbnHit.Work.Authors = other.Work.Authors
+	}
+	if isbnHit.Edition.OpenLibraryKey == "" && other.Edition.OpenLibraryKey != "" {
+		isbnHit.Edition.OpenLibraryKey = other.Edition.OpenLibraryKey
+	}
+	if isbnHit.Edition.OpenLibraryCoverID == 0 && other.Edition.OpenLibraryCoverID != 0 {
+		isbnHit.Edition.OpenLibraryCoverID = other.Edition.OpenLibraryCoverID
+	}
+	return isbnHit
+}
+
 // FindRemoteCandidates looks up up to limit deduplicated Open Library candidates
 // for an unresolved import row without modifying the local catalog.
 func (c *Catalog) FindRemoteCandidates(ctx context.Context, query, author, isbn string, limit int) ([]SearchHit, error) {
-	if c.opts.DisableRemote {
+	return c.FindRemoteCandidatesWithQuery(ctx, query, author, isbn, "", limit)
+}
+
+// FindRemoteCandidatesWithQuery looks up up to limit deduplicated candidates
+// across local L2 ol-archive (when attached) and remote Open Library search
+// using an optional user-provided overrideQuery, without modifying L1 state.
+func (c *Catalog) FindRemoteCandidatesWithQuery(ctx context.Context, rawTitle, rawAuthor, rawISBN, overrideQuery string, limit int) ([]SearchHit, error) {
+	if c.opts.DisableRemote && c.opts.OLArchive == nil {
 		return nil, errOffline
 	}
+	ctx = context.WithValue(ctx, longLookup{}, true)
 	limit = searchLimit(limit, 5)
-	query = model.NormalizeWhitespace(query)
-	author = model.NormalizeWhitespace(author)
-	if idx := strings.IndexByte(author, ','); idx > 0 {
-		author = model.NormalizeWhitespace(author[:idx])
-	}
-	isbn = model.ValidISBN(isbn)
+	fetchLimit := max(limit*2, 10)
+	rawTitle = model.NormalizeWhitespace(rawTitle)
+	rawAuthor = model.NormalizeWhitespace(rawAuthor)
+	overrideQuery = model.NormalizeWhitespace(overrideQuery)
+	isbn := model.ValidISBN(rawISBN)
 
-	var candidates []SearchHit
+	targetAuthors := cleanStrings(strings.Split(rawAuthor, ","))
+	var primaryAuthor string
+	if len(targetAuthors) > 0 {
+		primaryAuthor = targetAuthors[0]
+	}
+
+	cleaned := cleanSearchTitle(rawTitle)
+	main := mainTitle(cleaned)
+	if main == "" {
+		main = cleaned
+	}
+	alts := alternateTitles(rawTitle)
+
+	type rankedCandidate struct {
+		hit       SearchHit
+		isbnMatch bool
+	}
+	var candidates []rankedCandidate
 	var firstErr error
 	seen := make(map[string]int)
-	add := func(h SearchHit) {
+	add := func(h SearchHit, fromISBN bool) {
 		if h.Work.Key == "" && foldMatch(h.Work.Title) == "" {
 			return
 		}
-		k := h.Work.Key
+		k := first(model.NormalizeOLWorkKey(h.Work.Key), h.Work.Key)
 		if k == "" {
 			var primary string
 			if len(h.Work.Authors) > 0 {
@@ -423,49 +578,273 @@ func (c *Catalog) FindRemoteCandidates(ctx context.Context, query, author, isbn 
 			k = "t:" + foldMatch(h.Work.Title) + "\x00" + primary
 		}
 		if idx, exists := seen[k]; exists {
-			if h.EditionCount > candidates[idx].EditionCount ||
-				(candidates[idx].Edition.OpenLibraryKey == "" && h.Edition.OpenLibraryKey != "") {
-				candidates[idx] = h
+			existing := candidates[idx]
+			keep := existing.hit
+			switch {
+			case existing.isbnMatch && !fromISBN:
+				keep = mergeISBNHit(existing.hit, h)
+			case fromISBN && !existing.isbnMatch:
+				keep = mergeISBNHit(h, existing.hit)
+			case h.EditionCount > keep.EditionCount ||
+				(keep.Edition.OpenLibraryKey == "" && h.Edition.OpenLibraryKey != ""):
+				if keep.Work.ID != 0 && h.Work.ID == 0 {
+					h.Work.ID = keep.Work.ID
+				}
+				keep = h
+			case keep.Work.ID == 0 && h.Work.ID != 0:
+				keep.Work.ID = h.Work.ID
+			}
+			candidates[idx] = rankedCandidate{
+				hit:       keep,
+				isbnMatch: existing.isbnMatch || fromISBN,
 			}
 			return
 		}
 		seen[k] = len(candidates)
-		candidates = append(candidates, h)
+		candidates = append(candidates, rankedCandidate{hit: h, isbnMatch: fromISBN})
 	}
 
-	if isbn != "" {
-		hits, err := c.remoteSearch(ctx, isbn, isbn, 1)
-		if err != nil && firstErr == nil {
-			firstErr = err
-		}
-		for _, h := range hits {
-			add(h)
-		}
-	}
-	if len(candidates) < limit && query != "" {
-		fetchLimit := max(limit*2, 10)
-		hits, err := c.searchStructured(ctx, mainTitle(query), author, fetchLimit)
-		if err != nil && firstErr == nil {
-			firstErr = err
-		}
-		if len(hits) == 0 && ctx.Err() == nil {
-			q := model.NormalizeWhitespace(query + " " + author)
-			hits, err = c.remoteSearch(ctx, q, "", fetchLimit)
+	// Step 1: Exact ISBN lookup (when not using an explicit override query).
+	if overrideQuery == "" && isbn != "" {
+		if c.opts.OLArchive != nil {
+			hit, _, found, err := c.archiveLookupISBN(isbn)
 			if err != nil && firstErr == nil {
 				firstErr = err
 			}
+			if found {
+				add(hit, true)
+			}
 		}
-		for _, h := range hits {
-			add(h)
+		if len(candidates) == 0 && !c.opts.DisableRemote && ctx.Err() == nil {
+			hits, err := c.remoteSearch(ctx, isbn, isbn, 1)
+			if err != nil && firstErr == nil {
+				firstErr = err
+			}
+			for _, h := range hits {
+				add(h, true)
+			}
 		}
 	}
+
+	// Step 2: Local L2 ol-archive cold search (instantaneous hits even if remote is slow/empty).
+	if c.opts.OLArchive != nil {
+		seenL2 := make(map[string]bool)
+		runL2 := func(q string) {
+			q = model.NormalizeWhitespace(q)
+			normQ := normalized(q)
+			if normQ == "" || seenL2[normQ] {
+				return
+			}
+			seenL2[normQ] = true
+			hits, err := c.archiveColdSearch(q, fetchLimit)
+			if err != nil && firstErr == nil {
+				firstErr = err
+			}
+			for _, h := range hits {
+				add(h, false)
+			}
+		}
+		if overrideQuery != "" {
+			if overrideISBN := model.ValidISBN(overrideQuery); overrideISBN != "" {
+				hit, _, found, err := c.archiveLookupISBN(overrideISBN)
+				if err != nil && firstErr == nil {
+					firstErr = err
+				}
+				if found {
+					add(hit, true)
+				}
+			} else {
+				if primaryAuthor != "" && !strings.Contains(foldMatch(overrideQuery), foldMatch(primaryAuthor)) {
+					runL2(overrideQuery + " " + primaryAuthor)
+				}
+				if len(candidates) < limit {
+					runL2(overrideQuery)
+				}
+			}
+		} else if cleaned != "" {
+			if primaryAuthor != "" {
+				runL2(cleaned + " " + primaryAuthor)
+				if main != "" && foldMatch(main) != foldMatch(cleaned) {
+					runL2(main + " " + primaryAuthor)
+				}
+				for _, alt := range alts {
+					runL2(alt + " " + primaryAuthor)
+				}
+			} else {
+				runL2(cleaned)
+				if main != "" && foldMatch(main) != foldMatch(cleaned) {
+					runL2(main)
+				}
+				for _, alt := range alts {
+					runL2(alt)
+				}
+			}
+		}
+	}
+
+	// Step 3: Remote Open Library fallback ladder.
+	l2Strong := 0
+	for _, cand := range candidates {
+		if !isDerivativeTitle(cand.hit.Work.Title) &&
+			(len(targetAuthors) == 0 || authorsMatch(cand.hit.Work.Authors, targetAuthors)) {
+			l2Strong++
+		}
+	}
+	if !c.opts.DisableRemote && l2Strong < limit && ctx.Err() == nil {
+		if overrideQuery != "" {
+			if overrideISBN := model.ValidISBN(overrideQuery); overrideISBN != "" {
+				hits, err := c.remoteSearch(ctx, overrideISBN, overrideISBN, 1)
+				if err != nil && firstErr == nil {
+					firstErr = err
+				}
+				for _, h := range hits {
+					add(h, true)
+				}
+			} else {
+				got := false
+				if primaryAuthor != "" && !strings.Contains(foldMatch(overrideQuery), foldMatch(primaryAuthor)) {
+					hits, err := c.remoteSearch(ctx, model.NormalizeWhitespace(overrideQuery+" "+primaryAuthor), "", fetchLimit)
+					if err != nil && firstErr == nil {
+						firstErr = err
+					}
+					for _, h := range hits {
+						add(h, false)
+					}
+					if len(hits) > 0 {
+						got = true
+					}
+				}
+				if !got && ctx.Err() == nil {
+					hits, err := c.remoteSearch(ctx, overrideQuery, "", fetchLimit)
+					if err != nil && firstErr == nil {
+						firstErr = err
+					}
+					for _, h := range hits {
+						add(h, false)
+					}
+				}
+			}
+		} else if cleaned != "" {
+			gotRemote := false
+			// 3a: Structured search on main title + author.
+			hits, err := c.searchStructured(ctx, main, primaryAuthor, fetchLimit)
+			if err != nil && firstErr == nil {
+				firstErr = err
+			}
+			for _, h := range hits {
+				add(h, false)
+			}
+			if len(hits) > 0 {
+				gotRemote = true
+			}
+			// 3b: Structured search on alternate titles + author.
+			if len(alts) > 0 && ctx.Err() == nil && (!gotRemote || len(candidates) < limit) {
+				for _, alt := range alts {
+					if ctx.Err() != nil {
+						break
+					}
+					hits, err = c.searchStructured(ctx, alt, primaryAuthor, fetchLimit)
+					if err != nil && firstErr == nil {
+						firstErr = err
+					}
+					for _, h := range hits {
+						add(h, false)
+					}
+					if len(hits) > 0 {
+						gotRemote = true
+					}
+				}
+			}
+			// 3c: Free-text remoteSearch(cleaned + " " + author).
+			if !gotRemote && ctx.Err() == nil {
+				q := model.NormalizeWhitespace(cleaned + " " + primaryAuthor)
+				hits, err = c.remoteSearch(ctx, q, "", fetchLimit)
+				if err != nil && firstErr == nil {
+					firstErr = err
+				}
+				for _, h := range hits {
+					add(h, false)
+				}
+				if len(hits) > 0 {
+					gotRemote = true
+				}
+			}
+			// 3d: Title-only fallback when author-constrained lookups returned nothing.
+			if !gotRemote && primaryAuthor != "" && main != "" && ctx.Err() == nil {
+				hits, err = c.searchStructured(ctx, main, "", fetchLimit)
+				if err != nil && firstErr == nil {
+					firstErr = err
+				}
+				for _, h := range hits {
+					add(h, false)
+				}
+				if len(hits) > 0 {
+					gotRemote = true
+				}
+				if !gotRemote && len(alts) > 0 && ctx.Err() == nil {
+					for _, alt := range alts {
+						if ctx.Err() != nil {
+							break
+						}
+						hits, err = c.searchStructured(ctx, alt, "", fetchLimit)
+						if err != nil && firstErr == nil {
+							firstErr = err
+						}
+						for _, h := range hits {
+							add(h, false)
+						}
+						if len(hits) > 0 {
+							break
+						}
+					}
+				}
+			}
+		}
+	}
+
+	rankTier := func(h SearchHit) int {
+		authorOK := len(targetAuthors) > 0 && authorsMatch(h.Work.Authors, targetAuthors)
+		deriv := isDerivativeTitle(h.Work.Title)
+		switch {
+		case !deriv && authorOK:
+			return 0
+		case deriv && authorOK:
+			return 1
+		case !deriv:
+			return 2
+		default:
+			return 3
+		}
+	}
+	slices.SortStableFunc(candidates, func(a, b rankedCandidate) int {
+		if a.isbnMatch != b.isbnMatch {
+			if a.isbnMatch {
+				return -1
+			}
+			return 1
+		}
+		if c := cmp.Compare(rankTier(a.hit), rankTier(b.hit)); c != 0 {
+			return c
+		}
+		return cmp.Compare(b.hit.EditionCount, a.hit.EditionCount)
+	})
+
 	if len(candidates) > limit {
 		candidates = candidates[:limit]
 	}
-	if len(candidates) == 0 && firstErr != nil {
-		return nil, firstErr
+	out := make([]SearchHit, len(candidates))
+	for i, cand := range candidates {
+		out[i] = cand.hit
 	}
-	return candidates, nil
+	if len(out) == 0 {
+		if firstErr != nil {
+			return nil, firstErr
+		}
+		if c.opts.DisableRemote {
+			return nil, errOffline
+		}
+	}
+	return out, nil
 }
 
 type olKey struct {

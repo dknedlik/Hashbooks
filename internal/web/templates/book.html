@@ -2,11 +2,12 @@
 <div class="stack">
   <section class="card book-hero">
     <div class="book-cover-frame">
-      {{if .CoverURL}}<img src="{{.CoverURL}}" alt="Cover of {{.Detail.Work.Title}}">{{end}}
+      {{if .CoverURL}}<img src="{{.CoverURL}}" alt="Cover of {{.DisplayTitle}}">{{end}}
     </div>
     <div class="stack">
       <div>
-        <h1>{{.Detail.Work.Title}}</h1>
+        <h1>{{.DisplayTitle}}</h1>
+        {{if ne .DisplayTitle .Detail.Work.Title}}<p class="small muted">Original title: {{.Detail.Work.Title}}</p>{{end}}
         {{if .Detail.WorkMeta.Subtitle}}<p class="muted">{{.Detail.WorkMeta.Subtitle}}</p>{{end}}
         <p class="muted">
           {{if .Detail.Work.Authors}}{{range $i, $a := .Detail.Work.Authors}}{{if $i}}, {{end}}<a class="author-link" href="/shelf?author={{urlquery $a}}">{{$a}}</a>{{end}}{{end}}{{if .Detail.Work.Year}} &middot; Original: {{yearStr .Detail.Work.Year}}{{end}}{{if and .CurrentEdition.PublishYear (ne .CurrentEdition.PublishYear .Detail.Work.Year)}} &middot; Edition: {{yearStr .CurrentEdition.PublishYear}}{{end}}{{if .CurrentEdition.PageCount}} &middot; {{.CurrentEdition.PageCount}} pages{{end}}{{if .CurrentEdition.AudioSeconds}} &middot; {{audioStr .CurrentEdition.AudioSeconds}}{{end}}{{if abridgedLabel .CurrentEdition.Abridged}} &middot; {{abridgedLabel .CurrentEdition.Abridged}}{{end}}

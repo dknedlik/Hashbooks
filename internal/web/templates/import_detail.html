@@ -104,7 +104,15 @@
           {{end}}
 
           <div class="row">
-            <a class="btn btn-sm" href="/import/{{$.Job.ID}}?lookup={{.RowIndex}}#row-{{.RowIndex}}">Find on Open Library</a>
+            {{if .LookupDone}}
+              <form method="get" action="/import/{{$.Job.ID}}#row-{{.RowIndex}}" class="shelf-search-form">
+                <input type="hidden" name="lookup" value="{{.RowIndex}}">
+                <input type="search" name="q" value="{{.LookupQuery}}" placeholder="Refine title or author" aria-label="Refine title or author">
+                <button class="btn btn-sm" type="submit">Search again</button>
+              </form>
+            {{else}}
+              <a class="btn btn-sm" href="/import/{{$.Job.ID}}?lookup={{.RowIndex}}#row-{{.RowIndex}}">Find on Open Library</a>
+            {{end}}
             <form method="post" action="/import/{{$.Job.ID}}/resolve">
               <input type="hidden" name="csrf" value="{{$.ResolveCSRF}}">
               <input type="hidden" name="row_index" value="{{.RowIndex}}">

@@ -22,28 +22,39 @@ import (
 )
 
 type Options struct {
-	CoverDir           string
-	OpenLibraryBaseURL string
-	CoversBaseURL      string
-	AllowedHosts       []string
-	HTTPClient         *http.Client
-	UserAgent          string
-	SearchTimeout      time.Duration
-	CoverTimeout       time.Duration
-	RemoteRatePerSec   float64
-	DisableRemote      bool
-	OLArchive          *olarchive.Reader
-	Now                func() time.Time
+	CoverDir              string
+	OpenLibraryBaseURL    string
+	CoversBaseURL         string
+	AllowedHosts          []string
+	HTTPClient            *http.Client
+	UserAgent             string
+	SearchTimeout         time.Duration
+	CoverTimeout          time.Duration
+	RemoteRatePerSec      float64
+	GoogleBooksAPIKey     string
+	GoogleBooksRatePerSec float64
+	DisableRemote         bool
+	OLArchive             *olarchive.Reader
+	Now                   func() time.Time
+
+	// Unexported test-only overrides; production stays strictly pinned to
+	// https://www.googleapis.com and https://books.google.com / https://books.googleusercontent.com.
+	googleBooksBaseURL    string
+	googleCoverAllowHosts []string
+	googleQueueTimeout    time.Duration
 }
 
 type Catalog struct {
-	st   *store.Store
-	svc  *service.Service
-	opts Options
-	http http.Client
+	st              *store.Store
+	svc             *service.Service
+	opts            Options
+	http            http.Client
+	googleAPIHTTP   http.Client
+	googleCoverHTTP http.Client
 
 	searches     flight[[]SearchHit]
 	covers       flight[[32]byte]
+	googleCovers flight[googleQueryOutcome]
 	previews     flight[[]byte]
 	workCovers   flight[uint32]
 	classes      flight[model.Classification]
@@ -79,8 +90,11 @@ type Catalog struct {
 
 	metaBG workMetaBG
 
-	rateMu sync.Mutex
-	next   time.Time
+	coverRatePerSec  float64
+	googleRatePerSec float64
+	apiRate          rateLimiter
+	coverRate        rateLimiter
+	googleRate       rateLimiter
 
 	// Serialize short catalog writes and per-job review transitions.
 	writeMu sync.Mutex
@@ -91,17 +105,20 @@ type Catalog struct {
 var errOffline = errors.New("remote catalog is disabled")
 
 const (
-	defaultOpenLibrary      = "https://openlibrary.org"
-	defaultCovers           = "https://covers.openlibrary.org"
-	defaultRemoteRatePerSec = 3
-	maxJSON                 = 2 << 20
-	maxCover                = 5 << 20
-	cacheSize               = 2000
-	cacheTTL                = 15 * time.Minute
-	previewCacheSize        = 256
-	authorCacheSize         = 4096
-	workCacheSize           = 512
-	workCacheTTL            = 15 * time.Minute
+	defaultOpenLibrary           = "https://openlibrary.org"
+	defaultCovers                = "https://covers.openlibrary.org"
+	defaultGoogleBooksAPI        = "https://www.googleapis.com"
+	defaultRemoteRatePerSec      = 3
+	defaultCoverRatePerSec       = 10
+	defaultGoogleBooksRatePerSec = 5
+	maxJSON                      = 2 << 20
+	maxCover                     = 5 << 20
+	cacheSize                    = 2000
+	cacheTTL                     = 15 * time.Minute
+	previewCacheSize             = 256
+	authorCacheSize              = 4096
+	workCacheSize                = 512
+	workCacheTTL                 = 15 * time.Minute
 )
 
 func New(st *store.Store, svc *service.Service, opts Options) *Catalog {
@@ -132,8 +149,30 @@ func New(st *store.Store, svc *service.Service, opts Options) *Catalog {
 	if opts.CoverTimeout <= 0 {
 		opts.CoverTimeout = 5 * time.Second
 	}
+	opts.GoogleBooksAPIKey = strings.TrimSpace(opts.GoogleBooksAPIKey)
+	googleAPIHosts := make(map[string]bool)
+	if opts.googleBooksBaseURL != "" {
+		if u, err := url.Parse(opts.googleBooksBaseURL); err == nil && u.Host != "" {
+			googleAPIHosts[strings.ToLower(u.Host)] = true
+		}
+	} else {
+		opts.googleBooksBaseURL = defaultGoogleBooksAPI
+	}
+	googleCoverHosts := make(map[string]bool)
+	for _, host := range opts.googleCoverAllowHosts {
+		if h := strings.ToLower(strings.TrimSpace(host)); h != "" {
+			googleCoverHosts[h] = true
+		}
+	}
+	coverRatePerSec := float64(defaultCoverRatePerSec)
 	if !(opts.RemoteRatePerSec > 0) || math.IsInf(opts.RemoteRatePerSec, 0) {
 		opts.RemoteRatePerSec = defaultRemoteRatePerSec
+	} else {
+		coverRatePerSec = opts.RemoteRatePerSec
+	}
+	googleRatePerSec := float64(defaultGoogleBooksRatePerSec)
+	if opts.GoogleBooksRatePerSec > 0 && !math.IsInf(opts.GoogleBooksRatePerSec, 0) {
+		googleRatePerSec = opts.GoogleBooksRatePerSec
 	}
 	if opts.Now == nil {
 		opts.Now = time.Now
@@ -146,7 +185,11 @@ func New(st *store.Store, svc *service.Service, opts Options) *Catalog {
 		client = *opts.HTTPClient
 	}
 	client.Jar = nil
-	checkRedirect := client.CheckRedirect
+	baseCheckRedirect := client.CheckRedirect
+	baseTransport := client.Transport
+	if baseTransport == nil {
+		baseTransport = http.DefaultTransport
+	}
 	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if len(via) > 5 {
 			return errors.New("too many Open Library redirects")
@@ -154,28 +197,32 @@ func New(st *store.Store, svc *service.Service, opts Options) *Catalog {
 		if err := validateURL(req.URL, explicit); err != nil {
 			return err
 		}
-		if checkRedirect != nil {
-			if err := checkRedirect(req, via); err != nil {
+		if baseCheckRedirect != nil {
+			if err := baseCheckRedirect(req, via); err != nil {
 				return err
 			}
 		}
 		req.Host = ""
 		return validateURL(req.URL, explicit)
 	}
-	transport := client.Transport
-	if transport == nil {
-		transport = http.DefaultTransport
-	}
-	client.Transport = guardedTransport{transport, explicit}
+	client.Transport = guardedTransport{baseTransport, explicit}
+
+	googleAPIClient := newGoogleClient(opts.HTTPClient, baseTransport, baseCheckRedirect, googleAPIHosts, validateGoogleAPIURL)
+	googleCoverClient := newGoogleClient(opts.HTTPClient, baseTransport, baseCheckRedirect, googleCoverHosts, validateGoogleCoverURL)
+
 	c := &Catalog{st: st, svc: svc, opts: opts, http: client,
-		coverSlots:   make(chan struct{}, 12),
-		cache:        make(map[string]*list.Element),
-		authorNames:  make(map[string]*list.Element),
-		workCache:    make(map[string]*list.Element),
-		previewCache: make(map[uint32]*list.Element),
-		coverExists:  make(map[[32]byte]uint64),
-		coverNeg:     newTTLCache[string](coverNegCacheSize),
-		metaBG:       newWorkMetaBG()}
+		googleAPIHTTP:    googleAPIClient,
+		googleCoverHTTP:  googleCoverClient,
+		coverRatePerSec:  coverRatePerSec,
+		googleRatePerSec: googleRatePerSec,
+		coverSlots:       make(chan struct{}, 12),
+		cache:            make(map[string]*list.Element),
+		authorNames:      make(map[string]*list.Element),
+		workCache:        make(map[string]*list.Element),
+		previewCache:     make(map[uint32]*list.Element),
+		coverExists:      make(map[[32]byte]uint64),
+		coverNeg:         newTTLCache[string](coverNegCacheSize),
+		metaBG:           newWorkMetaBG()}
 	c.RefreshCoverCache()
 	return c
 }
@@ -220,54 +267,26 @@ type rateWaitError struct{ err error }
 func (e rateWaitError) Error() string { return e.err.Error() }
 func (e rateWaitError) Unwrap() error { return e.err }
 
-func (c *Catalog) fetch(ctx context.Context, base, path string, timeout time.Duration, limit int64) ([]byte, error) {
-	if c.opts.DisableRemote {
-		return nil, errOffline
-	}
-	if err := c.waitRemote(ctx); err != nil {
-		return nil, rateWaitError{err: err}
-	}
-	u, err := url.Parse(base)
-	if err != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
-		return nil, errors.New("invalid Open Library base URL")
-	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(base, "/")+path, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("User-Agent", c.opts.UserAgent)
-	res, err := c.http.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = res.Body.Close() }()
-	if res.StatusCode != http.StatusOK {
-		return nil, remoteStatus(res.StatusCode)
-	}
-	p, err := io.ReadAll(io.LimitReader(res.Body, limit+1))
-	if int64(len(p)) > limit {
-		return nil, errors.New("remote Open Library response exceeds size limit")
-	}
-	return p, err
+type rateLimiter struct {
+	mu   sync.Mutex
+	next time.Time
 }
 
-func (c *Catalog) waitRemote(ctx context.Context) error {
+func (rl *rateLimiter) wait(ctx context.Context, ratePerSec float64) error {
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		c.rateMu.Lock()
+		rl.mu.Lock()
 		now := time.Now()
-		wait := c.next.Sub(now)
+		wait := rl.next.Sub(now)
 		if wait <= 0 {
-			interval := min(float64(time.Second)/c.opts.RemoteRatePerSec, float64(24*time.Hour))
-			c.next = now.Add(time.Duration(interval))
-			c.rateMu.Unlock()
+			interval := min(float64(time.Second)/ratePerSec, float64(24*time.Hour))
+			rl.next = now.Add(time.Duration(interval))
+			rl.mu.Unlock()
 			return nil
 		}
-		c.rateMu.Unlock()
+		rl.mu.Unlock()
 		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
@@ -276,6 +295,64 @@ func (c *Catalog) waitRemote(ctx context.Context) error {
 		case <-timer.C:
 		}
 	}
+}
+
+func (c *Catalog) fetch(ctx context.Context, base, path string, timeout time.Duration, limit int64) ([]byte, error) {
+	return c.fetchWithLimiter(ctx, c.waitRemote, base, path, timeout, limit)
+}
+
+func (c *Catalog) fetchCover(ctx, queueCtx context.Context, cancelQueue context.CancelFunc, path string, timeout time.Duration, limit int64) ([]byte, error) {
+	return c.fetchWithLimiter(ctx, func(_ context.Context) error {
+		defer cancelQueue()
+		return c.waitCoverRemote(queueCtx)
+	}, c.opts.CoversBaseURL, path, timeout, limit)
+}
+
+func (c *Catalog) fetchWithLimiter(ctx context.Context, waitFn func(context.Context) error, base, path string, timeout time.Duration, limit int64) ([]byte, error) {
+	if c.opts.DisableRemote {
+		return nil, errOffline
+	}
+	if err := waitFn(ctx); err != nil {
+		return nil, rateWaitError{err: err}
+	}
+	u, err := url.Parse(base)
+	if err != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return nil, errors.New("invalid Open Library base URL")
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, strings.TrimRight(base, "/")+path, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", c.opts.UserAgent)
+	res, err := c.http.Do(req)
+	if err != nil {
+		if reqCtx.Err() != nil {
+			return nil, reqCtx.Err()
+		}
+		return nil, err
+	}
+	defer func() { _ = res.Body.Close() }()
+	if res.StatusCode != http.StatusOK {
+		return nil, remoteStatus(res.StatusCode)
+	}
+	p, err := io.ReadAll(io.LimitReader(res.Body, limit+1))
+	if err != nil && reqCtx.Err() != nil {
+		return nil, reqCtx.Err()
+	}
+	if int64(len(p)) > limit {
+		return nil, errors.New("remote Open Library response exceeds size limit")
+	}
+	return p, err
+}
+
+func (c *Catalog) waitRemote(ctx context.Context) error {
+	return c.apiRate.wait(ctx, c.opts.RemoteRatePerSec)
+}
+
+func (c *Catalog) waitCoverRemote(ctx context.Context) error {
+	return c.coverRate.wait(ctx, c.coverRatePerSec)
 }
 
 type call[T any] struct {

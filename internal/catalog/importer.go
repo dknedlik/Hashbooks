@@ -850,6 +850,36 @@ func resolveCandidateGroup(group []SearchHit) (SearchHit, bool, bool) {
 	return SearchHit{}, false, true
 }
 
+func narrowAuthorHits(hits []SearchHit, targetAuthors []string) []SearchHit {
+	if len(hits) <= 1 || len(targetAuthors) == 0 {
+		return hits
+	}
+	if len(targetAuthors) == 1 {
+		target := targetAuthors[0]
+		var sole []SearchHit
+		for _, h := range hits {
+			if len(h.Work.Authors) == 1 && authorPairMatch(h.Work.Authors[0], target) {
+				sole = append(sole, h)
+			}
+		}
+		if len(sole) > 0 {
+			hits = sole
+		}
+	}
+	if len(hits) > 1 {
+		var primary []SearchHit
+		for _, h := range hits {
+			if len(h.Work.Authors) > 0 && authorsMatch(h.Work.Authors[:1], targetAuthors) {
+				primary = append(primary, h)
+			}
+		}
+		if len(primary) > 0 {
+			hits = primary
+		}
+	}
+	return hits
+}
+
 func pickCanonicalHit(hits []SearchHit, targetTitle string, targetAuthors []string) (SearchHit, bool) {
 	// Deduplicate by work key, keeping highest edition count / edition key.
 	seen := make(map[string]int, len(hits))
@@ -869,43 +899,115 @@ func pickCanonicalHit(hits []SearchHit, targetTitle string, targetAuthors []stri
 		dedup = append(dedup, h)
 	}
 
-	foldedFull := foldMatch(targetTitle)
-	foldedMain := foldMatch(mainTitle(targetTitle))
-	var authorHits, exactHits, mainHits []SearchHit
+	var authorHits []SearchHit
 	for _, cand := range dedup {
-		if !authorsMatch(cand.Work.Authors, targetAuthors) {
-			continue
+		if authorsMatch(cand.Work.Authors, targetAuthors) {
+			authorHits = append(authorHits, cand)
 		}
-		authorHits = append(authorHits, cand)
-		candFull := foldMatch(cand.Work.Title)
-		candMain := foldMatch(mainTitle(cand.Work.Title))
+	}
+	if len(authorHits) == 0 {
+		return SearchHit{}, false
+	}
+
+	// Drop derivative/adaptation hits whenever at least one non-derivative
+	// author hit exists (unless the imported title itself looks derivative).
+	if !isDerivativeTitle(targetTitle) {
+		var nonDeriv []SearchHit
+		for _, cand := range authorHits {
+			if !isDerivativeTitle(cand.Work.Title) {
+				nonDeriv = append(nonDeriv, cand)
+			}
+		}
+		if len(nonDeriv) > 0 {
+			authorHits = nonDeriv
+		}
+	}
+
+	foldedFull := foldMatch(targetTitle)
+	foldedMain := foldMatch(mainTitle(cleanSearchTitle(targetTitle)))
+	var altFolded []string
+	for _, alt := range alternateTitles(targetTitle) {
+		if fa := foldMatch(alt); fa != "" {
+			altFolded = append(altFolded, fa)
+		}
+	}
+	matchCandidateTitle := func(t string) (exact, main bool) {
+		if t == "" {
+			return false, false
+		}
+		candFull := foldMatch(t)
+		candMain := foldMatch(mainTitle(t))
 		if foldedFull != "" && candFull == foldedFull {
+			return true, false
+		}
+		if foldedMain != "" && (candMain == foldedMain || candFull == foldedMain || (foldedFull != "" && candMain == foldedFull)) {
+			return false, true
+		}
+		for _, fa := range altFolded {
+			if candFull == fa || candMain == fa {
+				return false, true
+			}
+		}
+		return false, false
+	}
+	var exactHits, mainHits []SearchHit
+	for _, cand := range authorHits {
+		isExact, isMain := matchCandidateTitle(cand.Work.Title)
+		if !isExact && cand.Edition.Title != "" && cand.Edition.Title != cand.Work.Title {
+			edExact, edMain := matchCandidateTitle(cand.Edition.Title)
+			if edExact {
+				isExact = true
+			} else if edMain {
+				isMain = true
+			}
+		}
+		if isExact {
 			exactHits = append(exactHits, cand)
-		} else if foldedMain != "" && (candMain == foldedMain || candFull == foldedMain || (foldedFull != "" && candMain == foldedFull)) {
+		} else if isMain {
 			mainHits = append(mainHits, cand)
 		}
 	}
-	if len(exactHits) > 0 {
-		hit, _, amb := resolveCandidateGroup(exactHits)
-		return hit, amb
+
+	sortHitsByEditionCount(authorHits)
+	top := authorHits[0]
+
+	titleGroup := exactHits
+	if len(titleGroup) == 0 {
+		titleGroup = mainHits
 	}
-	if len(mainHits) > 0 {
-		hit, _, amb := resolveCandidateGroup(mainHits)
+	if len(titleGroup) > 0 {
+		titleGroup = narrowAuthorHits(titleGroup, targetAuthors)
+		hit, _, amb := resolveCandidateGroup(titleGroup)
 		return hit, amb
 	}
 	// Translated classics fallback (e.g., "The Count of Monte Cristo" -> "Le Comte de Monte-Cristo").
-	if len(authorHits) > 0 {
-		sortHitsByEditionCount(authorHits)
-		top := authorHits[0]
-		if top.EditionCount >= 5 && (len(authorHits) == 1 || top.EditionCount >= 3*authorHits[1].EditionCount) {
-			return top, false
-		}
+	if top.EditionCount >= 5 && (len(authorHits) == 1 || top.EditionCount >= 3*authorHits[1].EditionCount) {
+		return top, false
 	}
 	return SearchHit{}, false
 }
 
 func hasEditionIdentifier(ed model.Edition) bool {
 	return ed.ISBN13 != "" || ed.ISBN10 != "" || ed.ASIN != ""
+}
+
+func (c *Catalog) archiveEditionCount(workKey string) (int, bool) {
+	if c.opts.OLArchive == nil {
+		return 0, false
+	}
+	key := model.NormalizeOLWorkKey(workKey)
+	if key == "" {
+		return 0, false
+	}
+	num, ok := olarchive.ParseOLWorkNum(key)
+	if !ok {
+		return 0, false
+	}
+	rec, found, err := c.opts.OLArchive.LookupWork(num)
+	if err != nil || !found {
+		return 0, false
+	}
+	return len(rec.Editions), true
 }
 
 func (c *Catalog) matchLocalTitleAuthor(data importData) (model.Work, model.ImportRowStatus, bool) {
@@ -925,6 +1027,9 @@ func (c *Catalog) matchLocalTitleAuthor(data importData) (model.Work, model.Impo
 		}
 		return false, false
 	}
+	// Step 1: Exact vs main-title bucketing (treating Work.Title and Edition.Title
+	// exact matches equally so English-titled duplicate stubs do not preempt
+	// translated canonical works before dominance comparison).
 	var exactLocal, mainLocal []model.Work
 	for _, w := range c.st.FindWorksByIdentity(data.Work.Title, data.Work.Authors, 0) {
 		if len(data.Work.Authors) > 0 && !authorsMatch(w.Authors, data.Work.Authors) {
@@ -956,13 +1061,219 @@ func (c *Catalog) matchLocalTitleAuthor(data importData) (model.Work, model.Impo
 	if len(matched) == 0 {
 		matched = mainLocal
 	}
-	if len(matched) > 1 {
-		return model.Work{}, model.ImportRowAmbiguous, true
+	if len(matched) == 0 {
+		return model.Work{}, 0, false
 	}
+
+	// Step 2: Drop derivative/adaptation works when >=1 non-derivative remains
+	// (unless the raw CSV title itself looks derivative).
+	if len(matched) > 1 && !isDerivativeTitle(data.Work.Title) {
+		var nonDeriv []model.Work
+		for _, w := range matched {
+			if !isDerivativeTitle(w.Title) {
+				nonDeriv = append(nonDeriv, w)
+			}
+		}
+		if len(nonDeriv) > 0 {
+			matched = nonDeriv
+		}
+	}
+
+	// Step 3: Prefer exact sole-author match (when single target author) or
+	// primary-author match (w.Authors[0]) over secondary co-author matches.
+	if len(matched) > 1 && len(data.Work.Authors) > 0 {
+		if len(data.Work.Authors) == 1 {
+			target := data.Work.Authors[0]
+			var sole []model.Work
+			for _, w := range matched {
+				if len(w.Authors) == 1 && authorPairMatch(w.Authors[0], target) {
+					sole = append(sole, w)
+				}
+			}
+			if len(sole) > 0 {
+				matched = sole
+			}
+		}
+		if len(matched) > 1 {
+			var primary []model.Work
+			for _, w := range matched {
+				if len(w.Authors) > 0 && authorsMatch(w.Authors[:1], data.Work.Authors) {
+					primary = append(primary, w)
+				}
+			}
+			if len(primary) > 0 {
+				matched = primary
+			}
+		}
+	}
+
 	if len(matched) == 1 {
 		return matched[0], model.ImportRowMatched, true
 	}
-	return model.Work{}, 0, false
+
+	// Never use popularity or edition-count dominance to auto-pick among
+	// colliding titles when the CSV row has no corroborating author identity.
+	if len(data.Work.Authors) == 0 {
+		return model.Work{}, model.ImportRowAmbiguous, true
+	}
+
+	// Step 4: Canonical dominance tie-breaker across duplicate/sibling works.
+	if c.opts.OLArchive != nil {
+		bestIdx := -1
+		bestEd, secondEd := 0, 0
+		for i, w := range matched {
+			edCount, _ := c.archiveEditionCount(w.Key)
+			if bestIdx < 0 || edCount > bestEd {
+				if bestIdx >= 0 {
+					secondEd = bestEd
+				}
+				bestEd = edCount
+				bestIdx = i
+			} else if edCount > secondEd {
+				secondEd = edCount
+			}
+		}
+		if bestEd > 0 {
+			if bestEd >= 5 && bestEd >= 3*secondEd {
+				return matched[bestIdx], model.ImportRowMatched, true
+			}
+			return model.Work{}, model.ImportRowAmbiguous, true
+		}
+	}
+
+	bestIdx := -1
+	var bestPop, secondPop uint64
+	for i, w := range matched {
+		pop := uint64(w.SeedPopularity)
+		if bestIdx < 0 || pop > bestPop {
+			if bestIdx >= 0 {
+				secondPop = bestPop
+			}
+			bestPop = pop
+			bestIdx = i
+		} else if pop > secondPop {
+			secondPop = pop
+		}
+	}
+	if bestIdx >= 0 && bestPop >= 50 && bestPop >= 3*secondPop {
+		return matched[bestIdx], model.ImportRowMatched, true
+	}
+	return model.Work{}, model.ImportRowAmbiguous, true
+}
+
+// FindLocalReviewCandidates returns up to limit deduplicated local catalog
+// works for an unresolved import row, anchoring on author when available and
+// ordering non-derivative canonical works ahead of adaptations.
+func (c *Catalog) FindLocalReviewCandidates(rawTitle, rawAuthor string, limit int) []model.Work {
+	limit = searchLimit(limit, 5)
+	rawTitle = model.NormalizeWhitespace(rawTitle)
+	rawAuthor = model.NormalizeWhitespace(rawAuthor)
+	if rawTitle == "" {
+		return nil
+	}
+
+	cleaned := cleanSearchTitle(rawTitle)
+	main := mainTitle(cleaned)
+	if main == "" {
+		main = cleaned
+	}
+	alts := alternateTitles(rawTitle)
+	authors := cleanStrings(strings.Split(rawAuthor, ","))
+	var primaryAuthor string
+	if len(authors) > 0 {
+		primaryAuthor = authors[0]
+	}
+
+	seen := make(map[uint32]bool)
+	var collected []model.Work
+	add := func(works []model.Work) {
+		for _, w := range works {
+			if w.ID == 0 || seen[w.ID] {
+				continue
+			}
+			seen[w.ID] = true
+			collected = append(collected, w)
+		}
+	}
+
+	// Author-anchored queries first.
+	add(c.st.FindWorksByIdentity(cleaned, authors, 20))
+	if foldMatch(cleaned) != foldMatch(rawTitle) {
+		add(c.st.FindWorksByIdentity(rawTitle, authors, 20))
+	}
+	if primaryAuthor != "" {
+		add(c.st.SearchWorks(model.NormalizeWhitespace(main+" "+primaryAuthor), 10))
+		for _, alt := range alts {
+			add(c.st.FindWorksByIdentity(alt, authors, 10))
+			add(c.st.SearchWorks(model.NormalizeWhitespace(alt+" "+primaryAuthor), 10))
+		}
+	} else {
+		for _, alt := range alts {
+			add(c.st.FindWorksByIdentity(alt, nil, 10))
+			add(c.st.SearchWorks(alt, 10))
+		}
+	}
+
+	// Fall back to title-only search only when fewer than limit hits were found.
+	if len(collected) < limit {
+		add(c.st.SearchWorks(main, 20))
+		if len(collected) < limit {
+			for _, alt := range alts {
+				add(c.st.SearchWorks(alt, 10))
+			}
+		}
+	}
+
+	// When an author is present and >=1 candidate matches that author, drop
+	// non-author matches completely so unrelated titles cannot crowd out review.
+	if len(authors) > 0 {
+		var authorMatched []model.Work
+		for _, w := range collected {
+			if authorsMatch(w.Authors, authors) {
+				authorMatched = append(authorMatched, w)
+			}
+		}
+		if len(authorMatched) > 0 {
+			collected = authorMatched
+		}
+	}
+
+	rawIsDeriv := isDerivativeTitle(rawTitle)
+	authorRank := func(w model.Work) int {
+		if len(authors) == 0 {
+			return 0
+		}
+		if len(authors) == 1 && len(w.Authors) == 1 && authorPairMatch(w.Authors[0], authors[0]) {
+			return 0
+		}
+		if len(w.Authors) > 0 && authorsMatch(w.Authors[:1], authors) {
+			return 1
+		}
+		if authorsMatch(w.Authors, authors) {
+			return 2
+		}
+		return 3
+	}
+	slices.SortStableFunc(collected, func(a, b model.Work) int {
+		if !rawIsDeriv {
+			aDeriv, bDeriv := isDerivativeTitle(a.Title), isDerivativeTitle(b.Title)
+			if aDeriv != bDeriv {
+				if !aDeriv {
+					return -1
+				}
+				return 1
+			}
+		}
+		if c := cmp.Compare(authorRank(a), authorRank(b)); c != 0 {
+			return c
+		}
+		return cmp.Compare(b.SeedPopularity, a.SeedPopularity)
+	})
+
+	if len(collected) > limit {
+		collected = collected[:limit]
+	}
+	return collected
 }
 
 func (c *Catalog) matchLocalImport(data importData) (model.Work, model.Edition, model.ImportRowStatus, bool) {
@@ -1044,6 +1355,42 @@ func pickArchiveColdHit(recs []olarchive.WorkRecord, targetTitle string, targetA
 	}
 	if len(group) == 0 {
 		return olarchive.WorkRecord{}, false
+	}
+	if len(group) > 1 && !isDerivativeTitle(targetTitle) {
+		var nonDeriv []olarchive.WorkRecord
+		for _, rec := range group {
+			if !isDerivativeTitle(rec.Title) {
+				nonDeriv = append(nonDeriv, rec)
+			}
+		}
+		if len(nonDeriv) > 0 {
+			group = nonDeriv
+		}
+	}
+	if len(group) > 1 && len(targetAuthors) > 0 {
+		if len(targetAuthors) == 1 {
+			target := targetAuthors[0]
+			var sole []olarchive.WorkRecord
+			for _, rec := range group {
+				if len(rec.Authors) == 1 && authorPairMatch(rec.Authors[0], target) {
+					sole = append(sole, rec)
+				}
+			}
+			if len(sole) > 0 {
+				group = sole
+			}
+		}
+		if len(group) > 1 {
+			var primary []olarchive.WorkRecord
+			for _, rec := range group {
+				if len(rec.Authors) > 0 && authorsMatch(rec.Authors[:1], targetAuthors) {
+					primary = append(primary, rec)
+				}
+			}
+			if len(primary) > 0 {
+				group = primary
+			}
+		}
 	}
 	if len(group) == 1 {
 		return group[0], false
@@ -1230,10 +1577,11 @@ func (c *Catalog) matchRemoteImport(ctx context.Context, data importData, prefet
 		return model.Work{}, model.Edition{}, model.ImportRowUnmatched, nil
 	}
 	primaryAuthor := data.Work.Authors[0]
-	queryMain := mainTitle(data.Work.Title)
+	cleanedTitle := cleanSearchTitle(data.Work.Title)
+	queryMain := mainTitle(cleanedTitle)
 	hits, _ := c.searchStructured(ctx, queryMain, primaryAuthor, 20)
 	if len(hits) == 0 && ctx.Err() == nil {
-		hits, _ = c.remoteSearch(ctx, data.Work.Title+" "+primaryAuthor, "", 20)
+		hits, _ = c.remoteSearch(ctx, cleanedTitle+" "+primaryAuthor, "", 20)
 	}
 	hit, ambiguous := pickCanonicalHit(hits, data.Work.Title, data.Work.Authors)
 	if err := ctx.Err(); err != nil {

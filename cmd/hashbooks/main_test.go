@@ -880,3 +880,58 @@ func TestAdminCompactForceOnIdleWAL(t *testing.T) {
 		t.Fatalf("unexpected online compact -force output:\n%s", out.String())
 	}
 }
+
+func TestGoogleBooksAPIKeyFlagAndEnvNeverLeak(t *testing.T) {
+	const secretEnv = "AIzaTestEnvSecretKey98765"
+	const secretFlag = "AIzaTestFlagSecretKey12345"
+
+	t.Setenv("HB_GOOGLE_BOOKS_API_KEY", secretEnv)
+
+	// 1) `serve -h` must never print the env API key as a flag default.
+	var out, errBuf bytes.Buffer
+	_ = runServeContext(t.Context(), []string{"-h"}, &out, &errBuf, nil)
+	combined := out.String() + errBuf.String()
+	if strings.Contains(combined, secretEnv) {
+		t.Fatalf("HB_GOOGLE_BOOKS_API_KEY leaked in serve -h output: %s", combined)
+	}
+	if !strings.Contains(combined, "-google-books-api-key") {
+		t.Fatalf("expected -google-books-api-key flag in help output: %s", combined)
+	}
+
+	// 2) Starting `serve` with env key or flag key must never log the key, only google_books_covers=true.
+	for _, tc := range []struct {
+		name string
+		args []string
+		leak string
+	}{
+		{"env", nil, secretEnv},
+		{"flag", []string{"-google-books-api-key", secretFlag}, secretFlag},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dataDir := t.TempDir()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var stdout, stderr bytes.Buffer
+			args := append([]string{
+				"-addr", "127.0.0.1:0",
+				"-data", dataDir,
+				"-admin-sock", "none",
+				"-insecure-http",
+				"-disable-remote",
+			}, tc.args...)
+			code := runServeContext(ctx, args, &stdout, &stderr, func(_ string) {
+				cancel()
+			})
+			if code != 0 {
+				t.Fatalf("serve exit=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+			}
+			logs := stdout.String() + stderr.String()
+			if strings.Contains(logs, tc.leak) || strings.Contains(logs, secretEnv) || strings.Contains(logs, secretFlag) {
+				t.Fatalf("Google Books API key leaked in server output:\n%s", logs)
+			}
+			if !strings.Contains(logs, "google_books_covers=true") {
+				t.Fatalf("expected google_books_covers=true in startup log:\n%s", logs)
+			}
+		})
+	}
+}

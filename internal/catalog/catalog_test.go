@@ -251,7 +251,7 @@ func TestSearchPolicyAndCacheBounds(t *testing.T) {
 	var requests atomic.Int32
 	server := mock(t, func(w http.ResponseWriter, _ *http.Request) {
 		requests.Add(1)
-		respond(w, `{"docs":[]}`)
+		respond(w, `{"docs":[{"key":"/works/OL999W","title":"The Night Watch","author_name":["Sergei Lukyanenko"]}]}`)
 	})
 	c, st, _, _, _ := setup(t, Options{HTTPClient: testClient(t, server), OpenLibraryBaseURL: server.URL, Now: func() time.Time { return now }})
 	for i := range 5 {

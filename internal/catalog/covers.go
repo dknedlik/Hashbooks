@@ -133,21 +133,18 @@ func (c *Catalog) PreviewCoverByID(ctx context.Context, coverID uint32) ([]byte,
 		if c.isCoverNegative(path) {
 			return nil, store.ErrNotFound
 		}
-		release, err := c.acquireCoverSlot(flightCtx)
+		queueCtx, cancelQueue := context.WithTimeout(flightCtx, coverQueueTimeout)
+		defer cancelQueue()
+		release, err := c.acquireCoverSlot(queueCtx)
 		if err != nil {
 			return nil, err
 		}
 		defer release()
 
-		coverCtx, cancel := context.WithTimeout(flightCtx, c.opts.CoverTimeout)
-		defer cancel()
-		raw, err := c.fetch(coverCtx, c.opts.CoversBaseURL, path, c.opts.CoverTimeout, maxCover)
+		raw, err := c.fetchCover(flightCtx, queueCtx, cancelQueue, path, c.opts.CoverTimeout, maxCover)
 		if err != nil {
 			if ttl, record := coverErrorNegTTL(err); record && flightCtx.Err() == nil {
 				c.rememberCoverNegative(path, ttl)
-			}
-			if coverCtx.Err() != nil {
-				return nil, coverCtx.Err()
 			}
 			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 				return nil, err
@@ -176,14 +173,12 @@ func (c *Catalog) PreviewCoverByID(ctx context.Context, coverID uint32) ([]byte,
 	return data, nil
 }
 
-func (c *Catalog) acquireCoverSlot(ctx context.Context) (func(), error) {
-	queueCtx, cancelQueue := context.WithTimeout(ctx, coverQueueTimeout)
-	defer cancelQueue()
+func (c *Catalog) acquireCoverSlot(queueCtx context.Context) (func(), error) {
 	select {
 	case c.coverSlots <- struct{}{}:
 		return func() { <-c.coverSlots }, nil
 	case <-queueCtx.Done():
-		return nil, queueCtx.Err()
+		return nil, rateWaitError{err: queueCtx.Err()}
 	}
 }
 
@@ -658,6 +653,24 @@ func (c *Catalog) ResolveCover(ctx context.Context, editionID uint32) (CoverResu
 		return result, nil
 	}
 	work, _ := c.st.GetWork(ed.WorkID)
+	if !c.opts.DisableRemote && c.googleBooksEnabled() {
+		// If this edition has no edition-specific cover identifiers, reuse an
+		// already-cached sibling cover before issuing a remote Google Books lookup.
+		if ed.OpenLibraryCoverID == 0 && model.ValidISBN(ed.ISBN13) == "" && model.ValidISBN(ed.ISBN10) == "" {
+			for _, sibling := range c.st.ListEditions(ed.WorkID) {
+				if sibling.ID == ed.ID {
+					continue
+				}
+				if result, ok := c.cachedCover(sibling.CoverSHA256); ok {
+					return result, nil
+				}
+			}
+		}
+		result, ok, err := c.resolveGoogleBooksCover(ctx, ed, work)
+		if ok || err != nil {
+			return result, err
+		}
+	}
 	var tried []string
 	if ed.OpenLibraryCoverID != 0 {
 		if !c.opts.DisableRemote {
@@ -854,31 +867,81 @@ func (c *Catalog) recordCover(editionID uint32, path string, digest [32]byte) ([
 	return digest, nil
 }
 
+func (c *Catalog) recordCoverDigest(editionID uint32, digest [32]byte, force bool) ([32]byte, error) {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	current, found := c.st.GetEdition(editionID)
+	if !found {
+		return digest, nil
+	}
+	if !force {
+		if _, cached := c.cachedCover(current.CoverSHA256); cached {
+			return current.CoverSHA256, nil
+		}
+	}
+	if current.CoverSHA256 == digest {
+		return digest, nil
+	}
+	current.CoverSHA256 = digest
+	_, err := c.st.PutEdition(current)
+	if err == nil {
+		c.coverAvailRev.Add(1)
+	}
+	return digest, err
+}
+
+func (c *Catalog) saveCoverBytes(raw []byte) ([32]byte, bool, error) {
+	var zero [32]byte
+	encodedBytes, ok, err := encodeCoverJPEG(raw, 360, 82, true)
+	if err != nil {
+		return zero, false, err
+	}
+	if !ok {
+		return zero, false, nil
+	}
+	digest := sha256.Sum256(encodedBytes)
+	if _, ok := c.cachedCover(digest); ok {
+		return digest, true, nil
+	}
+	hexDigest := hex.EncodeToString(digest[:])
+	dir := filepath.Join(c.opts.CoverDir, hexDigest[:2])
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return zero, false, err
+	}
+	info, err := os.Lstat(dir)
+	if err != nil || !info.IsDir() {
+		return zero, false, errors.New("invalid cover cache directory")
+	}
+	if err := writeCover(dir, hexDigest+".jpg", encodedBytes); err != nil {
+		return zero, false, err
+	}
+	c.rememberCover(digest)
+	return digest, true, nil
+}
+
 func (c *Catalog) downloadCover(ctx context.Context, path string) ([32]byte, error) {
 	var zero [32]byte
-	// Wait on the dedicated cover semaphore with a generous queue timeout so
-	// bursty shelf loads do not expire before acquiring a download slot.
-	release, err := c.acquireCoverSlot(ctx)
+	// Wait on the dedicated cover semaphore and cover rate limiter with a
+	// shared queue timeout so bursty shelf loads do not burn CoverTimeout or
+	// starve behind JSON API calls.
+	queueCtx, cancelQueue := context.WithTimeout(ctx, coverQueueTimeout)
+	defer cancelQueue()
+	release, err := c.acquireCoverSlot(queueCtx)
 	if err != nil {
 		return zero, err
 	}
 	defer release()
-	coverCtx, cancel := context.WithTimeout(ctx, c.opts.CoverTimeout)
-	defer cancel()
-	raw, err := c.fetch(coverCtx, c.opts.CoversBaseURL, path, c.opts.CoverTimeout, maxCover)
+	raw, err := c.fetchCover(ctx, queueCtx, cancelQueue, path, c.opts.CoverTimeout, maxCover)
 	if err != nil {
 		if ttl, record := coverErrorNegTTL(err); record && ctx.Err() == nil {
 			c.rememberCoverNegative(path, ttl)
-		}
-		if coverCtx.Err() != nil {
-			return zero, coverCtx.Err()
 		}
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 			return zero, err
 		}
 		return zero, nil
 	}
-	encodedBytes, ok, err := encodeCoverJPEG(raw, 360, 82, true)
+	digest, ok, err := c.saveCoverBytes(raw)
 	if err != nil {
 		return zero, err
 	}
@@ -887,23 +950,6 @@ func (c *Catalog) downloadCover(ctx context.Context, path string) ([32]byte, err
 		return zero, nil
 	}
 	c.clearCoverNegative(path)
-	digest := sha256.Sum256(encodedBytes)
-	if _, ok := c.cachedCover(digest); ok {
-		return digest, nil
-	}
-	hex := hex.EncodeToString(digest[:])
-	dir := filepath.Join(c.opts.CoverDir, hex[:2])
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return zero, err
-	}
-	info, err := os.Lstat(dir)
-	if err != nil || !info.IsDir() {
-		return zero, errors.New("invalid cover cache directory")
-	}
-	if err := writeCover(dir, hex+".jpg", encodedBytes); err != nil {
-		return zero, err
-	}
-	c.rememberCover(digest)
 	return digest, nil
 }
 

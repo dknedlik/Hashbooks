@@ -161,6 +161,18 @@ ls -lh "${REAL_DATA}"
 
 if [[ "${DO_SERVE}" -eq 1 ]]; then
 	cd "${REPO_ROOT}"
+	if [[ "$(uname -s)" == "Darwin" ]] && [[ -z "${HB_GOOGLE_BOOKS_API_KEY+x}" ]] && command -v security >/dev/null 2>&1; then
+		kc_user="${USER:-$(id -un)}"
+		gb_key=""
+		if gb_key="$(security find-generic-password -a "${kc_user}" -s "hashbooks-google-books-api-key" -w 2>/dev/null)" && [[ -n "${gb_key}" ]]; then
+			exec env HB_GOOGLE_BOOKS_API_KEY="${gb_key}" go run ./cmd/hashbooks serve \
+				-data "${REAL_DATA}" \
+				-ol-archive "${L2_ARCHIVE}" \
+				-addr "${ADDR}" \
+				-base-url "${BASE_URL}" \
+				-insecure-http
+		fi
+	fi
 	exec go run ./cmd/hashbooks serve \
 		-data "${REAL_DATA}" \
 		-ol-archive "${L2_ARCHIVE}" \
