@@ -442,9 +442,12 @@ func TestGoodreadsImportReviewAndReplay(t *testing.T) {
 	job := checked(c.RunImport(ctx, alice, 0, strings.NewReader(csv), func(p ImportProgress) { progress = append(progress, p) }))(t)
 	seenRows := make(map[uint32]bool)
 	for _, p := range progress {
-		seenRows[p.RowIndex] = true
+		if p.RowIndex != 0 {
+			seenRows[p.RowIndex] = true
+		}
 	}
-	if job.Status != model.ImportNeedsReview || job.NeedsReviewRows != 2 || len(progress) != 2 || !seenRows[1] || !seenRows[2] {
+	if job.Status != model.ImportNeedsReview || job.NeedsReviewRows != 2 || len(progress) != 3 ||
+		progress[0].RowIndex != 0 || progress[0].TotalRows != 2 || !seenRows[1] || !seenRows[2] {
 		t.Fatalf("import job = %+v, progress = %+v", job, progress)
 	}
 	if err := c.ResolveImportRow(ctx, bob, job.ID, 1, ResolveAction{Kind: ResolveCreateLocal}); !errors.Is(err, store.ErrNotFound) {
@@ -1145,11 +1148,18 @@ func TestConcurrentImportFourWorkers(t *testing.T) {
 	}
 	csvData := csvFixture(t, rows...)
 	var progressCount atomic.Int32
-	job := checked(c.RunImport(t.Context(), alice, 0, strings.NewReader(csvData), func(ImportProgress) {
+	var sawInitial atomic.Bool
+	job := checked(c.RunImport(t.Context(), alice, 0, strings.NewReader(csvData), func(p ImportProgress) {
+		if p.RowIndex == 0 {
+			if p.TotalRows == 8 {
+				sawInitial.Store(true)
+			}
+			return
+		}
 		progressCount.Add(1)
 	}))(t)
-	if job.MatchedRows != 8 || progressCount.Load() != 8 {
-		t.Fatalf("concurrent import = %+v, progress = %d", job, progressCount.Load())
+	if job.MatchedRows != 8 || !sawInitial.Load() || progressCount.Load() != 8 {
+		t.Fatalf("concurrent import = %+v, sawInitial = %v, progress = %d", job, sawInitial.Load(), progressCount.Load())
 	}
 	if maxInFlight.Load() < 2 {
 		t.Fatalf("expected concurrent worker overlap (maxInFlight >= 2), got %d", maxInFlight.Load())
@@ -1496,15 +1506,19 @@ func TestConcurrentImportDeterministicOrder(t *testing.T) {
 	csvData := "Book Id,Title,Author,ISBN,ISBN13,My Rating,Exclusive Shelf\n" +
 		"1,Dune,Frank Herbert,,9780441172719,2,read\n" +
 		"2,Dune,Frank Herbert,,9780593099322,5,read\n"
-	var order []uint32
+	var progress []ImportProgress
 	_, err = cat.RunImport(context.Background(), u.ID, model.ImportGoodreadsCSV, strings.NewReader(csvData), func(p ImportProgress) {
-		order = append(order, p.RowIndex)
+		progress = append(progress, p)
 	})
 	if err != nil {
 		t.Fatalf("RunImport: %v", err)
 	}
-	if !reflect.DeepEqual(order, []uint32{1, 2}) {
-		t.Fatalf("progress commit order = %v, want [1 2]", order)
+	if len(progress) != 3 || progress[0].RowIndex != 0 || progress[0].TotalRows != 2 {
+		t.Fatalf("progress events = %+v, want initial TotalRows=2 plus 2 row completions", progress)
+	}
+	seenRows := map[uint32]bool{progress[1].RowIndex: true, progress[2].RowIndex: true}
+	if !seenRows[1] || !seenRows[2] {
+		t.Fatalf("progress rows = %+v, want rows 1 and 2", progress)
 	}
 	w, ok := st.FindWorkByKey("/works/OL1W")
 	if !ok {

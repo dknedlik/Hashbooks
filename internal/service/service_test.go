@@ -487,7 +487,7 @@ func TestAnalyticsAcrossYearsAndRereads(t *testing.T) {
 		stats.GoalProgress.Pages != 315 || stats.RatedCount != 1 || stats.RatingHistogram[17] != 1 || stats.AverageRating != 4.25 ||
 		stats.FormatCounts[model.FormatAudiobook] != 1 || stats.FormatCounts[model.FormatHardcover] != 1 ||
 		stats.MoodCounts[3] != 0 || stats.PaceCounts[model.PaceSlow] != 1 ||
-		stats.CurrentStreakDays != 3 || stats.LongestStreakDays != 3 || len(stats.Heatmap) != 365 ||
+		len(stats.Heatmap) != 365 ||
 		!slices.Equal(stats.AvailableYears, []int{2028, 2026, 2025}) {
 		t.Fatalf("stats = %+v, heatmap length = %d", stats.Monthly, len(stats.Heatmap))
 	}

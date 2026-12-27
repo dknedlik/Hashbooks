@@ -399,7 +399,7 @@ func (s *Service) buildJournalPeriod(books []journalBookSnap, availableYears []i
 					WorkID:             entry.book.WorkID,
 					EditionID:          firstID(rs.read.EditionID, entry.book.EditionID),
 					ReadThroughID:      rs.read.ID,
-					Title:              work.Title,
+					Title:              displayTitleFromCatalog(cv, work, ed),
 					Authors:            slices.Clone(work.Authors),
 					WorkYear:           work.Year,
 					CoverSHA256:        ed.CoverSHA256,

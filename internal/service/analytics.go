@@ -37,31 +37,30 @@ type GoalProgress struct {
 }
 
 type StatsView struct {
-	Monthly                              [12]MonthStat
-	Heatmap                              []DayStat
-	CurrentStreakDays, LongestStreakDays int
-	BooksFinished                        uint32
-	Pages, AudioMinutes                  uint64
-	RatingHistogram                      [21]uint32
-	AverageRating                        float64
-	RatedCount                           uint32
-	MoodCounts                           [64]uint32
-	PaceCounts                           [model.PaceFast + 1]uint32
-	FocusCounts                          [model.FocusBalanced + 1]uint32
-	GenreCounts                          [64]uint32
-	FormatCounts                         [model.FormatPaperback + 1]uint32
-	TBRCount                             uint32
-	ReadingCount                         uint32
-	PausedCount                          uint32
-	DNFCount                             uint32
-	SoftDNFCount                         uint32
-	HardDNFCount                         uint32
-	OwnedCount                           uint32
-	FavoriteCount                        uint32
-	UnclassifiedMoodCount                uint32
-	AvgDaysToFinish                      float64
-	GoalProgress                         *GoalProgress
-	AvailableYears                       []int
+	Monthly               [12]MonthStat
+	Heatmap               []DayStat
+	BooksFinished         uint32
+	Pages, AudioMinutes   uint64
+	RatingHistogram       [21]uint32
+	AverageRating         float64
+	RatedCount            uint32
+	MoodCounts            [64]uint32
+	PaceCounts            [model.PaceFast + 1]uint32
+	FocusCounts           [model.FocusBalanced + 1]uint32
+	GenreCounts           [64]uint32
+	FormatCounts          [model.FormatPaperback + 1]uint32
+	TBRCount              uint32
+	ReadingCount          uint32
+	PausedCount           uint32
+	DNFCount              uint32
+	SoftDNFCount          uint32
+	HardDNFCount          uint32
+	OwnedCount            uint32
+	FavoriteCount         uint32
+	UnclassifiedMoodCount uint32
+	AvgDaysToFinish       float64
+	GoalProgress          *GoalProgress
+	AvailableYears        []int
 }
 
 // Keep fractional pages and seconds until the final projection so small log
@@ -267,22 +266,6 @@ func (s *Service) GetStats(userID uint32, f StatsFilter) (StatsView, error) {
 	for at := start; at.Before(end); at = at.AddDate(0, 0, 1) {
 		a := days[dayNumber(at)]
 		out.Heatmap = append(out.Heatmap, DayStat{dateOf(at), a.events, a.finished, whole(a.pages), whole(a.seconds / 60)})
-	}
-	todayNumber := dayNumber(today)
-	for day := range days {
-		if days[day-1].events == 0 {
-			length := 1
-			for days[day+int64(length)].events != 0 {
-				length++
-			}
-			out.LongestStreakDays = max(out.LongestStreakDays, length)
-		}
-	}
-	if days[todayNumber].events == 0 {
-		todayNumber--
-	}
-	for day := todayNumber; days[day].events != 0; day-- {
-		out.CurrentStreakDays++
 	}
 	for _, goal := range u.YearlyGoals {
 		addYear(int(goal.Year))

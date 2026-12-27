@@ -428,6 +428,9 @@ func TestGoogleBooksFallbackToOpenLibraryOnMiss404AndBadDims(t *testing.T) {
 					ID: "bad-dims",
 					VolumeInfo: googleBookVolumeInfo{
 						Title: "Bad Dims Book",
+						IndustryIdentifiers: []googleBookIndustryIdentifier{
+							{Type: "ISBN_13", Identifier: "9780000000026"},
+						},
 						ImageLinks: googleBookImageLinks{
 							Large:     "http://" + coverHost + "/tiny",
 							Thumbnail: "http://" + coverHost + "/wide",
@@ -1009,9 +1012,9 @@ func TestGoogleBooksSaturatedRateLimiterBoundsWaitAndFallsBackToOL(t *testing.T)
 	}))(t)
 	cancelCtx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
 	defer cancel()
-	_, err = c.ResolveCover(cancelCtx, ed2.ID)
+	res2, err := c.ResolveCover(cancelCtx, ed2.ID)
 	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("canceled caller err = %v, want context.DeadlineExceeded", err)
+		t.Fatalf("canceled caller res=%+v err = %v, want context.DeadlineExceeded", res2, err)
 	}
 	// Wait briefly past googleQueueTimeout and verify flight slot was cleaned up.
 	deadline := time.Now().Add(time.Second)
@@ -1149,5 +1152,422 @@ func TestGoogleBooksTitleAuthorKeyIsolatesDerivativesAlternatesAndAuthors(t *tes
 	}
 	if apiCalls.Load() != 2 {
 		t.Fatalf("apiCalls = %d, want 2 (second canonical Dune should use Dune negative cache)", apiCalls.Load())
+	}
+}
+
+func TestGoogleVolumeMatchesISBNVerification(t *testing.T) {
+	// Dune: ISBN-13 = 9780441172719, equivalent ISBN-10 = 0441172717.
+	// Mismatched ISBN-13 = 9780140449266 (The Odyssey).
+	qISBN13 := googleCoverQuery{q: "isbn:9780441172719", negKey: "gb:isbn:9780441172719", isbn: "9780441172719", isISBN: true}
+	qISBN10 := googleCoverQuery{q: "isbn:0441172717", negKey: "gb:isbn:0441172717", isbn: "0441172717", isISBN: true}
+	qTitle := googleCoverQuery{q: `intitle:"The Monk and the Hangman's Daughter" inauthor:"Ambrose Bierce"`, isISBN: false}
+
+	cases := []struct {
+		name        string
+		vol         googleBookVolume
+		q           googleCoverQuery
+		targetTitle string
+		workAuthors []string
+		want        bool
+	}{
+		{
+			name: "matching ISBN-13",
+			vol: googleBookVolume{VolumeInfo: googleBookVolumeInfo{
+				Title:   "Dune",
+				Authors: []string{"Frank Herbert"},
+				IndustryIdentifiers: []googleBookIndustryIdentifier{
+					{Type: "ISBN_13", Identifier: "978-0-441-17271-9"},
+				},
+			}},
+			q:           qISBN13,
+			targetTitle: "Dune",
+			workAuthors: []string{"Frank Herbert"},
+			want:        true,
+		},
+		{
+			name: "matching ISBN-10 for ISBN-13 query",
+			vol: googleBookVolume{VolumeInfo: googleBookVolumeInfo{
+				Title: "Dune",
+				IndustryIdentifiers: []googleBookIndustryIdentifier{
+					{Type: "ISBN_10", Identifier: "0-441-17271-7"},
+				},
+			}},
+			q:           qISBN13,
+			targetTitle: "Dune",
+			workAuthors: []string{"Frank Herbert"},
+			want:        true,
+		},
+		{
+			name: "matching ISBN-13 for ISBN-10 query",
+			vol: googleBookVolume{VolumeInfo: googleBookVolumeInfo{
+				Title: "Dune",
+				IndustryIdentifiers: []googleBookIndustryIdentifier{
+					{Type: "ISBN_13", Identifier: "9780441172719"},
+				},
+			}},
+			q:           qISBN10,
+			targetTitle: "Dune",
+			workAuthors: []string{"Frank Herbert"},
+			want:        true,
+		},
+		{
+			name: "mismatched ISBN with different title and author rejected",
+			vol: googleBookVolume{VolumeInfo: googleBookVolumeInfo{
+				Title:   "The Odyssey",
+				Authors: []string{"Homer"},
+				IndustryIdentifiers: []googleBookIndustryIdentifier{
+					{Type: "ISBN_13", Identifier: "9780140449266"},
+				},
+			}},
+			q:           qISBN13,
+			targetTitle: "Dune",
+			workAuthors: []string{"Frank Herbert"},
+			want:        false,
+		},
+		{
+			name: "mismatched ISBN with empty target title/authors rejected",
+			vol: googleBookVolume{VolumeInfo: googleBookVolumeInfo{
+				Title:   "Dune",
+				Authors: []string{"Frank Herbert"},
+				IndustryIdentifiers: []googleBookIndustryIdentifier{
+					{Type: "ISBN_13", Identifier: "9780140449266"},
+				},
+			}},
+			q:           qISBN13,
+			targetTitle: "",
+			workAuthors: nil,
+			want:        false,
+		},
+		{
+			name: "missing industryIdentifiers falls back to matching title and author",
+			vol: googleBookVolume{VolumeInfo: googleBookVolumeInfo{
+				Title:   "Dune",
+				Authors: []string{"Frank Herbert"},
+			}},
+			q:           qISBN13,
+			targetTitle: "Dune",
+			workAuthors: []string{"Frank Herbert"},
+			want:        true,
+		},
+		{
+			name: "missing industryIdentifiers rejects mismatched author",
+			vol: googleBookVolume{VolumeInfo: googleBookVolumeInfo{
+				Title:   "Dune",
+				Authors: []string{"Impostor Author"},
+			}},
+			q:           qISBN13,
+			targetTitle: "Dune",
+			workAuthors: []string{"Frank Herbert"},
+			want:        false,
+		},
+		{
+			name: "comprehensive summary and analysis rejected for title query",
+			vol: googleBookVolume{VolumeInfo: googleBookVolumeInfo{
+				Title:   "A Comprehensive Summary and Analysis of The Monk and the Hangman's Daughter",
+				Authors: []string{"Ambrose Bierce"},
+			}},
+			q:           qTitle,
+			targetTitle: "The Monk and the Hangman's Daughter",
+			workAuthors: []string{"Ambrose Bierce"},
+			want:        false,
+		},
+		{
+			name: "comprehensive summary and analysis rejected even with matching ISBN",
+			vol: googleBookVolume{VolumeInfo: googleBookVolumeInfo{
+				Title:   "A Comprehensive Summary and Analysis of The Monk and the Hangman's Daughter",
+				Authors: []string{"Ambrose Bierce"},
+				IndustryIdentifiers: []googleBookIndustryIdentifier{
+					{Type: "ISBN_13", Identifier: "9780441172719"},
+				},
+			}},
+			q:           qISBN13,
+			targetTitle: "The Monk and the Hangman's Daughter",
+			workAuthors: []string{"Ambrose Bierce"},
+			want:        false,
+		},
+		{
+			name: "summary prefix without analysis rejected",
+			vol: googleBookVolume{VolumeInfo: googleBookVolumeInfo{
+				Title:   "Summary of The Monk and the Hangman's Daughter",
+				Authors: []string{"Ambrose Bierce"},
+			}},
+			q:           qTitle,
+			targetTitle: "The Monk and the Hangman's Daughter",
+			workAuthors: []string{"Ambrose Bierce"},
+			want:        false,
+		},
+		{
+			name: "cliffnotes companion rejected",
+			vol: googleBookVolume{VolumeInfo: googleBookVolumeInfo{
+				Title:   "CliffNotes on The Monk and the Hangman's Daughter",
+				Authors: []string{"Ambrose Bierce"},
+			}},
+			q:           qTitle,
+			targetTitle: "The Monk and the Hangman's Daughter",
+			workAuthors: []string{"Ambrose Bierce"},
+			want:        false,
+		},
+		{
+			name: "canonical title passes",
+			vol: googleBookVolume{VolumeInfo: googleBookVolumeInfo{
+				Title:   "The Monk and the Hangman's Daughter",
+				Authors: []string{"Ambrose Bierce"},
+			}},
+			q:           qTitle,
+			targetTitle: "The Monk and the Hangman's Daughter",
+			workAuthors: []string{"Ambrose Bierce"},
+			want:        true,
+		},
+		{
+			name: "normal title with summary word not falsely dropped",
+			vol: googleBookVolume{VolumeInfo: googleBookVolumeInfo{
+				Title:   "Summary Justice",
+				Authors: []string{"John Doe"},
+			}},
+			q:           googleCoverQuery{isISBN: false},
+			targetTitle: "Summary Justice",
+			workAuthors: []string{"John Doe"},
+			want:        true,
+		},
+		{
+			name: "normal edition with reader's guide subtitle not falsely dropped",
+			vol: googleBookVolume{VolumeInfo: googleBookVolumeInfo{
+				Title:    "The Left Hand of Darkness",
+				Subtitle: "With a Reader's Guide",
+				Authors:  []string{"Ursula K. Le Guin"},
+			}},
+			q:           googleCoverQuery{isISBN: false},
+			targetTitle: "The Left Hand of Darkness",
+			workAuthors: []string{"Ursula K. Le Guin"},
+			want:        true,
+		},
+		{
+			name: "explicit summary query still matches summary candidate",
+			vol: googleBookVolume{VolumeInfo: googleBookVolumeInfo{
+				Title:   "A Comprehensive Summary and Analysis of The Monk and the Hangman's Daughter",
+				Authors: []string{"Study Author"},
+			}},
+			q:           googleCoverQuery{isISBN: false},
+			targetTitle: "A Comprehensive Summary and Analysis of The Monk and the Hangman's Daughter",
+			workAuthors: []string{"Study Author"},
+			want:        true,
+		},
+		{
+			name: "conflicting ISBN with matching title and author rejected",
+			vol: googleBookVolume{VolumeInfo: googleBookVolumeInfo{
+				Title:   "Dune",
+				Authors: []string{"Frank Herbert"},
+				IndustryIdentifiers: []googleBookIndustryIdentifier{
+					{Type: "ISBN_13", Identifier: "9780140449266"},
+				},
+			}},
+			q:           qISBN13,
+			targetTitle: "Dune",
+			workAuthors: []string{"Frank Herbert"},
+			want:        false,
+		},
+		{
+			name: "legitimate nonfiction complete guide with exact ISBN passes",
+			vol: googleBookVolume{VolumeInfo: googleBookVolumeInfo{
+				Title:   "A Complete Guide to Go",
+				Authors: []string{"Jane Programmer"},
+				IndustryIdentifiers: []googleBookIndustryIdentifier{
+					{Type: "ISBN_13", Identifier: "9780441172719"},
+				},
+			}},
+			q:           qISBN13,
+			targetTitle: "A Complete Guide to Go",
+			workAuthors: []string{"Jane Programmer"},
+			want:        true,
+		},
+		{
+			name: "legitimate nonfiction comprehensive guide with exact ISBN passes",
+			vol: googleBookVolume{VolumeInfo: googleBookVolumeInfo{
+				Title:   "A Comprehensive Guide to PostgreSQL",
+				Authors: []string{"Jane Programmer"},
+				IndustryIdentifiers: []googleBookIndustryIdentifier{
+					{Type: "ISBN_13", Identifier: "9780441172719"},
+				},
+			}},
+			q:           qISBN13,
+			targetTitle: "A Comprehensive Guide to PostgreSQL",
+			workAuthors: []string{"Jane Programmer"},
+			want:        true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := googleVolumeMatches(tc.vol, tc.q, tc.targetTitle, tc.workAuthors); got != tc.want {
+				t.Fatalf("googleVolumeMatches() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestGoogleBooksConflictingAndAbsentISBNDoNotBeatExactISBN(t *testing.T) {
+	exactCover := encodeColoredPNG(t, 240, 360, color.RGBA{R: 35, G: 120, B: 210, A: 255})
+	absentCover := encodeColoredPNG(t, 240, 360, color.RGBA{R: 200, G: 120, B: 30, A: 255})
+
+	var requested []string
+	var mu sync.Mutex
+	coverSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requested = append(requested, r.URL.Path)
+		mu.Unlock()
+		switch r.URL.Path {
+		case "/exact":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(exactCover)
+		case "/absent":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(absentCover)
+		default:
+			t.Errorf("unexpected download of conflicting-ISBN cover: %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(coverSrv.Close)
+	coverHost := serverHost(t, coverSrv.URL)
+
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(googleBooksResponse{
+			TotalItems: 3,
+			Items: []googleBookVolume{
+				{
+					// Earlier volume with conflicting ISBN but matching title & author -> must be rejected!
+					ID: "vol-conflict",
+					VolumeInfo: googleBookVolumeInfo{
+						Title:   "Dune",
+						Authors: []string{"Frank Herbert"},
+						IndustryIdentifiers: []googleBookIndustryIdentifier{
+							{Type: "ISBN_13", Identifier: "9780140449266"},
+						},
+						ImageLinks: googleBookImageLinks{
+							Large: "http://" + coverHost + "/conflict",
+						},
+					},
+				},
+				{
+					// Middle volume with absent ISBN and matching title & author -> must rank behind exact ISBN!
+					ID: "vol-absent",
+					VolumeInfo: googleBookVolumeInfo{
+						Title:   "Dune",
+						Authors: []string{"Frank Herbert"},
+						ImageLinks: googleBookImageLinks{
+							Large: "http://" + coverHost + "/absent",
+						},
+					},
+				},
+				{
+					// Later volume with exact matching ISBN -> must be preferred first!
+					ID: "vol-exact",
+					VolumeInfo: googleBookVolumeInfo{
+						Title:   "Dune",
+						Authors: []string{"Frank Herbert"},
+						IndustryIdentifiers: []googleBookIndustryIdentifier{
+							{Type: "ISBN_13", Identifier: "9780441172719"},
+						},
+						ImageLinks: googleBookImageLinks{
+							Large: "http://" + coverHost + "/exact",
+						},
+					},
+				},
+			},
+		})
+	}))
+	t.Cleanup(apiSrv.Close)
+
+	c, st, _, _, _ := setup(t, Options{
+		HTTPClient:            coverSrv.Client(),
+		GoogleBooksAPIKey:     "test-key-isbn-rank",
+		GoogleBooksRatePerSec: 1000,
+		googleBooksBaseURL:    apiSrv.URL,
+		googleCoverAllowHosts: []string{coverHost},
+	})
+	w := checked(st.PutWork(model.Work{Title: "Dune", Authors: []string{"Frank Herbert"}}))(t)
+	ed := checked(st.PutEdition(model.Edition{WorkID: w.ID, ISBN13: "9780441172719"}))(t)
+
+	res := checked(c.ResolveCover(t.Context(), ed.ID))(t)
+	if res.ContentType != "image/jpeg" || res.FilePath == "" {
+		t.Fatalf("ResolveCover = %+v, want exact-ISBN JPEG cover", res)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(requested) != 1 || requested[0] != "/exact" {
+		t.Fatalf("cover download requests = %v, want [/exact] only", requested)
+	}
+}
+
+func TestGoogleBooksPlaceholderFallsThroughToNextCandidateAndOL(t *testing.T) {
+	realCover := encodeMinimalistCoverPNG(t, 240, 360)
+
+	var zooms []string
+	var mu sync.Mutex
+	coverSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/googlebooks/images/no_cover_thumb.gif" {
+			t.Errorf("no_cover_thumb URL should be skipped before requesting: %s", r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		if r.URL.Path == "/googlebooks/images/no_cover_thumb_redir.gif" {
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(realCover)
+			return
+		}
+		z := r.URL.Query().Get("zoom")
+		mu.Lock()
+		zooms = append(zooms, z)
+		mu.Unlock()
+		if z == "2" {
+			// zoom=2 redirects to no_cover_thumb -> rejected by fetchGoogleCover, falls through to zoom=1.
+			http.Redirect(w, r, "/googlebooks/images/no_cover_thumb_redir.gif", http.StatusFound)
+			return
+		}
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(realCover)
+	}))
+	t.Cleanup(coverSrv.Close)
+	coverHost := serverHost(t, coverSrv.URL)
+
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(googleBooksResponse{
+			TotalItems: 1,
+			Items: []googleBookVolume{{
+				ID: "vol-ph",
+				VolumeInfo: googleBookVolumeInfo{
+					Title:   "Dune",
+					Authors: []string{"Frank Herbert"},
+					IndustryIdentifiers: []googleBookIndustryIdentifier{
+						{Type: "ISBN_13", Identifier: "9780441172719"},
+					},
+					ImageLinks: googleBookImageLinks{
+						Large:     "http://" + coverHost + "/googlebooks/images/no_cover_thumb.gif",
+						Thumbnail: "http://" + coverHost + "/books/content?id=vol-ph&zoom=1",
+					},
+				},
+			}},
+		})
+	}))
+	t.Cleanup(apiSrv.Close)
+
+	c, st, _, _, _ := setup(t, Options{
+		HTTPClient:            coverSrv.Client(),
+		GoogleBooksAPIKey:     "test-key-placeholder",
+		GoogleBooksRatePerSec: 1000,
+		googleBooksBaseURL:    apiSrv.URL,
+		googleCoverAllowHosts: []string{coverHost},
+	})
+	w := checked(st.PutWork(model.Work{Title: "Dune", Authors: []string{"Frank Herbert"}}))(t)
+	ed := checked(st.PutEdition(model.Edition{WorkID: w.ID, ISBN13: "9780441172719"}))(t)
+
+	res := checked(c.ResolveCover(t.Context(), ed.ID))(t)
+	if res.ContentType != "image/jpeg" || res.FilePath == "" {
+		t.Fatalf("ResolveCover = %+v, want image/jpeg from zoom=1 fallback", res)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(zooms) != 2 || zooms[0] != "2" || zooms[1] != "1" {
+		t.Fatalf("zoom attempts = %v, want [2 1]", zooms)
 	}
 }

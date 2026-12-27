@@ -409,7 +409,7 @@ func (s *Service) buildWrapShareProjection(userID uint32, link ShareLinkView, ow
 				sb := ShareBook{
 					WorkID:       entry.book.WorkID,
 					EditionID:    firstID(rs.read.EditionID, entry.book.EditionID),
-					Title:        work.Title,
+					Title:        displayTitleFromCatalog(cv, work, ed),
 					Authors:      slices.Clone(work.Authors),
 					WorkYear:     work.Year,
 					CoverSHA256:  ed.CoverSHA256,
@@ -602,7 +602,7 @@ func (s *Service) buildFavoritesShareProjection(userID uint32, link ShareLinkVie
 			htmlBooks = append(htmlBooks, ShareBook{
 				WorkID:       b.WorkID,
 				EditionID:    b.EditionID,
-				Title:        work.Title,
+				Title:        displayTitleFromCatalog(cv, work, ed),
 				Authors:      slices.Clone(work.Authors),
 				WorkYear:     work.Year,
 				CoverSHA256:  ed.CoverSHA256,

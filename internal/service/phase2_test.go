@@ -482,7 +482,7 @@ func TestPhase2NotesQuotesAndAnalyticsRegression(t *testing.T) {
 		t.Fatalf("q1 = %+v", q1)
 	}
 	_ = check(f.s.LogProgress(uid, w1, service.LogProgressInput{Unit: model.UnitPages, Value: 110, LoggedAt: t3}))(t)
-	// Also add an annotation dated in a different year (2024) — must NOT create a 2024 year or streak day!
+	// Also add an annotation dated in a different year (2024) — must NOT create a 2024 year or active day!
 	_ = check(f.s.AddNote(uid, service.AddNoteInput{
 		WorkID:   w1,
 		Kind:     model.NoteThought,

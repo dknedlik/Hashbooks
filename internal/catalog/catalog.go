@@ -42,6 +42,7 @@ type Options struct {
 	googleBooksBaseURL    string
 	googleCoverAllowHosts []string
 	googleQueueTimeout    time.Duration
+	importRowTimeout      time.Duration
 }
 
 type Catalog struct {
@@ -60,6 +61,7 @@ type Catalog struct {
 	classes      flight[model.Classification]
 	authorFlight flight[string]
 	workFlight   flight[olBook]
+	flights      *flightTracker
 	coverSlots   chan struct{}
 
 	cacheMu sync.Mutex
@@ -210,9 +212,19 @@ func New(st *store.Store, svc *service.Service, opts Options) *Catalog {
 	googleAPIClient := newGoogleClient(opts.HTTPClient, baseTransport, baseCheckRedirect, googleAPIHosts, validateGoogleAPIURL)
 	googleCoverClient := newGoogleClient(opts.HTTPClient, baseTransport, baseCheckRedirect, googleCoverHosts, validateGoogleCoverURL)
 
+	flights := newFlightTracker()
 	c := &Catalog{st: st, svc: svc, opts: opts, http: client,
 		googleAPIHTTP:    googleAPIClient,
 		googleCoverHTTP:  googleCoverClient,
+		searches:         flight[[]SearchHit]{tracker: flights},
+		covers:           flight[[32]byte]{tracker: flights},
+		googleCovers:     flight[googleQueryOutcome]{tracker: flights},
+		previews:         flight[[]byte]{tracker: flights},
+		workCovers:       flight[uint32]{tracker: flights},
+		classes:          flight[model.Classification]{tracker: flights},
+		authorFlight:     flight[string]{tracker: flights},
+		workFlight:       flight[olBook]{tracker: flights},
+		flights:          flights,
 		coverRatePerSec:  coverRatePerSec,
 		googleRatePerSec: googleRatePerSec,
 		coverSlots:       make(chan struct{}, 12),
@@ -273,27 +285,52 @@ type rateLimiter struct {
 }
 
 func (rl *rateLimiter) wait(ctx context.Context, ratePerSec float64) error {
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	interval := time.Duration(min(float64(time.Second)/ratePerSec, float64(24*time.Hour)))
+	if interval < 0 {
+		interval = 0
+	}
+	rl.mu.Lock()
+	now := time.Now()
+	slot := now
+	if rl.next.After(now) {
+		slot = rl.next
+	}
+	if deadline, ok := ctx.Deadline(); ok && slot.After(deadline) {
+		rl.mu.Unlock()
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	nextAfter := slot.Add(interval)
+	rl.next = nextAfter
+	wait := slot.Sub(now)
+	rl.mu.Unlock()
+
+	if wait <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(wait)
+	select {
+	case <-ctx.Done():
+		timer.Stop()
 		rl.mu.Lock()
-		now := time.Now()
-		wait := rl.next.Sub(now)
-		if wait <= 0 {
-			interval := min(float64(time.Second)/ratePerSec, float64(24*time.Hour))
-			rl.next = now.Add(time.Duration(interval))
-			rl.mu.Unlock()
-			return nil
+		if rl.next.Equal(nextAfter) {
+			rl.next = slot
 		}
 		rl.mu.Unlock()
-		timer := time.NewTimer(wait)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return ctx.Err()
-		case <-timer.C:
+		return ctx.Err()
+	case <-timer.C:
+		if err := ctx.Err(); err != nil {
+			rl.mu.Lock()
+			if rl.next.Equal(nextAfter) {
+				rl.next = slot
+			}
+			rl.mu.Unlock()
+			return err
 		}
+		return nil
 	}
 }
 
@@ -355,15 +392,84 @@ func (c *Catalog) waitCoverRemote(ctx context.Context) error {
 	return c.coverRate.wait(ctx, c.coverRatePerSec)
 }
 
+type flightTracker struct {
+	mu     sync.Mutex
+	closed bool
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+}
+
+func newFlightTracker() *flightTracker {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &flightTracker{ctx: ctx, cancel: cancel}
+}
+
+func (ft *flightTracker) tryAdd() bool {
+	if ft == nil {
+		return true
+	}
+	ft.mu.Lock()
+	if ft.closed {
+		ft.mu.Unlock()
+		return false
+	}
+	ft.wg.Add(1)
+	ft.mu.Unlock()
+	return true
+}
+
+func (ft *flightTracker) done() {
+	if ft != nil {
+		ft.wg.Done()
+	}
+}
+
+func (ft *flightTracker) closeAndWait() {
+	if ft == nil {
+		return
+	}
+	ft.mu.Lock()
+	ft.closed = true
+	cancel := ft.cancel
+	ft.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	ft.wg.Wait()
+}
+
 type call[T any] struct {
-	done chan struct{}
-	data T
-	err  error
+	done     chan struct{}
+	cancel   context.CancelFunc
+	waiters  int
+	finished bool
+	data     T
+	err      error
+	panicked bool
+	panicVal any
 }
 
 type flight[T any] struct {
-	mu    sync.Mutex
-	calls map[string]*call[T]
+	mu      sync.Mutex
+	calls   map[string]*call[T]
+	tracker *flightTracker
+}
+
+func (f *flight[T]) releaseWaiter(key string, p *call[T]) {
+	var cancel context.CancelFunc
+	f.mu.Lock()
+	p.waiters--
+	if p.waiters == 0 && !p.finished {
+		if f.calls[key] == p {
+			delete(f.calls, key)
+		}
+		cancel = p.cancel
+	}
+	f.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
 func (f *flight[T]) do(ctx context.Context, key string, fn func(context.Context) (T, error)) (T, error) {
@@ -373,44 +479,77 @@ func (f *flight[T]) do(ctx context.Context, key string, fn func(context.Context)
 	}
 	f.mu.Lock()
 	if existing := f.calls[key]; existing != nil {
+		existing.waiters++
 		f.mu.Unlock()
 		select {
 		case <-ctx.Done():
+			f.releaseWaiter(key, existing)
 			var zero T
 			return zero, ctx.Err()
 		case <-existing.done:
 			return existing.data, existing.err
 		}
 	}
-	p := &call[T]{done: make(chan struct{})}
+	if !f.tracker.tryAdd() {
+		f.mu.Unlock()
+		var zero T
+		return zero, context.Canceled
+	}
+	flightCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	var stopCloseWatch func() bool
+	if f.tracker != nil && f.tracker.ctx != nil {
+		stopCloseWatch = context.AfterFunc(f.tracker.ctx, cancel)
+	}
+	p := &call[T]{
+		done:    make(chan struct{}),
+		cancel:  cancel,
+		waiters: 1,
+	}
 	if f.calls == nil {
 		f.calls = make(map[string]*call[T])
 	}
 	f.calls[key] = p
 	f.mu.Unlock()
-	completed := false
-	defer func() {
-		if !completed {
-			r := recover()
-			p.err = fmt.Errorf("singleflight panic: %v", r)
+	go func() {
+		completed := false
+		defer func() {
+			if !completed {
+				r := recover()
+				p.panicked = true
+				p.panicVal = r
+				p.err = fmt.Errorf("singleflight panic: %v", r)
+			}
 			f.mu.Lock()
-			delete(f.calls, key)
+			p.finished = true
+			if f.calls[key] == p {
+				delete(f.calls, key)
+			}
 			close(p.done)
 			f.mu.Unlock()
-			panic(r)
-		}
-		f.mu.Lock()
-		delete(f.calls, key)
-		close(p.done)
-		f.mu.Unlock()
+			if stopCloseWatch != nil {
+				stopCloseWatch()
+			}
+			cancel()
+			f.tracker.done()
+		}()
+		p.data, p.err = fn(flightCtx)
+		completed = true
 	}()
-	p.data, p.err = fn(context.WithoutCancel(ctx))
-	completed = true
-	if err := ctx.Err(); err != nil {
+	select {
+	case <-ctx.Done():
+		f.releaseWaiter(key, p)
 		var zero T
-		return zero, err
+		return zero, ctx.Err()
+	case <-p.done:
+		if p.panicked {
+			panic(p.panicVal)
+		}
+		if err := ctx.Err(); err != nil {
+			var zero T
+			return zero, err
+		}
+		return p.data, p.err
 	}
-	return p.data, p.err
 }
 
 type cacheEntry struct {
@@ -585,7 +724,7 @@ func (tc *ttlCache[K]) delete(key K) {
 }
 
 // Close stops background catalog workers (such as ScheduleEnsureWorkMeta) and
-// waits for them to exit. It is safe to call multiple times.
+// drains in-flight singleflight goroutines. It is safe to call multiple times.
 func (c *Catalog) Close() error {
 	if c == nil {
 		return nil
@@ -598,5 +737,6 @@ func (c *Catalog) Close() error {
 		cancel()
 	}
 	c.metaBG.wg.Wait()
+	c.flights.closeAndWait()
 	return nil
 }

@@ -70,11 +70,11 @@ Turn `/book/{id}` into a 10-year record of your relationship with a book — and
 
 ## 4. Reading Goals & Gentle Activity Rhythm *(Medium Priority)*
 
-Inspired by Apple Books' calm visual restraint, without single-ecosystem streak frustration:
+Inspired by Apple Books' calm visual restraint, without reading streaks or streak anxiety:
 
 - **Annual reading goals:** Configurable personal targets (books, pages, or listening hours) with a clean server-rendered SVG progress arc.
 - **Format-agnostic weekly activity strip (`S M T W T F S`):** Driven by `ProgressLog` and `ReadThrough` dates across print, ebook, and audio together, with retroactive/backdated logging supported.
-- **Optional reading streaks:** Opt-in (toggleable in Settings) and retroactive-friendly, alongside the existing 365-day reading calendar heatmap so readers never get penalized for switching formats or skipping a weekday.
+- **No reading streaks (by design):** HashBooks intentionally omits reading streaks, showing only the calm 365-day activity-calendar heatmap so readers are never pressured or penalized for switching formats or taking days off.
 
 ---
 

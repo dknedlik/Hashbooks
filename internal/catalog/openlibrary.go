@@ -1136,7 +1136,7 @@ func (c *Catalog) remoteBookWith(ctx context.Context, workKey, editionKey, isbn 
 		}
 	}
 	_, haveMeta := c.st.GetWorkMeta(w.ID)
-	if workKey != "" && !haveMeta {
+	if workKey != "" && (!haveMeta || (w.ID != 0 && len(w.Authors) == 0)) {
 		var err error
 		work, err = c.getWorkJSON(ctx, workKey)
 		if err != nil && err != remoteStatus(http.StatusNotFound) {
@@ -1155,7 +1155,7 @@ func (c *Catalog) remoteBookWith(ctx context.Context, workKey, editionKey, isbn 
 	subjects := cleanStrings(slices.Concat(work.Subjects, ed.Subjects))
 	meta := model.WorkMeta{Subtitle: first(work.Subtitle, ed.Subtitle),
 		Description: first(description(work.Description), description(ed.Description)), Subjects: subjects}
-	if w.ID != 0 {
+	if w.ID != 0 && len(w.Authors) > 0 {
 		return SearchHit{Work: w, Edition: edition}, meta, nil
 	}
 	var names []string
@@ -1163,17 +1163,24 @@ func (c *Catalog) remoteBookWith(ctx context.Context, workKey, editionKey, isbn 
 		names = previewAuthors
 	} else {
 		// Prefer inline author names (e.g. from /api/books?jscmd=details) to avoid /authors/*.json calls.
-		authors := work.Authors
-		edHasInline := slices.ContainsFunc(ed.Authors, func(a olAuthor) bool {
+		edHasInline := slices.ContainsFunc(ed.Authors[:min(len(ed.Authors), 16)], func(a olAuthor) bool {
 			return model.NormalizeWhitespace(a.Name) != ""
 		})
-		if edHasInline || len(authors) == 0 {
+		useEdAuthors := edHasInline || len(work.Authors) == 0
+		authors := work.Authors
+		if useEdAuthors {
 			authors = ed.Authors
 		}
 		var err error
 		names, err = c.fetchAuthorNames(ctx, authors)
 		if err != nil {
 			return SearchHit{}, model.WorkMeta{}, err
+		}
+		if !useEdAuthors && len(cleanStrings(names)) == 0 && len(ed.Authors) > 0 {
+			names, err = c.fetchAuthorNames(ctx, ed.Authors)
+			if err != nil {
+				return SearchHit{}, model.WorkMeta{}, err
+			}
 		}
 	}
 	if len(cleanStrings(names)) == 0 {
@@ -1182,6 +1189,10 @@ func (c *Catalog) remoteBookWith(ctx context.Context, workKey, editionKey, isbn 
 				names = append(names, person.Name)
 			}
 		}
+	}
+	if w.ID != 0 {
+		w.Authors = cleanStrings(names)
+		return SearchHit{Work: w, Edition: edition}, meta, nil
 	}
 	w = model.Work{Key: workKey, Title: model.NormalizeWhitespace(first(work.Title, edition.Title)), Authors: cleanStrings(names),
 		Year: year(first(work.FirstPublish, ed.FirstPublish)), MedianPages: work.MedianPages, GenreThemes: MapSubjectsToGenres(subjects)}
@@ -1211,6 +1222,17 @@ func (c *Catalog) remoteWorkOnly(ctx context.Context, workKey string, previewAut
 		OpenLibraryCoverID: firstCover(work.Covers),
 	}
 	if local, ok := c.st.FindWorkByKey(workKey); ok {
+		if len(local.Authors) > 0 {
+			return SearchHit{Work: local, Edition: edition}, meta, nil
+		}
+		names := previewAuthors
+		if len(names) == 0 {
+			names, err = c.fetchAuthorNames(ctx, work.Authors)
+			if err != nil {
+				return SearchHit{}, model.WorkMeta{}, err
+			}
+		}
+		local.Authors = cleanStrings(names)
 		return SearchHit{Work: local, Edition: edition}, meta, nil
 	}
 	names := previewAuthors
@@ -1295,6 +1317,16 @@ func (c *Catalog) materialize(ctx context.Context, workKey, editionKey, isbn str
 	return c.materializeWith(ctx, workKey, editionKey, isbn, preview, nil)
 }
 
+// authoritativePreviewAuthors returns normalized authors from an authoritative
+// Open Library search preview hit (one carrying an OL work or edition key).
+// Unkeyed previews (such as user-supplied CSV rows) never supply shared catalog authors.
+func authoritativePreviewAuthors(preview SearchHit) []string {
+	if preview.Work.Key == "" && preview.Edition.OpenLibraryKey == "" {
+		return nil
+	}
+	return cleanStrings(preview.Work.Authors)
+}
+
 func (c *Catalog) materializeWith(ctx context.Context, workKey, editionKey, isbn string, preview SearchHit, prefetched *olBook) (model.Work, model.Edition, error) {
 	if workKey != "" {
 		workKey = model.NormalizeOLWorkKey(workKey)
@@ -1309,7 +1341,16 @@ func (c *Catalog) materializeWith(ctx context.Context, workKey, editionKey, isbn
 		}
 	}
 	isbn = model.ValidISBN(isbn)
+	previewAuthors := authoritativePreviewAuthors(preview)
 	if w, ed, ok, err := c.localRemoteBook(workKey, editionKey, isbn); ok || err != nil {
+		if err == nil && len(w.Authors) == 0 && len(previewAuthors) > 0 {
+			c.writeMu.Lock()
+			w, err = c.backfillWorkAuthorsLocked(w.ID, previewAuthors)
+			c.writeMu.Unlock()
+			if err != nil {
+				return model.Work{}, model.Edition{}, err
+			}
+		}
 		return w, ed, err
 	}
 	if c.opts.OLArchive != nil && prefetched == nil {
@@ -1321,11 +1362,27 @@ func (c *Catalog) materializeWith(ctx context.Context, workKey, editionKey, isbn
 			return c.persistResolvedBook(ctx, hit, meta, preview)
 		}
 	}
-	hit, meta, err := c.remoteBookWith(ctx, workKey, editionKey, isbn, preview.Work.Authors, prefetched)
+	hit, meta, err := c.remoteBookWith(ctx, workKey, editionKey, isbn, previewAuthors, prefetched)
 	if err != nil {
 		return model.Work{}, model.Edition{}, remoteBookError{err}
 	}
 	return c.persistResolvedBook(ctx, hit, meta, preview)
+}
+
+// backfillWorkAuthorsLocked re-reads workID under c.writeMu and, if its Authors
+// list is empty, populates it from the first non-empty candidate slice.
+func (c *Catalog) backfillWorkAuthorsLocked(workID uint32, candidates ...[]string) (model.Work, error) {
+	old, ok := c.st.GetWork(workID)
+	if !ok || len(old.Authors) > 0 {
+		return old, nil
+	}
+	for _, raw := range candidates {
+		if authors := cleanStrings(raw); len(authors) > 0 {
+			old.Authors = authors
+			return c.st.PutWork(old)
+		}
+	}
+	return old, nil
 }
 
 func (c *Catalog) persistResolvedBook(ctx context.Context, hit SearchHit, meta model.WorkMeta, preview SearchHit) (model.Work, model.Edition, error) {
@@ -1335,28 +1392,52 @@ func (c *Catalog) persistResolvedBook(ctx context.Context, hit SearchHit, meta m
 		return model.Work{}, model.Edition{}, err
 	}
 	w, ed := hit.Work, hit.Edition
+	previewAuthors := authoritativePreviewAuthors(preview)
 	if old, existing, ok, err := c.localRemoteBook(w.Key, ed.OpenLibraryKey, first(ed.ISBN13, ed.ISBN10)); ok || err != nil {
-		return old, existing, err
+		if err != nil {
+			return old, existing, err
+		}
+		if len(old.Authors) == 0 {
+			if old, err = c.backfillWorkAuthorsLocked(old.ID, w.Authors, previewAuthors); err != nil {
+				return old, existing, err
+			}
+		}
+		return old, existing, nil
 	}
 	if existing, ok := c.st.FindEditionByGoodreadsID(ed.GoodreadsID); ed.GoodreadsID != "" && ok {
 		old, _ := c.st.GetWork(existing.WorkID)
 		if old.Key == "" || old.Key == w.Key {
+			if len(old.Authors) == 0 {
+				var err error
+				if old, err = c.backfillWorkAuthorsLocked(old.ID, w.Authors, previewAuthors); err != nil {
+					return old, existing, err
+				}
+			}
 			return old, existing, nil
 		}
 		return model.Work{}, model.Edition{}, store.ErrConflict
 	}
 	var err error
 	if old, ok := c.st.FindWorkByKey(w.Key); w.Key != "" && ok {
+		if len(old.Authors) == 0 {
+			if old, err = c.backfillWorkAuthorsLocked(old.ID, w.Authors, previewAuthors); err != nil {
+				return old, model.Edition{}, err
+			}
+		}
 		w = old
 	} else if w.ID == 0 {
 		if len(w.Authors) == 0 {
-			w.Authors = preview.Work.Authors
+			w.Authors = previewAuthors
 		}
-		if w.MedianPages == 0 {
+		if w.MedianPages == 0 && (preview.Work.Key != "" || preview.Edition.OpenLibraryKey != "") {
 			w.MedianPages = preview.Work.MedianPages
 		}
 		w, err = c.st.PutWork(w)
 		if err != nil {
+			return w, model.Edition{}, err
+		}
+	} else if len(w.Authors) == 0 {
+		if w, err = c.backfillWorkAuthorsLocked(w.ID, previewAuthors); err != nil {
 			return w, model.Edition{}, err
 		}
 	}
@@ -1379,6 +1460,11 @@ func (c *Catalog) persistResolvedWorkOnly(ctx context.Context, hit SearchHit, me
 	w := hit.Work
 	var err error
 	if old, ok := c.st.FindWorkByKey(w.Key); w.Key != "" && ok {
+		if len(old.Authors) == 0 && len(w.Authors) > 0 {
+			if old, err = c.backfillWorkAuthorsLocked(old.ID, w.Authors); err != nil {
+				return old, err
+			}
+		}
 		w = old
 	} else if w.ID == 0 {
 		w, err = c.st.PutWork(w)

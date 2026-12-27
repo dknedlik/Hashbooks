@@ -922,8 +922,17 @@ func writeShelfResults(w http.ResponseWriter, buf *bytes.Buffer, data *shelfPage
 			buf.WriteString(`<a href="/book/`)
 			writeUint(buf, uint64(card.Work.ID))
 			buf.WriteString(`"><div class="book-cover-frame">`)
-			title := displayTitle(card.Work.Title, card.Edition)
-			if isSafeRelativeURL(card.CoverURL) {
+			title := card.DisplayTitle
+			if title == "" {
+				title = displayTitle(card.Work.Title, card.Edition)
+			}
+			if card.CoverURL == "" && card.Work.ID != 0 {
+				buf.WriteString(`<img src="/covers/work/`)
+				writeUint(buf, uint64(card.Work.ID))
+				buf.WriteString(`" alt="Cover of `)
+				writeEscapedHTML(buf, title)
+				buf.WriteString(`" loading="lazy" decoding="async">`)
+			} else if isSafeRelativeURL(card.CoverURL) {
 				buf.WriteString(`<img src="`)
 				writeEscapedHTML(buf, card.CoverURL)
 				buf.WriteString(`" alt="Cover of `)

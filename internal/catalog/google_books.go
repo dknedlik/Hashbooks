@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -206,7 +207,88 @@ type googleBookImageLinks struct {
 type googleCoverQuery struct {
 	q      string
 	negKey string
+	isbn   string
 	isISBN bool
+}
+
+func (q googleCoverQuery) isbnValue() string {
+	if q.isbn != "" {
+		return q.isbn
+	}
+	if rest, ok := strings.CutPrefix(strings.ToLower(strings.TrimSpace(q.q)), "isbn:"); ok {
+		return strings.TrimSpace(rest)
+	}
+	return ""
+}
+
+// reGoogleDerivativeTitle conservatively extends isDerivativeTitle strictly for
+// unmistakable Google Books summary and study-guide titles without catching
+// legitimate nonfiction guides (e.g. "A Complete Guide to Go").
+var reGoogleDerivativeTitle = regexp.MustCompile(
+	`(?i)` +
+		`^(?:an?\s+)?(?:(?:comprehensive|complete|detailed|concise|brief|quick|executive|ultimate|unofficial|chapter(?:-by-chapter)?|book)\s+)?summary\b(?:\s*(?:of|for|:|-|–|—|,)|\s+(?:and|&)\s+)` +
+		`|^(?:an?\s+)?(?:(?:comprehensive|complete|detailed|unofficial|ultimate)\s+)?(?:study|reading|literature|companion|discussion)\s+guide\s+(?:to|for)\b` +
+		`|^(?:workbook|study\s+notes|chapter\s+summaries)\s+(?:for|of|to)\b` +
+		`|\b(?:cliff\s*notes|cliffs\s*notes|spark\s*notes|supersummary|litcharts|bookrags|york\s+notes|coles\s+notes|monarch\s+notes|brightsummaries|instaread)\b` +
+		`|\bsummary\s*(?:,|&|\band\b)\s*(?:analysis|review|study\s+guide)\b` +
+		`|(?:^|[:\-–—(\[]\s*)(?:book\s+)?summary\s*(?:[:\-–—)\]]|$)`,
+)
+
+func isGoogleDerivativeTitle(s string) bool {
+	s = model.NormalizeWhitespace(s)
+	if s == "" {
+		return false
+	}
+	return isDerivativeTitle(s) || reGoogleDerivativeTitle.MatchString(s)
+}
+
+func canonicalISBN13(s string) string {
+	if isbn13, ok := model.NormalizeISBN13(s); ok {
+		return isbn13
+	}
+	if isbn13, ok := model.ISBN10To13(s); ok {
+		return isbn13
+	}
+	return ""
+}
+
+type googleISBNMatch uint8
+
+const (
+	googleISBNAbsent googleISBNMatch = iota
+	googleISBNExact
+	googleISBNConflict
+)
+
+func googleVolumeMatchesISBN(ids []googleBookIndustryIdentifier, queryISBN string) googleISBNMatch {
+	want13 := canonicalISBN13(queryISBN)
+	wantValid := model.ValidISBN(queryISBN)
+	hasISBN := false
+	for _, id := range ids {
+		if id.Type != "" && !strings.EqualFold(id.Type, "ISBN_10") && !strings.EqualFold(id.Type, "ISBN_13") {
+			continue
+		}
+		got13 := canonicalISBN13(id.Identifier)
+		gotValid := model.ValidISBN(id.Identifier)
+		if got13 == "" && gotValid == "" {
+			if strings.TrimSpace(id.Identifier) != "" &&
+				(strings.EqualFold(id.Type, "ISBN_10") || strings.EqualFold(id.Type, "ISBN_13")) {
+				hasISBN = true
+			}
+			continue
+		}
+		hasISBN = true
+		if got13 != "" && want13 != "" && got13 == want13 {
+			return googleISBNExact
+		}
+		if gotValid != "" && wantValid != "" && gotValid == wantValid {
+			return googleISBNExact
+		}
+	}
+	if hasISBN {
+		return googleISBNConflict
+	}
+	return googleISBNAbsent
 }
 
 func cleanMainTitle(s string) string {
@@ -242,7 +324,7 @@ func googleTitleAuthorCacheKey(rawTitle string, workAuthors []string, queryTitle
 	}
 	rawFold := foldMatch(rawTitle)
 	deriv := "0"
-	if isDerivativeTitle(rawTitle) {
+	if isGoogleDerivativeTitle(rawTitle) {
 		deriv = "1"
 	}
 	var alts []string
@@ -277,6 +359,7 @@ func googleBooksQueries(ed model.Edition, work model.Work) []googleCoverQuery {
 		add(googleCoverQuery{
 			q:      "isbn:" + isbn13,
 			negKey: "gb:isbn:" + isbn13,
+			isbn:   isbn13,
 			isISBN: true,
 		})
 	}
@@ -284,6 +367,7 @@ func googleBooksQueries(ed model.Edition, work model.Work) []googleCoverQuery {
 		add(googleCoverQuery{
 			q:      "isbn:" + isbn10,
 			negKey: "gb:isbn:" + isbn10,
+			isbn:   isbn10,
 			isISBN: true,
 		})
 	}
@@ -339,19 +423,33 @@ func googleVolumeCandidateTitle(vi googleBookVolumeInfo) string {
 	return vi.Title + ": " + vi.Subtitle
 }
 
-func googleVolumeMatches(vol googleBookVolume, q googleCoverQuery, targetTitle string, workAuthors []string) bool {
+func googleVolumeMatchesDetail(vol googleBookVolume, q googleCoverQuery, targetTitle string, workAuthors []string) (matched, exactISBN bool) {
 	vi := vol.VolumeInfo
 	fullCandTitle := googleVolumeCandidateTitle(vi)
-	if !isDerivativeTitle(targetTitle) && isDerivativeTitle(fullCandTitle) {
-		return false
+	if !isGoogleDerivativeTitle(targetTitle) && isGoogleDerivativeTitle(fullCandTitle) {
+		return false, false
 	}
 	if q.isISBN {
-		return true
+		switch googleVolumeMatchesISBN(vi.IndustryIdentifiers, q.isbnValue()) {
+		case googleISBNExact:
+			return true, true
+		case googleISBNConflict:
+			return false, false
+		case googleISBNAbsent:
+			if strings.TrimSpace(targetTitle) == "" || len(workAuthors) == 0 {
+				return false, false
+			}
+		}
 	}
 	if len(vi.Authors) == 0 || !authorsMatch(workAuthors, vi.Authors) {
-		return false
+		return false, false
 	}
-	return googleTitleMatches(targetTitle, vi.Title)
+	return googleTitleMatches(targetTitle, vi.Title), false
+}
+
+func googleVolumeMatches(vol googleBookVolume, q googleCoverQuery, targetTitle string, workAuthors []string) bool {
+	matched, _ := googleVolumeMatchesDetail(vol, q, targetTitle, workAuthors)
+	return matched
 }
 
 func extractGoogleCoverURLs(links googleBookImageLinks) []string {
@@ -375,6 +473,9 @@ func extractGoogleCoverURLs(links googleBookImageLinks) []string {
 		}
 		u, err := url.Parse(raw)
 		if err != nil || u.User != nil || u.Opaque != "" || u.Host == "" {
+			continue
+		}
+		if strings.Contains(strings.ToLower(u.Path), "no_cover_thumb") {
 			continue
 		}
 		switch strings.ToLower(u.Scheme) {
@@ -549,6 +650,10 @@ func (c *Catalog) fetchGoogleCover(ctx context.Context, rawURL string) ([]byte, 
 	if res.StatusCode != http.StatusOK {
 		return nil, googleStatus(res.StatusCode)
 	}
+	if res.Request != nil && res.Request.URL != nil &&
+		strings.Contains(strings.ToLower(res.Request.URL.Path), "no_cover_thumb") {
+		return nil, googleStatus(http.StatusNotFound)
+	}
 	body, err := io.ReadAll(io.LimitReader(res.Body, maxCover+1))
 	if err != nil {
 		if reqCtx.Err() != nil {
@@ -565,6 +670,7 @@ func (c *Catalog) fetchGoogleCover(ctx context.Context, rawURL string) ([]byte, 
 type googleQueryOutcome struct {
 	digest     [32]byte
 	stopLookup bool
+	transient  bool
 	negTTL     time.Duration
 	recordNeg  bool
 }
@@ -576,22 +682,35 @@ func (c *Catalog) executeGoogleCoverQuery(ctx context.Context, q googleCoverQuer
 		if errors.Is(err, context.Canceled) {
 			return googleQueryOutcome{stopLookup: true}, err
 		}
+		var rw rateWaitError
 		return googleQueryOutcome{
 			stopLookup: true,
+			transient:  errors.As(err, &rw) || isGoogleTransientErr(err),
 			negTTL:     ttl,
 			recordNeg:  record && ctx.Err() == nil,
 		}, nil
 	}
 
-	var urls []string
+	var exactURLs, fallbackURLs []string
 	for _, vol := range volumes {
-		if !googleVolumeMatches(vol, q, targetTitle, workAuthors) {
+		matched, exactISBN := googleVolumeMatchesDetail(vol, q, targetTitle, workAuthors)
+		if !matched {
 			continue
 		}
+		target := &fallbackURLs
+		if exactISBN {
+			target = &exactURLs
+		}
 		for _, u := range extractGoogleCoverURLs(vol.VolumeInfo.ImageLinks) {
-			if !slices.Contains(urls, u) {
-				urls = append(urls, u)
+			if !slices.Contains(*target, u) {
+				*target = append(*target, u)
 			}
+		}
+	}
+	urls := exactURLs
+	for _, u := range fallbackURLs {
+		if !slices.Contains(urls, u) {
+			urls = append(urls, u)
 		}
 	}
 	if len(urls) == 0 {
@@ -599,6 +718,9 @@ func (c *Catalog) executeGoogleCoverQuery(ctx context.Context, q googleCoverQuer
 	}
 
 	for _, coverURL := range urls {
+		if ctx.Err() != nil {
+			return googleQueryOutcome{stopLookup: true, transient: true}, nil
+		}
 		raw, err := c.fetchGoogleCover(ctx, coverURL)
 		if err != nil {
 			if errors.Is(err, context.Canceled) {
@@ -606,11 +728,12 @@ func (c *Catalog) executeGoogleCoverQuery(ctx context.Context, q googleCoverQuer
 			}
 			var rw rateWaitError
 			if errors.As(err, &rw) {
-				return googleQueryOutcome{stopLookup: true}, nil
+				return googleQueryOutcome{stopLookup: true, transient: true}, nil
 			}
 			if isGoogleTransientErr(err) {
 				return googleQueryOutcome{
 					stopLookup: true,
+					transient:  true,
 					negTTL:     coverNegTTLTransient,
 					recordNeg:  ctx.Err() == nil,
 				}, nil
@@ -629,20 +752,37 @@ func (c *Catalog) executeGoogleCoverQuery(ctx context.Context, q googleCoverQuer
 	return googleQueryOutcome{negTTL: coverNegTTLNotFound, recordNeg: ctx.Err() == nil}, nil
 }
 
-func (c *Catalog) resolveGoogleBooksCover(ctx context.Context, ed model.Edition, work model.Work) (CoverResult, bool, error) {
+func (c *Catalog) resolveGoogleBooksCover(
+	callerCtx, resolveCtx context.Context,
+	resolveDeadline time.Time,
+	ed model.Edition,
+	work model.Work,
+) (CoverResult, bool, bool, error) {
 	if c.opts.DisableRemote || !c.googleBooksEnabled() {
-		return CoverResult{}, false, nil
+		return CoverResult{}, false, false, nil
 	}
 	queries := googleBooksQueries(ed, work)
 	if len(queries) == 0 {
-		return CoverResult{}, false, nil
+		return CoverResult{}, false, false, nil
 	}
 	targetTitle := first(ed.Title, work.Title)
+	transient := false
 	for i, q := range queries {
+		if resolveCtx.Err() != nil {
+			if callerCtx.Err() != nil {
+				return CoverResult{}, false, false, callerCtx.Err()
+			}
+			return CoverResult{}, false, true, nil
+		}
 		if c.isCoverNegative(q.negKey) {
 			continue
 		}
-		outcome, err := c.googleCovers.do(ctx, q.negKey, func(flightCtx context.Context) (googleQueryOutcome, error) {
+		outcome, err := c.googleCovers.do(resolveCtx, q.negKey, func(flightCtx context.Context) (googleQueryOutcome, error) {
+			if !resolveDeadline.IsZero() {
+				var cancel context.CancelFunc
+				flightCtx, cancel = context.WithDeadline(flightCtx, resolveDeadline)
+				defer cancel()
+			}
 			if current, ok := c.st.GetEdition(ed.ID); ok {
 				if _, cached := c.cachedCover(current.CoverSHA256); cached {
 					return googleQueryOutcome{digest: current.CoverSHA256}, nil
@@ -670,18 +810,24 @@ func (c *Catalog) resolveGoogleBooksCover(ctx context.Context, ed model.Edition,
 			return out, nil
 		})
 		if err != nil {
-			if ctx.Err() != nil {
-				return CoverResult{}, false, err
+			if callerCtx.Err() != nil {
+				return CoverResult{}, false, false, callerCtx.Err()
 			}
-			return CoverResult{}, false, nil
+			if errors.Is(err, context.Canceled) {
+				return CoverResult{}, false, false, err
+			}
+			return CoverResult{}, false, true, nil
+		}
+		if outcome.transient {
+			transient = true
 		}
 		if outcome.digest != ([32]byte{}) {
 			digest, err := c.recordCoverDigest(ed.ID, outcome.digest, false)
 			if err != nil {
-				return CoverResult{}, false, err
+				return CoverResult{}, false, false, err
 			}
 			result, ok := c.cachedCover(digest)
-			return result, ok, nil
+			return result, ok, false, nil
 		}
 		if outcome.stopLookup {
 			if outcome.recordNeg {
@@ -692,7 +838,7 @@ func (c *Catalog) resolveGoogleBooksCover(ctx context.Context, ed model.Edition,
 			break
 		}
 	}
-	return CoverResult{}, false, nil
+	return CoverResult{}, false, transient, nil
 }
 
 // RefetchCover bypasses any existing local ed.CoverSHA256 cache and negative

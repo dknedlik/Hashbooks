@@ -1994,6 +1994,9 @@ type BooksFilter struct {
 type BookSummary struct {
 	Work           model.Work
 	Edition        model.Edition
+	DisplayTitle   string
+	CoverEditionID uint32
+	CoverSHA256    [32]byte
 	UserBook       model.UserBook
 	LastFinished   model.Date
 	EffectiveMoods model.MoodMask
@@ -2183,12 +2186,50 @@ func pageBounds(total, offset, limit int) (start, end int) {
 	return start, end
 }
 
+func pickCoverEdition(eds []model.Edition) (model.Edition, bool) {
+	if len(eds) == 0 {
+		return model.Edition{}, false
+	}
+	best := eds[0]
+	for _, ed := range eds {
+		if ed.CoverSHA256 != [32]byte{} {
+			return ed, true
+		}
+		if best.OpenLibraryCoverID == 0 && ed.OpenLibraryCoverID != 0 {
+			best = ed
+		}
+	}
+	return best, true
+}
+
 func materializeSummary(cv store.CatalogView, cand shelfCandidate) BookSummary {
 	work, _ := cv.GetWork(cand.book.WorkID)
 	edition, _ := cv.GetEdition(cand.book.EditionID)
+	coverEditionID := edition.ID
+	coverSHA := edition.CoverSHA256
+	var eds []model.Edition
+	edsFetched := false
+	if coverEditionID == 0 {
+		eds = cv.ListEditions(cand.book.WorkID)
+		edsFetched = true
+		if coverEd, ok := pickCoverEdition(eds); ok {
+			coverEditionID = coverEd.ID
+			coverSHA = coverEd.CoverSHA256
+		}
+	}
+	dispTitle := DisplayTitle(work.Title, edition)
+	if dispTitle == work.Title && (edition.ID == 0 || hasNonLatinScript(work.Title)) {
+		if !edsFetched {
+			eds = cv.ListEditions(cand.book.WorkID)
+		}
+		dispTitle = DisplayTitleForWork(work.Title, edition, eds)
+	}
 	return BookSummary{
 		Work:           work,
 		Edition:        edition,
+		DisplayTitle:   dispTitle,
+		CoverEditionID: coverEditionID,
+		CoverSHA256:    coverSHA,
 		UserBook:       cand.book,
 		LastFinished:   cand.lastFinished,
 		EffectiveMoods: model.EffectiveMoods(work.Moods, cand.book),
@@ -2784,7 +2825,7 @@ func (s *Service) GetBookDetail(userID, workID uint32) (BookDetail, error) {
 				overlappingReads = append(overlappingReads, OverlappingRead{
 					WorkID:             c.workID,
 					EditionID:          c.editionID,
-					Title:              ow.Title,
+					Title:              displayTitleFromCatalog(cv, ow, ed),
 					Authors:            ow.Authors,
 					CoverSHA256:        ed.CoverSHA256,
 					OpenLibraryCoverID: ed.OpenLibraryCoverID,

@@ -110,7 +110,7 @@ Represents one distinct reading attempt of a `Work` — enabling first-class **r
 * `dnf_percent` / `dnf_pages` (captures credit for pages/hours read before stopping)
 
 ### `ProgressLog`
-Timestamped reading checkpoints attached to a `ReadThrough`. Powers accurate daily/monthly pages-read charts and reading-streak heatmaps instead of only spiking on book finish dates.
+Timestamped reading checkpoints attached to a `ReadThrough`. Powers accurate daily/monthly pages-read charts and activity-calendar heatmaps instead of only spiking on book finish dates.
 * `id` (`uint32`)
 * `read_through_id` (`uint32`)
 * `logged_at` (UTC timestamp)

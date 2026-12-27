@@ -591,6 +591,7 @@ func (s *Server) registerRoutes() {
 
 	// Covers
 	s.mux.HandleFunc("GET /covers/edition/{id}", s.handleEditionCover)
+	s.mux.HandleFunc("GET /covers/work/{id}", s.handleWorkCover)
 	s.mux.HandleFunc("GET /covers/preview/{id}", s.handleCoverPreview)
 	s.mux.HandleFunc("GET /covers/{file}", s.handleCoverFile)
 

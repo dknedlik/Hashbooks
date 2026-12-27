@@ -28,14 +28,20 @@ import (
 )
 
 const (
-	coverQueueTimeout    = 20 * time.Second
-	previewMaxWidth      = 160
-	previewJPEGQual      = 80
-	minCoverWidth        = 150
-	minCoverHeight       = 200
-	coverNegCacheSize    = 8192
-	coverNegTTLNotFound  = 24 * time.Hour
-	coverNegTTLTransient = 5 * time.Minute
+	coverQueueTimeout     = 20 * time.Second
+	maxSiblingCoverProbes = 3
+	previewMaxWidth       = 160
+	previewJPEGQual       = 80
+	minCoverWidth         = 150
+	minCoverHeight        = 200
+	coverNegCacheSize     = 8192
+	coverNegTTLNotFound   = 24 * time.Hour
+	coverNegTTLTransient  = 5 * time.Minute
+)
+
+var (
+	coverResolveTimeout = 10 * time.Second
+	errCoverTransient   = errors.New("transient cover fetch failure")
 )
 
 func (c *Catalog) isCoverNegative(path string) bool {
@@ -191,6 +197,98 @@ func validCoverDimensions(width, height int) bool {
 	return w*100 >= h*40 && w*100 <= h*98
 }
 
+// isBlankOrPlaceholderCover rejects strictly near-uniform blank white/cream
+// page scans while failing open on minimalist, embossed, or low-contrast covers.
+func isBlankOrPlaceholderCover(img image.Image) bool {
+	if img == nil {
+		return true
+	}
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 {
+		return true
+	}
+
+	const grid = 128
+	// Exclude a 5% outer margin so faint dark scanner edges on otherwise blank
+	// scanned pages do not disguise a blank scan.
+	xMin := b.Min.X + w/20
+	xMax := b.Max.X - w/20
+	yMin := b.Min.Y + h/20
+	yMax := b.Max.Y - h/20
+	if xMax <= xMin {
+		xMin, xMax = b.Min.X, b.Max.X
+	}
+	if yMax <= yMin {
+		yMin, yMax = b.Min.Y, b.Max.Y
+	}
+	iw, ih := xMax-xMin, yMax-yMin
+
+	var (
+		n         int
+		sumLum    float64
+		sumLumSq  float64
+		sumChroma float64
+		hist      [256]int
+	)
+
+	for gy := range grid {
+		y := yMin + (gy*ih+ih/2)/grid
+		if y >= yMax {
+			y = yMax - 1
+		}
+		for gx := range grid {
+			x := xMin + (gx*iw+iw/2)/grid
+			if x >= xMax {
+				x = xMax - 1
+			}
+			r, g, bl, _ := img.At(x, y).RGBA()
+			r8 := float64(r >> 8)
+			g8 := float64(g >> 8)
+			b8 := float64(bl >> 8)
+			lum := 0.299*r8 + 0.587*g8 + 0.114*b8
+			chroma := max(r8, g8, b8) - min(r8, g8, b8)
+
+			n++
+			sumLum += lum
+			sumLumSq += lum * lum
+			sumChroma += chroma
+			bin := min(max(int(math.Round(lum)), 0), 255)
+			hist[bin]++
+		}
+	}
+	if n == 0 {
+		return true
+	}
+
+	nf := float64(n)
+	meanLum := sumLum / nf
+	stddev := math.Sqrt(max(0, sumLumSq/nf-meanLum*meanLum))
+	meanChroma := sumChroma / nf
+
+	if meanLum < 230.0 || stddev > 2.0 || meanChroma > 15.0 {
+		return false
+	}
+
+	half := n / 2
+	cum := 0
+	medianBin := 0
+	for bin, count := range hist {
+		cum += count
+		if cum > half {
+			medianBin = bin
+			break
+		}
+	}
+	outliers := 0
+	for bin, count := range hist {
+		if bin < medianBin-20 || bin > medianBin+20 {
+			outliers += count
+		}
+	}
+	return float64(outliers)/nf < 0.0005
+}
+
 func encodeCoverJPEG(raw []byte, maxWidth, quality int, enforceCoverDims bool) ([]byte, bool, error) {
 	cfg, format, err := image.DecodeConfig(bytes.NewReader(raw))
 	if err != nil || (format != "jpeg" && format != "png") ||
@@ -202,6 +300,9 @@ func encodeCoverJPEG(raw []byte, maxWidth, quality int, enforceCoverDims bool) (
 	}
 	img, _, err := image.Decode(bytes.NewReader(raw))
 	if err != nil {
+		return nil, false, nil
+	}
+	if enforceCoverDims && isBlankOrPlaceholderCover(img) {
 		return nil, false, nil
 	}
 	if cfg.Width > maxWidth {
@@ -219,6 +320,7 @@ type CoverResult struct {
 	SHA256Hex   string
 	SVGFallback []byte
 	ContentType string
+	Transient   bool
 }
 
 func isLowerHexByte(b byte) bool {
@@ -653,6 +755,26 @@ func (c *Catalog) ResolveCover(ctx context.Context, editionID uint32) (CoverResu
 		return result, nil
 	}
 	work, _ := c.st.GetWork(ed.WorkID)
+	fallbackSVG := func(transient bool) CoverResult {
+		return CoverResult{
+			SVGFallback: RenderFallbackSVG(first(ed.Title, work.Title), work.Authors, work.ID, ed.Format),
+			ContentType: "image/svg+xml",
+			Transient:   transient,
+		}
+	}
+
+	var (
+		resolveCtx      = ctx
+		resolveDeadline time.Time
+		transient       bool
+	)
+	if !c.opts.DisableRemote {
+		resolveDeadline = time.Now().Add(coverResolveTimeout)
+		var cancel context.CancelFunc
+		resolveCtx, cancel = context.WithDeadline(ctx, resolveDeadline)
+		defer cancel()
+	}
+
 	if !c.opts.DisableRemote && c.googleBooksEnabled() {
 		// If this edition has no edition-specific cover identifiers, reuse an
 		// already-cached sibling cover before issuing a remote Google Books lookup.
@@ -666,17 +788,30 @@ func (c *Catalog) ResolveCover(ctx context.Context, editionID uint32) (CoverResu
 				}
 			}
 		}
-		result, ok, err := c.resolveGoogleBooksCover(ctx, ed, work)
-		if ok || err != nil {
-			return result, err
+		result, found, gbTransient, err := c.resolveGoogleBooksCover(ctx, resolveCtx, resolveDeadline, ed, work)
+		if err != nil {
+			return CoverResult{}, err
+		}
+		if found {
+			return result, nil
+		}
+		if gbTransient {
+			transient = true
 		}
 	}
+
 	var tried []string
 	if ed.OpenLibraryCoverID != 0 {
-		if !c.opts.DisableRemote {
-			result, ok, err := c.resolveRemoteCover(ctx, ed, &tried)
-			if ok || err != nil {
-				return result, err
+		if !c.opts.DisableRemote && resolveCtx.Err() == nil {
+			result, found, remTransient, err := c.resolveRemoteCover(ctx, resolveCtx, resolveDeadline, ed, &tried, nil)
+			if err != nil {
+				return CoverResult{}, err
+			}
+			if found {
+				return result, nil
+			}
+			if remTransient {
+				transient = true
 			}
 		}
 		// Fall back to sibling editions when this edition's cover ID is missing or invalid.
@@ -693,10 +828,20 @@ func (c *Catalog) ResolveCover(ctx context.Context, editionID uint32) (CoverResu
 			}
 		}
 		if !c.opts.DisableRemote {
+			siblingBudget := maxSiblingCoverProbes
 			for _, sibling := range siblings {
-				result, ok, err := c.resolveRemoteCover(ctx, sibling, &tried)
-				if ok || err != nil {
-					return result, err
+				if siblingBudget <= 0 || resolveCtx.Err() != nil {
+					break
+				}
+				result, found, remTransient, err := c.resolveRemoteCover(ctx, resolveCtx, resolveDeadline, sibling, &tried, &siblingBudget)
+				if err != nil {
+					return CoverResult{}, err
+				}
+				if found {
+					return result, nil
+				}
+				if remTransient {
+					transient = true
 				}
 			}
 		}
@@ -714,30 +859,67 @@ func (c *Catalog) ResolveCover(ctx context.Context, editionID uint32) (CoverResu
 			}
 		}
 		if !c.opts.DisableRemote {
-			for _, candidate := range append(siblings, ed) {
-				result, ok, err := c.resolveRemoteCover(ctx, candidate, &tried)
-				if ok || err != nil {
-					return result, err
-				}
-			}
-			if model.NormalizeOLWorkKey(work.Key) != "" {
-				coverID, err := c.lazyWorkCoverID(ctx, work)
+			if resolveCtx.Err() == nil && len(coverPaths(ed)) > 0 {
+				result, found, remTransient, err := c.resolveRemoteCover(ctx, resolveCtx, resolveDeadline, ed, &tried, nil)
 				if err != nil {
 					return CoverResult{}, err
 				}
-				if coverID > 0 {
+				if found {
+					return result, nil
+				}
+				if remTransient {
+					transient = true
+				}
+			}
+			siblingBudget := maxSiblingCoverProbes
+			for _, sibling := range siblings {
+				if siblingBudget <= 0 || resolveCtx.Err() != nil {
+					break
+				}
+				result, found, remTransient, err := c.resolveRemoteCover(ctx, resolveCtx, resolveDeadline, sibling, &tried, &siblingBudget)
+				if err != nil {
+					return CoverResult{}, err
+				}
+				if found {
+					return result, nil
+				}
+				if remTransient {
+					transient = true
+				}
+			}
+			if resolveCtx.Err() == nil && model.NormalizeOLWorkKey(work.Key) != "" {
+				coverID, err := c.lazyWorkCoverID(resolveCtx, work)
+				if err != nil {
+					if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+						return CoverResult{}, err
+					}
+					transient = true
+				} else if coverID > 0 {
 					c.persistCoverID(ed.ID, coverID)
 					ed.OpenLibraryCoverID = coverID
-					result, ok, err := c.resolveRemoteCover(ctx, ed, &tried)
-					if ok || err != nil {
-						return result, err
+					if resolveCtx.Err() == nil {
+						result, found, remTransient, err := c.resolveRemoteCover(ctx, resolveCtx, resolveDeadline, ed, &tried, nil)
+						if err != nil {
+							return CoverResult{}, err
+						}
+						if found {
+							return result, nil
+						}
+						if remTransient {
+							transient = true
+						}
 					}
 				}
 			}
 		}
 	}
-	return CoverResult{SVGFallback: RenderFallbackSVG(first(ed.Title, work.Title), work.Authors, work.ID, ed.Format),
-		ContentType: "image/svg+xml"}, nil
+	if !c.opts.DisableRemote && resolveCtx.Err() != nil {
+		if ctx.Err() != nil {
+			return CoverResult{}, ctx.Err()
+		}
+		transient = true
+	}
+	return fallbackSVG(transient), nil
 }
 
 func coverPaths(ed model.Edition) []string {
@@ -805,12 +987,25 @@ func (c *Catalog) persistCoverID(editionID, coverID uint32) {
 	_, _ = c.st.PutEdition(current)
 }
 
-func (c *Catalog) resolveRemoteCover(ctx context.Context, ed model.Edition, tried *[]string) (CoverResult, bool, error) {
+func (c *Catalog) resolveRemoteCover(
+	callerCtx, resolveCtx context.Context,
+	resolveDeadline time.Time,
+	ed model.Edition,
+	tried *[]string,
+	probeBudget *int,
+) (CoverResult, bool, bool, error) {
 	paths := coverPaths(ed)
 	if len(paths) == 0 {
-		return CoverResult{}, false, nil
+		return CoverResult{}, false, false, nil
 	}
+	transient := false
 	for _, path := range paths {
+		if resolveCtx.Err() != nil {
+			if callerCtx.Err() != nil {
+				return CoverResult{}, false, false, callerCtx.Err()
+			}
+			return CoverResult{}, false, true, nil
+		}
 		if tried != nil {
 			if slices.Contains(*tried, path) {
 				continue
@@ -820,7 +1015,18 @@ func (c *Catalog) resolveRemoteCover(ctx context.Context, ed model.Edition, trie
 		if c.isCoverNegative(path) {
 			continue
 		}
-		digest, err := c.covers.do(ctx, path, func(flightCtx context.Context) ([32]byte, error) {
+		if probeBudget != nil {
+			if *probeBudget <= 0 {
+				return CoverResult{}, false, transient, nil
+			}
+			*probeBudget--
+		}
+		digest, err := c.covers.do(resolveCtx, path, func(flightCtx context.Context) ([32]byte, error) {
+			if !resolveDeadline.IsZero() {
+				var cancel context.CancelFunc
+				flightCtx, cancel = context.WithDeadline(flightCtx, resolveDeadline)
+				defer cancel()
+			}
 			if current, ok := c.st.GetEdition(ed.ID); ok && slices.Contains(coverPaths(current), path) {
 				if _, ok := c.cachedCover(current.CoverSHA256); ok {
 					return current.CoverSHA256, nil
@@ -829,14 +1035,32 @@ func (c *Catalog) resolveRemoteCover(ctx context.Context, ed model.Edition, trie
 			if c.isCoverNegative(path) {
 				return [32]byte{}, nil
 			}
-			digest, err := c.downloadCover(flightCtx, path)
+			digest, err := c.downloadCoverChecked(flightCtx, path)
 			if err != nil || digest == ([32]byte{}) {
 				return digest, err
 			}
 			return c.recordCover(ed.ID, path, digest)
 		})
 		if err != nil {
-			return CoverResult{}, false, err
+			if callerCtx.Err() != nil {
+				return CoverResult{}, false, false, callerCtx.Err()
+			}
+			if errors.Is(err, context.Canceled) {
+				return CoverResult{}, false, false, err
+			}
+			if errors.Is(err, errCoverTransient) {
+				transient = true
+				continue
+			}
+			var rw rateWaitError
+			if errors.As(err, &rw) || errors.Is(err, context.DeadlineExceeded) {
+				transient = true
+				if resolveCtx.Err() != nil || errors.As(err, &rw) {
+					return CoverResult{}, false, true, nil
+				}
+				continue
+			}
+			return CoverResult{}, false, false, err
 		}
 		if digest == ([32]byte{}) {
 			continue
@@ -844,9 +1068,9 @@ func (c *Catalog) resolveRemoteCover(ctx context.Context, ed model.Edition, trie
 		// Followers can refer to a different edition with the same upstream cover.
 		digest, err = c.recordCover(ed.ID, path, digest)
 		result, ok := c.cachedCover(digest)
-		return result, ok, err
+		return result, ok, false, err
 	}
-	return CoverResult{}, false, nil
+	return CoverResult{}, false, transient, nil
 }
 
 func (c *Catalog) recordCover(editionID uint32, path string, digest [32]byte) ([32]byte, error) {
@@ -920,6 +1144,14 @@ func (c *Catalog) saveCoverBytes(raw []byte) ([32]byte, bool, error) {
 }
 
 func (c *Catalog) downloadCover(ctx context.Context, path string) ([32]byte, error) {
+	digest, err := c.downloadCoverChecked(ctx, path)
+	if errors.Is(err, errCoverTransient) {
+		return [32]byte{}, nil
+	}
+	return digest, err
+}
+
+func (c *Catalog) downloadCoverChecked(ctx context.Context, path string) ([32]byte, error) {
 	var zero [32]byte
 	// Wait on the dedicated cover semaphore and cover rate limiter with a
 	// shared queue timeout so bursty shelf loads do not burn CoverTimeout or
@@ -933,11 +1165,19 @@ func (c *Catalog) downloadCover(ctx context.Context, path string) ([32]byte, err
 	defer release()
 	raw, err := c.fetchCover(ctx, queueCtx, cancelQueue, path, c.opts.CoverTimeout, maxCover)
 	if err != nil {
-		if ttl, record := coverErrorNegTTL(err); record && ctx.Err() == nil {
+		ttl, record := coverErrorNegTTL(err)
+		if record && ctx.Err() == nil {
 			c.rememberCoverNegative(path, ttl)
 		}
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 			return zero, err
+		}
+		var rw rateWaitError
+		if errors.As(err, &rw) {
+			return zero, err
+		}
+		if record && ttl == coverNegTTLTransient {
+			return zero, errCoverTransient
 		}
 		return zero, nil
 	}

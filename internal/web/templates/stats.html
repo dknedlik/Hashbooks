@@ -42,14 +42,6 @@
       <div class="kpi-value">{{if .Stats.RatedCount}}{{float2 .Stats.AverageRating}}{{else}}&mdash;{{end}}</div>
       <div class="kpi-label">Average rating ({{.Stats.RatedCount}} rated)</div>
     </div>
-    <div class="card">
-      <div class="kpi-value">{{.Stats.CurrentStreakDays}}d</div>
-      <div class="kpi-label">Current streak</div>
-    </div>
-    <div class="card">
-      <div class="kpi-value">{{.Stats.LongestStreakDays}}d</div>
-      <div class="kpi-label">Longest streak</div>
-    </div>
   </section>
 
   <section class="card" aria-label="Library classification and DNF summary">
@@ -75,7 +67,7 @@
     </div>
 
     <div class="card">
-      <h2>Reading Streak Heatmap</h2>
+      <h2>Activity Calendar</h2>
       <div class="heatmap-wrap">{{.HeatmapSVG}}</div>
     </div>
 

@@ -519,9 +519,9 @@ func RenderMonthlySVG(months [12]service.MonthStat, year int) template.HTML {
 	return template.HTML(b.String())
 }
 
-// RenderHeatmapSVG renders a 365/366-day calendar reading streak heatmap (up to 54×7 grid)
+// RenderHeatmapSVG renders a 365/366-day activity calendar heatmap (up to 54×7 grid)
 // with discrete CSS fill classes .hm-0 through .hm-4.
-func RenderHeatmapSVG(days []service.DayStat, currentStreak, longestStreak int) template.HTML {
+func RenderHeatmapSVG(days []service.DayStat) template.HTML {
 	const (
 		cell   = 11
 		gap    = 3
@@ -535,7 +535,7 @@ func RenderHeatmapSVG(days []service.DayStat, currentStreak, longestStreak int) 
 	)
 
 	if len(days) == 0 {
-		return emptyChartSVG("Reading Streak Heatmap", width, 120, "No daily activity data available.")
+		return emptyChartSVG("Activity Calendar", width, 120, "No daily activity data available.")
 	}
 
 	dayScore := func(d service.DayStat) uint64 {
@@ -612,19 +612,11 @@ func RenderHeatmapSVG(days []service.DayStat, currentStreak, longestStreak int) 
 	writeInt(b, width)
 	b.WriteByte(' ')
 	writeInt(b, height)
-	b.WriteString(`" role="img" aria-label="Reading Streak Heatmap (`)
+	b.WriteString(`" role="img" aria-label="Activity Calendar (`)
 	writeInt(b, int64(len(days)))
-	b.WriteString(` days, current streak `)
-	writeInt(b, int64(currentStreak))
-	b.WriteString(`, longest streak `)
-	writeInt(b, int64(longestStreak))
-	b.WriteString(`)"><title>Reading Streak Heatmap (`)
+	b.WriteString(` days)"><title>Activity Calendar (`)
 	writeInt(b, int64(len(days)))
-	b.WriteString(` days, current streak `)
-	writeInt(b, int64(currentStreak))
-	b.WriteString(`, longest streak `)
-	writeInt(b, int64(longestStreak))
-	b.WriteString(`)</title>`)
+	b.WriteString(` days)</title>`)
 
 	// Weekday labels (Mon, Wed, Fri)
 	weekdays := [3]struct {
@@ -706,17 +698,8 @@ func RenderHeatmapSVG(days []service.DayStat, currentStreak, longestStreak int) 
 		}
 	}
 
-	// Footer: streak summary + discrete legend
+	// Footer: discrete legend
 	footY := height - 10
-	b.WriteString(`<text x="`)
-	writeInt(b, padL)
-	b.WriteString(`" y="`)
-	writeInt(b, int64(footY))
-	b.WriteString(`" class="chart-axis">Current streak: `)
-	writeInt(b, int64(currentStreak))
-	b.WriteString(`d · Longest streak: `)
-	writeInt(b, int64(longestStreak))
-	b.WriteString(`d</text>`)
 
 	legX := width - padR - 5*step - 56
 	b.WriteString(`<text x="`)

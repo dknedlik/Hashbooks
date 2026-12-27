@@ -334,15 +334,15 @@ func TestBookDetailEnrichmentsAndAddManualDuplicateWarning(t *testing.T) {
 	}
 }
 
-func TestJournalHeatmapStreaks(t *testing.T) {
+func TestJournalActivityCalendar(t *testing.T) {
 	fixedNow := time.Date(2026, time.February, 14, 12, 0, 0, 0, time.UTC)
 	env := newTestEnv(t, Options{
 		InsecureHTTP: true,
 		Now:          func() time.Time { return fixedNow },
 	})
 	reg := env.postAnonForm(t, "/register", url.Values{
-		"handle":   {"streakuser"},
-		"email":    {"streak@example.com"},
+		"handle":   {"calendaruser"},
+		"email":    {"calendar@example.com"},
 		"password": {"password1234"},
 	})
 	sid := findCookie(reg, env.srv.sessionCookieName())
@@ -351,8 +351,8 @@ func TestJournalHeatmapStreaks(t *testing.T) {
 	}
 
 	work, err := env.st.PutWork(model.Work{
-		Key:         "work:streak",
-		Title:       "Streak Book",
+		Key:         "work:calendar",
+		Title:       "Calendar Book",
 		Authors:     []string{"A. Reader"},
 		MedianPages: 300,
 	})
@@ -377,7 +377,7 @@ func TestJournalHeatmapStreaks(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Log a 4-day consecutive run earlier in Feb (Feb 1-4) and a 3-day run ending on fixedNow (Feb 12-14).
+	// Log activity across two runs in Feb (Feb 1-4 and Feb 12-14).
 	for _, d := range []struct {
 		day  int
 		page uint32
@@ -396,42 +396,20 @@ func TestJournalHeatmapStreaks(t *testing.T) {
 		}
 	}
 
-	// Period containing today: current streak = 3, longest streak = 4.
-	recMo := env.get("/journal/2026/2", sid)
-	if recMo.Code != http.StatusOK {
-		t.Fatalf("GET /journal/2026/2 = %d", recMo.Code)
-	}
-	moBody := recMo.Body.String()
-	for _, want := range []string{
-		"current streak 3, longest streak 4",
-		"Current streak: 3d · Longest streak: 4d",
-	} {
-		if !strings.Contains(moBody, want) {
-			t.Errorf("GET /journal/2026/2 missing %q", want)
+	for _, path := range []string{"/journal/2026/2", "/journal/2026", "/journal/2026/1", "/stats"} {
+		rec := env.get(path, sid)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d", path, rec.Code)
 		}
-	}
-
-	// Annual view also reports current streak = 3, longest streak = 4.
-	recYr := env.get("/journal/2026", sid)
-	if recYr.Code != http.StatusOK {
-		t.Fatalf("GET /journal/2026 = %d", recYr.Code)
-	}
-	yrBody := recYr.Body.String()
-	for _, want := range []string{
-		"current streak 3, longest streak 4",
-		"Current streak: 3d · Longest streak: 4d",
-	} {
-		if !strings.Contains(yrBody, want) {
-			t.Errorf("GET /journal/2026 missing %q", want)
+		body := rec.Body.String()
+		if !strings.Contains(body, "Activity Calendar") {
+			t.Errorf("GET %s missing %q", path, "Activity Calendar")
 		}
-	}
-
-	// Historical month not containing today: current streak = 0, longest streak = 0.
-	recPast := env.get("/journal/2026/1", sid)
-	if recPast.Code != http.StatusOK {
-		t.Fatalf("GET /journal/2026/1 = %d", recPast.Code)
-	}
-	if !strings.Contains(recPast.Body.String(), "Current streak: 0d · Longest streak: 0d") {
-		t.Errorf("GET /journal/2026/1 expected zero streaks for inactive month")
+		lower := strings.ToLower(body)
+		for _, forbidden := range []string{"streak", "current streak", "longest streak"} {
+			if strings.Contains(lower, forbidden) {
+				t.Errorf("GET %s unexpectedly contains %q", path, forbidden)
+			}
+		}
 	}
 }

@@ -44,7 +44,7 @@ func TestSVGChartsEmptyPartialLeapYearAndHostileLabels(t *testing.T) {
 	assertValidSafeSVG(t, "goal-empty", RenderGoalSVG(nil))
 	assertValidSafeSVG(t, "goal-zero-target", RenderGoalSVG(&service.GoalProgress{Target: model.YearlyGoal{Year: 2026}}))
 	assertValidSafeSVG(t, "monthly-empty", RenderMonthlySVG([12]service.MonthStat{}, 0))
-	assertValidSafeSVG(t, "heatmap-empty", RenderHeatmapSVG(nil, 0, 0))
+	assertValidSafeSVG(t, "heatmap-empty", RenderHeatmapSVG(nil))
 	assertValidSafeSVG(t, "rating-empty", RenderRatingHistogramSVG([21]uint32{}, 0, 0))
 	assertValidSafeSVG(t, "facet-empty", RenderFacetBarsSVG("Moods", "mood", nil))
 	assertValidSafeSVG(t, "format-empty", RenderFormatSVG([model.FormatPaperback + 1]uint32{}))
@@ -97,7 +97,7 @@ func TestSVGChartsEmptyPartialLeapYearAndHostileLabels(t *testing.T) {
 			AudioMinutes:  uint64((i % 3) * 20),
 		}
 	}
-	hmOut := RenderHeatmapSVG(leapDays, 14, 42)
+	hmOut := RenderHeatmapSVG(leapDays)
 	assertValidSafeSVG(t, "heatmap-leap-366", hmOut)
 	for _, cls := range []string{"hm-0", "hm-1", "hm-2", "hm-3", "hm-4"} {
 		if !strings.Contains(string(hmOut), cls) {
@@ -138,7 +138,7 @@ func TestSVGHeatmapAndRatingParityAndAllocs(t *testing.T) {
 			AudioMinutes:  uint64((i % 3) * 15),
 		}
 	}
-	hm := RenderHeatmapSVG(days, 10, 30)
+	hm := RenderHeatmapSVG(days)
 	assertValidSafeSVG(t, "heatmap-2yr", hm)
 	if !strings.Contains(string(hm), `href="/shelf?status=finished&amp;year=2025"`) {
 		t.Errorf("heatmap missing 2025 hoisted href")
@@ -212,7 +212,7 @@ func TestSVGHeatmapAndRatingParityAndAllocs(t *testing.T) {
 	formats[model.FormatEbook] = 6
 	formats[model.FormatAudiobook] = 4
 
-	_ = RenderHeatmapSVG(days, 10, 30)
+	_ = RenderHeatmapSVG(days)
 	_ = RenderRatingHistogramSVG(hist, 3.25, 210)
 	_ = RenderGoalSVG(gp)
 	_ = RenderMonthlySVG(months, 2026)
@@ -223,7 +223,7 @@ func TestSVGHeatmapAndRatingParityAndAllocs(t *testing.T) {
 		name string
 		fn   func()
 	}{
-		{"heatmap-365", func() { _ = RenderHeatmapSVG(days, 10, 30) }},
+		{"heatmap-365", func() { _ = RenderHeatmapSVG(days) }},
 		{"rating-20", func() { _ = RenderRatingHistogramSVG(hist, 3.25, 210) }},
 		{"goal", func() { _ = RenderGoalSVG(gp) }},
 		{"monthly", func() { _ = RenderMonthlySVG(months, 2026) }},

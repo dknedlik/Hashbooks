@@ -669,13 +669,65 @@ func (s *Server) handleCoverFile(w http.ResponseWriter, r *http.Request) {
 	http.ServeContent(w, r, file, fi.ModTime(), f)
 }
 
+func (s *Server) serveCoverJPEGNoCache(w http.ResponseWriter, r *http.Request, digest string) bool {
+	f, _, found := s.cat.OpenCoverFile(digest)
+	if !found {
+		return false
+	}
+	defer func() { _ = f.Close() }()
+	w.Header().Set("Content-Type", "image/jpeg")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("ETag", `"`+digest+`"`)
+	http.ServeContent(w, r, digest+".jpg", time.Time{}, f)
+	return true
+}
+
 func (s *Server) handleEditionCover(w http.ResponseWriter, r *http.Request) {
 	editionID, ok := parseUint32Path(r, "id")
 	if !ok {
 		s.renderError(w, r, http.StatusNotFound, "Cover not found.")
 		return
 	}
-	if r.URL.Query().Get("local") == "1" {
+	s.serveEditionCover(w, r, editionID, r.URL.Query().Get("local") == "1")
+}
+
+func (s *Server) handleWorkCover(w http.ResponseWriter, r *http.Request) {
+	if _, _, ok := s.currentSession(r); !ok {
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	workID, ok := parseUint32Path(r, "id")
+	if !ok {
+		s.renderError(w, r, http.StatusNotFound, "Cover not found.")
+		return
+	}
+	work, workOK := s.st.GetWork(workID)
+	if !workOK {
+		s.renderError(w, r, http.StatusNotFound, "Cover not found.")
+		return
+	}
+	if ed, hasEd := s.bestWorkCoverEdition(workID); hasEd {
+		s.serveEditionCover(w, r, ed.ID, r.URL.Query().Get("local") == "1")
+		return
+	}
+	svg := catalog.RenderFallbackSVG(work.Title, work.Authors, work.ID, model.FormatUnknown)
+	w.Header().Set("Content-Type", "image/svg+xml; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(svg)
+}
+
+func (s *Server) fallbackCoverTitle(work model.Work, ed model.Edition) string {
+	title := service.DisplayTitle(work.Title, ed)
+	if title == work.Title {
+		return service.DisplayTitleForWork(work.Title, ed, s.st.ListEditions(work.ID))
+	}
+	return title
+}
+
+func (s *Server) serveEditionCover(w http.ResponseWriter, r *http.Request, editionID uint32, localOnly bool) {
+	if localOnly {
 		ed, edOK := s.st.GetEdition(editionID)
 		if !edOK {
 			s.renderError(w, r, http.StatusNotFound, "Cover not found.")
@@ -683,20 +735,12 @@ func (s *Server) handleEditionCover(w http.ResponseWriter, r *http.Request) {
 		}
 		if ed.CoverSHA256 != [32]byte{} {
 			h := hex.EncodeToString(ed.CoverSHA256[:])
-			if f, fi, found := s.cat.OpenCoverFile(h); found {
-				defer func() { _ = f.Close() }()
-				w.Header().Set("Content-Type", "image/jpeg")
-				w.Header().Set("Cache-Control", "public, max-age=86400")
-				http.ServeContent(w, r, h+".jpg", fi.ModTime(), f)
+			if s.serveCoverJPEGNoCache(w, r, h) {
 				return
 			}
 		}
 		work, _ := s.st.GetWork(ed.WorkID)
-		title := ed.Title
-		if title == "" {
-			title = work.Title
-		}
-		svg := catalog.RenderFallbackSVG(title, work.Authors, work.ID, ed.Format)
+		svg := catalog.RenderFallbackSVG(s.fallbackCoverTitle(work, ed), work.Authors, work.ID, ed.Format)
 		w.Header().Set("Content-Type", "image/svg+xml; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusOK)
@@ -715,11 +759,7 @@ func (s *Server) handleEditionCover(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		work, _ := s.st.GetWork(ed.WorkID)
-		title := ed.Title
-		if title == "" {
-			title = work.Title
-		}
-		svg := catalog.RenderFallbackSVG(title, work.Authors, work.ID, ed.Format)
+		svg := catalog.RenderFallbackSVG(s.fallbackCoverTitle(work, ed), work.Authors, work.ID, ed.Format)
 		w.Header().Set("Content-Type", "image/svg+xml; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusOK)
@@ -729,35 +769,28 @@ func (s *Server) handleEditionCover(w http.ResponseWriter, r *http.Request) {
 	if res.FilePath != "" {
 		base := path.Base(res.FilePath)
 		if digest, ok := strings.CutSuffix(base, ".jpg"); ok {
-			if f, fi, found := s.cat.OpenCoverFile(digest); found {
-				defer func() { _ = f.Close() }()
-				w.Header().Set("Content-Type", "image/jpeg")
-				w.Header().Set("Cache-Control", "public, max-age=86400")
-				http.ServeContent(w, r, base, fi.ModTime(), f)
+			if s.serveCoverJPEGNoCache(w, r, digest) {
 				return
 			}
 		}
 	}
 	svg := res.SVGFallback
-	cacheControl := "public, max-age=300"
-	if res.FilePath != "" || len(svg) == 0 {
-		cacheControl = "no-store"
-	}
-	if len(svg) == 0 {
-		ed, edOK := s.st.GetEdition(editionID)
-		if !edOK {
-			s.renderError(w, r, http.StatusNotFound, "Cover not found.")
-			return
-		}
+	if ed, edOK := s.st.GetEdition(editionID); edOK {
 		work, _ := s.st.GetWork(ed.WorkID)
-		title := ed.Title
-		if title == "" {
-			title = work.Title
+		dispTitle := s.fallbackCoverTitle(work, ed)
+		catTitle := ed.Title
+		if catTitle == "" {
+			catTitle = work.Title
 		}
-		svg = catalog.RenderFallbackSVG(title, work.Authors, work.ID, ed.Format)
+		if len(svg) == 0 || dispTitle != catTitle {
+			svg = catalog.RenderFallbackSVG(dispTitle, work.Authors, work.ID, ed.Format)
+		}
+	} else if len(svg) == 0 {
+		s.renderError(w, r, http.StatusNotFound, "Cover not found.")
+		return
 	}
 	w.Header().Set("Content-Type", "image/svg+xml; charset=utf-8")
-	w.Header().Set("Cache-Control", cacheControl)
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(svg)
 }
@@ -1534,10 +1567,7 @@ func (s *Server) handleShelf(w http.ResponseWriter, r *http.Request) {
 	isLive := r.Header.Get("X-HB-Live") == "1"
 	cards := make([]shelfCard, 0, len(visibleBooks))
 	for _, bs := range visibleBooks {
-		cover := s.coverURL(bs.Edition)
-		if isLive {
-			cover = s.coverURLLocalOnly(bs.Edition)
-		}
+		cover := s.coverURLWithWorkFallback(bs.Work.ID, bs.CoverEditionID, bs.CoverSHA256, isLive)
 		card := shelfCard{
 			BookSummary: bs,
 			CoverURL:    cover,
@@ -1965,6 +1995,67 @@ func (s *Server) coverURLLocalOnly(ed model.Edition) string {
 	return ""
 }
 
+func (s *Server) workCoverURL(workID uint32, localOnly bool) string {
+	if workID == 0 {
+		return ""
+	}
+	u := "/covers/work/" + strconv.FormatUint(uint64(workID), 10)
+	if localOnly {
+		return u + "?local=1"
+	}
+	return u
+}
+
+func (s *Server) bestWorkCoverEdition(workID uint32) (model.Edition, bool) {
+	eds := s.st.ListEditions(workID)
+	if len(eds) == 0 {
+		return model.Edition{}, false
+	}
+	best := eds[0]
+	var bestHasSHA model.Edition
+	for _, ed := range eds {
+		if ed.CoverSHA256 != [32]byte{} {
+			if s.cat.HasCover(ed.CoverSHA256) {
+				return ed, true
+			}
+			if bestHasSHA.ID == 0 {
+				bestHasSHA = ed
+			}
+		}
+		if best.OpenLibraryCoverID == 0 && ed.OpenLibraryCoverID != 0 {
+			best = ed
+		}
+	}
+	if bestHasSHA.ID != 0 {
+		return bestHasSHA, true
+	}
+	return best, true
+}
+
+func (s *Server) coverURLWithWorkFallback(workID, editionID uint32, sha [32]byte, localOnly bool) string {
+	ed := model.Edition{ID: editionID, CoverSHA256: sha}
+	if localOnly {
+		if u := s.coverURLLocalOnly(ed); u != "" {
+			return u
+		}
+	} else {
+		if u := s.coverURL(ed); u != "" {
+			return u
+		}
+	}
+	return s.workCoverURL(workID, localOnly)
+}
+
+func (s *Server) coverURLForWorkOrEdition(workID, editionID uint32, sha [32]byte) string {
+	if editionID != 0 {
+		return s.coverURL(model.Edition{ID: editionID, CoverSHA256: sha})
+	}
+	if ed, ok := s.bestWorkCoverEdition(workID); ok {
+		return s.coverURL(ed)
+	}
+	return s.workCoverURL(workID, false)
+}
+
 func firstUint32(vals ...uint32) uint32 {
 	for _, v := range vals {
 		if v != 0 {
@@ -2027,7 +2118,7 @@ func (s *Server) handleBookGet(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.cat != nil {
 		detail.WorkMeta = s.cat.OverlayWorkMeta(detail.Work, detail.WorkMeta)
-		if detail.WorkMeta.Description == "" && isOLWorkKey(detail.Work.Key) {
+		if (detail.WorkMeta.Description == "" || len(detail.Work.Authors) == 0) && isOLWorkKey(detail.Work.Key) {
 			s.cat.ScheduleEnsureWorkMeta(detail.Work.ID)
 		}
 	}
@@ -2050,19 +2141,27 @@ func (s *Server) handleBookGet(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	currentEd := detail.CurrentEdition
-	if currentEd.ID == 0 {
-		for _, ed := range detail.Editions {
-			if ed.ID == detail.UserBook.EditionID {
-				currentEd = ed
-				break
+	var selectedEd model.Edition
+	if detail.UserBook.EditionID != 0 {
+		if detail.CurrentEdition.ID == detail.UserBook.EditionID {
+			selectedEd = detail.CurrentEdition
+		} else {
+			for _, ed := range detail.Editions {
+				if ed.ID == detail.UserBook.EditionID {
+					selectedEd = ed
+					break
+				}
 			}
 		}
+	}
+	currentEd := detail.CurrentEdition
+	if currentEd.ID == 0 {
+		currentEd = selectedEd
 	}
 	if currentEd.ID == 0 && len(detail.Editions) > 0 {
 		currentEd = detail.Editions[0]
 	}
-	bookDisplayTitle := displayTitle(detail.Work.Title, currentEd)
+	bookDisplayTitle := service.DisplayTitleForWork(detail.Work.Title, selectedEd, detail.Editions)
 
 	hasActiveRead := false
 	for _, rt := range detail.ReadThroughs {
@@ -2073,16 +2172,11 @@ func (s *Server) handleBookGet(w http.ResponseWriter, r *http.Request) {
 
 	simCards := make([]similarCard, 0, len(detail.SimilarWorks))
 	for _, sw := range detail.SimilarWorks {
-		eds := s.st.ListEditions(sw.Work.ID)
-		var ed model.Edition
-		if len(eds) > 0 {
-			ed = eds[0]
-		}
 		simCards = append(simCards, similarCard{
 			WorkID:      sw.Work.ID,
 			Title:       sw.Work.Title,
 			AuthorsText: strings.Join(sw.Work.Authors, ", "),
-			CoverURL:    s.coverURL(ed),
+			CoverURL:    s.coverURLForWorkOrEdition(sw.Work.ID, 0, [32]byte{}),
 			Score:       sw.Score,
 		})
 	}
@@ -2162,16 +2256,11 @@ func (s *Server) handleBookGet(w http.ResponseWriter, r *http.Request) {
 	}
 	overlappingViews := make([]overlappingReadView, 0, len(detail.OverlappingReads))
 	for _, ov := range detail.OverlappingReads {
-		ed := model.Edition{
-			ID:                 ov.EditionID,
-			CoverSHA256:        ov.CoverSHA256,
-			OpenLibraryCoverID: ov.OpenLibraryCoverID,
-		}
 		overlappingViews = append(overlappingViews, overlappingReadView{
 			WorkID:       ov.WorkID,
 			Title:        ov.Title,
 			AuthorsText:  strings.Join(ov.Authors, ", "),
-			CoverURL:     s.coverURL(ed),
+			CoverURL:     s.coverURLForWorkOrEdition(ov.WorkID, ov.EditionID, ov.CoverSHA256),
 			OverlapStart: ov.OverlapStart,
 			OverlapEnd:   ov.OverlapEnd,
 			Ongoing:      ov.Ongoing,
@@ -2226,7 +2315,7 @@ func (s *Server) handleBookGet(w http.ResponseWriter, r *http.Request) {
 		Detail:             detail,
 		DisplayTitle:       bookDisplayTitle,
 		CurrentEdition:     currentEd,
-		CoverURL:           s.coverURL(currentEd),
+		CoverURL:           s.coverURLForWorkOrEdition(detail.Work.ID, currentEd.ID, currentEd.CoverSHA256),
 		StatusKey:          statusKey(detail.UserBook.Status),
 		HasActiveRead:      hasActiveRead,
 		HasReadThroughs:    len(detail.ReadThroughs) > 0,
@@ -3782,10 +3871,16 @@ func (s *Server) abortRejectedImport(userID uint32, job model.ImportJob, csvPath
 	return errors.Join(putErr, cleanupErr)
 }
 
+type localReviewCandidateView struct {
+	Work         model.Work
+	EditionCount int
+	KeyLabel     string
+}
+
 type importRowView struct {
 	model.ImportRow
 	StatusLabel      string
-	Candidates       []model.Work
+	Candidates       []localReviewCandidateView
 	LookupDone       bool
 	LookupErr        string
 	LookupQuery      string
@@ -3869,9 +3964,28 @@ func (s *Server) handleImportDetail(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if !isPending && !isRunning {
+		editionCounts := make(map[uint32]int)
 		for i := range reviewRows {
 			if reviewRows[i].RawTitle != "" {
-				reviewRows[i].Candidates = s.cat.FindLocalReviewCandidates(reviewRows[i].RawTitle, reviewRows[i].RawAuthor, 5)
+				works := s.cat.FindLocalReviewCandidates(reviewRows[i].RawTitle, reviewRows[i].RawAuthor, 5)
+				if len(works) > 0 {
+					cands := make([]localReviewCandidateView, len(works))
+					s.st.ViewCatalog(func(cv store.CatalogView) {
+						for j, w := range works {
+							edCount, ok := editionCounts[w.ID]
+							if !ok {
+								edCount = len(cv.ListEditions(w.ID))
+								editionCounts[w.ID] = edCount
+							}
+							cands[j] = localReviewCandidateView{
+								Work:         w,
+								EditionCount: edCount,
+								KeyLabel:     strings.TrimPrefix(w.Key, "/works/"),
+							}
+						}
+					})
+					reviewRows[i].Candidates = cands
+				}
 			}
 			if lookupRow != 0 && reviewRows[i].RowIndex == lookupRow {
 				overrideQuery := ""
@@ -4375,7 +4489,7 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		FormatRows:  formatRows,
 		GoalSVG:     RenderGoalSVG(stats.GoalProgress),
 		MonthlySVG:  RenderMonthlySVG(stats.Monthly, filter.Year),
-		HeatmapSVG:  RenderHeatmapSVG(stats.Heatmap, stats.CurrentStreakDays, stats.LongestStreakDays),
+		HeatmapSVG:  RenderHeatmapSVG(stats.Heatmap),
 		RatingSVG:   RenderRatingHistogramSVG(stats.RatingHistogram, stats.AverageRating, stats.RatedCount),
 		MoodSVG:     RenderFacetBarsSVG("Mood Breakdown", "mood", moodBars),
 		PaceSVG:     RenderFacetBarsSVG("Pace Breakdown", "pace", paceBars),

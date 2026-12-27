@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -1050,5 +1051,325 @@ func TestRenderFallbackSVGValidXML(t *testing.T) {
 				t.Fatalf("viewBox = %q, want 0 0 360 540", doc.ViewBox)
 			}
 		})
+	}
+}
+
+func TestResolveCoverBoundedSiblingProbes(t *testing.T) {
+	t.Run("cap_404_siblings_no_own_cover_id", func(t *testing.T) {
+		var probes atomic.Int32
+		client := &http.Client{
+			Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
+				probes.Add(1)
+				return mockResp(http.StatusNotFound, "text/plain", nil), nil
+			}),
+		}
+		cat, st, _, _, _ := setup(t, Options{
+			HTTPClient:       client,
+			RemoteRatePerSec: 1000,
+			CoverTimeout:     2 * time.Second,
+		})
+		work := checked(st.PutWork(model.Work{Title: "Popular Classic", Authors: []string{"Famous Author"}}))(t)
+		target := checked(st.PutEdition(model.Edition{WorkID: work.ID, Title: "Target Edition"}))(t)
+		for i := range 20 {
+			_ = checked(st.PutEdition(model.Edition{
+				WorkID:             work.ID,
+				Title:              fmt.Sprintf("Sibling %d", i),
+				OpenLibraryCoverID: uint32(50000 + i),
+			}))(t)
+		}
+
+		start := time.Now()
+		res := checked(cat.ResolveCover(t.Context(), target.ID))(t)
+		elapsed := time.Since(start)
+		if res.ContentType != "image/svg+xml" || len(res.SVGFallback) == 0 {
+			t.Fatalf("ResolveCover = %+v, want fallback SVG", res)
+		}
+		if res.Transient {
+			t.Fatalf("expected Transient=false for clean 404 sibling probes, got true")
+		}
+		if got := probes.Load(); got > maxSiblingCoverProbes {
+			t.Fatalf("remote sibling probes = %d, want <= %d", got, maxSiblingCoverProbes)
+		}
+		if probes.Load() == 0 {
+			t.Fatal("expected at least 1 sibling probe before falling back")
+		}
+		if elapsed >= 2*time.Second {
+			t.Fatalf("ResolveCover took %v, want fast bounded completion", elapsed)
+		}
+	})
+
+	t.Run("cap_404_siblings_with_dead_own_cover_id", func(t *testing.T) {
+		var ownProbes, sibProbes atomic.Int32
+		client := &http.Client{
+			Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path == "/b/id/49999-M.jpg" {
+					ownProbes.Add(1)
+				} else {
+					sibProbes.Add(1)
+				}
+				return mockResp(http.StatusNotFound, "text/plain", nil), nil
+			}),
+		}
+		cat, st, _, _, _ := setup(t, Options{
+			HTTPClient:       client,
+			RemoteRatePerSec: 1000,
+		})
+		work := checked(st.PutWork(model.Work{Title: "Dead Own Cover", Authors: []string{"Author"}}))(t)
+		target := checked(st.PutEdition(model.Edition{WorkID: work.ID, OpenLibraryCoverID: 49999}))(t)
+		for i := range 20 {
+			_ = checked(st.PutEdition(model.Edition{
+				WorkID:             work.ID,
+				OpenLibraryCoverID: uint32(60000 + i),
+			}))(t)
+		}
+
+		res := checked(cat.ResolveCover(t.Context(), target.ID))(t)
+		if res.ContentType != "image/svg+xml" {
+			t.Fatalf("ResolveCover = %+v, want fallback SVG", res)
+		}
+		if ownProbes.Load() != 1 {
+			t.Fatalf("ownProbes = %d, want 1", ownProbes.Load())
+		}
+		if got := sibProbes.Load(); got > maxSiblingCoverProbes {
+			t.Fatalf("sibProbes = %d, want <= %d", got, maxSiblingCoverProbes)
+		}
+	})
+
+	t.Run("overall_deadline_bounds_slow_siblings_and_marks_transient", func(t *testing.T) {
+		origTimeout := coverResolveTimeout
+		coverResolveTimeout = 250 * time.Millisecond
+		t.Cleanup(func() { coverResolveTimeout = origTimeout })
+
+		var probes atomic.Int32
+		client := &http.Client{
+			Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
+				probes.Add(1)
+				timer := time.NewTimer(2 * time.Second)
+				defer timer.Stop()
+				select {
+				case <-r.Context().Done():
+					return nil, r.Context().Err()
+				case <-timer.C:
+					return mockResp(http.StatusNotFound, "text/plain", nil), nil
+				}
+			}),
+		}
+		cat, st, _, _, _ := setup(t, Options{
+			HTTPClient:       client,
+			RemoteRatePerSec: 1000,
+			CoverTimeout:     5 * time.Second,
+		})
+		work := checked(st.PutWork(model.Work{Title: "Slow Work", Authors: []string{"Slow Author"}}))(t)
+		target := checked(st.PutEdition(model.Edition{WorkID: work.ID}))(t)
+		for i := range 20 {
+			_ = checked(st.PutEdition(model.Edition{
+				WorkID:             work.ID,
+				OpenLibraryCoverID: uint32(70000 + i),
+			}))(t)
+		}
+
+		start := time.Now()
+		res, err := cat.ResolveCover(t.Context(), target.ID)
+		elapsed := time.Since(start)
+		ok(t, err)
+		if res.ContentType != "image/svg+xml" || len(res.SVGFallback) == 0 {
+			t.Fatalf("ResolveCover = %+v, want fallback SVG on timeout", res)
+		}
+		if !res.Transient {
+			t.Fatalf("expected Transient=true when ResolveCover hits overall deadline")
+		}
+		if got := probes.Load(); got > maxSiblingCoverProbes {
+			t.Fatalf("probes = %d, want <= %d", got, maxSiblingCoverProbes)
+		}
+		if elapsed > 1500*time.Millisecond {
+			t.Fatalf("ResolveCover took %v, exceeded overall timeout budget (%v)", elapsed, coverResolveTimeout)
+		}
+	})
+}
+
+func encodeSolidWhitePNG(t *testing.T, w, h int, c color.RGBA) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := range h {
+		for x := range w {
+			img.SetRGBA(x, y, c)
+		}
+	}
+	var buf bytes.Buffer
+	ok(t, png.Encode(&buf, img))
+	return buf.Bytes()
+}
+
+func encodeMinimalistCoverPNG(t *testing.T, w, h int) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	white := color.RGBA{R: 252, G: 250, B: 245, A: 255}
+	ink := color.RGBA{R: 22, G: 24, B: 30, A: 255}
+	accent := color.RGBA{R: 160, G: 40, B: 45, A: 255}
+	for y := range h {
+		for x := range w {
+			img.SetRGBA(x, y, white)
+		}
+	}
+	// Thin border inside the cover.
+	for x := 16; x < w-16; x++ {
+		img.SetRGBA(x, 16, accent)
+		img.SetRGBA(x, 17, accent)
+		img.SetRGBA(x, h-17, accent)
+		img.SetRGBA(x, h-18, accent)
+	}
+	// Visible dark title typography band in upper-middle region.
+	for y := h / 4; y < h/4+28; y++ {
+		for x := w / 5; x < w-w/5; x++ {
+			if (x/6)%2 == 0 {
+				img.SetRGBA(x, y, ink)
+			}
+		}
+	}
+	var buf bytes.Buffer
+	ok(t, png.Encode(&buf, img))
+	return buf.Bytes()
+}
+
+// encodeSubtleGrayTextWhiteCoverPNG renders a minimalist white cover with
+// centered medium-gray text (lum ~150, ~2% pixels, zero dark ink < 90).
+func encodeSubtleGrayTextWhiteCoverPNG(t *testing.T, w, h int) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	bg := color.RGBA{R: 252, G: 252, B: 252, A: 255}
+	text := color.RGBA{R: 150, G: 150, B: 150, A: 255}
+	for y := range h {
+		for x := range w {
+			img.SetRGBA(x, y, bg)
+		}
+	}
+	// Centered subtle medium-gray typography (~2% of total pixels).
+	for y := h/2 - 20; y < h/2+20; y++ {
+		if (y/4)%2 == 0 {
+			for x := w / 4; x < w-w/4; x++ {
+				if (x/3)%2 == 0 {
+					img.SetRGBA(x, y, text)
+				}
+			}
+		}
+	}
+	var buf bytes.Buffer
+	ok(t, png.Encode(&buf, img))
+	return buf.Bytes()
+}
+
+func TestRejectBlankCoverScan(t *testing.T) {
+	solidWhite := encodeSolidWhitePNG(t, 240, 360, color.RGBA{R: 255, G: 255, B: 255, A: 255})
+	creamScanWithEdge := func() []byte {
+		img := image.NewRGBA(image.Rect(0, 0, 240, 360))
+		for y := range 360 {
+			for x := range 240 {
+				// Subtle paper grain + thin dark scanner edge in outer 3px.
+				if x < 3 || x >= 237 || y < 3 || y >= 357 {
+					img.SetRGBA(x, y, color.RGBA{R: 40, G: 40, B: 40, A: 255})
+					continue
+				}
+				n := uint8((x + y) % 3)
+				img.SetRGBA(x, y, color.RGBA{R: 246 - n, G: 243 - n, B: 235 - n, A: 255})
+			}
+		}
+		var buf bytes.Buffer
+		ok(t, png.Encode(&buf, img))
+		return buf.Bytes()
+	}()
+	subtleGrayWhiteCover := encodeSubtleGrayTextWhiteCoverPNG(t, 240, 360)
+	realMinimalist := encodeMinimalistCoverPNG(t, 240, 360)
+
+	// Direct encoder validation.
+	for _, tc := range []struct {
+		name string
+		raw  []byte
+		want bool
+	}{
+		{"solid white blank scan", solidWhite, false},
+		{"cream blank scan with dark scanner edge", creamScanWithEdge, false},
+		{"minimalist white cover with typography", realMinimalist, true},
+		{"white cover with subtle centered medium-gray text", subtleGrayWhiteCover, true},
+	} {
+		_, accepted, err := encodeCoverJPEG(tc.raw, 360, 82, true)
+		ok(t, err)
+		if accepted != tc.want {
+			t.Errorf("%s: encodeCoverJPEG accepted=%v, want %v", tc.name, accepted, tc.want)
+		}
+	}
+
+	// End-to-end: blank OL cover is NOT cached to disk and falls through to
+	// next candidate (ISBN cover) or SVG fallback, while a white cover with
+	// subtle centered medium-gray text PASSES and is cached.
+	client := &http.Client{
+		Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
+			switch r.URL.Path {
+			case "/b/id/8001-M.jpg":
+				return mockResp(http.StatusOK, "image/png", solidWhite), nil
+			case "/b/isbn/9780441172719-M.jpg":
+				return mockResp(http.StatusOK, "image/png", realMinimalist), nil
+			case "/b/id/8002-M.jpg":
+				return mockResp(http.StatusOK, "image/png", creamScanWithEdge), nil
+			case "/b/id/8003-M.jpg":
+				return mockResp(http.StatusOK, "image/png", subtleGrayWhiteCover), nil
+			default:
+				return mockResp(http.StatusNotFound, "text/plain", nil), nil
+			}
+		}),
+	}
+	cat, st, _, _, _ := setup(t, Options{HTTPClient: client, RemoteRatePerSec: 1000})
+
+	// 1. Blank cover on OpenLibraryCoverID falls through to real minimalist ISBN cover.
+	w1 := checked(st.PutWork(model.Work{Title: "Minimalist Novel", Authors: []string{"Designer"}}))(t)
+	e1 := checked(st.PutEdition(model.Edition{
+		WorkID:             w1.ID,
+		OpenLibraryCoverID: 8001,
+		ISBN13:             "9780441172719",
+	}))(t)
+	res1 := checked(cat.ResolveCover(t.Context(), e1.ID))(t)
+	if res1.ContentType != "image/jpeg" || res1.FilePath == "" {
+		t.Fatalf("expected fallthrough to minimalist JPEG cover, got %+v", res1)
+	}
+	if !cat.isCoverNegative("/b/id/8001-M.jpg?default=false") {
+		t.Error("expected rejected blank cover path to be negatively cached")
+	}
+
+	// 2. Only blank scan available -> NOT cached to disk, returns SVG fallback.
+	w2 := checked(st.PutWork(model.Work{Title: "Only Blank", Authors: []string{"Ghost"}}))(t)
+	e2 := checked(st.PutEdition(model.Edition{WorkID: w2.ID, OpenLibraryCoverID: 8002}))(t)
+	res2 := checked(cat.ResolveCover(t.Context(), e2.ID))(t)
+	if res2.ContentType != "image/svg+xml" || res2.FilePath != "" {
+		t.Fatalf("expected SVG fallback for blank scan, got %+v", res2)
+	}
+	e2Reload, _ := st.GetEdition(e2.ID)
+	if e2Reload.CoverSHA256 != ([32]byte{}) {
+		t.Fatalf("blank scan persisted CoverSHA256 = %x", e2Reload.CoverSHA256)
+	}
+
+	// 3. White cover with subtle centered medium-gray text (~2% pixels, zero dark ink) PASSES and is cached.
+	w3 := checked(st.PutWork(model.Work{Title: "Subtle Minimalist", Authors: []string{"Designer"}}))(t)
+	e3 := checked(st.PutEdition(model.Edition{WorkID: w3.ID, OpenLibraryCoverID: 8003}))(t)
+	res3 := checked(cat.ResolveCover(t.Context(), e3.ID))(t)
+	if res3.ContentType != "image/jpeg" || res3.FilePath == "" {
+		t.Fatalf("expected white cover with subtle medium-gray text to pass and cache, got %+v", res3)
+	}
+	e3Reload, _ := st.GetEdition(e3.ID)
+	if e3Reload.CoverSHA256 == ([32]byte{}) || !cat.HasCover(e3Reload.CoverSHA256) {
+		t.Fatalf("subtle medium-gray white cover was not persisted/cached: %+v", e3Reload)
+	}
+
+	// Verify only the two real covers (realMinimalist + subtleGrayWhiteCover) exist in CoverDir.
+	var jpgFiles int
+	ok(t, filepath.WalkDir(cat.opts.CoverDir, func(_ string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() && strings.HasSuffix(d.Name(), ".jpg") {
+			jpgFiles++
+		}
+		return nil
+	}))
+	if jpgFiles != 2 {
+		t.Fatalf("cached .jpg count in CoverDir = %d, want 2 (rejected blanks must not be cached)", jpgFiles)
 	}
 }

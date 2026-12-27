@@ -813,3 +813,446 @@ func TestFindRemoteCandidatesPreservesISBNMatchedEditionOnMerge(t *testing.T) {
 		t.Fatalf("Work.Year = %d, want 1965 (filled missing work metadata)", got.Work.Year)
 	}
 }
+
+func makeArchiveEditions(base uint32, title string, count int) []olarchive.EditionRecord {
+	eds := make([]olarchive.EditionRecord, count)
+	for i := range count {
+		eds[i] = olarchive.EditionRecord{
+			OLEditionNum: base + uint32(i),
+			Title:        title,
+			Format:       olarchive.FormatPrint,
+		}
+	}
+	return eds
+}
+
+func TestImportRow34MusashiDuplicatesTranslatorAndReview(t *testing.T) {
+	t.Run("3 sole-author duplicates + translator work + WAY OF THE SAMURAI with unresolved audiobook ISBN", func(t *testing.T) {
+		arch := buildTestArchive(t, []olarchive.WorkRecord{
+			{
+				OLWorkNum:      3401,
+				Title:          "Musashi",
+				Authors:        []string{"Eiji Yoshikawa"},
+				SeedPopularity: 42000,
+				Editions:       makeArchiveEditions(34100, "Musashi", 32),
+			},
+			{
+				OLWorkNum:      3402,
+				Title:          "Musashi",
+				Authors:        []string{"Eiji Yoshikawa"},
+				SeedPopularity: 36500,
+				Editions:       makeArchiveEditions(34200, "Musashi", 22),
+			},
+			{
+				OLWorkNum:      3403,
+				Title:          "Musashi",
+				Authors:        []string{"Eiji Yoshikawa"},
+				SeedPopularity: 24000,
+				Editions:       makeArchiveEditions(34300, "Musashi", 7),
+			},
+			{
+				OLWorkNum:      3404,
+				Title:          "Musashi",
+				Authors:        []string{"Eiji Yoshikawa", "Charles S. Terry"},
+				SeedPopularity: 39000,
+				Editions:       makeArchiveEditions(34400, "Musashi", 25),
+			},
+			{
+				OLWorkNum:      3405,
+				Title:          "WAY OF THE SAMURAI (MUSASHI 1)",
+				Authors:        []string{"Eiji Yoshikawa"},
+				SeedPopularity: 46000,
+				Editions:       makeArchiveEditions(34500, "WAY OF THE SAMURAI (MUSASHI 1)", 12),
+			},
+		}, olarchive.WriterOptions{})
+
+		notFoundClient := &http.Client{
+			Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
+				return mockJSON(http.StatusNotFound, `{}`), nil
+			}),
+		}
+
+		c, st, _, alice, _ := setup(t, Options{
+			HTTPClient:       notFoundClient,
+			OLArchive:        arch,
+			RemoteRatePerSec: 1000,
+		})
+		canonical := checked(st.PutWork(model.Work{Key: "/works/OL3401W", Title: "Musashi", Authors: []string{"Eiji Yoshikawa"}, SeedPopularity: 42000}))(t)
+		_ = checked(st.PutWork(model.Work{Key: "/works/OL3402W", Title: "Musashi", Authors: []string{"Eiji Yoshikawa"}, SeedPopularity: 36500}))(t)
+		_ = checked(st.PutWork(model.Work{Key: "/works/OL3403W", Title: "Musashi", Authors: []string{"Eiji Yoshikawa"}, SeedPopularity: 24000}))(t)
+		_ = checked(st.PutWork(model.Work{Key: "/works/OL3404W", Title: "Musashi", Authors: []string{"Eiji Yoshikawa", "Charles S. Terry"}, SeedPopularity: 39000}))(t)
+		_ = checked(st.PutWork(model.Work{Key: "/works/OL3405W", Title: "WAY OF THE SAMURAI (MUSASHI 1)", Authors: []string{"Eiji Yoshikawa"}, SeedPopularity: 46000}))(t)
+
+		sgCSV := csvFixture(t,
+			[]string{"Title", "Authors", "ISBN/UID", "Format", "Read Status", "Dates Read"},
+			[]string{"Musashi", "Eiji Yoshikawa", "9781538589922", "audio", "read", "2024/05/01"},
+		)
+		job := checked(c.RunImport(t.Context(), alice, model.ImportStoryGraphCSV, strings.NewReader(sgCSV), nil))(t)
+		_, rows := jobRows(t, st, alice, job.ID)
+		if job.Status != model.ImportCompleted || rows[0].Status != model.ImportRowMatched ||
+			rows[0].ResolvedWorkID != canonical.ID || rows[0].ResolvedEditionID != 0 || rows[0].RawJSON == "" {
+			t.Fatalf("Musashi online = job:%+v row:%+v, want matched to canonical(%d) with EditionID=0 and RawJSON preserved", job, rows[0], canonical.ID)
+		}
+
+		// Offline (DisableRemote: true) must preserve strict ISBN isolation and stay Unmatched.
+		cOff, stOff, _, bob, _ := setup(t, Options{DisableRemote: true, OLArchive: arch})
+		_ = checked(stOff.PutWork(model.Work{Key: "/works/OL3401W", Title: "Musashi", Authors: []string{"Eiji Yoshikawa"}, SeedPopularity: 42000}))(t)
+		jobOff := checked(cOff.RunImport(t.Context(), bob, model.ImportStoryGraphCSV, strings.NewReader(sgCSV), nil))(t)
+		_, rowsOff := jobRows(t, stOff, bob, jobOff.ID)
+		if jobOff.Status != model.ImportNeedsReview || rowsOff[0].Status != model.ImportRowUnmatched || rowsOff[0].ResolvedWorkID != 0 {
+			t.Fatalf("Musashi offline = job:%+v row:%+v, want Unmatched", jobOff, rowsOff[0])
+		}
+	})
+
+	t.Run("[Author, Translator] top work wins over sole-author duplicates in L1, L1+L2, L2 cold, and L3", func(t *testing.T) {
+		arch := buildTestArchive(t, []olarchive.WorkRecord{
+			{
+				OLWorkNum:      3411,
+				Title:          "Musashi",
+				Authors:        []string{"Eiji Yoshikawa"},
+				SeedPopularity: 38000,
+				Editions:       makeArchiveEditions(34600, "Musashi", 18),
+			},
+			{
+				OLWorkNum:      3412,
+				Title:          "Musashi",
+				Authors:        []string{"Eiji Yoshikawa"},
+				SeedPopularity: 31000,
+				Editions:       makeArchiveEditions(34700, "Musashi", 9),
+			},
+			{
+				OLWorkNum:      3413,
+				Title:          "Musashi",
+				Authors:        []string{"Eiji Yoshikawa"},
+				SeedPopularity: 22000,
+				Editions:       makeArchiveEditions(34800, "Musashi", 4),
+			},
+			{
+				OLWorkNum:      3414,
+				Title:          "Musashi",
+				Authors:        []string{"Eiji Yoshikawa", "Charles S. Terry"},
+				SeedPopularity: 51000,
+				Editions:       makeArchiveEditions(34900, "Musashi", 44),
+			},
+			{
+				OLWorkNum:      3415,
+				Title:          "WAY OF THE SAMURAI (MUSASHI 1)",
+				Authors:        []string{"Eiji Yoshikawa"},
+				SeedPopularity: 47000,
+				Editions:       makeArchiveEditions(34980, "WAY OF THE SAMURAI (MUSASHI 1)", 10),
+			},
+		}, olarchive.WriterOptions{})
+
+		notFoundClient := &http.Client{
+			Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
+				return mockJSON(http.StatusNotFound, `{}`), nil
+			}),
+		}
+
+		// L1 + L2: translator work has highest L2 editions (44 vs 18) and SeedPopularity (51000 vs 38000).
+		c1, st1, _, alice1, _ := setup(t, Options{HTTPClient: notFoundClient, OLArchive: arch, RemoteRatePerSec: 1000})
+		_ = checked(st1.PutWork(model.Work{Key: "/works/OL3411W", Title: "Musashi", Authors: []string{"Eiji Yoshikawa"}, SeedPopularity: 38000}))(t)
+		_ = checked(st1.PutWork(model.Work{Key: "/works/OL3412W", Title: "Musashi", Authors: []string{"Eiji Yoshikawa"}, SeedPopularity: 31000}))(t)
+		_ = checked(st1.PutWork(model.Work{Key: "/works/OL3413W", Title: "Musashi", Authors: []string{"Eiji Yoshikawa"}, SeedPopularity: 22000}))(t)
+		translatorTop := checked(st1.PutWork(model.Work{Key: "/works/OL3414W", Title: "Musashi", Authors: []string{"Eiji Yoshikawa", "Charles S. Terry"}, SeedPopularity: 51000}))(t)
+		_ = checked(st1.PutWork(model.Work{Key: "/works/OL3415W", Title: "WAY OF THE SAMURAI (MUSASHI 1)", Authors: []string{"Eiji Yoshikawa"}, SeedPopularity: 47000}))(t)
+
+		sgCSV := csvFixture(t,
+			[]string{"Title", "Authors", "ISBN/UID", "Format", "Read Status", "Dates Read"},
+			[]string{"Musashi", "Eiji Yoshikawa", "9781538589922", "audio", "read", ""},
+		)
+		job1 := checked(c1.RunImport(t.Context(), alice1, model.ImportStoryGraphCSV, strings.NewReader(sgCSV), nil))(t)
+		_, rows1 := jobRows(t, st1, alice1, job1.ID)
+		if job1.Status != model.ImportCompleted || rows1[0].Status != model.ImportRowMatched || rows1[0].ResolvedWorkID != translatorTop.ID || rows1[0].ResolvedEditionID != 0 {
+			t.Fatalf("L1+L2 translator-top Musashi = job:%+v row:%+v, want translator work (%d) with EditionID=0", job1, rows1[0], translatorTop.ID)
+		}
+
+		// L1-only (no OLArchive): realistic logarithmic SeedPopularity (51000 vs 38000) resolves to translator work.
+		c2, st2, _, alice2, _ := setup(t, Options{DisableRemote: true})
+		_ = checked(st2.PutWork(model.Work{Key: "/works/OL3411W", Title: "Musashi", Authors: []string{"Eiji Yoshikawa"}, SeedPopularity: 38000}))(t)
+		_ = checked(st2.PutWork(model.Work{Key: "/works/OL3412W", Title: "Musashi", Authors: []string{"Eiji Yoshikawa"}, SeedPopularity: 31000}))(t)
+		translatorTop2 := checked(st2.PutWork(model.Work{Key: "/works/OL3414W", Title: "Musashi", Authors: []string{"Eiji Yoshikawa", "Charles S. Terry"}, SeedPopularity: 51000}))(t)
+		grCSV := csvFixture(t,
+			[]string{"Book Id", "Title", "Author", "ISBN", "ISBN13", "Exclusive Shelf"},
+			[]string{"34", "Musashi", "Eiji Yoshikawa", "", "", "read"},
+		)
+		job2 := checked(c2.RunImport(t.Context(), alice2, model.ImportGoodreadsCSV, strings.NewReader(grCSV), nil))(t)
+		_, rows2 := jobRows(t, st2, alice2, job2.ID)
+		if job2.Status != model.ImportCompleted || rows2[0].Status != model.ImportRowMatched || rows2[0].ResolvedWorkID != translatorTop2.ID {
+			t.Fatalf("L1-only translator-top Musashi = job:%+v row:%+v, want translator work (%d)", job2, rows2[0], translatorTop2.ID)
+		}
+
+		// L2 cold-index (empty L1, archive-only) must also pick translator work OL3414W.
+		c3, st3, _, alice3, _ := setup(t, Options{DisableRemote: true, OLArchive: arch})
+		job3 := checked(c3.RunImport(t.Context(), alice3, model.ImportGoodreadsCSV, strings.NewReader(grCSV), nil))(t)
+		_, rows3 := jobRows(t, st3, alice3, job3.ID)
+		if job3.Status != model.ImportCompleted || rows3[0].Status != model.ImportRowMatched {
+			t.Fatalf("L2 cold translator-top Musashi = job:%+v row:%+v, want matched", job3, rows3[0])
+		}
+		gotWork3, ok3 := st3.GetWork(rows3[0].ResolvedWorkID)
+		if !ok3 || gotWork3.Key != "/works/OL3414W" {
+			t.Fatalf("L2 cold resolved work = %+v, want /works/OL3414W", gotWork3)
+		}
+
+		// L3 pickCanonicalHit must keep [Author, Translator] work when it has more editions.
+		l3Hits := []SearchHit{
+			{Work: model.Work{Key: "/works/OL3411W", Title: "Musashi", Authors: []string{"Eiji Yoshikawa"}}, EditionCount: 18},
+			{Work: model.Work{Key: "/works/OL3414W", Title: "Musashi", Authors: []string{"Eiji Yoshikawa", "Charles S. Terry"}}, EditionCount: 44},
+		}
+		l3Got, l3Amb := pickCanonicalHit(l3Hits, "Musashi", []string{"Eiji Yoshikawa"})
+		if l3Amb || l3Got.Work.Key != "/works/OL3414W" {
+			t.Fatalf("L3 pickCanonicalHit(Musashi) = %+v amb=%v, want /works/OL3414W amb=false", l3Got, l3Amb)
+		}
+	})
+
+	t.Run("FindLocalReviewCandidates ranks exact Musashi [Author, Translator] above WAY OF THE SAMURAI", func(t *testing.T) {
+		c, st, _, _, _ := setup(t, Options{DisableRemote: true})
+		exactTranslator := checked(st.PutWork(model.Work{
+			Key:            "/works/OL3451W",
+			Title:          "Musashi",
+			Authors:        []string{"Eiji Yoshikawa", "Charles S. Terry"},
+			SeedPopularity: 30000,
+		}))(t)
+		wayOfSamurai := checked(st.PutWork(model.Work{
+			Key:            "/works/OL3452W",
+			Title:          "WAY OF THE SAMURAI (MUSASHI 1)",
+			Authors:        []string{"Eiji Yoshikawa"},
+			SeedPopularity: 55000,
+		}))(t)
+
+		cands := c.FindLocalReviewCandidates("Musashi", "Eiji Yoshikawa", 5)
+		if len(cands) < 2 || cands[0].ID != exactTranslator.ID || cands[1].ID != wayOfSamurai.ID {
+			t.Fatalf("FindLocalReviewCandidates(Musashi) = %+v, want [exactTranslator(%d), wayOfSamurai(%d)]",
+				cands, exactTranslator.ID, wayOfSamurai.ID)
+		}
+	})
+}
+
+func TestImportRow66ShogunMacronDuplicatesAndASIN(t *testing.T) {
+	arch := buildTestArchive(t, []olarchive.WorkRecord{
+		{
+			OLWorkNum:      6601,
+			Title:          "Shōgun",
+			Authors:        []string{"James Clavell"},
+			SeedPopularity: 54000,
+			Editions:       makeArchiveEditions(66100, "Shōgun", 38),
+		},
+		{
+			OLWorkNum:      6602,
+			Title:          "Shogun",
+			Authors:        []string{"James Clavell"},
+			SeedPopularity: 47000,
+			Editions:       makeArchiveEditions(66200, "Shogun", 24),
+		},
+		{
+			OLWorkNum:      6603,
+			Title:          "Shogun, Volume Two",
+			Authors:        []string{"James Clavell"},
+			SeedPopularity: 31000,
+			Editions:       makeArchiveEditions(66300, "Shogun, Volume Two", 8),
+		},
+	}, olarchive.WriterOptions{})
+
+	sgCSV := csvFixture(t,
+		[]string{"Title", "Authors", "ISBN/UID", "Format", "Read Status", "Dates Read"},
+		[]string{"Shōgun", "James Clavell", "B00SNM5552", "audio", "read", "2024/06/10"},
+	)
+
+	t.Run("online ASIN audio row auto-matches canonical macron-folded Shōgun with EditionID=0", func(t *testing.T) {
+		var remoteCalls atomic.Int32
+		client := &http.Client{
+			Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
+				remoteCalls.Add(1)
+				return mockJSON(http.StatusNotFound, `{}`), nil
+			}),
+		}
+		c, st, _, alice, _ := setup(t, Options{HTTPClient: client, OLArchive: arch, RemoteRatePerSec: 1000})
+		canonical := checked(st.PutWork(model.Work{Key: "/works/OL6601W", Title: "Shōgun", Authors: []string{"James Clavell"}, SeedPopularity: 54000}))(t)
+		_ = checked(st.PutWork(model.Work{Key: "/works/OL6602W", Title: "Shogun", Authors: []string{"James Clavell"}, SeedPopularity: 47000}))(t)
+		_ = checked(st.PutWork(model.Work{Key: "/works/OL6603W", Title: "Shogun, Volume Two", Authors: []string{"James Clavell"}, SeedPopularity: 31000}))(t)
+
+		job := checked(c.RunImport(t.Context(), alice, model.ImportStoryGraphCSV, strings.NewReader(sgCSV), nil))(t)
+		_, rows := jobRows(t, st, alice, job.ID)
+		if job.Status != model.ImportCompleted || rows[0].Status != model.ImportRowMatched ||
+			rows[0].ResolvedWorkID != canonical.ID || rows[0].ResolvedEditionID != 0 ||
+			rows[0].RawJSON == "" || !strings.Contains(rows[0].RawJSON, "B00SNM5552") {
+			t.Fatalf("Shōgun online = job:%+v row:%+v, want matched canonical(%d) EditionID=0 with RawJSON preserving ASIN", job, rows[0], canonical.ID)
+		}
+		if remoteCalls.Load() != 0 {
+			t.Fatalf("expected 0 remote HTTP calls (resolved via local title/author fallback after ASIN miss), got %d", remoteCalls.Load())
+		}
+	})
+
+	t.Run("offline DisableRemote keeps ASIN row Unmatched", func(t *testing.T) {
+		c, st, _, alice, _ := setup(t, Options{DisableRemote: true, OLArchive: arch})
+		_ = checked(st.PutWork(model.Work{Key: "/works/OL6601W", Title: "Shōgun", Authors: []string{"James Clavell"}, SeedPopularity: 54000}))(t)
+		_ = checked(st.PutWork(model.Work{Key: "/works/OL6602W", Title: "Shogun", Authors: []string{"James Clavell"}, SeedPopularity: 47000}))(t)
+
+		job := checked(c.RunImport(t.Context(), alice, model.ImportStoryGraphCSV, strings.NewReader(sgCSV), nil))(t)
+		_, rows := jobRows(t, st, alice, job.ID)
+		if job.Status != model.ImportNeedsReview || rows[0].Status != model.ImportRowUnmatched || rows[0].ResolvedWorkID != 0 {
+			t.Fatalf("Shōgun offline = job:%+v row:%+v, want Unmatched", job, rows[0])
+		}
+	})
+}
+
+func TestImportMatchingGuardrailsAndDominanceFallthrough(t *testing.T) {
+	t.Run("equal-signal exact duplicates and subtitled sibling collisions stay ambiguous", func(t *testing.T) {
+		arch := buildTestArchive(t, []olarchive.WorkRecord{
+			{OLWorkNum: 7701, Title: "Equal Signal", Authors: []string{"Jane Doe"}, SeedPopularity: 50000, Editions: makeArchiveEditions(77100, "Equal Signal", 20)},
+			{OLWorkNum: 7702, Title: "Equal Signal", Authors: []string{"Jane Doe"}, SeedPopularity: 50000, Editions: makeArchiveEditions(77200, "Equal Signal", 20)},
+		}, olarchive.WriterOptions{})
+
+		c, st, _, alice, _ := setup(t, Options{DisableRemote: true, OLArchive: arch})
+		_ = checked(st.PutWork(model.Work{Key: "/works/OL7701W", Title: "Equal Signal", Authors: []string{"Jane Doe"}, SeedPopularity: 50000}))(t)
+		_ = checked(st.PutWork(model.Work{Key: "/works/OL7702W", Title: "Equal Signal", Authors: []string{"Jane Doe"}, SeedPopularity: 50000}))(t)
+		_ = checked(st.PutWork(model.Work{Key: "/works/OL7703W", Title: "Dune: Book One", Authors: []string{"Frank Herbert"}, SeedPopularity: 45000}))(t)
+		_ = checked(st.PutWork(model.Work{Key: "/works/OL7704W", Title: "Dune: Collector Edition", Authors: []string{"Frank Herbert"}, SeedPopularity: 43000}))(t)
+
+		grCSV := csvFixture(t,
+			[]string{"Book Id", "Title", "Author", "ISBN", "ISBN13", "Exclusive Shelf"},
+			[]string{"1", "Equal Signal", "Jane Doe", "", "", "read"},
+			[]string{"2", "Dune", "Frank Herbert", "", "", "read"},
+		)
+		job := checked(c.RunImport(t.Context(), alice, model.ImportGoodreadsCSV, strings.NewReader(grCSV), nil))(t)
+		_, rows := jobRows(t, st, alice, job.ID)
+		if rows[0].Status != model.ImportRowAmbiguous || rows[1].Status != model.ImportRowAmbiguous {
+			t.Fatalf("equal-signal / subtitled sibling collisions must remain Ambiguous: %+v", rows)
+		}
+	})
+
+	t.Run("secondary-author adaptation excluded even with high popularity", func(t *testing.T) {
+		c, st, _, alice, _ := setup(t, Options{DisableRemote: true})
+		primary := checked(st.PutWork(model.Work{
+			Key:            "/works/OL7801W",
+			Title:          "Oliver Twist",
+			Authors:        []string{"Charles Dickens"},
+			SeedPopularity: 40000,
+		}))(t)
+		secondary := checked(st.PutWork(model.Work{
+			Key:            "/works/OL7802W",
+			Title:          "Oliver Twist",
+			Authors:        []string{"Malvina G. Vogel", "Charles Dickens"},
+			SeedPopularity: 48000,
+		}))(t)
+
+		grCSV := csvFixture(t,
+			[]string{"Book Id", "Title", "Author", "ISBN", "ISBN13", "Exclusive Shelf"},
+			[]string{"1", "Oliver Twist", "Charles Dickens", "", "", "read"},
+		)
+		job := checked(c.RunImport(t.Context(), alice, model.ImportGoodreadsCSV, strings.NewReader(grCSV), nil))(t)
+		_, rows := jobRows(t, st, alice, job.ID)
+		if rows[0].Status != model.ImportRowMatched || rows[0].ResolvedWorkID != primary.ID || rows[0].ResolvedWorkID == secondary.ID {
+			t.Fatalf("secondary-author work leaked past primary-author filter: row=%+v primary=%d secondary=%d", rows[0], primary.ID, secondary.ID)
+		}
+	})
+
+	t.Run("non-exact duplicates fall through from L2 edition count to SeedPopularity dominance", func(t *testing.T) {
+		arch := buildTestArchive(t, []olarchive.WorkRecord{
+			{
+				OLWorkNum:      7901,
+				Title:          "Les Miserables",
+				Authors:        []string{"Victor Hugo"},
+				SeedPopularity: 58000,
+				Editions:       makeArchiveEditions(79100, "The Miserables", 12),
+			},
+			{
+				OLWorkNum:      7902,
+				Title:          "The Miserables",
+				Authors:        []string{"Victor Hugo"},
+				SeedPopularity: 40000,
+				Editions:       makeArchiveEditions(79200, "The Miserables", 7),
+			},
+		}, olarchive.WriterOptions{})
+
+		c, st, _, alice, _ := setup(t, Options{DisableRemote: true, OLArchive: arch})
+		canonical := checked(st.PutWork(model.Work{
+			Key:            "/works/OL7901W",
+			Title:          "Les Miserables",
+			Authors:        []string{"Victor Hugo"},
+			SeedPopularity: 58000,
+		}))(t)
+		_ = checked(st.PutEdition(model.Edition{
+			WorkID: canonical.ID,
+			Title:  "The Miserables",
+			Format: model.FormatPaperback,
+		}))(t)
+		_ = checked(st.PutWork(model.Work{
+			Key:            "/works/OL7902W",
+			Title:          "The Miserables",
+			Authors:        []string{"Victor Hugo"},
+			SeedPopularity: 40000,
+		}))(t)
+
+		grCSV := csvFixture(t,
+			[]string{"Book Id", "Title", "Author", "ISBN", "ISBN13", "Exclusive Shelf"},
+			[]string{"1", "The Miserables", "Victor Hugo", "", "", "read"},
+		)
+		job := checked(c.RunImport(t.Context(), alice, model.ImportGoodreadsCSV, strings.NewReader(grCSV), nil))(t)
+		_, rows := jobRows(t, st, alice, job.ID)
+		if job.Status != model.ImportCompleted || rows[0].Status != model.ImportRowMatched || rows[0].ResolvedWorkID != canonical.ID {
+			t.Fatalf("L2-to-SeedPopularity fallthrough = job:%+v row:%+v, want matched canonical(%d)", job, rows[0], canonical.ID)
+		}
+	})
+
+	t.Run("pickArchiveColdHit guardrails: equal tie and subtitled siblings stay ambiguous", func(t *testing.T) {
+		equalRecs := []olarchive.WorkRecord{
+			{OLWorkNum: 8801, Title: "Zero Tie", Authors: []string{"Author A"}, SeedPopularity: 0},
+			{OLWorkNum: 8802, Title: "Zero Tie", Authors: []string{"Author A"}, SeedPopularity: 0},
+		}
+		if rec, amb := pickArchiveColdHit(equalRecs, "Zero Tie", []string{"Author A"}); !amb || rec.OLWorkNum != 0 {
+			t.Fatalf("pickArchiveColdHit zero tie = (%+v, %v), want ambiguous", rec, amb)
+		}
+
+		subtitledRecs := []olarchive.WorkRecord{
+			{OLWorkNum: 8803, Title: "Foundation: Part One", Authors: []string{"Isaac Asimov"}, SeedPopularity: 45000, Editions: makeArchiveEditions(88100, "Foundation: Part One", 10)},
+			{OLWorkNum: 8804, Title: "Foundation: Deluxe", Authors: []string{"Isaac Asimov"}, SeedPopularity: 43000, Editions: makeArchiveEditions(88200, "Foundation: Deluxe", 8)},
+		}
+		if rec, amb := pickArchiveColdHit(subtitledRecs, "Foundation", []string{"Isaac Asimov"}); !amb || rec.OLWorkNum != 0 {
+			t.Fatalf("pickArchiveColdHit subtitled siblings = (%+v, %v), want ambiguous", rec, amb)
+		}
+	})
+
+	t.Run("same-initial distinct primary authors John Smith vs Jane Smith never collapse via allExactDuplicates", func(t *testing.T) {
+		arch := buildTestArchive(t, []olarchive.WorkRecord{
+			{
+				OLWorkNum:      8901,
+				Title:          "The Same Title",
+				Authors:        []string{"John Smith"},
+				SeedPopularity: 2000,
+				Editions:       makeArchiveEditions(89100, "The Same Title", 12),
+			},
+			{
+				OLWorkNum:      8902,
+				Title:          "The Same Title",
+				Authors:        []string{"Jane Smith"},
+				SeedPopularity: 1500,
+				Editions:       makeArchiveEditions(89200, "The Same Title", 10),
+			},
+		}, olarchive.WriterOptions{})
+
+		// L1 + L2 matchLocalTitleAuthor must stay Ambiguous.
+		c, st, _, alice, _ := setup(t, Options{DisableRemote: true, OLArchive: arch})
+		_ = checked(st.PutWork(model.Work{Key: "/works/OL8901W", Title: "The Same Title", Authors: []string{"John Smith"}, SeedPopularity: 2000}))(t)
+		_ = checked(st.PutWork(model.Work{Key: "/works/OL8902W", Title: "The Same Title", Authors: []string{"Jane Smith"}, SeedPopularity: 1500}))(t)
+
+		grCSV := csvFixture(t,
+			[]string{"Book Id", "Title", "Author", "ISBN", "ISBN13", "Exclusive Shelf"},
+			[]string{"1", "The Same Title", "John Smith", "", "", "read"},
+		)
+		job := checked(c.RunImport(t.Context(), alice, model.ImportGoodreadsCSV, strings.NewReader(grCSV), nil))(t)
+		_, rows := jobRows(t, st, alice, job.ID)
+		if rows[0].Status != model.ImportRowAmbiguous || rows[0].ResolvedWorkID != 0 {
+			t.Fatalf("John Smith vs Jane Smith L1+L2 = row:%+v, want ImportRowAmbiguous", rows[0])
+		}
+
+		// L2 cold-index pickArchiveColdHit must also stay ambiguous.
+		coldRecs := []olarchive.WorkRecord{
+			{OLWorkNum: 8901, Title: "The Same Title", Authors: []string{"John Smith"}, SeedPopularity: 2000, Editions: makeArchiveEditions(89100, "The Same Title", 12)},
+			{OLWorkNum: 8902, Title: "The Same Title", Authors: []string{"Jane Smith"}, SeedPopularity: 1500, Editions: makeArchiveEditions(89200, "The Same Title", 10)},
+		}
+		if rec, amb := pickArchiveColdHit(coldRecs, "The Same Title", []string{"John Smith"}); !amb || rec.OLWorkNum != 0 {
+			t.Fatalf("pickArchiveColdHit(John Smith vs Jane Smith) = (%+v, %v), want ambiguous", rec, amb)
+		}
+	})
+}

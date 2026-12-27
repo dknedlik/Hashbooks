@@ -227,6 +227,9 @@ func (c *Catalog) archiveWorkToHit(rec olarchive.WorkRecord, edNum uint32, isbn 
 	}
 	if workKey != "" {
 		if local, ok := c.st.FindWorkByKey(workKey); ok {
+			if len(local.Authors) == 0 && len(rec.Authors) > 0 {
+				local.Authors = cleanStrings(rec.Authors)
+			}
 			return SearchHit{Work: local, Edition: edition, EditionCount: len(rec.Editions)}, meta
 		}
 	}
@@ -421,15 +424,16 @@ func (c *Catalog) OverlayWorkMeta(work model.Work, existing model.WorkMeta) mode
 	return out
 }
 
-// EnsureWorkMeta lazily hydrates missing description/subjects/series metadata for
-// a work from L2 olarchive first, falling back to L3 Open Library HTTP only on L2 miss.
+// EnsureWorkMeta lazily hydrates missing description/subjects/series metadata
+// (and missing work authors) for a work from L2 olarchive first, falling back
+// to L3 Open Library HTTP only on L2 miss.
 func (c *Catalog) EnsureWorkMeta(ctx context.Context, workID uint32) (model.WorkMeta, error) {
 	work, ok := c.st.GetWork(workID)
 	if !ok {
 		return model.WorkMeta{}, store.ErrNotFound
 	}
 	meta, haveMeta := c.st.GetWorkMeta(workID)
-	if haveMeta && meta.Description != "" && len(meta.Subjects) > 0 {
+	if haveMeta && meta.Description != "" && len(meta.Subjects) > 0 && len(work.Authors) > 0 {
 		return meta, nil
 	}
 	workKey := model.NormalizeOLWorkKey(work.Key)
@@ -444,8 +448,14 @@ func (c *Catalog) EnsureWorkMeta(ctx context.Context, workID uint32) (model.Work
 			}
 			if found {
 				l2Meta := archiveMetaFromWork(rec)
+				l2Authors := cleanStrings(rec.Authors)
 				c.writeMu.Lock()
 				defer c.writeMu.Unlock()
+				if len(l2Authors) > 0 {
+					if _, err := c.backfillWorkAuthorsLocked(workID, l2Authors); err != nil {
+						return meta, err
+					}
+				}
 				return c.mergeWorkMeta(workID, l2Meta)
 			}
 		}
@@ -460,6 +470,14 @@ func (c *Catalog) EnsureWorkMeta(ctx context.Context, workID uint32) (model.Work
 		}
 		return meta, err
 	}
+	var l3Authors []string
+	if len(work.Authors) == 0 && len(ol.Authors) > 0 {
+		names, err := c.fetchAuthorNames(ctx, ol.Authors)
+		if err != nil {
+			return meta, err
+		}
+		l3Authors = cleanStrings(names)
+	}
 	l3Meta := model.WorkMeta{
 		Subtitle:    model.NormalizeWhitespace(ol.Subtitle),
 		Description: description(ol.Description),
@@ -467,6 +485,11 @@ func (c *Catalog) EnsureWorkMeta(ctx context.Context, workID uint32) (model.Work
 	}
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	if len(l3Authors) > 0 {
+		if _, err := c.backfillWorkAuthorsLocked(workID, l3Authors); err != nil {
+			return meta, err
+		}
+	}
 	return c.mergeWorkMeta(workID, l3Meta)
 }
 

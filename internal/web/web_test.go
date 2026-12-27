@@ -1335,7 +1335,7 @@ func TestImportRematchAndRemoteCandidatePicker(t *testing.T) {
 		t.Fatalf("ReRunImportReview on completed job = %v, want store.ErrConflict", err)
 	}
 
-	// Cover handler: transient error serves non-cached SVG fallback; normal miss serves max-age=300 SVG.
+	// Cover handler: transient error and normal miss both serve no-store SVG fallback on mutable sequential IDs.
 	w, err := st.PutWork(model.Work{Title: "Cover Test", Authors: []string{"Artist"}})
 	if err != nil {
 		t.Fatal(err)
@@ -1351,7 +1351,7 @@ func TestImportRematchAndRemoteCandidatePicker(t *testing.T) {
 	}
 	failCover.Store(false)
 	missRec := env.get(fmt.Sprintf("/covers/edition/%d", ed.ID))
-	if missRec.Code != http.StatusOK || missRec.Header().Get("Cache-Control") != "public, max-age=300" || !strings.Contains(missRec.Header().Get("Content-Type"), "image/svg+xml") {
+	if missRec.Code != http.StatusOK || missRec.Header().Get("Cache-Control") != "no-store" || !strings.Contains(missRec.Header().Get("Content-Type"), "image/svg+xml") {
 		t.Fatalf("normal fallback cover = %d, CC=%q, CT=%q", missRec.Code, missRec.Header().Get("Cache-Control"), missRec.Header().Get("Content-Type"))
 	}
 }

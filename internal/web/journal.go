@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"hashbooks/internal/model"
 	"hashbooks/internal/service"
 	"hashbooks/internal/store"
 )
@@ -25,71 +24,6 @@ func journalHref(year, month int) string {
 	default:
 		return fmt.Sprintf("/journal/%d/%d", year, month)
 	}
-}
-
-func journalDayActive(d service.DayStat) bool {
-	return d.Activity > 0 || d.Pages > 0 || d.AudioMinutes > 0
-}
-
-func journalStreaks(days []service.DayStat, today model.Date) (current, longest int) {
-	if len(days) == 0 {
-		return 0, 0
-	}
-	dateOf := func(d model.Date) (time.Time, bool) {
-		y, m, day := int(d)/10000, int(d/100)%100, int(d)%100
-		if y <= 0 || m < 1 || m > 12 || day < 1 || day > 31 {
-			return time.Time{}, false
-		}
-		return time.Date(y, time.Month(m), day, 0, 0, 0, 0, time.UTC), true
-	}
-	run := 0
-	var prevDate time.Time
-	hasPrev := false
-	todayIdx := -1
-	for i, d := range days {
-		if d.Date == today {
-			todayIdx = i
-		}
-		cur, ok := dateOf(d.Date)
-		if !journalDayActive(d) || !ok {
-			run = 0
-			hasPrev = false
-			continue
-		}
-		if hasPrev && cur.Equal(prevDate.AddDate(0, 0, 1)) {
-			run++
-		} else {
-			run = 1
-		}
-		if run > longest {
-			longest = run
-		}
-		prevDate = cur
-		hasPrev = true
-	}
-	if todayIdx < 0 {
-		return 0, longest
-	}
-	todayTime, ok := dateOf(today)
-	if !ok {
-		return 0, longest
-	}
-	idx := todayIdx
-	expected := todayTime
-	if !journalDayActive(days[idx]) {
-		idx--
-		expected = todayTime.AddDate(0, 0, -1)
-	}
-	for idx >= 0 && journalDayActive(days[idx]) {
-		cur, ok := dateOf(days[idx].Date)
-		if !ok || !cur.Equal(expected) {
-			break
-		}
-		current++
-		expected = expected.AddDate(0, 0, -1)
-		idx--
-	}
-	return current, longest
 }
 
 type journalNavLink struct {
@@ -210,24 +144,16 @@ func (s *Server) renderJournal(w http.ResponseWriter, r *http.Request, year, mon
 
 	books := make([]journalBookCard, 0, len(j.FinishedBooks))
 	for _, b := range j.FinishedBooks {
-		ed := model.Edition{
-			ID:                 b.EditionID,
-			CoverSHA256:        b.CoverSHA256,
-			OpenLibraryCoverID: b.OpenLibraryCoverID,
-		}
 		books = append(books, journalBookCard{
 			JournalBook: b,
 			AuthorsText: strings.Join(b.Authors, ", "),
-			CoverURL:    s.coverURL(ed),
+			CoverURL:    s.coverURLForWorkOrEdition(b.WorkID, b.EditionID, b.CoverSHA256),
 		})
 	}
 
 	var heatmapSVG, goalSVG template.HTML
 	if year > 0 {
-		now := s.now()
-		today := model.Date(now.Year()*10000 + int(now.Month())*100 + now.Day())
-		currentStreak, longestStreak := journalStreaks(j.Days, today)
-		heatmapSVG = RenderHeatmapSVG(j.Days, currentStreak, longestStreak)
+		heatmapSVG = RenderHeatmapSVG(j.Days)
 		if j.GoalProgress != nil {
 			goalSVG = RenderGoalSVG(j.GoalProgress)
 		}

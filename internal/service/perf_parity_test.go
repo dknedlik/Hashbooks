@@ -114,9 +114,41 @@ func refListBooks(t *testing.T, st *store.Store, userID uint32, f service.BooksF
 		}
 		work, _ := st.GetWork(b.WorkID)
 		edition, _ := st.GetEdition(b.EditionID)
+		coverEdID := edition.ID
+		coverSHA := edition.CoverSHA256
+		var eds []model.Edition
+		edsFetched := false
+		if coverEdID == 0 {
+			eds = st.ListEditions(b.WorkID)
+			edsFetched = true
+			if len(eds) > 0 {
+				best := eds[0]
+				for _, ed := range eds {
+					if ed.CoverSHA256 != [32]byte{} {
+						best = ed
+						break
+					}
+					if best.OpenLibraryCoverID == 0 && ed.OpenLibraryCoverID != 0 {
+						best = ed
+					}
+				}
+				coverEdID = best.ID
+				coverSHA = best.CoverSHA256
+			}
+		}
+		dispTitle := service.DisplayTitle(work.Title, edition)
+		if dispTitle == work.Title {
+			if !edsFetched {
+				eds = st.ListEditions(b.WorkID)
+			}
+			dispTitle = service.DisplayTitleForWork(work.Title, edition, eds)
+		}
 		row := service.BookSummary{
 			Work:           work,
 			Edition:        edition,
+			DisplayTitle:   dispTitle,
+			CoverEditionID: coverEdID,
+			CoverSHA256:    coverSHA,
 			UserBook:       b,
 			EffectiveMoods: model.EffectiveMoods(work.Moods, b),
 			EffectivePace:  model.EffectivePace(work.Pace, b),
