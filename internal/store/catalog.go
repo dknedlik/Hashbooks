@@ -43,6 +43,14 @@ var _ [12]byte = [unsafe.Sizeof(mergedAlias{})]byte{}
 func (w workSlot) hasAuthors() bool  { return w.flags&workFlagHasAuthors != 0 }
 func (w workSlot) classified() bool  { return w.flags&workFlagClassified != 0 }
 func (w workSlot) coverLocked() bool { return w.flags&workFlagCoverLocked != 0 }
+func (w workSlot) isScrubbed() bool  { return w.titleLen == 0 }
+
+func isScrubbedWorkRecord(w *model.Work) bool {
+	return w.Key == "" && w.Title == "" && w.Authors == nil && w.Year == 0 &&
+		w.ReadingProfile == 0 && w.ToneMask == 0 && w.GenreThemes == 0 &&
+		w.MedianPages == 0 && w.SeedPopularity == 0 && w.MergedOLKeys == nil &&
+		w.Flags == 0 && w.OwnerUserID == 0
+}
 
 func (w workSlot) modelFlags() uint8 {
 	if w.coverLocked() {
@@ -144,7 +152,11 @@ func (s *Store) PutWork(w model.Work) (model.Work, error) {
 	w.Key = model.CanonicalWorkKey(w.Key)
 	w.Authors = slices.Clone(w.Authors)
 	w.MergedOLKeys = slices.Clone(w.MergedOLKeys)
-	if err := s.put(opWork, &w); err != nil {
+	op := opWork
+	if w.OwnerUserID != 0 {
+		op = opPrivateWork
+	}
+	if err := s.put(op, &w); err != nil {
 		return model.Work{}, err
 	}
 	return w, nil
@@ -157,8 +169,43 @@ func (s *Store) putWork(op byte, w *model.Work, m mutation) error {
 	w.Key = model.CanonicalWorkKey(w.Key)
 	var old workSlot
 	updating := exists(w.ID, len(s.works))
+	if op == opPrivateWork && !updating && m.mode == recovery && m.fromSnapshotV2 && isScrubbedWorkRecord(w) {
+		s.catalogMu.Lock()
+		s.workEdHead = append(s.workEdHead, 0)
+		s.workAliasHead = append(s.workAliasHead, 0)
+		s.referenceEditionID = append(s.referenceEditionID, 0)
+		saveValue(&s.works, w.ID, workSlot{})
+		s.worksCount.Store(int64(len(s.works) - 1))
+		s.applied(m)
+		s.catalogMu.Unlock()
+		return nil
+	}
+	switch op {
+	case opWork:
+		if w.OwnerUserID != 0 {
+			if m.mode == recovery {
+				return ErrCorrupt
+			}
+			return ErrInvalid
+		}
+	case opPrivateWork:
+		if w.OwnerUserID == 0 {
+			if m.mode == recovery {
+				return ErrCorrupt
+			}
+			return ErrInvalid
+		}
+	default:
+		return ErrInvalid
+	}
 	if updating {
 		old = s.works[w.ID]
+		if old.isScrubbed() {
+			return erasedOwnerErr(m)
+		}
+		if w.OwnerUserID != s.workOwners[w.ID] {
+			return ErrInvalid
+		}
 		// Updating an existing work via PutWork preserves existing taxonomy fields;
 		// taxonomy mutations on existing works go strictly through PutClassification.
 		w.ReadingProfile, w.ToneMask, w.GenreThemes = old.readingProfile, old.toneMask, old.genreThemes
@@ -168,28 +215,45 @@ func (s *Store) putWork(op byte, w *model.Work, m mutation) error {
 			w.Flags |= model.WorkFlagCoverLocked
 		}
 	}
+	isLocal := w.OwnerUserID != 0
+	if isLocal {
+		if m.fromSnapshot && !m.fromSnapshotV2 {
+			return ErrCorrupt
+		}
+		if !m.fromSnapshot {
+			if !exists(w.OwnerUserID, len(s.users)) {
+				return ErrNotFound
+			}
+			if s.users[w.OwnerUserID].Erased {
+				return erasedOwnerErr(m)
+			}
+		}
+	}
 	if err := w.Validate(); err != nil {
 		return invalid(err)
 	}
-	// Unified uniqueness namespace: canonical Work.Key + all merged aliases.
-	if w.Key != "" {
-		if id := s.workKeyHash.find(w.Key, s.workKeyBytes); id != 0 && id != w.ID {
-			return ErrConflict
-		}
-		if aid := s.mergedAliasHash.find(w.Key, s.mergedAliasKeyBytes); aid != 0 {
-			owner := s.mergedAliases[aid].targetWorkID
-			if owner != w.ID || w.MergedOLKeys == nil {
+	// Unified uniqueness namespace: canonical Work.Key + all merged aliases
+	// (strictly global L1 works only; user-local works are completely isolated).
+	if !isLocal {
+		if w.Key != "" {
+			if id := s.workKeyHash.find(w.Key, s.workKeyBytes); id != 0 && id != w.ID {
 				return ErrConflict
 			}
-		}
-	}
-	if w.MergedOLKeys != nil {
-		for _, alias := range w.MergedOLKeys {
-			if id := s.workKeyHash.find(alias, s.workKeyBytes); id != 0 && id != w.ID {
-				return ErrConflict
+			if aid := s.mergedAliasHash.find(w.Key, s.mergedAliasKeyBytes); aid != 0 {
+				owner := s.mergedAliases[aid].targetWorkID
+				if owner != w.ID || w.MergedOLKeys == nil {
+					return ErrConflict
+				}
 			}
-			if aid := s.mergedAliasHash.find(alias, s.mergedAliasKeyBytes); aid != 0 && s.mergedAliases[aid].targetWorkID != w.ID {
-				return ErrConflict
+		}
+		if w.MergedOLKeys != nil {
+			for _, alias := range w.MergedOLKeys {
+				if id := s.workKeyHash.find(alias, s.workKeyBytes); id != 0 && id != w.ID {
+					return ErrConflict
+				}
+				if aid := s.mergedAliasHash.find(alias, s.mergedAliasKeyBytes); aid != 0 && s.mergedAliases[aid].targetWorkID != w.ID {
+					return ErrConflict
+				}
 			}
 		}
 	}
@@ -203,13 +267,19 @@ func (s *Store) putWork(op byte, w *model.Work, m mutation) error {
 	if titleChanged {
 		textLen += uint64(len(w.Title))
 	}
-	oldAuthors := s.authorIDs(old)
-	authorsChanged := len(w.Authors) != len(oldAuthors)
-	if !authorsChanged {
-		for i, id := range oldAuthors {
-			if w.Authors[i] != string(s.workAuthorBytes(id)) {
-				authorsChanged = true
-				break
+	var oldAuthors []uint32
+	var authorsChanged bool
+	if isLocal {
+		authorsChanged = !slices.Equal(w.Authors, s.privateWorkAuthors[w.ID])
+	} else {
+		oldAuthors = s.authorIDs(old)
+		authorsChanged = len(w.Authors) != len(oldAuthors)
+		if !authorsChanged {
+			for i, id := range oldAuthors {
+				if w.Authors[i] != string(s.workAuthorBytes(id)) {
+					authorsChanged = true
+					break
+				}
 			}
 		}
 	}
@@ -223,7 +293,7 @@ func (s *Store) putWork(op byte, w *model.Work, m mutation) error {
 		}
 	}
 	// Preserve immutable KeyOverride.ToKey referential integrity across work updates.
-	if updating && len(s.keyOverrides) > 0 && (keyChanged || aliasesChanged) {
+	if !isLocal && updating && len(s.keyOverrides) > 0 && (keyChanged || aliasesChanged) {
 		keyRetained := func(k string) bool {
 			if k == w.Key {
 				return true
@@ -269,7 +339,7 @@ func (s *Store) putWork(op byte, w *model.Work, m mutation) error {
 			return ErrInvalid
 		}
 	}
-	if authorsChanged {
+	if !isLocal && authorsChanged {
 		if uint64(len(s.workAuthors))+uint64(authorSpanSize(len(w.Authors))) > math.MaxUint32 {
 			return ErrInvalid
 		}
@@ -300,7 +370,7 @@ func (s *Store) putWork(op byte, w *model.Work, m mutation) error {
 		if s.encodedMaterializedWorkSize(w, updating) > maxPayload {
 			return fmt.Errorf("%w: record exceeds %d bytes", ErrInvalid, maxPayload)
 		}
-		if titleChanged || authorsChanged {
+		if !isLocal && (titleChanged || authorsChanged) {
 			var extra uint64
 			if titleChanged {
 				extra += uint64(len(w.Title))
@@ -321,7 +391,7 @@ func (s *Store) putWork(op byte, w *model.Work, m mutation) error {
 
 	var previous searchDoc
 	popularityChanged := w.SeedPopularity != old.popularity
-	searchChanged := m.mode != recovery && (titleChanged || authorsChanged || popularityChanged)
+	searchChanged := !isLocal && m.mode != recovery && (titleChanged || authorsChanged || popularityChanged)
 	if searchChanged {
 		s.searchMu.Lock()
 		previous = s.previousSearchDoc(w.ID)
@@ -333,20 +403,35 @@ func (s *Store) putWork(op byte, w *model.Work, m mutation) error {
 	slot.setHasAuthors(w.Authors != nil)
 	slot.setCoverLocked(w.Flags&model.WorkFlagCoverLocked != 0)
 	if keyChanged {
-		if old.keyLen != 0 {
+		if !isLocal && old.keyLen != 0 {
 			s.workKeyHash.remove(string(s.workKeyBytes(w.ID)), s.workKeyBytes)
 			s.workKeyCount--
+		} else if isLocal && old.keyLen != 0 {
+			clear(s.workText[old.keyOff : old.keyOff+old.keyLen])
 		}
 		s.deadWorkText += int(old.keyLen)
 		slot.keyOff, slot.keyLen = uint32(len(s.workText)), uint32(len(w.Key))
 		s.workText = append(s.workText, w.Key...)
 	}
 	if titleChanged {
+		if isLocal && old.titleLen != 0 {
+			clear(s.workText[old.titleOff : old.titleOff+old.titleLen])
+		}
 		s.deadWorkText += int(old.titleLen)
 		slot.titleOff, slot.titleLen = uint32(len(s.workText)), uint32(len(w.Title))
 		s.workText = append(s.workText, w.Title...)
 	}
-	if authorsChanged {
+	if isLocal {
+		slot.authOff, slot.authLen = 0, 0
+		if len(w.Authors) == 0 {
+			delete(s.privateWorkAuthors, w.ID)
+		} else {
+			if s.privateWorkAuthors == nil {
+				s.privateWorkAuthors = make(map[uint32][]string)
+			}
+			s.privateWorkAuthors[w.ID] = slices.Clone(w.Authors)
+		}
+	} else if authorsChanged {
 		s.deadWorkAuthors += authorSpanSize(len(oldAuthors))
 		slot.authOff, slot.authLen = uint32(len(s.workAuthors)), uint16(min(len(w.Authors), math.MaxUint16))
 		if slot.authLen == math.MaxUint16 {
@@ -367,14 +452,24 @@ func (s *Store) putWork(op byte, w *model.Work, m mutation) error {
 		s.workEdHead = append(s.workEdHead, 0)
 		s.workAliasHead = append(s.workAliasHead, 0)
 		s.referenceEditionID = append(s.referenceEditionID, 0)
+		if isLocal {
+			if s.workOwners == nil {
+				s.workOwners = make(map[uint32]uint32)
+			}
+			if s.userOwnedWorks == nil {
+				s.userOwnedWorks = make(map[uint32][]uint32)
+			}
+			s.workOwners[w.ID] = w.OwnerUserID
+			s.userOwnedWorks[w.OwnerUserID] = append(s.userOwnedWorks[w.OwnerUserID], w.ID)
+		}
 	}
 	saveValue(&s.works, w.ID, slot)
 	s.worksCount.Store(int64(len(s.works) - 1))
-	if keyChanged && w.Key != "" {
+	if !isLocal && keyChanged && w.Key != "" {
 		s.workKeyCount++
 		s.workKeyHash = s.workKeyHash.insert(w.ID, w.Key, s.workKeyCount, s.workKeyBytes)
 	}
-	if aliasesChanged {
+	if !isLocal && aliasesChanged {
 		// Backward-shift remove from mergedAliasHash and unlink before invalidating alias slots/arena.
 		for aid := s.workAliasHead[w.ID]; aid != 0; {
 			next := s.mergedAliasNext[aid]
@@ -417,7 +512,7 @@ func (s *Store) putWork(op byte, w *model.Work, m mutation) error {
 		if repack {
 			s.triggerSearchRepack()
 		}
-	} else if m.mode == recovery && (titleChanged || authorsChanged || popularityChanged) {
+	} else if !isLocal && m.mode == recovery && (titleChanged || authorsChanged || popularityChanged) {
 		s.markReplayDirty(w.ID)
 	}
 	return nil
@@ -427,6 +522,13 @@ func (w workSlot) keySpan() textSpan   { return textSpan{w.keyOff, w.keyLen} }
 func (w workSlot) titleSpan() textSpan { return textSpan{w.titleOff, w.titleLen} }
 
 func (s *Store) workKeyBytes(id uint32) []byte {
+	return s.works[id].keySpan().bytes(s.workText)
+}
+
+func (s *Store) globalWorkKeyBytes(id uint32) []byte {
+	if s.works[id].isScrubbed() || s.workOwners[id] != 0 {
+		return nil
+	}
 	return s.works[id].keySpan().bytes(s.workText)
 }
 
@@ -484,17 +586,27 @@ func (s *Store) authorIDs(w workSlot) []uint32 {
 	return s.workAuthors[off : off+n]
 }
 
+// GetWork returns global L1 work id (fail-closed: returns false for private
+// user-local works and scrubbed slots).
 func (s *Store) GetWork(id uint32) (model.Work, bool) {
 	s.catalogMu.RLock()
 	defer s.catalogMu.RUnlock()
-	return s.getWork(id)
+	return s.getWorkForUserLocked(id, 0)
+}
+
+// GetWorkForUser returns work id if it is a global L1 work or owned by viewerID
+// (viewerID == 0 sees global L1 works only).
+func (s *Store) GetWorkForUser(id, viewerID uint32) (model.Work, bool) {
+	s.catalogMu.RLock()
+	defer s.catalogMu.RUnlock()
+	return s.getWorkForUserLocked(id, viewerID)
 }
 
 func (s *Store) FindWorkByKey(key string) (model.Work, bool) {
 	key = model.CanonicalWorkKey(key)
 	s.catalogMu.RLock()
 	defer s.catalogMu.RUnlock()
-	return s.getWork(s.workKeyHash.find(key, s.workKeyBytes))
+	return s.getWorkForUserLocked(s.workKeyHash.find(key, s.workKeyBytes), 0)
 }
 
 func (s *Store) FindWorkByKeyOrAlias(key string) (model.Work, bool) {
@@ -505,19 +617,35 @@ func (s *Store) FindWorkByKeyOrAlias(key string) (model.Work, bool) {
 	s.catalogMu.RLock()
 	defer s.catalogMu.RUnlock()
 	if id := s.workKeyHash.find(key, s.workKeyBytes); id != 0 {
-		return s.getWork(id)
+		return s.getWorkForUserLocked(id, 0)
 	}
 	if aid := s.mergedAliasHash.find(key, s.mergedAliasKeyBytes); aid != 0 {
-		return s.getWork(s.mergedAliases[aid].targetWorkID)
+		return s.getWorkForUserLocked(s.mergedAliases[aid].targetWorkID, 0)
 	}
 	return model.Work{}, false
 }
 
-func (s *Store) getWork(id uint32) (model.Work, bool) {
+func (s *Store) getWorkForUserLocked(id, viewerID uint32) (model.Work, bool) {
+	if !exists(id, len(s.works)) || s.works[id].isScrubbed() {
+		return model.Work{}, false
+	}
+	if owner := s.workOwners[id]; owner != 0 && (viewerID == 0 || owner != viewerID) {
+		return model.Work{}, false
+	}
+	return s.getWorkLocked(id)
+}
+
+// getWorkLocked is unrestricted and internal-only (used for snapshots/WAL/verify
+// and behind visibility checks in getWorkForUserLocked).
+func (s *Store) getWorkLocked(id uint32) (model.Work, bool) {
 	if !exists(id, len(s.works)) {
 		return model.Work{}, false
 	}
 	slot := s.works[id]
+	if slot.isScrubbed() {
+		return model.Work{}, false
+	}
+	owner := s.workOwners[id]
 	w := model.Work{
 		ID:             id,
 		Key:            string(s.workKeyBytes(id)),
@@ -530,12 +658,21 @@ func (s *Store) getWork(id uint32) (model.Work, bool) {
 		SeedPopularity: slot.popularity,
 		MergedOLKeys:   s.workAliasStrings(id),
 		Flags:          slot.modelFlags(),
+		OwnerUserID:    owner,
 	}
 	if slot.hasAuthors() {
-		ids := s.authorIDs(slot)
-		w.Authors = make([]string, len(ids))
-		for i, id := range ids {
-			w.Authors[i] = string(s.workAuthorBytes(id))
+		if owner != 0 {
+			if priv := s.privateWorkAuthors[id]; len(priv) > 0 {
+				w.Authors = slices.Clone(priv)
+			} else {
+				w.Authors = []string{}
+			}
+		} else {
+			ids := s.authorIDs(slot)
+			w.Authors = make([]string, len(ids))
+			for i, aid := range ids {
+				w.Authors[i] = string(s.workAuthorBytes(aid))
+			}
 		}
 	}
 	return w, true
@@ -549,11 +686,18 @@ func (s *Store) repackWorkArenas() {
 	authors := make([]uint32, 0, len(s.workAuthors)-s.deadWorkAuthors)
 	for i := 1; i < len(s.works); i++ {
 		slot := &s.works[i]
+		if slot.isScrubbed() {
+			continue
+		}
 		key, title := s.workKeyBytes(uint32(i)), s.workTitleBytes(uint32(i))
 		slot.keyOff = uint32(len(text))
 		text = append(text, key...)
 		slot.titleOff = uint32(len(text))
 		text = append(text, title...)
+		if s.workOwners[uint32(i)] != 0 {
+			slot.authOff, slot.authLen = 0, 0
+			continue
+		}
 		off, size := slot.authOff, authorSpanSize(len(s.authorIDs(*slot)))
 		slot.authOff = uint32(len(authors))
 		authors = append(authors, s.workAuthors[off:off+uint32(size)]...)

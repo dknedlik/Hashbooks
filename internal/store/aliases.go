@@ -439,6 +439,9 @@ func (s *Store) verifyISBNAliasEditionOwnershipLocked() error {
 	}
 	for i, e := range s.editions[1:] {
 		eid := uint32(i + 1)
+		if e.isScrubbed() || s.editionOwners[eid] != 0 {
+			continue
+		}
 		if isbn13 := string(s.editionBytes(eid, edISBN13)); isbn13 != "" {
 			if _, aliasWork, conflict := s.checkISBNStringAliasConflictLocked(e.workID, isbn13); conflict {
 				return invariant("edition %d ISBN13 %q conflicts with isbn_alias for work %d (edition work %d)", eid, isbn13, aliasWork, e.workID)
@@ -448,6 +451,29 @@ func (s *Store) verifyISBNAliasEditionOwnershipLocked() error {
 			if _, aliasWork, conflict := s.checkISBNStringAliasConflictLocked(e.workID, isbn10); conflict {
 				return invariant("edition %d ISBN10 %q conflicts with isbn_alias for work %d (edition work %d)", eid, isbn10, aliasWork, e.workID)
 			}
+		}
+	}
+	return nil
+}
+
+// verifyAliasAndOverrideTargetsLocked verifies during normal snapshot load (and
+// full invariant checks) that every isbn_alias, title_alias, and key_override
+// targets an existing, non-scrubbed, global L1 work.
+func (s *Store) verifyAliasAndOverrideTargetsLocked() error {
+	for i, e := range s.isbnAliases {
+		if !exists(e.workID, len(s.works)) || s.works[e.workID].isScrubbed() || s.workOwners[e.workID] != 0 {
+			return invariant("isbn_alias %d references unknown, scrubbed, or user-local work %d", i, e.workID)
+		}
+	}
+	for idx := 1; idx < len(s.titleAliases); idx++ {
+		e := s.titleAliases[idx]
+		if !exists(e.workID, len(s.works)) || s.works[e.workID].isScrubbed() || s.workOwners[e.workID] != 0 {
+			return invariant("title_alias %d references unknown, scrubbed, or user-local work %d", idx, e.workID)
+		}
+	}
+	for i, ov := range s.keyOverrides {
+		if !s.workKeyExistsLocked(ov.ToKey) {
+			return invariant("key_override %d ToKey %q does not resolve to an existing global work", i, ov.ToKey)
 		}
 	}
 	return nil
@@ -463,8 +489,8 @@ func (s *Store) verifyAliasesAndOverridesLocked() error {
 		if i > 0 && e.isbn13 <= prevISBN {
 			return invariant("isbn_alias %d (%d) is not strictly greater than previous (%d)", i, e.isbn13, prevISBN)
 		}
-		if !exists(e.workID, len(s.works)) {
-			return invariant("isbn_alias %d references unknown work %d", i, e.workID)
+		if !exists(e.workID, len(s.works)) || s.works[e.workID].isScrubbed() || s.workOwners[e.workID] != 0 {
+			return invariant("isbn_alias %d references unknown, scrubbed, or user-local work %d", i, e.workID)
 		}
 		prevISBN = e.isbn13
 	}
@@ -489,8 +515,8 @@ func (s *Store) verifyAliasesAndOverridesLocked() error {
 			}
 			for idx := 1; idx < len(s.titleAliases); idx++ {
 				e := s.titleAliases[idx]
-				if !exists(e.workID, len(s.works)) {
-					return invariant("title_alias %d references unknown work %d", idx, e.workID)
+				if !exists(e.workID, len(s.works)) || s.works[e.workID].isScrubbed() || s.workOwners[e.workID] != 0 {
+					return invariant("title_alias %d references unknown, scrubbed, or user-local work %d", idx, e.workID)
 				}
 				if !e.kind.Valid() {
 					return invariant("title_alias %d has invalid kind %d", idx, e.kind)

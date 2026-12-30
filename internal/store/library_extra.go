@@ -630,7 +630,7 @@ func (s *Store) putImportRow(v *model.ImportRow, m mutation, stage *batchStage) 
 		return invalid(err)
 	}
 	if v.ResolvedWorkID != 0 {
-		if err := s.checkWorkEdition(v.ResolvedWorkID, v.ResolvedEditionID); err != nil {
+		if err := s.checkWorkEditionForUser(v.UserID, v.ResolvedWorkID, v.ResolvedEditionID); err != nil {
 			return err
 		}
 	}

@@ -73,6 +73,9 @@ func (s *Store) rebuildSearch() error {
 		var firstErr error
 		for i := start; i < end && firstErr == nil; i++ {
 			id := uint32(i + 1)
+			if s.works[id].isScrubbed() || s.workOwners[id] != 0 {
+				continue
+			}
 			emit := func(term []byte) {
 				if firstErr != nil || len(term) > math.MaxUint16 {
 					return
@@ -183,7 +186,7 @@ func (s *Store) buildHighDF(x, prev *searchIndex, lockCatalog bool) error {
 			hits := heap[:0]
 			var checkCached, cachedMiss bool
 			offer := func(id uint32) {
-				if id == 0 || !exists(id, len(s.works)) {
+				if id == 0 || !exists(id, len(s.works)) || s.works[id].isScrubbed() || s.workOwners[id] != 0 {
 					if checkCached {
 						cachedMiss = true
 					}

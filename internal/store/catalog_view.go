@@ -61,9 +61,9 @@ func (s *Store) ViewCatalog(fn func(CatalogView)) {
 	fn(CatalogView{s: s})
 }
 
-// WorkNumeric returns the numeric fields of work id with zero heap allocations.
+// WorkNumeric returns the numeric fields of global L1 work id with zero heap allocations.
 func (cv CatalogView) WorkNumeric(id uint32) (WorkNumericInfo, bool) {
-	if !exists(id, len(cv.s.works)) {
+	if !cv.WorkVisibleTo(id, 0) {
 		return WorkNumericInfo{}, false
 	}
 	slot := cv.s.works[id]
@@ -77,9 +77,9 @@ func (cv CatalogView) WorkNumeric(id uint32) (WorkNumericInfo, bool) {
 	}, true
 }
 
-// EditionNumeric returns the numeric fields of edition id with zero heap allocations.
+// EditionNumeric returns the numeric fields of global L1 edition id with zero heap allocations.
 func (cv CatalogView) EditionNumeric(id uint32) (EditionNumericInfo, bool) {
-	if !exists(id, len(cv.s.editions)) {
+	if !cv.EditionVisibleTo(id, 0) {
 		return EditionNumericInfo{}, false
 	}
 	e := cv.s.editions[id]
@@ -92,35 +92,66 @@ func (cv CatalogView) EditionNumeric(id uint32) (EditionNumericInfo, bool) {
 	}, true
 }
 
-// IsWorkCoverLocked reports whether workID exists and has WorkFlagCoverLocked set.
+// WorkVisibleTo reports whether workID exists, is not scrubbed, and is visible
+// to userID (global L1 work or owned by userID). Zero heap allocations.
+func (cv CatalogView) WorkVisibleTo(workID, userID uint32) bool {
+	if !exists(workID, len(cv.s.works)) || cv.s.works[workID].isScrubbed() {
+		return false
+	}
+	owner := cv.s.workOwners[workID]
+	return owner == 0 || (userID != 0 && owner == userID)
+}
+
+// EditionVisibleTo reports whether editionID exists, is not scrubbed, and both
+// the edition and its parent work are visible to userID. Zero heap allocations.
+func (cv CatalogView) EditionVisibleTo(editionID, userID uint32) bool {
+	if !exists(editionID, len(cv.s.editions)) || cv.s.editions[editionID].isScrubbed() {
+		return false
+	}
+	e := cv.s.editions[editionID]
+	if !cv.WorkVisibleTo(e.workID, userID) {
+		return false
+	}
+	owner := cv.s.editionOwners[editionID]
+	return owner == 0 || (userID != 0 && owner == userID)
+}
+
+// IsWorkCoverLocked reports whether global L1 workID exists and has WorkFlagCoverLocked set.
 // Zero heap allocations.
 func (cv CatalogView) IsWorkCoverLocked(workID uint32) bool {
-	if !exists(workID, len(cv.s.works)) {
+	if !cv.WorkVisibleTo(workID, 0) {
 		return false
 	}
 	return cv.s.works[workID].coverLocked()
 }
 
-// ReferenceEditionID returns the reference edition ID for workID, or 0 if none.
+// ReferenceEditionID returns the reference edition ID for global L1 workID, or 0 if none.
 // Zero heap allocations.
 func (cv CatalogView) ReferenceEditionID(workID uint32) uint32 {
-	if !exists(workID, len(cv.s.referenceEditionID)) {
+	return cv.ReferenceEditionIDForUser(workID, 0)
+}
+
+// ReferenceEditionIDForUser returns the reference edition ID for workID if
+// workID is visible to viewerID (viewerID == 0 sees global L1 only).
+// Zero heap allocations.
+func (cv CatalogView) ReferenceEditionIDForUser(workID, viewerID uint32) uint32 {
+	if !cv.WorkVisibleTo(workID, viewerID) {
 		return 0
 	}
 	return cv.s.referenceEditionID[workID]
 }
 
-// EditionFlags returns the persisted model.Edition.Flags bitmask for editionID,
-// or 0 if editionID does not exist. Zero heap allocations.
+// EditionFlags returns the persisted model.Edition.Flags bitmask for global L1
+// editionID, or 0 if editionID does not exist or is private. Zero heap allocations.
 func (cv CatalogView) EditionFlags(editionID uint32) uint8 {
-	if !exists(editionID, len(cv.s.editions)) {
+	if !cv.EditionVisibleTo(editionID, 0) {
 		return 0
 	}
 	return cv.s.editions[editionID].flags
 }
 
-func (cv CatalogView) resolveEffectiveEdition(workID, editionID uint32) (resolvedID, refID uint32, ed editionSlot, inheritDelta bool, ok bool) {
-	if !exists(workID, len(cv.s.works)) {
+func (cv CatalogView) resolveEffectiveEditionForUser(workID, editionID, viewerID uint32) (resolvedID, refID uint32, ed editionSlot, inheritDelta bool, ok bool) {
+	if !cv.WorkVisibleTo(workID, viewerID) {
 		return 0, 0, editionSlot{}, false, false
 	}
 	refID = cv.s.referenceEditionID[workID]
@@ -128,17 +159,19 @@ func (cv CatalogView) resolveEffectiveEdition(workID, editionID uint32) (resolve
 	if resolvedID == 0 {
 		resolvedID = refID
 	}
-	if !exists(resolvedID, len(cv.s.editions)) {
+	if !cv.EditionVisibleTo(resolvedID, viewerID) {
 		return 0, 0, editionSlot{}, false, false
 	}
 	ed = cv.s.editions[resolvedID]
 	if ed.workID != workID {
 		return 0, 0, editionSlot{}, false, false
 	}
+	// A user-local EditionFlagDelta on a global work still inherits missing fields
+	// from the global work's ReferenceEdition (visible to viewerID).
 	inheritDelta = ed.flags&model.EditionFlagDelta != 0 &&
 		ed.flags&model.EditionFlagReference == 0 &&
 		refID != 0 && refID != resolvedID &&
-		exists(refID, len(cv.s.editions))
+		cv.EditionVisibleTo(refID, viewerID)
 	return resolvedID, refID, ed, inheritDelta, true
 }
 
@@ -171,7 +204,7 @@ func (cv CatalogView) effectiveNumericFromResolved(resolvedID, refID uint32, ed 
 }
 
 // EffectiveEditionNumeric returns an allocation-free read-only projection of
-// the effective numeric and cover fields for (workID, editionID).
+// the effective numeric and cover fields for global L1 (workID, editionID).
 //
 // Resolution and inheritance rules (shared with EffectiveEdition):
 //   - If editionID == 0, resolves to ReferenceEditionID(workID) if nonzero.
@@ -181,16 +214,23 @@ func (cv CatalogView) effectiveNumericFromResolved(resolvedID, refID uint32, ed 
 //   - PageCount is inherited ONLY when PageCount == 0 and Format != FormatAudiobook.
 //   - AudioSeconds, PublishYear, Abridged, Format, and Flags are NEVER inherited.
 func (cv CatalogView) EffectiveEditionNumeric(workID, editionID uint32) (EffectiveEditionNumericInfo, bool) {
-	resolvedID, refID, ed, inheritDelta, ok := cv.resolveEffectiveEdition(workID, editionID)
+	return cv.EffectiveEditionNumericForUser(workID, editionID, 0)
+}
+
+// EffectiveEditionNumericForUser returns an allocation-free read-only
+// projection of the effective numeric and cover fields for (workID, editionID)
+// visible to viewerID (viewerID == 0 sees global L1 only).
+func (cv CatalogView) EffectiveEditionNumericForUser(workID, editionID, viewerID uint32) (EffectiveEditionNumericInfo, bool) {
+	resolvedID, refID, ed, inheritDelta, ok := cv.resolveEffectiveEditionForUser(workID, editionID, viewerID)
 	if !ok {
 		return EffectiveEditionNumericInfo{}, false
 	}
 	return cv.effectiveNumericFromResolved(resolvedID, refID, ed, inheritDelta), true
 }
 
-// EffectiveEdition returns a full read-only projected model.Edition for
-// (workID, editionID) using the same resolution and delta-inheritance rules as
-// EffectiveEditionNumeric, plus Title inheritance when the delta edition's
+// EffectiveEdition returns a full read-only projected model.Edition for global
+// L1 (workID, editionID) using the same resolution and delta-inheritance rules
+// as EffectiveEditionNumeric, plus Title inheritance when the delta edition's
 // Title is empty.
 //
 // Identifiers (ISBN13, ISBN10, ASIN, OpenLibraryKey, GoodreadsID), AudioSeconds,
@@ -199,12 +239,18 @@ func (cv CatalogView) EffectiveEditionNumeric(workID, editionID uint32) (Effecti
 // IMPORTANT: The returned model.Edition is a read-only projection and MUST NEVER
 // be written back via Store.PutEdition.
 func (cv CatalogView) EffectiveEdition(workID, editionID uint32) (model.Edition, bool) {
-	resolvedID, refID, ed, inheritDelta, ok := cv.resolveEffectiveEdition(workID, editionID)
+	return cv.EffectiveEditionForUser(workID, editionID, 0)
+}
+
+// EffectiveEditionForUser returns a full read-only projected model.Edition for
+// (workID, editionID) visible to viewerID (viewerID == 0 sees global L1 only).
+func (cv CatalogView) EffectiveEditionForUser(workID, editionID, viewerID uint32) (model.Edition, bool) {
+	resolvedID, refID, ed, inheritDelta, ok := cv.resolveEffectiveEditionForUser(workID, editionID, viewerID)
 	if !ok {
 		return model.Edition{}, false
 	}
 	num := cv.effectiveNumericFromResolved(resolvedID, refID, ed, inheritDelta)
-	out, ok := cv.s.getEdition(resolvedID)
+	out, ok := cv.s.getEditionLocked(resolvedID)
 	if !ok {
 		return model.Edition{}, false
 	}
@@ -327,29 +373,32 @@ func (cv CatalogView) KeyOverrideCount() int {
 	return len(cv.s.keyOverrides)
 }
 
-// EditionLanguageEqualsFold reports whether editionID's Language matches lang
+// EditionLanguageEqualsFold reports whether global L1 editionID's Language matches lang
 // under strings.EqualFold. Zero heap allocations.
 func (cv CatalogView) EditionLanguageEqualsFold(editionID uint32, lang string) bool {
-	if !exists(editionID, len(cv.s.editions)) {
+	if !cv.EditionVisibleTo(editionID, 0) {
 		return false
 	}
 	return equalFoldBytesToString(cv.s.editionBytes(editionID, edLanguage), lang)
 }
 
-// EditionLanguageBytes returns the borrowed arena slice for editionID's Language.
+// EditionLanguageBytes returns the borrowed arena slice for global L1 editionID's Language.
 // Valid ONLY for the duration of the ViewCatalog callback; callers must never
 // retain or mutate the returned slice.
 func (cv CatalogView) EditionLanguageBytes(editionID uint32) []byte {
-	if !exists(editionID, len(cv.s.editions)) {
+	if !cv.EditionVisibleTo(editionID, 0) {
 		return nil
 	}
 	b := cv.s.editionBytes(editionID, edLanguage)
 	return b[:len(b):len(b)]
 }
 
-// WorkMetaSeries returns SeriesName and SeriesPosition for work id without
+// WorkMetaSeries returns SeriesName and SeriesPosition for global L1 work id without
 // cloning Subjects, Themes, or ContentWarnings (zero heap allocations).
 func (cv CatalogView) WorkMetaSeries(id uint32) (seriesName, seriesPos string, ok bool) {
+	if !cv.WorkVisibleTo(id, 0) {
+		return "", "", false
+	}
 	meta, ok := cv.s.workMeta[id]
 	if !ok {
 		return "", "", false
@@ -358,19 +407,19 @@ func (cv CatalogView) WorkMetaSeries(id uint32) (seriesName, seriesPos string, o
 }
 
 // WorkTitleContainsFold reports whether strings.Contains(strings.ToLower(work.Title), lowerNeedle)
-// is true, without allocating when both title and needle are pure ASCII.
+// is true for global L1 work id, without allocating when both title and needle are pure ASCII.
 func (cv CatalogView) WorkTitleContainsFold(id uint32, lowerNeedle string) bool {
-	if !exists(id, len(cv.s.works)) {
+	if !cv.WorkVisibleTo(id, 0) {
 		return false
 	}
 	return containsFoldBytes(cv.s.workTitleBytes(id), lowerNeedle)
 }
 
-// WorkAnyAuthorContainsFold reports whether any author of work id satisfies
+// WorkAnyAuthorContainsFold reports whether any author of global L1 work id satisfies
 // strings.Contains(strings.ToLower(author), lowerNeedle), without allocating
 // when author bytes and needle are pure ASCII.
 func (cv CatalogView) WorkAnyAuthorContainsFold(id uint32, lowerNeedle string) bool {
-	if !exists(id, len(cv.s.works)) {
+	if !cv.WorkVisibleTo(id, 0) {
 		return false
 	}
 	for _, aid := range cv.s.authorIDs(cv.s.works[id]) {
@@ -382,33 +431,33 @@ func (cv CatalogView) WorkAnyAuthorContainsFold(id uint32, lowerNeedle string) b
 }
 
 // EditionTitleContainsFold reports whether strings.Contains(strings.ToLower(edition.Title), lowerNeedle)
-// is true, without allocating when both title and needle are pure ASCII.
+// is true for global L1 edition id, without allocating when both title and needle are pure ASCII.
 func (cv CatalogView) EditionTitleContainsFold(id uint32, lowerNeedle string) bool {
-	if !exists(id, len(cv.s.editions)) {
+	if !cv.EditionVisibleTo(id, 0) {
 		return false
 	}
 	return containsFoldBytes(cv.s.editionBytes(id, edTitle), lowerNeedle)
 }
 
 // CompareWorkTitleFold returns cmp.Compare(strings.ToLower(titleA), strings.ToLower(titleB)),
-// treating non-existent IDs as empty titles. Zero heap allocations on pure-ASCII titles.
+// treating non-existent or private IDs as empty titles. Zero heap allocations on pure-ASCII titles.
 func (cv CatalogView) CompareWorkTitleFold(idA, idB uint32) int {
 	var a, b []byte
-	if exists(idA, len(cv.s.works)) {
+	if cv.WorkVisibleTo(idA, 0) {
 		a = cv.s.workTitleBytes(idA)
 	}
-	if exists(idB, len(cv.s.works)) {
+	if cv.WorkVisibleTo(idB, 0) {
 		b = cv.s.workTitleBytes(idB)
 	}
 	return compareFoldBytes(a, b)
 }
 
-// WorkTitleLowerIfNonASCII returns "" (zero allocations) when the work's title
-// is pure ASCII (or missing), and strings.ToLower(title) when it contains any
+// WorkTitleLowerIfNonASCII returns "" (zero allocations) when global L1 work's title
+// is pure ASCII (or missing/private), and strings.ToLower(title) when it contains any
 // non-ASCII byte. Pair with CompareWorkTitlePrelowered to avoid O(N log N)
 // Unicode lowercasing inside sort comparators.
 func (cv CatalogView) WorkTitleLowerIfNonASCII(id uint32) string {
-	if !exists(id, len(cv.s.works)) {
+	if !cv.WorkVisibleTo(id, 0) {
 		return ""
 	}
 	raw := cv.s.workTitleBytes(id)
@@ -420,7 +469,7 @@ func (cv CatalogView) WorkTitleLowerIfNonASCII(id uint32) string {
 	return ""
 }
 
-// CompareWorkTitlePrelowered compares two works identically to CompareWorkTitleFold
+// CompareWorkTitlePrelowered compares two global L1 works identically to CompareWorkTitleFold
 // with zero allocations during sort comparisons, using pre-lowered keys for any
 // non-ASCII title returned by WorkTitleLowerIfNonASCII.
 func (cv CatalogView) CompareWorkTitlePrelowered(idA uint32, lowerA string, idB uint32, lowerB string) int {
@@ -429,23 +478,23 @@ func (cv CatalogView) CompareWorkTitlePrelowered(idA uint32, lowerA string, idB 
 	}
 	if lowerA == "" && lowerB == "" {
 		var a, b []byte
-		if exists(idA, len(cv.s.works)) {
+		if cv.WorkVisibleTo(idA, 0) {
 			a = cv.s.workTitleBytes(idA)
 		}
-		if exists(idB, len(cv.s.works)) {
+		if cv.WorkVisibleTo(idB, 0) {
 			b = cv.s.workTitleBytes(idB)
 		}
 		return compareASCIILowerBytes(a, b)
 	}
 	if lowerA == "" {
 		var a []byte
-		if exists(idA, len(cv.s.works)) {
+		if cv.WorkVisibleTo(idA, 0) {
 			a = cv.s.workTitleBytes(idA)
 		}
 		return compareASCIILowerToString(a, lowerB)
 	}
 	var b []byte
-	if exists(idB, len(cv.s.works)) {
+	if cv.WorkVisibleTo(idB, 0) {
 		b = cv.s.workTitleBytes(idB)
 	}
 	return -compareASCIILowerToString(b, lowerA)
@@ -480,7 +529,7 @@ func compareASCIILowerToString(a []byte, lowerB string) int {
 }
 
 func (cv CatalogView) primaryAuthorID(workID uint32) (uint32, bool) {
-	if !exists(workID, len(cv.s.works)) {
+	if !cv.WorkVisibleTo(workID, 0) {
 		return 0, false
 	}
 	slot := cv.s.works[workID]
@@ -755,7 +804,7 @@ func splitAuthorSortKey(raw []byte) (primary, secondary []byte) {
 // WorksShareAuthorFold reports whether works idA and idB share at least one
 // author under strings.EqualFold. Zero heap allocations.
 func (cv CatalogView) WorksShareAuthorFold(idA, idB uint32) bool {
-	if !exists(idA, len(cv.s.works)) || !exists(idB, len(cv.s.works)) {
+	if !cv.WorkVisibleTo(idA, 0) || !cv.WorkVisibleTo(idB, 0) {
 		return false
 	}
 	idsA := cv.s.authorIDs(cv.s.works[idA])
@@ -778,27 +827,46 @@ func (cv CatalogView) WorksShareAuthorFold(idA, idB uint32) bool {
 	return false
 }
 
-// GetWork returns the materialized work for id under the already-held catalogMu.RLock().
+// GetWork returns the materialized global L1 work for id under catalogMu.RLock()
+// (fail-closed: returns false for private user-local works and scrubbed slots).
 func (cv CatalogView) GetWork(id uint32) (model.Work, bool) {
-	return cv.s.getWork(id)
+	return cv.s.getWorkForUserLocked(id, 0)
 }
 
-// GetEdition returns the materialized edition for id under the already-held catalogMu.RLock().
+// GetWorkForUser returns the materialized work for id visible to viewerID under
+// catalogMu.RLock() (viewerID == 0 sees global L1 only).
+func (cv CatalogView) GetWorkForUser(id, viewerID uint32) (model.Work, bool) {
+	return cv.s.getWorkForUserLocked(id, viewerID)
+}
+
+// GetEdition returns the materialized global L1 edition for id under catalogMu.RLock()
+// (fail-closed: returns false for private user-local editions and scrubbed slots).
 func (cv CatalogView) GetEdition(id uint32) (model.Edition, bool) {
-	return cv.s.getEdition(id)
+	return cv.s.getEditionForUserLocked(id, 0)
 }
 
-// ListEditions returns materialized editions for workID under the already-held
-// catalogMu.RLock(), in the same order as Store.ListEditions. It never acquires
-// slot.mu or searchMu and returns copies with no arena-backed slices.
+// GetEditionForUser returns the materialized edition for id visible to viewerID
+// under catalogMu.RLock() (viewerID == 0 sees global L1 only).
+func (cv CatalogView) GetEditionForUser(id, viewerID uint32) (model.Edition, bool) {
+	return cv.s.getEditionForUserLocked(id, viewerID)
+}
+
+// ListEditions returns materialized global L1 editions for global L1 workID
+// under catalogMu.RLock(), in the same order as Store.ListEditions.
 func (cv CatalogView) ListEditions(workID uint32) []model.Edition {
-	return cv.s.listEditions(workID)
+	return cv.s.listEditionsForUserLocked(workID, 0)
 }
 
-// EditionHasContributorFold reports whether editionID has a contributor whose
+// ListEditionsForUser returns materialized editions for workID visible to
+// viewerID under catalogMu.RLock() (viewerID == 0 sees global L1 only).
+func (cv CatalogView) ListEditionsForUser(workID, viewerID uint32) []model.Edition {
+	return cv.s.listEditionsForUserLocked(workID, viewerID)
+}
+
+// EditionHasContributorFold reports whether global L1 editionID has a contributor whose
 // Role and Name match role and name under strings.EqualFold. Zero heap allocations.
 func (cv CatalogView) EditionHasContributorFold(editionID uint32, role, name string) bool {
-	if !exists(editionID, len(cv.s.editions)) {
+	if !cv.EditionVisibleTo(editionID, 0) {
 		return false
 	}
 	for _, c := range cv.s.editionContribs[editionID] {
@@ -809,11 +877,11 @@ func (cv CatalogView) EditionHasContributorFold(editionID uint32, role, name str
 	return false
 }
 
-// EditionAnyContributorContainsFold reports whether editionID has any
+// EditionAnyContributorContainsFold reports whether global L1 editionID has any
 // contributor whose Name satisfies strings.Contains(strings.ToLower(name), needleLower),
 // without allocating when contributor names are pure ASCII and <= 256 bytes.
 func (cv CatalogView) EditionAnyContributorContainsFold(editionID uint32, needleLower string) bool {
-	if !exists(editionID, len(cv.s.editions)) {
+	if !cv.EditionVisibleTo(editionID, 0) {
 		return false
 	}
 	for _, c := range cv.s.editionContribs[editionID] {

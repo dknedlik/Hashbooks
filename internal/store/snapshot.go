@@ -203,17 +203,22 @@ func (s *Store) compactLocked(now int64, verified map[userGenKey]struct{}) (snap
 		}
 
 		walCutOffset = s.walEnd
+		var nextSubID uint32
+		if s.nextSubmissionID > 1 {
+			nextSubID = s.nextSubmissionID
+		}
 		gseq = globalSeqRecord{
-			maxBookID:    s.maxBookID,
-			maxReadID:    s.maxReadID,
-			maxLogID:     s.maxLogID,
-			maxJobID:     s.maxJobID,
-			lastGen:      s.lastGen.Load(),
-			erasedBooks:  s.erasedBooks,
-			erasedReads:  s.erasedReads,
-			erasedLogs:   s.erasedLogs,
-			erasedJobs:   s.erasedJobs,
-			shareLinkSeq: s.shareLinkSeq,
+			maxBookID:        s.maxBookID,
+			maxReadID:        s.maxReadID,
+			maxLogID:         s.maxLogID,
+			maxJobID:         s.maxJobID,
+			lastGen:          s.lastGen.Load(),
+			erasedBooks:      s.erasedBooks,
+			erasedReads:      s.erasedReads,
+			erasedLogs:       s.erasedLogs,
+			erasedJobs:       s.erasedJobs,
+			shareLinkSeq:     s.shareLinkSeq,
+			nextSubmissionID: nextSubID,
 		}
 		snapWorks = uint32(len(s.works) - 1)
 		snapEditions = uint32(len(s.editions) - 1)
@@ -807,29 +812,47 @@ func (s *Store) writeOrderedJobs(w *snapshotWriter) error {
 }
 
 type snapshotWriter struct {
-	buf     *bufio.Writer
-	sum     hash.Hash32
-	scratch []byte
-	err     error
+	buf          *bufio.Writer
+	sum          hash.Hash32
+	scratch      []byte
+	err          error
+	clearNext    bool
+	wrotePrivate bool
 }
 
 func (w *snapshotWriter) record(kind byte, value any) {
+	priv := w.clearNext || kind == opPrivateWork || kind == opPrivateEdition || kind == opCatalogSubmission
+	w.clearNext = false
 	if w.err != nil {
 		return
 	}
-	p, err := encode(append(w.scratch[:0], make([]byte, recHeader)...), value)
+	if priv {
+		w.wrotePrivate = true
+	}
+	p, err := encodeOp(append(w.scratch[:0], make([]byte, recHeader)...), kind, value)
 	if err != nil {
+		if priv && cap(p) > 0 {
+			clear(p[:cap(p)])
+		}
+		w.scratch = p[:0]
 		w.err = err
 		return
 	}
 	if len(p)-recHeader > maxPayload {
+		if priv && cap(p) > 0 {
+			clear(p[:cap(p)])
+		}
+		w.scratch = p[:0]
 		w.err = ErrInvalid
 		return
 	}
-	w.scratch = p[:0]
 	p[0] = kind
 	byteOrder.PutUint32(p[1:recHeader], uint32(len(p)-recHeader))
 	w.write(p)
+	if priv && cap(p) > 0 {
+		clear(p[:cap(p)])
+	}
+	w.scratch = p[:0]
 }
 
 func (w *snapshotWriter) rawRecord(kind byte, payload []byte) {
@@ -863,17 +886,22 @@ func (s *Store) writeSnapshotV2(f *os.File, now int64, manifest []userGenDesc) e
 	if err := s.validateManifestForPublish(manifest, snapLSN); err != nil {
 		return err
 	}
+	var nextSubID uint32
+	if s.nextSubmissionID > 1 {
+		nextSubID = s.nextSubmissionID
+	}
 	gseq := globalSeqRecord{
-		maxBookID:    s.maxBookID,
-		maxReadID:    s.maxReadID,
-		maxLogID:     s.maxLogID,
-		maxJobID:     s.maxJobID,
-		lastGen:      s.lastGen.Load(),
-		erasedBooks:  s.erasedBooks,
-		erasedReads:  s.erasedReads,
-		erasedLogs:   s.erasedLogs,
-		erasedJobs:   s.erasedJobs,
-		shareLinkSeq: s.shareLinkSeq,
+		maxBookID:        s.maxBookID,
+		maxReadID:        s.maxReadID,
+		maxLogID:         s.maxLogID,
+		maxJobID:         s.maxJobID,
+		lastGen:          s.lastGen.Load(),
+		erasedBooks:      s.erasedBooks,
+		erasedReads:      s.erasedReads,
+		erasedLogs:       s.erasedLogs,
+		erasedJobs:       s.erasedJobs,
+		shareLinkSeq:     s.shareLinkSeq,
+		nextSubmissionID: nextSubID,
 	}
 	s.catalogMu.RLock()
 	s.accountsMu.RLock()
@@ -891,8 +919,12 @@ func (s *Store) writeSnapshotV2(f *os.File, now int64, manifest []userGenDesc) e
 // omitted due to ExpiresAt <= now are recorded for safe Phase B3 pruning (H2).
 func (s *Store) writeSnapshotV2WithState(f *os.File, now int64, snapLSN uint64, gseq globalSeqRecord, manifest []userGenDesc, expiredOut *map[[32]byte]*sessionState, expiredSharesOut *map[[32]byte]model.ShareLink) error {
 	bw := getBufioWriter(f)
-	defer putBufioWriter(bw)
 	w := snapshotWriter{buf: bw, sum: crc32.NewIEEE()}
+	defer func() {
+		if !w.wrotePrivate {
+			putBufioWriter(bw)
+		}
+	}()
 	var header [snapHeader]byte
 	copy(header[:], snapMagic)
 	byteOrder.PutUint32(header[4:8], snapVersionV2)
@@ -911,22 +943,48 @@ func (s *Store) writeSnapshotV2WithState(f *os.File, now int64, snapLSN uint64, 
 	w.record(recGlobalSeq, &gseq)
 
 	for i := 1; i < len(s.works) && w.err == nil; i++ {
-		work, _ := s.getWork(uint32(i))
-		w.record(opWork, &work)
+		id := uint32(i)
+		if s.works[i].isScrubbed() {
+			tombstone := model.Work{ID: id}
+			w.record(opPrivateWork, &tombstone)
+			continue
+		}
+		work, _ := s.getWorkLocked(id)
+		if work.OwnerUserID != 0 {
+			w.record(opPrivateWork, &work)
+		} else {
+			w.record(opWork, &work)
+		}
 	}
 	for i := 1; i < len(s.editions) && w.err == nil; i++ {
-		edition, _ := s.getEdition(uint32(i))
-		w.record(opEdition, &edition)
+		id := uint32(i)
+		if s.editions[i].isScrubbed() {
+			tombstone := model.Edition{ID: id}
+			w.record(opPrivateEdition, &tombstone)
+			continue
+		}
+		edition, _ := s.getEditionLocked(id)
+		if edition.OwnerUserID != 0 {
+			w.record(opPrivateEdition, &edition)
+		} else {
+			w.record(opEdition, &edition)
+		}
 	}
 	for i := 1; i < len(s.works) && w.err == nil; i++ {
+		if s.works[i].isScrubbed() {
+			continue
+		}
 		id := uint32(i)
+		privWork := s.workOwners[id] != 0
 		meta := s.workMeta[id]
 		if hasWorkMeta(meta) {
 			plain := meta
 			plain.Classification = model.Classification{}
+			w.clearNext = privWork
 			w.record(opWorkMeta, &plain)
 		}
 		if s.works[i].classified() {
+			w.clearNext = privWork
 			w.record(opClassification, &classificationRecord{id, meta.Classification})
 		}
 	}
@@ -963,8 +1021,19 @@ func (s *Store) writeSnapshotV2WithState(f *os.File, now int64, snapLSN uint64, 
 
 // writeSnapshotV1 emits the legacy monolithic PZS1 v1 snapshot (used only for golden v1).
 func (s *Store) writeSnapshotV1(f *os.File, now int64) error {
-	if len(s.isbnAliases) > 0 || len(s.titleAliases) > 1 || len(s.keyOverrides) > 0 {
-		return fmt.Errorf("%w: PZS1 v1 snapshot cannot serialize v2 alias or key override tables", ErrInvalid)
+	if len(s.isbnAliases) > 0 || len(s.titleAliases) > 1 || len(s.keyOverrides) > 0 ||
+		len(s.workOwners) > 0 || len(s.editionOwners) > 0 || len(s.submissions) > 0 {
+		return fmt.Errorf("%w: PZS1 v1 snapshot cannot serialize v2-only catalog or submission state", ErrInvalid)
+	}
+	for i := 1; i < len(s.works); i++ {
+		if s.works[i].isScrubbed() {
+			return fmt.Errorf("%w: PZS1 v1 snapshot cannot serialize scrubbed works", ErrInvalid)
+		}
+	}
+	for i := 1; i < len(s.editions); i++ {
+		if s.editions[i].isScrubbed() {
+			return fmt.Errorf("%w: PZS1 v1 snapshot cannot serialize scrubbed editions", ErrInvalid)
+		}
 	}
 	bw := getBufioWriter(f)
 	defer putBufioWriter(bw)
@@ -979,11 +1048,11 @@ func (s *Store) writeSnapshotV1(f *os.File, now int64) error {
 
 	// walMu freezes writes while the snapshot streams records in dense ID order.
 	for i := 1; i < len(s.works) && w.err == nil; i++ {
-		work, _ := s.getWork(uint32(i))
+		work, _ := s.getWorkLocked(uint32(i))
 		w.record(opWork, &work)
 	}
 	for i := 1; i < len(s.editions) && w.err == nil; i++ {
-		edition, _ := s.getEdition(uint32(i))
+		edition, _ := s.getEditionLocked(uint32(i))
 		w.record(opEdition, &edition)
 	}
 	for i := 1; i < len(s.works) && w.err == nil; i++ {
@@ -1091,6 +1160,16 @@ func (s *Store) writeAccountSnapshotLocked(w *snapshotWriter, now int64, v2 bool
 				continue
 			}
 			w.record(opShareLink, &link)
+		}
+	}
+	if v2 && len(s.submissions) > 0 && w.err == nil {
+		ids := slices.Sorted(maps.Keys(s.submissions))
+		for _, id := range ids {
+			if w.err != nil {
+				return
+			}
+			sub := s.submissions[id]
+			w.record(opCatalogSubmission, &sub)
 		}
 	}
 }
@@ -1442,7 +1521,10 @@ func readSnapshotBodyV2(
 	s := opts.store
 	if s != nil {
 		s.loadingSnapshotV2 = true
-		defer func() { s.loadingSnapshotV2 = false }()
+		defer func() {
+			s.loadingSnapshotV2 = false
+			s.snapNextSubIDBound = 0
+		}()
 	}
 
 	var (
@@ -1550,6 +1632,8 @@ func readSnapshotBodyV2(
 				s.erasedLogs = gseq.erasedLogs
 				s.erasedJobs = gseq.erasedJobs
 				s.shareLinkSeq = gseq.shareLinkSeq
+				s.nextSubmissionID = gseq.nextSubmissionID
+				s.snapNextSubIDBound = gseq.nextSubmissionID
 			}
 			continue
 
@@ -1656,12 +1740,25 @@ func readSnapshotBodyV2(
 			return snapshotMeta{}, fmt.Errorf("%w: snapshot v2 record type %d", ErrCorrupt, op)
 		}
 		switch op {
-		case opWork, opEdition, opUser:
-			i := op - opWork
-			if seen[i] >= total[i] {
+		case opWork, opPrivateWork:
+			if seen[0] >= total[0] {
 				return snapshotMeta{}, fmt.Errorf("%w: snapshot v2 record counts", ErrCorrupt)
 			}
-			seen[i]++
+			seen[0]++
+		case opEdition, opPrivateEdition:
+			if seen[1] >= total[1] {
+				return snapshotMeta{}, fmt.Errorf("%w: snapshot v2 record counts", ErrCorrupt)
+			}
+			seen[1]++
+		case opUser:
+			if seen[2] >= total[2] {
+				return snapshotMeta{}, fmt.Errorf("%w: snapshot v2 record counts", ErrCorrupt)
+			}
+			seen[2]++
+		case opCatalogSubmission:
+			if seen[2] != total[2] {
+				return snapshotMeta{}, fmt.Errorf("%w: snapshot v2 submission before all users loaded", ErrCorrupt)
+			}
 		}
 		if s != nil {
 			if err := s.applyPayloadLSN(op, payload, true, &sparseLast, lsn); err != nil {
@@ -1672,6 +1769,34 @@ func readSnapshotBodyV2(
 			}
 		} else {
 			switch op {
+			case opWork, opEdition:
+				if opts.checkTLV && !validateLegacyGlobalPayload(op, payload) {
+					return snapshotMeta{}, fmt.Errorf("%w: snapshot v2 record type %d TLV framing", ErrCorrupt, op)
+				}
+			case opPrivateWork:
+				if opts.checkTLV {
+					var w model.Work
+					c := codec{src: payload, decoding: true}
+					c.privateWorkUnique(&w)
+					if c.bad || w.ID != seen[0] {
+						return snapshotMeta{}, fmt.Errorf("%w: snapshot v2 record type %d TLV framing", ErrCorrupt, op)
+					}
+					if !isScrubbedWorkRecord(&w) && (w.OwnerUserID == 0 || w.OwnerUserID > total[2] || w.Validate() != nil) {
+						return snapshotMeta{}, fmt.Errorf("%w: snapshot v2 record type %d invalid private work", ErrCorrupt, op)
+					}
+				}
+			case opPrivateEdition:
+				if opts.checkTLV {
+					var e model.Edition
+					c := codec{src: payload, decoding: true}
+					c.privateEditionUnique(&e)
+					if c.bad || e.ID != seen[1] {
+						return snapshotMeta{}, fmt.Errorf("%w: snapshot v2 record type %d TLV framing", ErrCorrupt, op)
+					}
+					if !isScrubbedEditionRecord(&e) && (e.OwnerUserID == 0 || e.OwnerUserID > total[2] || e.Validate() != nil) {
+						return snapshotMeta{}, fmt.Errorf("%w: snapshot v2 record type %d invalid private edition", ErrCorrupt, op)
+					}
+				}
 			case opUser:
 				hasTOTP, isErased, ok := scanSnapshotV2UserFlags(payload)
 				if !ok {
@@ -1693,6 +1818,18 @@ func readSnapshotBodyV2(
 					}
 					if gseq.shareLinkSeq > 0 && link.ID > gseq.shareLinkSeq {
 						return snapshotMeta{}, fmt.Errorf("%w: snapshot v2 share link ID %d exceeds seq %d", ErrCorrupt, link.ID, gseq.shareLinkSeq)
+					}
+				}
+			case opCatalogSubmission:
+				if opts.checkTLV {
+					var sub model.CatalogSubmission
+					c := codec{src: payload, decoding: true}
+					c.catalogSubmissionUnique(&sub)
+					if c.bad || sub.ID == 0 || sub.ID == math.MaxUint32 || sub.Validate() != nil || sub.UserID > total[2] || isErasedUser(sub.UserID) {
+						return snapshotMeta{}, fmt.Errorf("%w: snapshot v2 record type %d TLV framing", ErrCorrupt, op)
+					}
+					if gseq.nextSubmissionID > 0 && sub.ID >= gseq.nextSubmissionID {
+						return snapshotMeta{}, fmt.Errorf("%w: snapshot v2 submission ID %d >= nextSubmissionID %d", ErrCorrupt, sub.ID, gseq.nextSubmissionID)
 					}
 				}
 			default:
@@ -1725,7 +1862,23 @@ func readSnapshotBodyV2(
 		return snapshotMeta{}, fmt.Errorf("%w: snapshot checksum", ErrCorrupt)
 	}
 	if s != nil {
+		for wid, owner := range s.workOwners {
+			if !exists(owner, len(s.users)) || s.users[owner].Erased {
+				return snapshotMeta{}, fmt.Errorf("%w: snapshot v2 user-local work %d references unknown or erased user %d", ErrCorrupt, wid, owner)
+			}
+		}
+		for eid, owner := range s.editionOwners {
+			if !exists(owner, len(s.users)) || s.users[owner].Erased {
+				return snapshotMeta{}, fmt.Errorf("%w: snapshot v2 user-local edition %d references unknown or erased user %d", ErrCorrupt, eid, owner)
+			}
+		}
+		if s.nextSubmissionID == 0 {
+			s.nextSubmissionID = 1
+		}
 		s.rebuildTitleAliasIndex()
+		if err := s.verifyAliasAndOverrideTargetsLocked(); err != nil {
+			return snapshotMeta{}, err
+		}
 		if err := s.verifyISBNAliasEditionOwnershipLocked(); err != nil {
 			return snapshotMeta{}, err
 		}
@@ -1776,7 +1929,8 @@ func validSnapshotOp(op byte) bool {
 	switch op {
 	case opUpdateUser, opSessionDelete, opDeleteUserSessions, opRevokeAccessToken, opDeleteUserShelf, opDeleteSmartShelf, opBatch,
 		opDeleteAuthIdentity, opScrubAccessToken, opShareLink, opDeleteShareLink, opEraseUser,
-		opISBNAliasChunk, opTitleAliasChunk, opKeyOverride:
+		opISBNAliasChunk, opTitleAliasChunk, opKeyOverride,
+		opCatalogSubmission, opCatalogSubmissionStatus, opPrivateWork, opPrivateEdition:
 		return false
 	default:
 		return validOp(op)
@@ -1785,9 +1939,10 @@ func validSnapshotOp(op byte) bool {
 
 func validSnapshotOpV2(op byte) bool {
 	switch op {
-	case opWork, opEdition, opWorkMeta, opClassification,
+	case opWork, opPrivateWork, opEdition, opPrivateEdition, opWorkMeta, opClassification,
 		opISBNAliasChunk, opTitleAliasChunk, opKeyOverride,
-		opUser, opAuthIdentity, opSessionPut, opAccessToken, opShareLink:
+		opUser, opAuthIdentity, opSessionPut, opAccessToken, opShareLink,
+		opCatalogSubmission:
 		return true
 	default:
 		return false
@@ -1860,6 +2015,15 @@ func (s *Store) reserveSnapshot(total counts) {
 	s.titleAliasBuckets = nil
 	s.keyOverrides = nil
 	s.keyOverrideByFrom = nil
+	s.workOwners = nil
+	s.userOwnedWorks = nil
+	s.privateWorkAuthors = nil
+	s.editionOwners = nil
+	s.userOwnedEditions = nil
+	s.submissions = nil
+	s.submissionsByUser = nil
+	s.nextSubmissionID = 1
+	s.snapNextSubIDBound = 0
 	s.edNext = make([]uint32, 1, eCap)
 	s.users = make([]model.User, 1, uCap)
 	s.libs = make([]*userSlot, 1, uCap)
@@ -1891,6 +2055,15 @@ func (s *Store) reserveSnapshotV2(total counts) {
 	s.titleAliasBuckets = nil
 	s.keyOverrides = nil
 	s.keyOverrideByFrom = nil
+	s.workOwners = nil
+	s.userOwnedWorks = nil
+	s.privateWorkAuthors = nil
+	s.editionOwners = nil
+	s.userOwnedEditions = nil
+	s.submissions = nil
+	s.submissionsByUser = nil
+	s.nextSubmissionID = 1
+	s.snapNextSubIDBound = 0
 	s.edNext = make([]uint32, 1, eCap)
 	s.users = make([]model.User, 1, uCap)
 	s.libs = make([]*userSlot, 1, uCap)

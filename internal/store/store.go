@@ -24,13 +24,14 @@ type Options struct {
 }
 
 var (
-	ErrNotFound    = errors.New("not found")
-	ErrConflict    = errors.New("conflict")
-	ErrInvalid     = errors.New("invalid record")
-	ErrForbidden   = errors.New("forbidden")
-	ErrCoverLocked = errors.New("cover locked")
-	ErrCorrupt     = errors.New("corrupt store")
-	ErrBarrierSync = errors.New("store: erasure barrier sync failed")
+	ErrNotFound        = errors.New("not found")
+	ErrConflict        = errors.New("conflict")
+	ErrInvalid         = errors.New("invalid record")
+	ErrForbidden       = errors.New("forbidden")
+	ErrCoverLocked     = errors.New("cover locked")
+	ErrSubmissionLimit = errors.New("submission limit reached")
+	ErrCorrupt         = errors.New("corrupt store")
+	ErrBarrierSync     = errors.New("store: erasure barrier sync failed")
 )
 
 // A directory is owned by one open Store. Canonical lock hierarchy:
@@ -69,6 +70,15 @@ type Store struct {
 	editionIDCounts     [editionIDCount]int
 	editionCovers       map[uint32][32]byte
 	editionContribs     map[uint32][]model.Contributor
+
+	// Sparse user-local work/edition ownership and private work authors
+	// (omitted for global L1 records so workSlot stays 40 B, editionSlot stays
+	// 88 B, and private authors never enter the shared global authorText arena).
+	workOwners         map[uint32]uint32
+	userOwnedWorks     map[uint32][]uint32
+	privateWorkAuthors map[uint32][]string
+	editionOwners      map[uint32]uint32
+	userOwnedEditions  map[uint32][]uint32
 
 	// Stage 4 immutable seed-time catalog lookup tables (loaded from PZS1 v2
 	// snapshots, preserved across Compact/Backup/Salvage, never mutated via WAL).
@@ -110,23 +120,28 @@ type Store struct {
 	catalogRev   atomic.Uint64
 	serverBootID [16]byte
 
-	totpMu           sync.Mutex
-	totpKeySynced    bool
-	accountsMu       sync.RWMutex
-	users            []model.User
-	userKeys         map[string]uint32
-	handles          map[string]uint32
-	emails           map[string]uint32
-	identities       map[identityKey]model.AuthIdentity
-	identitiesByUser map[uint32][]identityKey
-	sessions         map[[32]byte]*sessionState
-	tokens           []*accessTokenState
-	tokensByUser     map[uint32][]uint32
-	tokenIDs         map[[32]byte]uint32
-	shareLinks       map[[32]byte]model.ShareLink
-	shareLinksByID   map[uint32][32]byte
-	shareLinksByUser map[uint32][]uint32
-	shareLinkSeq     uint32
+	totpMu                sync.Mutex
+	totpKeySynced         bool
+	accountsMu            sync.RWMutex
+	users                 []model.User
+	userKeys              map[string]uint32
+	handles               map[string]uint32
+	emails                map[string]uint32
+	identities            map[identityKey]model.AuthIdentity
+	identitiesByUser      map[uint32][]identityKey
+	sessions              map[[32]byte]*sessionState
+	tokens                []*accessTokenState
+	tokensByUser          map[uint32][]uint32
+	tokenIDs              map[[32]byte]uint32
+	shareLinks            map[[32]byte]model.ShareLink
+	shareLinksByID        map[uint32][32]byte
+	shareLinksByUser      map[uint32][]uint32
+	shareLinkSeq          uint32
+	submissions           map[uint32]model.CatalogSubmission
+	submissionsByUser     map[uint32][]uint32
+	nextSubmissionID      uint32
+	snapNextSubIDBound    uint32 // Transient upper bound enforced only while loading PZS1 v2 snapshot.
+	submissionGlobalLimit int    // Test override; 0 means MaxTotalCatalogSubmissions.
 
 	libsMu sync.RWMutex
 	libs   []*userSlot
@@ -410,6 +425,10 @@ func Open(dir string, opts Options) (*Store, error) {
 		return nil, err
 	}
 	s.legacyReadOwner = nil
+	if err := s.verifyCatalogSubmissionsLocked(); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
 	if hasBarrier && s.lsn.Load() < barrierLSN {
 		_ = f.Close()
 		return nil, fmt.Errorf("%w: recovered LSN %d predates erasure barrier LSN %d", ErrCorrupt, s.lsn.Load(), barrierLSN)
@@ -433,6 +452,9 @@ func Open(dir string, opts Options) (*Store, error) {
 	}
 	if s.deadMergedAliasText != 0 || s.deadMergedAliases != 0 {
 		s.repackMergedAliases()
+	}
+	if s.deadEditionText != 0 {
+		s.repackEditionText()
 	}
 	if loadedSidecar {
 		if s.replayOverflow || len(s.replayDirty) >= searchDeltaLimit {
@@ -477,6 +499,7 @@ func newStore(dir string) *Store {
 		shareLinks:       make(map[[32]byte]model.ShareLink),
 		shareLinksByID:   make(map[uint32][32]byte),
 		shareLinksByUser: make(map[uint32][]uint32),
+		nextSubmissionID: 1,
 		userKeys:         make(map[string]uint32), handles: make(map[string]uint32),
 	}
 }
@@ -735,6 +758,10 @@ func (s *Store) mutateStaged(op byte, record any, m mutation, stage *batchStage)
 		return s.regenerateShareLink(v, m)
 	case *shareLinkDelete:
 		return s.deleteShareLink(v, m)
+	case *model.CatalogSubmission:
+		return s.putCatalogSubmission(v, m)
+	case *catalogSubmissionStatusUpdate:
+		return s.updateCatalogSubmissionStatus(v, m)
 	case *userErase:
 		return s.eraseUser(v, m)
 	case *bookTextRecord:

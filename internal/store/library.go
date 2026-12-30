@@ -1013,12 +1013,18 @@ func (s *Store) checkOwned(user, id, maxID uint32, m mutation, find func(*userLi
 	return i, nil
 }
 
-func (s *Store) checkWorkEdition(work, edition uint32) error {
-	if !exists(work, len(s.works)) {
+func (s *Store) checkWorkEditionForUser(userID, work, edition uint32) error {
+	if !exists(work, len(s.works)) || s.works[work].isScrubbed() {
+		return ErrNotFound
+	}
+	if owner := s.workOwners[work]; owner != 0 && owner != userID {
 		return ErrNotFound
 	}
 	if edition != 0 {
-		if !exists(edition, len(s.editions)) {
+		if !exists(edition, len(s.editions)) || s.editions[edition].isScrubbed() {
+			return ErrNotFound
+		}
+		if owner := s.editionOwners[edition]; owner != 0 && owner != userID {
 			return ErrNotFound
 		}
 		if s.editions[edition].workID != work {
@@ -1069,7 +1075,7 @@ func (s *Store) putBook(op byte, b *model.UserBook, m mutation, stage *batchStag
 	if err := b.Validate(); err != nil {
 		return invalid(err)
 	}
-	if err := s.checkWorkEdition(b.WorkID, b.EditionID); err != nil {
+	if err := s.checkWorkEditionForUser(b.UserID, b.WorkID, b.EditionID); err != nil {
 		return err
 	}
 	if m.mode == staging && stage != nil {
@@ -1185,7 +1191,7 @@ func (s *Store) putRead(op byte, r *model.ReadThrough, m mutation, stage *batchS
 	if parentWorkID != r.WorkID {
 		return ErrInvalid
 	}
-	if err := s.checkWorkEdition(r.WorkID, r.EditionID); err != nil {
+	if err := s.checkWorkEditionForUser(r.UserID, r.WorkID, r.EditionID); err != nil {
 		return err
 	}
 	if err := s.commit(op, r, m); err != nil || m.mode == staging {

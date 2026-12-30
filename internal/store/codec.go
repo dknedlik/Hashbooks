@@ -3,6 +3,7 @@ package store
 import (
 	"encoding/binary"
 	"fmt"
+	"math"
 	"math/bits"
 	"strings"
 
@@ -59,6 +60,12 @@ const (
 	opTitleAliasChunk // 37: PZS1 v2 snapshot-only (chunked normalized title/author -> WorkID + kind)
 	opKeyOverride     // 38: PZS1 v2 snapshot-only (TLV KeyOverride record)
 
+	// Stage 4 unified offline review queue (39..40) and downgrade-safe private catalog records (41..42).
+	opCatalogSubmission       // 39: WAL + PZS1 v2 snapshot manifest (NOT v1, NOT PZU1, NOT opBatch)
+	opCatalogSubmissionStatus // 40: WAL-only status transition (NOT snapshot, NOT PZU1, NOT opBatch)
+	opPrivateWork             // 41: WAL + PZS1 v2 snapshot manifest (user-local work or v2 tombstone; NOT v1/PZU1/opBatch)
+	opPrivateEdition          // 42: WAL + PZS1 v2 snapshot manifest (user-local edition or v2 tombstone; NOT v1/PZU1/opBatch)
+
 	maxPayload = 16 << 20
 	// maxBatchOps bounds the sub-operation count in a single WAL opBatch frame.
 	// Compatibility note (H3): readers at this version accept older WALs whose
@@ -73,16 +80,17 @@ var byteOrder = binary.LittleEndian
 type counts [6]uint32
 
 type globalSeqRecord struct {
-	maxBookID    uint32
-	maxReadID    uint32
-	maxLogID     uint32
-	maxJobID     uint32
-	lastGen      uint64
-	erasedBooks  uint64
-	erasedReads  uint64
-	erasedLogs   uint64
-	erasedJobs   uint64
-	shareLinkSeq uint32
+	maxBookID        uint32
+	maxReadID        uint32
+	maxLogID         uint32
+	maxJobID         uint32
+	lastGen          uint64
+	erasedBooks      uint64
+	erasedReads      uint64
+	erasedLogs       uint64
+	erasedJobs       uint64
+	shareLinkSeq     uint32
+	nextSubmissionID uint32
 }
 
 type codec struct {
@@ -96,11 +104,16 @@ var _ [35]byte = [opReadThroughTranslator]byte{}
 var _ [36]byte = [opISBNAliasChunk]byte{}
 var _ [37]byte = [opTitleAliasChunk]byte{}
 var _ [38]byte = [opKeyOverride]byte{}
+var _ [39]byte = [opCatalogSubmission]byte{}
+var _ [40]byte = [opCatalogSubmissionStatus]byte{}
+var _ [41]byte = [opPrivateWork]byte{}
+var _ [42]byte = [opPrivateEdition]byte{}
 
 func validOp(op byte) bool {
 	return (op >= opWork && op <= opSmartShelfSeq && op != recCounts) ||
 		op == opBatch ||
-		(op >= opDeleteAuthIdentity && op <= opReadThroughTranslator)
+		(op >= opDeleteAuthIdentity && op <= opReadThroughTranslator) ||
+		(op >= opCatalogSubmission && op <= opPrivateEdition)
 }
 
 func validBatchSubOp(op byte) bool {
@@ -231,6 +244,30 @@ func encode(dst []byte, record any) ([]byte, error) {
 	return c.dst, nil
 }
 
+func encodeOp(dst []byte, op byte, record any) ([]byte, error) {
+	c := codec{dst: dst}
+	switch op {
+	case opPrivateWork:
+		v, ok := record.(*model.Work)
+		if !ok {
+			return dst, fmt.Errorf("%w: opPrivateWork requires *model.Work, got %T", ErrInvalid, record)
+		}
+		c.privateWorkUnique(v)
+	case opPrivateEdition:
+		v, ok := record.(*model.Edition)
+		if !ok {
+			return dst, fmt.Errorf("%w: opPrivateEdition requires *model.Edition, got %T", ErrInvalid, record)
+		}
+		c.privateEditionUnique(v)
+	default:
+		c.record(record)
+	}
+	if c.bad {
+		return dst, fmt.Errorf("%w: unsupported TLV type in %T", ErrInvalid, record)
+	}
+	return c.dst, nil
+}
+
 func (c *codec) record(record any) {
 	switch v := record.(type) {
 	case *model.Work:
@@ -257,6 +294,10 @@ func (c *codec) record(record any) {
 		c.shareLinkUnique(v)
 	case *shareLinkDelete:
 		c.fieldsUnique(&v.user, &v.id)
+	case *model.CatalogSubmission:
+		c.catalogSubmissionUnique(v)
+	case *catalogSubmissionStatusUpdate:
+		c.catalogSubmissionStatusUnique(v)
 	case *userErase:
 		c.fieldsUnique(&v.user, &v.at)
 	case *bookTextRecord:
@@ -318,15 +359,39 @@ func (c *codec) record(record any) {
 	}
 }
 
+// zeroOnlyUint32 is a reserved TLV field marker used on legacy opWork (tag 17)
+// and opEdition (tag 20). Encoding emits nothing; decoding rejects any nonzero
+// or malformed uint32 varint so crafted legacy payloads cannot carry an owner
+// tag and silently replay as global L1 records.
+type zeroOnlyUint32 struct{}
+
 // The argument position is the persisted tag (starting at 1). Append new
 // fields at the end and reserve removed positions with nil.
+// Legacy opWork is strictly global L1 (tags 1..16); tag 17 is reserved for
+// OwnerUserID on opPrivateWork (41) and rejected if nonzero on decode.
 func (c *codec) work(v *model.Work) {
+	if !c.decoding && v.OwnerUserID != 0 {
+		c.bad = true
+		return
+	}
 	c.fields(
 		&v.ID, &v.Key, &v.Title, &v.Authors, &v.Year,
 		nil, nil, nil, nil, // Retired tags 6..9 (Moods, Pace, GenreThemes u64, Focus)
 		&v.MedianPages, &v.SeedPopularity,
 		(*uint8)(&v.ReadingProfile), (*uint8)(&v.ToneMask), (*uint32)(&v.GenreThemes), &v.MergedOLKeys,
 		&v.Flags,
+		zeroOnlyUint32{}, // Reserved tag 17 (OwnerUserID): must be absent or 0 on legacy opWork
+	)
+}
+
+func (c *codec) privateWorkUnique(v *model.Work) {
+	c.fieldsUnique(
+		&v.ID, &v.Key, &v.Title, &v.Authors, &v.Year,
+		nil, nil, nil, nil, // Retired tags 6..9
+		&v.MedianPages, &v.SeedPopularity,
+		(*uint8)(&v.ReadingProfile), (*uint8)(&v.ToneMask), (*uint32)(&v.GenreThemes), &v.MergedOLKeys,
+		&v.Flags,
+		&v.OwnerUserID,
 	)
 }
 
@@ -385,7 +450,8 @@ func (s *Store) encodedMaterializedWorkSize(w *model.Work, updating bool) uint64
 		tlvUint64Len(uint64(w.ReadingProfile)) +
 		tlvUint64Len(uint64(w.ToneMask)) +
 		tlvUint64Len(uint64(w.GenreThemes)) +
-		tlvUint64Len(uint64(w.Flags))
+		tlvUint64Len(uint64(w.Flags)) +
+		tlvUint64Len(uint64(w.OwnerUserID))
 	switch {
 	case w.MergedOLKeys != nil:
 		if len(w.MergedOLKeys) > 0 {
@@ -410,14 +476,23 @@ func (s *Store) materializedWorkEncodedSize(id uint32, profile model.ReadingProf
 		tlvUint64Len(uint64(profile)) +
 		tlvUint64Len(uint64(tone)) +
 		tlvUint64Len(uint64(genres)) +
-		tlvUint64Len(uint64(slot.modelFlags()))
+		tlvUint64Len(uint64(slot.modelFlags())) +
+		tlvUint64Len(uint64(s.workOwners[id]))
 	if slot.hasAuthors() {
-		var payload uint64
-		for _, aid := range s.authorIDs(slot) {
-			n := uint64(s.authors[aid].len)
-			payload += uvarintLen(n) + n
+		if s.workOwners[id] != 0 {
+			if priv := s.privateWorkAuthors[id]; len(priv) > 0 {
+				total += tlvStringSliceLen(priv)
+			} else {
+				total += 1 + uvarintLen(0)
+			}
+		} else {
+			var payload uint64
+			for _, aid := range s.authorIDs(slot) {
+				n := uint64(s.authors[aid].len)
+				payload += uvarintLen(n) + n
+			}
+			total += 1 + uvarintLen(payload) + payload
 		}
-		total += 1 + uvarintLen(payload) + payload
 	}
 	if s.workAliasHead[id] != 0 {
 		total += s.encodedWorkAliasListLen(id)
@@ -434,11 +509,26 @@ func (s *Store) encodedWorkAliasListLen(workID uint32) uint64 {
 	return 1 + uvarintLen(payload) + payload
 }
 
+// Legacy opEdition is strictly global L1 (tags 1..19); tag 20 is reserved for
+// OwnerUserID on opPrivateEdition (42) and rejected if nonzero on decode.
 func (c *codec) edition(v *model.Edition) {
+	if !c.decoding && v.OwnerUserID != 0 {
+		c.bad = true
+		return
+	}
 	c.fields(&v.ID, &v.WorkID, (*uint8)(&v.Format), &v.ISBN13, &v.PageCount, &v.AudioSeconds,
 		&v.Title, &v.ISBN10, &v.ASIN, &v.OpenLibraryKey, &v.GoodreadsID,
 		&v.Publisher, &v.PublishYear, &v.Language, &v.CoverSHA256, &v.OpenLibraryCoverID, &v.Contributors,
-		(*uint8)(&v.Abridged), &v.Flags)
+		(*uint8)(&v.Abridged), &v.Flags,
+		zeroOnlyUint32{}, // Reserved tag 20 (OwnerUserID): must be absent or 0 on legacy opEdition
+	)
+}
+
+func (c *codec) privateEditionUnique(v *model.Edition) {
+	c.fieldsUnique(&v.ID, &v.WorkID, (*uint8)(&v.Format), &v.ISBN13, &v.PageCount, &v.AudioSeconds,
+		&v.Title, &v.ISBN10, &v.ASIN, &v.OpenLibraryKey, &v.GoodreadsID,
+		&v.Publisher, &v.PublishYear, &v.Language, &v.CoverSHA256, &v.OpenLibraryCoverID, &v.Contributors,
+		(*uint8)(&v.Abridged), &v.Flags, &v.OwnerUserID)
 }
 
 func (c *codec) user(v *model.User) {
@@ -456,6 +546,26 @@ func (c *codec) userUnique(v *model.User) {
 func (c *codec) shareLinkUnique(v *model.ShareLink) {
 	c.fieldsUnique(&v.ID, &v.TokenHash, &v.UserID, (*uint8)(&v.Kind), &v.Year, &v.Month,
 		&v.Title, &v.ShowHandle, &v.CreatedAt, &v.ExpiresAt, &v.Rev)
+}
+
+func (c *codec) catalogSubmissionUnique(v *model.CatalogSubmission) {
+	c.fieldsUnique(
+		&v.ID,
+		&v.UserID,
+		(*uint8)(&v.Kind),
+		(*uint8)(&v.Status),
+		(*uint8)(&v.Category),
+		&v.WorkID,
+		&v.EditionID,
+		&v.PayloadJSON,
+		&v.PendingCoverSHA256,
+		&v.CreatedAt,
+		&v.UpdatedAt,
+	)
+}
+
+func (c *codec) catalogSubmissionStatusUnique(v *catalogSubmissionStatusUpdate) {
+	c.fieldsUnique(&v.id, (*uint8)(&v.status), &v.updatedAt)
 }
 
 func (c *codec) book(v *model.UserBook) {
@@ -713,7 +823,8 @@ func (c *codec) readUnique(v *model.ReadThrough) {
 
 func (c *codec) globalSeqUnique(v *globalSeqRecord) {
 	c.fieldsUnique(&v.maxBookID, &v.maxReadID, &v.maxLogID, &v.maxJobID, &v.lastGen,
-		&v.erasedBooks, &v.erasedReads, &v.erasedLogs, &v.erasedJobs, &v.shareLinkSeq)
+		&v.erasedBooks, &v.erasedReads, &v.erasedLogs, &v.erasedJobs, &v.shareLinkSeq,
+		&v.nextSubmissionID)
 }
 
 func (c *codec) userGenDescUnique(v *userGenDesc) {
@@ -769,7 +880,7 @@ func (c *codec) encodeField(tag byte, field any) {
 	var num [binary.MaxVarintLen64]byte
 	var n int
 	switch v := field.(type) {
-	case nil: // Reserved field tag.
+	case nil, zeroOnlyUint32: // Reserved field tag.
 	case *[32]byte:
 		if *v != [32]byte{} {
 			c.appendValue(tag, v[:])
@@ -839,6 +950,10 @@ func (c *codec) encodeField(tag byte, field any) {
 func (c *codec) decodeField(field any, value []byte) {
 	switch v := field.(type) {
 	case nil:
+	case zeroOnlyUint32:
+		if c.unsigned(value, 32) != 0 {
+			c.bad = true
+		}
 	case *[32]byte:
 		c.bad = len(value) != len(v)
 		copy(v[:], value)
@@ -906,6 +1021,22 @@ func (c *codec) unsigned(value []byte, width int) uint64 {
 	return num
 }
 
+func validateLegacyGlobalPayload(op byte, payload []byte) bool {
+	c := codec{src: payload, decoding: true}
+	switch op {
+	case opWork:
+		var w model.Work
+		c.work(&w)
+		return !c.bad
+	case opEdition:
+		var e model.Edition
+		c.edition(&e)
+		return !c.bad
+	default:
+		return validateTLVFraming(payload)
+	}
+}
+
 func (s *Store) applyPayload(op byte, payload []byte, snapshot bool, sparseLast *[2]uint32) error {
 	return s.applyPayloadLSN(op, payload, snapshot, sparseLast, 0)
 }
@@ -919,14 +1050,34 @@ func (s *Store) applyPayloadLSN(op byte, payload []byte, snapshot bool, sparseLa
 		if c.bad || (snapshot && uint64(v.ID) != uint64(len(s.works))) {
 			return ErrCorrupt
 		}
-		return s.putWork(op, &v, mutation{mode: recovery, lsn: lsn})
+		return s.putWork(op, &v, mutation{mode: recovery, lsn: lsn, fromSnapshot: snapshot, fromSnapshotV2: snapshot && s.loadingSnapshotV2})
+	case opPrivateWork:
+		if snapshot && !s.loadingSnapshotV2 {
+			return ErrCorrupt
+		}
+		var v model.Work
+		c.privateWorkUnique(&v)
+		if c.bad || (snapshot && uint64(v.ID) != uint64(len(s.works))) {
+			return ErrCorrupt
+		}
+		return s.putWork(op, &v, mutation{mode: recovery, lsn: lsn, fromSnapshot: snapshot, fromSnapshotV2: snapshot && s.loadingSnapshotV2})
 	case opEdition:
 		var v model.Edition
 		c.edition(&v)
 		if c.bad || (snapshot && uint64(v.ID) != uint64(len(s.editions))) {
 			return ErrCorrupt
 		}
-		return s.putEdition(op, &v, mutation{mode: recovery, lsn: lsn})
+		return s.putEdition(op, &v, mutation{mode: recovery, lsn: lsn, fromSnapshot: snapshot, fromSnapshotV2: snapshot && s.loadingSnapshotV2})
+	case opPrivateEdition:
+		if snapshot && !s.loadingSnapshotV2 {
+			return ErrCorrupt
+		}
+		var v model.Edition
+		c.privateEditionUnique(&v)
+		if c.bad || (snapshot && uint64(v.ID) != uint64(len(s.editions))) {
+			return ErrCorrupt
+		}
+		return s.putEdition(op, &v, mutation{mode: recovery, lsn: lsn, fromSnapshot: snapshot, fromSnapshotV2: snapshot && s.loadingSnapshotV2})
 	case opUser:
 		var v model.User
 		if snapshot && s.loadingSnapshotV2 {
@@ -994,7 +1145,7 @@ func (s *Store) applyPayloadLSN(op byte, payload []byte, snapshot bool, sparseLa
 		if c.bad || (snapshot && (!hasWorkMeta(v) || !advanceSparse(&sparseLast[0], v.WorkID))) {
 			return ErrCorrupt
 		}
-		return s.putWorkMeta(&v, mutation{mode: recovery, lsn: lsn})
+		return s.putWorkMeta(&v, mutation{mode: recovery, lsn: lsn, fromSnapshot: snapshot, fromSnapshotV2: snapshot && s.loadingSnapshotV2})
 	case opClassification:
 		var v classificationRecord
 		c.record(&v)
@@ -1002,7 +1153,7 @@ func (s *Store) applyPayloadLSN(op byte, payload []byte, snapshot bool, sparseLa
 			return ErrCorrupt
 		}
 		if snapshot {
-			if !exists(v.WorkID, len(s.works)) || !advanceSparse(&sparseLast[1], v.WorkID) {
+			if !exists(v.WorkID, len(s.works)) || s.works[v.WorkID].isScrubbed() || !advanceSparse(&sparseLast[1], v.WorkID) {
 				return ErrCorrupt
 			}
 			w, class := s.works[v.WorkID], v.Classification
@@ -1010,7 +1161,7 @@ func (s *Store) applyPayloadLSN(op byte, payload []byte, snapshot bool, sparseLa
 				return ErrCorrupt
 			}
 		}
-		return s.putClassification(&v, mutation{mode: recovery, lsn: lsn})
+		return s.putClassification(&v, mutation{mode: recovery, lsn: lsn, fromSnapshot: snapshot, fromSnapshotV2: snapshot && s.loadingSnapshotV2})
 	case opBatch:
 		if snapshot {
 			return ErrCorrupt
@@ -1163,6 +1314,10 @@ func (s *Store) applyColdPayload(op byte, c *codec, snapshot bool, lsn uint64) e
 		record = new(model.ShareLink)
 	case opDeleteShareLink:
 		record = new(shareLinkDelete)
+	case opCatalogSubmission:
+		record = new(model.CatalogSubmission)
+	case opCatalogSubmissionStatus:
+		record = new(catalogSubmissionStatusUpdate)
 	case opEraseUser:
 		record = new(userErase)
 	case opUserBookText:
@@ -1234,6 +1389,20 @@ func (s *Store) validColdSnapshotRecord(op byte, record any) bool {
 			return false
 		}
 		return true
+	case *model.CatalogSubmission:
+		if op != opCatalogSubmission || v.ID == 0 || v.ID == math.MaxUint32 || v.Validate() != nil {
+			return false
+		}
+		if !exists(v.UserID, len(s.users)) || s.users[v.UserID].Erased {
+			return false
+		}
+		if s.snapNextSubIDBound > 0 && v.ID >= s.snapNextSubIDBound {
+			return false
+		}
+		if _, found := s.submissions[v.ID]; found {
+			return false
+		}
+		return s.validateSubmissionCatalogRefsLocked(v.UserID, v.WorkID, v.EditionID) == nil
 	case *bookTextRecord:
 		return exists(v.user, len(s.libs)) && s.libs[v.user].lib != nil && hasBookText(v.UserBookText) && s.libs[v.user].lib.bookText[v.UserBookID].UserBookID == 0
 	case *dnfReasonRecord:

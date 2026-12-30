@@ -936,6 +936,7 @@ type Work struct {
 	SeedPopularity uint16 `json:"-"`
 	MergedOLKeys   []string
 	Flags          uint8
+	OwnerUserID    uint32
 }
 
 type Classification struct {
@@ -992,6 +993,161 @@ type Edition struct {
 	OpenLibraryCoverID uint32
 	Contributors       []Contributor
 	Flags              uint8
+	OwnerUserID        uint32
+}
+
+// SubmissionKind identifies the category of a unified offline catalog review submission.
+type SubmissionKind uint8
+
+const (
+	SubmissionSuggestUpdate       SubmissionKind = 1
+	SubmissionSubmitCover         SubmissionKind = 2
+	SubmissionNewWork             SubmissionKind = 3
+	SubmissionNewEdition          SubmissionKind = 4
+	SubmissionUnverifiedISBNAlias SubmissionKind = 5
+)
+
+func (k SubmissionKind) Valid() bool {
+	return k >= SubmissionSuggestUpdate && k <= SubmissionUnverifiedISBNAlias
+}
+
+func (k SubmissionKind) String() string {
+	switch k {
+	case SubmissionSuggestUpdate:
+		return "suggest_update"
+	case SubmissionSubmitCover:
+		return "submit_cover"
+	case SubmissionNewWork:
+		return "new_work"
+	case SubmissionNewEdition:
+		return "new_edition"
+	case SubmissionUnverifiedISBNAlias:
+		return "unverified_isbn_alias"
+	default:
+		return fmt.Sprintf("SubmissionKind(%d)", k)
+	}
+}
+
+// SubmissionStatus tracks the lifecycle state of a CatalogSubmission.
+type SubmissionStatus uint8
+
+const (
+	SubmissionOpen      SubmissionStatus = 1
+	SubmissionApproved  SubmissionStatus = 2
+	SubmissionRejected  SubmissionStatus = 3
+	SubmissionWithdrawn SubmissionStatus = 4
+)
+
+func (s SubmissionStatus) Valid() bool {
+	return s >= SubmissionOpen && s <= SubmissionWithdrawn
+}
+
+func (s SubmissionStatus) String() string {
+	switch s {
+	case SubmissionOpen:
+		return "open"
+	case SubmissionApproved:
+		return "approved"
+	case SubmissionRejected:
+		return "rejected"
+	case SubmissionWithdrawn:
+		return "withdrawn"
+	default:
+		return fmt.Sprintf("SubmissionStatus(%d)", s)
+	}
+}
+
+// SubmissionCategory classifies metadata update suggestions (optional for non-update kinds).
+type SubmissionCategory uint8
+
+const (
+	SubmissionCatNone             SubmissionCategory = 0
+	SubmissionCatWrongCover       SubmissionCategory = 1
+	SubmissionCatWrongISBN        SubmissionCategory = 2
+	SubmissionCatWrongTitleAuthor SubmissionCategory = 3
+	SubmissionCatDuplicateWork    SubmissionCategory = 4
+	SubmissionCatWrongPagesYear   SubmissionCategory = 5
+	SubmissionCatWrongTaxonomy    SubmissionCategory = 6
+	SubmissionCatMissingSeries    SubmissionCategory = 7
+	SubmissionCatOther            SubmissionCategory = 8
+)
+
+func (c SubmissionCategory) Valid() bool {
+	return c <= SubmissionCatOther
+}
+
+func (c SubmissionCategory) String() string {
+	switch c {
+	case SubmissionCatNone:
+		return "none"
+	case SubmissionCatWrongCover:
+		return "wrong_cover"
+	case SubmissionCatWrongISBN:
+		return "wrong_isbn"
+	case SubmissionCatWrongTitleAuthor:
+		return "wrong_title_author"
+	case SubmissionCatDuplicateWork:
+		return "duplicate_work"
+	case SubmissionCatWrongPagesYear:
+		return "wrong_pages_year"
+	case SubmissionCatWrongTaxonomy:
+		return "wrong_taxonomy"
+	case SubmissionCatMissingSeries:
+		return "missing_series"
+	case SubmissionCatOther:
+		return "other"
+	default:
+		return fmt.Sprintf("SubmissionCategory(%d)", c)
+	}
+}
+
+const MaxSubmissionPayloadBytes = 2048
+
+// CatalogSubmission is a unified offline review queue record for user-submitted
+// catalog feedback, cover uploads, new works/editions, and unverified ISBN aliases.
+type CatalogSubmission struct {
+	ID                 uint32
+	UserID             uint32
+	Kind               SubmissionKind
+	Status             SubmissionStatus
+	Category           SubmissionCategory
+	WorkID             uint32
+	EditionID          uint32
+	PayloadJSON        string
+	PendingCoverSHA256 [32]byte
+	CreatedAt          int64
+	UpdatedAt          int64
+}
+
+func (s CatalogSubmission) Validate() error {
+	if s.UserID == 0 {
+		return errors.New("catalog submission requires a user")
+	}
+	if !s.Kind.Valid() {
+		return errors.New("invalid catalog submission kind")
+	}
+	if !s.Status.Valid() {
+		return errors.New("invalid catalog submission status")
+	}
+	if !s.Category.Valid() {
+		return errors.New("invalid catalog submission category")
+	}
+	if len(s.PayloadJSON) > MaxSubmissionPayloadBytes || !utf8.ValidString(s.PayloadJSON) {
+		return errors.New("invalid catalog submission payload")
+	}
+	if s.CreatedAt < 0 || s.UpdatedAt < 0 {
+		return errors.New("invalid catalog submission timestamp")
+	}
+	if s.Kind == SubmissionSubmitCover && (s.PendingCoverSHA256 == [32]byte{} || s.WorkID == 0) {
+		return errors.New("cover submission requires work and pending cover SHA-256")
+	}
+	if s.PendingCoverSHA256 != [32]byte{} &&
+		s.Kind != SubmissionSubmitCover &&
+		s.Kind != SubmissionNewWork &&
+		s.Kind != SubmissionNewEdition {
+		return errors.New("pending cover SHA-256 is only allowed on cover, new-work, and new-edition submissions")
+	}
+	return nil
 }
 
 const MaxPinnedFavorites uint8 = 5
@@ -1381,6 +1537,14 @@ func (w Work) Validate() error {
 	}
 	if w.Flags&^WorkFlagsAllMask != 0 {
 		return errors.New("invalid work flags")
+	}
+	if w.OwnerUserID != 0 {
+		if len(w.MergedOLKeys) > 0 {
+			return errors.New("user-local work cannot have merged work keys")
+		}
+		if w.Flags&WorkFlagCoverLocked != 0 {
+			return errors.New("user-local work cannot be cover-locked")
+		}
 	}
 	if (strings.HasPrefix(w.Key, "loc:") || strings.HasPrefix(w.Key, "se:")) && !IsValidNonOLWorkKey(w.Key) {
 		return errors.New("invalid non-OL work key")

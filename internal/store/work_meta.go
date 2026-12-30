@@ -21,9 +21,23 @@ func (s *Store) PutClassification(workID uint32, classification model.Classifica
 	return s.put(opClassification, &classificationRecord{workID, cloneClassification(classification)})
 }
 
+// GetWorkMeta returns metadata for global L1 work workID (fail-closed: returns
+// false for user-local works and scrubbed slots).
 func (s *Store) GetWorkMeta(workID uint32) (model.WorkMeta, bool) {
+	return s.GetWorkMetaForUser(workID, 0)
+}
+
+// GetWorkMetaForUser returns metadata for workID if it is a global L1 work or
+// owned by viewerID (viewerID == 0 sees global L1 only).
+func (s *Store) GetWorkMetaForUser(workID, viewerID uint32) (model.WorkMeta, bool) {
 	s.catalogMu.RLock()
 	defer s.catalogMu.RUnlock()
+	if !exists(workID, len(s.works)) || s.works[workID].isScrubbed() {
+		return model.WorkMeta{}, false
+	}
+	if owner := s.workOwners[workID]; owner != 0 && (viewerID == 0 || owner != viewerID) {
+		return model.WorkMeta{}, false
+	}
 	meta, ok := s.workMeta[workID]
 	meta.Subjects = append([]string(nil), meta.Subjects...)
 	meta.Classification = cloneClassification(meta.Classification)
@@ -37,8 +51,11 @@ func cloneClassification(c model.Classification) model.Classification {
 }
 
 func (s *Store) putWorkMeta(meta *model.WorkMeta, m mutation) error {
-	if !exists(meta.WorkID, len(s.works)) {
-		return ErrNotFound
+	if !exists(meta.WorkID, len(s.works)) || s.works[meta.WorkID].isScrubbed() {
+		return erasedOwnerErr(m)
+	}
+	if owner := s.workOwners[meta.WorkID]; owner != 0 && !m.fromSnapshot && s.userErased(owner) {
+		return erasedOwnerErr(m)
 	}
 	if !emptyClassification(meta.Classification) {
 		return ErrInvalid
@@ -58,8 +75,11 @@ func (s *Store) putWorkMeta(meta *model.WorkMeta, m mutation) error {
 
 func (s *Store) putClassification(record *classificationRecord, m mutation) error {
 	id, c := record.WorkID, record.Classification
-	if !exists(id, len(s.works)) {
-		return ErrNotFound
+	if !exists(id, len(s.works)) || s.works[id].isScrubbed() {
+		return erasedOwnerErr(m)
+	}
+	if owner := s.workOwners[id]; owner != 0 && !m.fromSnapshot && s.userErased(owner) {
+		return erasedOwnerErr(m)
 	}
 	if err := c.Validate(); err != nil {
 		return invalid(err)

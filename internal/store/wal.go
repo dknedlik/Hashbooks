@@ -648,6 +648,13 @@ func (s *Store) flushGroupLocked(batch []*commitReq, directBatch *batchCommit) i
 	added := make(map[byte]int) // Library IDs are global; local positions are assigned on publication.
 	n, done := 0, len(batch)
 	buf, lsn := s.scratch[:0], s.lsn.Load()
+	hasPrivate := false
+	defer func() {
+		if hasPrivate && cap(buf) > 0 {
+			clear(buf[:cap(buf)])
+		}
+		s.keepScratch(buf)
+	}()
 	guard := make(map[groupKey]bool)
 	type tempPin struct {
 		idx  int
@@ -960,7 +967,8 @@ func (s *Store) flushGroupLocked(batch []*commitReq, directBatch *batchCommit) i
 			break
 		}
 		newID := id != nil && *id == 0
-		r.err = s.mutate(r.op, r.record, mutation{mode: staging, user: r.user, added: added[r.op], slot: r.slot})
+		bucket := allocationBucket(r.op)
+		r.err = s.mutate(r.op, r.record, mutation{mode: staging, user: r.user, added: added[bucket], slot: r.slot})
 		if r.err == errNoChange {
 			r.err = nil
 			continue
@@ -977,31 +985,43 @@ func (s *Store) flushGroupLocked(batch []*commitReq, directBatch *batchCommit) i
 			case *shareLinkRegenerate:
 				rec = &v.result
 			}
+			priv := s.isPrivateWALRecord(r.op, rec)
+			if priv {
+				hasPrivate = true
+			}
 			next, err := encodeFrame(buf, r.op, rec, lsn+uint64(n))
 			// Encoded frames bound the additions to catalog arenas. Near the
 			// limit, publish the prefix before validating against exact sizes.
 			arena := 0
 			searchOverflow := false
-			if r.op == opWork || r.op == opEdition {
-				if r.op == opWork {
+			if r.op == opWork || r.op == opPrivateWork || r.op == opEdition || r.op == opPrivateEdition {
+				if r.op == opWork || r.op == opPrivateWork {
 					arena = max(len(s.workText), len(s.workAuthors), len(s.authorText), len(s.mergedAliasText), len(s.mergedAliases))
 				} else {
 					arena = len(s.editionText)
 				}
-				searchLimit := s.searchArenaMax()
-				s.searchMu.RLock()
-				searchVocab := uint64(len(s.search.baseVocabBytes)) + s.search.deltaVocabBytes
-				searchPost := uint64(len(s.search.basePostings)) + s.search.deltaPostingEst
-				s.searchMu.RUnlock()
-				frameLen := uint64(len(next) - len(buf))
-				searchOverflow = searchVocab+2*uint64(len(buf))+2*frameLen > searchLimit || searchPost+5*uint64(len(buf))+5*frameLen > searchLimit
+				if r.op == opWork || r.op == opEdition {
+					searchLimit := s.searchArenaMax()
+					s.searchMu.RLock()
+					searchVocab := uint64(len(s.search.baseVocabBytes)) + s.search.deltaVocabBytes
+					searchPost := uint64(len(s.search.basePostings)) + s.search.deltaPostingEst
+					s.searchMu.RUnlock()
+					frameLen := uint64(len(next) - len(buf))
+					searchOverflow = searchVocab+2*uint64(len(buf))+2*frameLen > searchLimit || searchPost+5*uint64(len(buf))+5*frameLen > searchLimit
+				}
 			}
 			if err == nil && n != 0 && (len(next) > maxGroupBytes || uint64(arena)+uint64(len(next)) > math.MaxUint32 || searchOverflow) {
+				if priv && cap(next) > 0 && (cap(buf) == 0 || &next[:1][0] != &buf[:1][0]) {
+					clear(next[:cap(next)])
+				}
 				if newID {
 					*id = 0
 				}
 				done = i
 				break
+			}
+			if err != nil && priv && cap(next) > 0 {
+				clear(next[len(buf):cap(next)])
 			}
 			buf, r.err = next, err
 		}
@@ -1009,14 +1029,14 @@ func (s *Store) flushGroupLocked(batch []*commitReq, directBatch *batchCommit) i
 			if newID {
 				r.allocated = true
 				if r.op != opSmartShelf {
-					added[r.op]++
+					added[bucket]++
 				}
 			}
 			for _, a := range accesses {
 				guard[a.key] = guard[a.key] || a.write
 			}
 			if newID && r.op != opSmartShelf {
-				guard[groupKey{op: r.op, id: *id}] = true
+				guard[groupKey{op: bucket, id: *id}] = true
 			}
 			r.staged = true
 			n++
@@ -1024,7 +1044,6 @@ func (s *Store) flushGroupLocked(batch []*commitReq, directBatch *batchCommit) i
 			*id = 0
 		}
 	}
-	s.keepScratch(buf)
 	if n != 0 {
 		err := s.flushWAL(buf)
 		for i, r := range batch[:done] {
@@ -1130,6 +1149,8 @@ func recordAllocationID(op byte, record any) *uint32 {
 		return &v.link.ID
 	case *model.ShareLink:
 		return &v.ID
+	case *model.CatalogSubmission:
+		return &v.ID
 	case *model.ImportJob:
 		return &v.ID
 	case *smartShelfRecord:
@@ -1163,51 +1184,77 @@ func (s *Store) recordGroupAccesses(op byte, record any, user uint32, slot *user
 	switch v := record.(type) {
 	case *model.Work:
 		addID(opWork, v.ID, true)
-		addKey(opWork, 0, model.CanonicalWorkKey(v.Key))
-		for _, alias := range v.MergedOLKeys {
-			addKey(opWork, 0, model.CanonicalWorkKey(alias))
+		owner := v.OwnerUserID
+		if owner == 0 && exists(v.ID, len(s.works)) {
+			owner = s.workOwners[v.ID]
 		}
-		if exists(v.ID, len(s.works)) {
-			addKey(opWork, 0, model.CanonicalWorkKey(string(s.workKeyBytes(v.ID))))
-			for aid := s.workAliasHead[v.ID]; aid != 0; aid = s.mergedAliasNext[aid] {
-				addKey(opWork, 0, model.CanonicalWorkKey(string(s.mergedAliasKeyBytes(aid))))
+		if owner != 0 {
+			addID(opUser, owner, false)
+		} else {
+			addKey(opWork, 0, model.CanonicalWorkKey(v.Key))
+			for _, alias := range v.MergedOLKeys {
+				addKey(opWork, 0, model.CanonicalWorkKey(alias))
+			}
+			if exists(v.ID, len(s.works)) {
+				addKey(opWork, 0, model.CanonicalWorkKey(string(s.workKeyBytes(v.ID))))
+				for aid := s.workAliasHead[v.ID]; aid != 0; aid = s.mergedAliasNext[aid] {
+					addKey(opWork, 0, model.CanonicalWorkKey(string(s.mergedAliasKeyBytes(aid))))
+				}
 			}
 		}
 	case *model.WorkMeta:
 		addID(opWork, v.WorkID, true)
+		if owner := s.workOwners[v.WorkID]; owner != 0 {
+			addID(opUser, owner, false)
+		}
 	case *classificationRecord:
 		addID(opWork, v.WorkID, true)
+		if owner := s.workOwners[v.WorkID]; owner != 0 {
+			addID(opUser, owner, false)
+		}
 	case *model.Edition:
 		addID(opEdition, v.ID, true)
 		addID(opWork, v.WorkID, false)
-		values := editionStrings(v)
 		update := exists(v.ID, len(s.editions))
+		owner := v.OwnerUserID
+		if owner == 0 && update {
+			owner = s.editionOwners[v.ID]
+		}
+		if owner != 0 {
+			addID(opUser, owner, false)
+		}
+		if wOwner := s.workOwners[v.WorkID]; wOwner != 0 && wOwner != owner {
+			addID(opUser, wOwner, false)
+		}
 		if v.Flags&model.EditionFlagReference != 0 && v.WorkID != 0 {
 			add(groupKey{op: opEdition, id: v.WorkID, sub: 1}, true)
 		}
-		for i, value := range values[:editionIDCount] {
-			addKey(opEdition, uint32(i), value)
+		if owner == 0 {
+			values := editionStrings(v)
+			for i, value := range values[:editionIDCount] {
+				addKey(opEdition, uint32(i), value)
+				if update {
+					addKey(opEdition, uint32(i), string(s.editionBytes(v.ID, i)))
+				}
+			}
+			// Canonical ISBN-13 conflict key serializes concurrent ISBN-10 vs ISBN-13
+			// claims across different works. Because valid 978/979 ISBN-13 values have
+			// upper 32 bits in 2277..2281, sub never collides with 0 (ID/string keys)
+			// or 1 (EditionFlagReference).
+			addCanonISBN := func(raw string) {
+				if raw == "" {
+					return
+				}
+				if canon13, ok := model.CanonicalISBN13Uint64(raw); ok {
+					add(groupKey{op: opEdition, id: uint32(canon13), sub: uint32(canon13 >> 32)}, true)
+				}
+			}
+			addCanonISBN(v.ISBN13)
+			addCanonISBN(v.ISBN10)
 			if update {
-				addKey(opEdition, uint32(i), string(s.editionBytes(v.ID, i)))
+				addCanonISBN(string(s.editionBytes(v.ID, edISBN13)))
+				addCanonISBN(string(s.editionBytes(v.ID, edISBN10)))
 			}
-		}
-		// Canonical ISBN-13 conflict key serializes concurrent ISBN-10 vs ISBN-13
-		// claims across different works. Because valid 978/979 ISBN-13 values have
-		// upper 32 bits in 2277..2281, sub never collides with 0 (ID/string keys)
-		// or 1 (EditionFlagReference).
-		addCanonISBN := func(raw string) {
-			if raw == "" {
-				return
-			}
-			if canon13, ok := model.CanonicalISBN13Uint64(raw); ok {
-				add(groupKey{op: opEdition, id: uint32(canon13), sub: uint32(canon13 >> 32)}, true)
-			}
-		}
-		addCanonISBN(v.ISBN13)
-		addCanonISBN(v.ISBN10)
-		if update {
-			addCanonISBN(string(s.editionBytes(v.ID, edISBN13)))
-			addCanonISBN(string(s.editionBytes(v.ID, edISBN10)))
 		}
 	case *model.User:
 		addID(opUser, v.ID, true)
@@ -1310,12 +1357,35 @@ func (s *Store) recordGroupAccesses(op byte, record any, user uint32, slot *user
 				add(groupKey{op: opShareLink, hash: oldHash}, true)
 			}
 		}
+	case *model.CatalogSubmission:
+		addID(opUser, v.UserID, false)
+		add(groupKey{op: opCatalogSubmission, id: v.UserID, sub: 1}, true)
+		addID(opCatalogSubmission, v.ID, true)
+		addID(opWork, v.WorkID, false)
+		addID(opEdition, v.EditionID, false)
+		if len(s.submissions)+maxGroupBatch >= s.maxTotalSubmissions() {
+			add(groupKey{op: opCatalogSubmission, id: 0, sub: 2}, true)
+		}
+	case *catalogSubmissionStatusUpdate:
+		addID(opCatalogSubmission, v.id, true)
+		if sub, ok := s.submissions[v.id]; ok {
+			addID(opUser, sub.UserID, false)
+			add(groupKey{op: opCatalogSubmission, id: sub.UserID, sub: 1}, true)
+		}
+		if v.expectedUser != 0 {
+			addID(opUser, v.expectedUser, false)
+			add(groupKey{op: opCatalogSubmission, id: v.expectedUser, sub: 1}, true)
+		}
 	case *userErase:
 		addID(opUser, v.user, true)
 		addID(opDeleteUserSessions, v.user, true)
 		addID(opDeleteShareLink, v.user, true)
 		add(groupKey{op: opShareLink, id: 0, sub: 1}, true)
 		add(groupKey{op: opShareLink, id: v.user, sub: 2}, true)
+		add(groupKey{op: opCatalogSubmission, id: v.user, sub: 1}, true)
+		if len(s.submissions)+maxGroupBatch >= s.maxTotalSubmissions() {
+			add(groupKey{op: opCatalogSubmission, id: 0, sub: 2}, true)
+		}
 		if exists(v.user, len(s.users)) {
 			old := s.users[v.user]
 			addKey(opUser, 0, old.Key)
@@ -1336,6 +1406,15 @@ func (s *Store) recordGroupAccesses(op byte, record any, user uint32, slot *user
 			if hash, ok := s.shareLinksByID[sid]; ok && hash != [32]byte{} {
 				add(groupKey{op: opShareLink, hash: hash}, true)
 			}
+		}
+		for _, subID := range s.submissionsByUser[v.user] {
+			addID(opCatalogSubmission, subID, true)
+		}
+		for _, wid := range s.userOwnedWorks[v.user] {
+			addID(opWork, wid, true)
+		}
+		for _, eid := range s.userOwnedEditions[v.user] {
+			addID(opEdition, eid, true)
 		}
 	case *model.UserBook:
 		addID(opBook, v.ID, true)
@@ -1411,6 +1490,33 @@ func (s *Store) recordGroupAccesses(op byte, record any, user uint32, slot *user
 	return keys
 }
 
+func allocationBucket(op byte) byte {
+	switch op {
+	case opPrivateWork:
+		return opWork
+	case opPrivateEdition:
+		return opEdition
+	default:
+		return op
+	}
+}
+
+func (s *Store) isPrivateWALRecord(op byte, record any) bool {
+	switch op {
+	case opPrivateWork, opPrivateEdition, opCatalogSubmission, opCatalogSubmissionStatus, opEraseUser:
+		return true
+	case opWorkMeta:
+		if v, ok := record.(*model.WorkMeta); ok && s.workOwners[v.WorkID] != 0 {
+			return true
+		}
+	case opClassification:
+		if v, ok := record.(*classificationRecord); ok && s.workOwners[v.WorkID] != 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func encodeFrame(buf []byte, op byte, record any, lsn uint64) ([]byte, error) {
 	if !validOp(op) {
 		return buf, ErrInvalid
@@ -1419,7 +1525,7 @@ func encodeFrame(buf []byte, op byte, record any, lsn uint64) ([]byte, error) {
 		return buf, fmt.Errorf("%w: LSN space exhausted", ErrInvalid)
 	}
 	start := len(buf)
-	buf, err := encode(append(buf, make([]byte, walHeader)...), record)
+	buf, err := encodeOp(append(buf, make([]byte, walHeader)...), op, record)
 	if err != nil {
 		return buf[:start], err
 	}
@@ -1443,12 +1549,21 @@ func (s *Store) keepScratch(buf []byte) {
 }
 
 func (s *Store) appendFrame(op byte, record any) error {
+	priv := s.isPrivateWALRecord(op, record)
 	frame, err := encodeFrame(s.scratch[:0], op, record, s.lsn.Load())
-	s.keepScratch(frame)
 	if err != nil {
+		if priv && cap(frame) > 0 {
+			clear(frame[:cap(frame)])
+		}
+		s.keepScratch(frame)
 		return err
 	}
-	return s.flushWAL(frame)
+	flushErr := s.flushWAL(frame)
+	if priv && cap(frame) > 0 {
+		clear(frame[:cap(frame)])
+	}
+	s.keepScratch(frame)
+	return flushErr
 }
 
 func (s *Store) flushWAL(frame []byte) error {

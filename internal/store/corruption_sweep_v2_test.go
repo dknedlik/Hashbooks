@@ -173,19 +173,22 @@ var expectedPZU1MaxTags = map[byte]int{
 }
 
 var expectedSnapshotV2MaxTags = map[byte]int{
-	recCounts:        6,
-	recGlobalSeq:     10,
-	recUserGen:       10,
-	opWork:           16,
-	opEdition:        19,
-	opWorkMeta:       7,
-	opClassification: 2,
-	opKeyOverride:    5,
-	opUser:           12,
-	opAuthIdentity:   6,
-	opSessionPut:     6,
-	opAccessToken:    8,
-	opShareLink:      11,
+	recCounts:           6,
+	recGlobalSeq:        11,
+	recUserGen:          10,
+	opWork:              16,
+	opEdition:           19,
+	opPrivateWork:       17,
+	opPrivateEdition:    20,
+	opWorkMeta:          7,
+	opClassification:    2,
+	opKeyOverride:       5,
+	opUser:              12,
+	opAuthIdentity:      6,
+	opSessionPut:        6,
+	opAccessToken:       8,
+	opShareLink:         11,
+	opCatalogSubmission: 11,
 }
 
 func encodeUvarintBytes(v uint64) []byte {
@@ -707,6 +710,7 @@ func TestCorruptionSweepV2Snapshot(t *testing.T) {
 		opUserShelf, opDeleteUserShelf, opSmartShelf, opDeleteSmartShelf, opSmartShelfSeq,
 		opImportJob, opImportRow, opUpdateUser, opSessionDelete, opDeleteUserSessions, opRevokeAccessToken,
 		opBatch, opDeleteAuthIdentity, opScrubAccessToken, opDeleteShareLink, opEraseUser,
+		opCatalogSubmissionStatus,
 	}
 	for _, op := range disallowedOps {
 		o := op
@@ -1690,9 +1694,15 @@ func TestForwardCompatUnknownTLVTagsV2(t *testing.T) {
 	baseU1 := capture(os.ReadFile(userGenPath(goldenV2Dir, 1, d1.gen))).must(t)
 	baseU1Hdr, baseU1Recs, _ := parseUserFileV1Raw(t, baseU1)
 
-	for _, op := range []byte{recGlobalSeq, recUserGen, opEdition} {
+	for _, op := range []byte{recGlobalSeq, recUserGen, opWork, opEdition} {
 		o := op
 		nextUnknown := byte(expectedSnapshotV2MaxTags[o] + 1)
+		switch o {
+		case opWork:
+			nextUnknown = 18 // tag 17 is reserved for OwnerUserID (nonzero rejected on legacy opWork)
+		case opEdition:
+			nextUnknown = 21 // tag 20 is reserved for OwnerUserID (nonzero rejected on legacy opEdition)
+		}
 		for _, unknownTag := range []byte{nextUnknown, 99} {
 			ut := unknownTag
 			t.Run(fmt.Sprintf("snapshot_op_%d_unknown_tag_%d", o, ut), func(t *testing.T) {

@@ -368,7 +368,7 @@ func (s *Store) hydrateUserFromDisk(userID uint32) (*userLibrary, error) {
 	}
 
 	s.catalogMu.RLock()
-	refErr := s.verifyLibraryCatalogRefsLocked(lib)
+	refErr := s.verifyLibraryCatalogRefsLocked(userID, lib)
 	s.catalogMu.RUnlock()
 	if refErr != nil {
 		return nil, refErr
@@ -397,7 +397,9 @@ func (s *Store) hydrateColdSlotForRecovery(userID uint32) error {
 	} else {
 		path := userGenPath(s.dir, userID, desc.gen)
 		var err error
-		lib, err = readUserGenFileDesc(path, desc, s.maxBookID, s.maxReadID, s.maxLogID, s.maxJobID, s.checkWorkEdition)
+		lib, err = readUserGenFileDesc(path, desc, s.maxBookID, s.maxReadID, s.maxLogID, s.maxJobID, func(work, ed uint32) error {
+			return s.checkWorkEditionForUser(userID, work, ed)
+		})
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				return fmt.Errorf("%w %q", errMissingUserGen, path)
@@ -415,21 +417,21 @@ func (s *Store) hydrateColdSlotForRecovery(userID uint32) error {
 	return nil
 }
 
-func (s *Store) verifyLibraryCatalogRefsLocked(lib *userLibrary) error {
+func (s *Store) verifyLibraryCatalogRefsLocked(userID uint32, lib *userLibrary) error {
 	for i := 1; i < len(lib.books); i++ {
-		if err := s.checkWorkEdition(lib.books[i].WorkID, lib.books[i].EditionID); err != nil {
+		if err := s.checkWorkEditionForUser(userID, lib.books[i].WorkID, lib.books[i].EditionID); err != nil {
 			return fmt.Errorf("%w: book %d catalog reference: %v", ErrCorrupt, lib.books[i].ID, err)
 		}
 	}
 	for i := 1; i < len(lib.reads); i++ {
-		if err := s.checkWorkEdition(lib.reads[i].WorkID, lib.reads[i].EditionID); err != nil {
+		if err := s.checkWorkEditionForUser(userID, lib.reads[i].WorkID, lib.reads[i].EditionID); err != nil {
 			return fmt.Errorf("%w: read %d catalog reference: %v", ErrCorrupt, lib.reads[i].ID, err)
 		}
 	}
 	for _, rowMap := range lib.rows {
 		for _, row := range rowMap {
 			if row.ResolvedWorkID != 0 {
-				if err := s.checkWorkEdition(row.ResolvedWorkID, row.ResolvedEditionID); err != nil {
+				if err := s.checkWorkEditionForUser(userID, row.ResolvedWorkID, row.ResolvedEditionID); err != nil {
 					return fmt.Errorf("%w: import row %d/%d catalog reference: %v", ErrCorrupt, row.JobID, row.RowIndex, err)
 				}
 			}

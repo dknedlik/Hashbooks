@@ -890,3 +890,134 @@ func TestStage4Slice1bCanonicalAndValidISBN13Uint64(t *testing.T) {
 		}
 	}
 }
+
+func TestUserLocalWorkAndEditionValidation(t *testing.T) {
+	if err := (Work{Title: "My Private Book", OwnerUserID: 7}).Validate(); err != nil {
+		t.Fatalf("valid user-local work rejected: %v", err)
+	}
+	if err := (Work{Title: "My Private Book", OwnerUserID: 7, MergedOLKeys: []string{"/works/OL99W"}}).Validate(); err == nil {
+		t.Fatal("user-local work with MergedOLKeys accepted")
+	}
+	if err := (Work{Title: "My Private Book", OwnerUserID: 7, Flags: WorkFlagCoverLocked}).Validate(); err == nil {
+		t.Fatal("user-local work with WorkFlagCoverLocked accepted")
+	}
+	if err := (Edition{WorkID: 1, OwnerUserID: 7, Flags: EditionFlagDelta}).Validate(); err != nil {
+		t.Fatalf("valid user-local edition rejected: %v", err)
+	}
+}
+
+func TestCatalogSubmissionTypesAndValidation(t *testing.T) {
+	kinds := []struct {
+		k    SubmissionKind
+		want string
+	}{
+		{SubmissionSuggestUpdate, "suggest_update"},
+		{SubmissionSubmitCover, "submit_cover"},
+		{SubmissionNewWork, "new_work"},
+		{SubmissionNewEdition, "new_edition"},
+		{SubmissionUnverifiedISBNAlias, "unverified_isbn_alias"},
+	}
+	for _, tc := range kinds {
+		if !tc.k.Valid() {
+			t.Errorf("SubmissionKind(%d).Valid() = false", tc.k)
+		}
+		if got := tc.k.String(); got != tc.want {
+			t.Errorf("SubmissionKind(%d).String() = %q, want %q", tc.k, got, tc.want)
+		}
+	}
+	if SubmissionKind(0).Valid() || SubmissionKind(6).Valid() {
+		t.Fatal("out-of-range SubmissionKind accepted")
+	}
+	if got := SubmissionKind(99).String(); got != "SubmissionKind(99)" {
+		t.Errorf("unknown SubmissionKind string = %q", got)
+	}
+
+	statuses := []struct {
+		s    SubmissionStatus
+		want string
+	}{
+		{SubmissionOpen, "open"},
+		{SubmissionApproved, "approved"},
+		{SubmissionRejected, "rejected"},
+		{SubmissionWithdrawn, "withdrawn"},
+	}
+	for _, tc := range statuses {
+		if !tc.s.Valid() {
+			t.Errorf("SubmissionStatus(%d).Valid() = false", tc.s)
+		}
+		if got := tc.s.String(); got != tc.want {
+			t.Errorf("SubmissionStatus(%d).String() = %q, want %q", tc.s, got, tc.want)
+		}
+	}
+	if SubmissionStatus(0).Valid() || SubmissionStatus(5).Valid() {
+		t.Fatal("out-of-range SubmissionStatus accepted")
+	}
+	if got := SubmissionStatus(99).String(); got != "SubmissionStatus(99)" {
+		t.Errorf("unknown SubmissionStatus string = %q", got)
+	}
+
+	cats := []struct {
+		c    SubmissionCategory
+		want string
+	}{
+		{SubmissionCatNone, "none"},
+		{SubmissionCatWrongCover, "wrong_cover"},
+		{SubmissionCatWrongISBN, "wrong_isbn"},
+		{SubmissionCatWrongTitleAuthor, "wrong_title_author"},
+		{SubmissionCatDuplicateWork, "duplicate_work"},
+		{SubmissionCatWrongPagesYear, "wrong_pages_year"},
+		{SubmissionCatWrongTaxonomy, "wrong_taxonomy"},
+		{SubmissionCatMissingSeries, "missing_series"},
+		{SubmissionCatOther, "other"},
+	}
+	for _, tc := range cats {
+		if !tc.c.Valid() {
+			t.Errorf("SubmissionCategory(%d).Valid() = false", tc.c)
+		}
+		if got := tc.c.String(); got != tc.want {
+			t.Errorf("SubmissionCategory(%d).String() = %q, want %q", tc.c, got, tc.want)
+		}
+	}
+	if SubmissionCategory(9).Valid() {
+		t.Fatal("out-of-range SubmissionCategory accepted")
+	}
+	if got := SubmissionCategory(99).String(); got != "SubmissionCategory(99)" {
+		t.Errorf("unknown SubmissionCategory string = %q", got)
+	}
+
+	sha := [32]byte{1, 2, 3}
+	validSubs := []CatalogSubmission{
+		{UserID: 1, Kind: SubmissionSuggestUpdate, Status: SubmissionOpen, Category: SubmissionCatWrongTitleAuthor, WorkID: 10, PayloadJSON: `{"note":"fix typo"}`},
+		{UserID: 1, Kind: SubmissionSubmitCover, Status: SubmissionOpen, WorkID: 10, PendingCoverSHA256: sha},
+		{UserID: 2, Kind: SubmissionNewWork, Status: SubmissionApproved, PayloadJSON: strings.Repeat("x", MaxSubmissionPayloadBytes), PendingCoverSHA256: sha},
+		{UserID: 2, Kind: SubmissionNewEdition, Status: SubmissionRejected, WorkID: 5, EditionID: 9, PendingCoverSHA256: sha},
+		{UserID: 3, Kind: SubmissionUnverifiedISBNAlias, Status: SubmissionWithdrawn, WorkID: 5, PayloadJSON: `{"isbn":"9780441172719"}`},
+	}
+	for _, sub := range validSubs {
+		if err := sub.Validate(); err != nil {
+			t.Errorf("valid CatalogSubmission %+v rejected: %v", sub, err)
+		}
+	}
+
+	invalidSubs := []CatalogSubmission{
+		{UserID: 0, Kind: SubmissionSuggestUpdate, Status: SubmissionOpen},
+		{UserID: 1, Kind: 0, Status: SubmissionOpen},
+		{UserID: 1, Kind: 6, Status: SubmissionOpen},
+		{UserID: 1, Kind: SubmissionSuggestUpdate, Status: 0},
+		{UserID: 1, Kind: SubmissionSuggestUpdate, Status: 5},
+		{UserID: 1, Kind: SubmissionSuggestUpdate, Status: SubmissionOpen, Category: 9},
+		{UserID: 1, Kind: SubmissionSuggestUpdate, Status: SubmissionOpen, PayloadJSON: strings.Repeat("a", MaxSubmissionPayloadBytes+1)},
+		{UserID: 1, Kind: SubmissionSuggestUpdate, Status: SubmissionOpen, PayloadJSON: string([]byte{0xff, 0xfe})},
+		{UserID: 1, Kind: SubmissionSuggestUpdate, Status: SubmissionOpen, CreatedAt: -1},
+		{UserID: 1, Kind: SubmissionSuggestUpdate, Status: SubmissionOpen, UpdatedAt: -1},
+		{UserID: 1, Kind: SubmissionSubmitCover, Status: SubmissionOpen, WorkID: 10},              // missing SHA
+		{UserID: 1, Kind: SubmissionSubmitCover, Status: SubmissionOpen, PendingCoverSHA256: sha}, // missing WorkID
+		{UserID: 1, Kind: SubmissionSuggestUpdate, Status: SubmissionOpen, WorkID: 10, PendingCoverSHA256: sha},
+		{UserID: 1, Kind: SubmissionUnverifiedISBNAlias, Status: SubmissionOpen, WorkID: 10, PendingCoverSHA256: sha},
+	}
+	for _, sub := range invalidSubs {
+		if err := sub.Validate(); err == nil {
+			t.Errorf("invalid CatalogSubmission %+v accepted", sub)
+		}
+	}
+}

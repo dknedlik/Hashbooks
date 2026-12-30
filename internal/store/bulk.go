@@ -219,6 +219,9 @@ func (b *SeedBuilder) AddWork(w model.Work) (uint32, error) {
 	}
 	w.ID = nextID
 	w.Key = model.CanonicalWorkKey(w.Key)
+	if w.OwnerUserID != 0 {
+		return 0, fmt.Errorf("%w: seeded catalog works must be global (OwnerUserID == 0)", ErrInvalid)
+	}
 	if err := w.Validate(); err != nil {
 		return 0, invalid(err)
 	}
@@ -315,6 +318,9 @@ func (b *SeedBuilder) AddEdition(ed model.Edition) (uint32, error) {
 		return 0, fmt.Errorf("%w: expected edition ID 0 or %d, got %d", ErrInvalid, nextID, ed.ID)
 	}
 	ed.ID = nextID
+	if ed.OwnerUserID != 0 {
+		return 0, fmt.Errorf("%w: seeded catalog editions must be global (OwnerUserID == 0)", ErrInvalid)
+	}
 	if err := ed.Validate(); err != nil {
 		return 0, invalid(err)
 	}

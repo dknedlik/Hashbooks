@@ -791,6 +791,12 @@ func VerifyBackupStructural(dir string) (uint64, error) {
 			if op == opBatch {
 				return validateBatchPayloadTLV(payload)
 			}
+			if op == opWork || op == opEdition {
+				if !validateLegacyGlobalPayload(op, payload) {
+					return fmt.Errorf("record type %d TLV framing", op)
+				}
+				return nil
+			}
 			if !validateTLVFraming(payload) {
 				return fmt.Errorf("record type %d TLV framing", op)
 			}

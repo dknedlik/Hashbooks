@@ -234,8 +234,11 @@ func appendTokens(dst []string, phrase string) []string {
 
 func tokenize(s string) []string { return appendTokens(nil, string(normalize(nil, s))) }
 
-// eachWorkTitle yields the canonical title and distinct nonempty edition titles.
+// eachWorkTitle yields the canonical title and distinct nonempty global edition titles.
 func (s *Store) eachWorkTitle(id uint32, yield func([]byte)) {
+	if s.works[id].isScrubbed() || s.workOwners[id] != 0 {
+		return
+	}
 	title := s.workTitleBytes(id)
 	yield(title)
 	var local [4][]byte
@@ -243,6 +246,9 @@ func (s *Store) eachWorkTitle(id uint32, yield func([]byte)) {
 	seen := local[:1]
 	var overflow map[string]struct{}
 	for ed := s.workEdHead[id]; ed != 0; ed = s.edNext[ed] {
+		if s.editions[ed].isScrubbed() || s.editionOwners[ed] != 0 {
+			continue
+		}
 		title = s.editionBytes(ed, edTitle)
 		if len(title) == 0 {
 			continue
@@ -1311,7 +1317,7 @@ func (s *Store) SearchWorks(query string, limit int) []model.Work {
 		}
 		found = make([]model.Work, len(ids))
 		for i, id := range ids {
-			found[i], _ = s.getWork(id)
+			found[i], _ = s.getWorkForUserLocked(id, 0)
 		}
 	})
 	return found
@@ -1320,19 +1326,26 @@ func (s *Store) SearchWorks(query string, limit int) []model.Work {
 func (s *Store) listWorkIDs(limit int, dst []uint32, onLocked func([]uint32)) []uint32 {
 	s.catalogMu.RLock()
 	defer s.catalogMu.RUnlock()
-	works := s.works[1:]
-	if limit > 0 && limit < len(works) {
-		works = works[:limit]
-	}
-	if len(works) == 0 {
+	if len(s.works) <= 1 {
 		return dst
 	}
 	base := len(dst)
-	dst = slices.Grow(dst, len(works))
-	for i := range works {
-		dst = append(dst, uint32(i+1))
+	if limit > 0 {
+		dst = slices.Grow(dst, min(limit, len(s.works)-1))
+	} else {
+		dst = slices.Grow(dst, len(s.works)-1)
 	}
-	if onLocked != nil {
+	for i := 1; i < len(s.works); i++ {
+		id := uint32(i)
+		if s.works[id].isScrubbed() || s.workOwners[id] != 0 {
+			continue
+		}
+		dst = append(dst, id)
+		if limit > 0 && len(dst)-base >= limit {
+			break
+		}
+	}
+	if len(dst) > base && onLocked != nil {
 		onLocked(dst[base:])
 	}
 	return dst
@@ -1389,7 +1402,7 @@ func (s *Store) searchWorkIDs(query string, limit int, dst []uint32, onLocked fu
 	var title, author [256]byte
 	singleWord := plainWord(phrase, terms)
 	consider := func(id uint32, exactOnly bool) bool {
-		if !exists(id, len(s.works)) {
+		if !exists(id, len(s.works)) || s.works[id].isScrubbed() || s.workOwners[id] != 0 {
 			return false
 		}
 		hit, ok := s.scoreWork(id, phrase, terms, singleWord, title[:], author[:], matched)
@@ -1527,7 +1540,7 @@ func (s *Store) FindWorksByIdentity(title string, authors []string, limit int) [
 		matched = append(matched, id)
 	}
 	for _, id := range ids {
-		if exists(id, len(s.works)) && s.authorMatchesHint(id, authorHint) {
+		if exists(id, len(s.works)) && !s.works[id].isScrubbed() && s.workOwners[id] == 0 && s.authorMatchesHint(id, authorHint) {
 			addMatch(id)
 		}
 	}
@@ -1592,6 +1605,7 @@ func (s *Store) FindWorksByIdentity(title string, authors []string, limit int) [
 						}
 					}
 					if _, dup := seen[id]; !dup && exists(id, len(s.works)) &&
+						!s.works[id].isScrubbed() && s.workOwners[id] == 0 &&
 						s.authorMatchesHint(id, authorHint) &&
 						s.matchesIdentityTitle(id, normFull, normMain) {
 						addMatch(id)
@@ -1620,7 +1634,7 @@ func (s *Store) FindWorksByIdentity(title string, authors []string, limit int) [
 	}
 	found := make([]model.Work, len(matched))
 	for i, id := range matched {
-		found[i], _ = s.getWork(id)
+		found[i], _ = s.getWorkForUserLocked(id, 0)
 	}
 	return found
 }

@@ -1124,10 +1124,11 @@ func (s *Store) eraseUser(v *userErase, m mutation) error {
 
 	uid := v.user
 	slot := s.libs[uid]
-	// Lock order: walMu (held by caller) -> slot.mu -> accountsMu -> slot.stateMu -> leaf locks.
-	// Taking slot.mu BEFORE accountsMu prevents deadlock against ViewLibrary callbacks
-	// holding slot.mu.RLock() while reading accountsMu.RLock().
+	// Lock order: walMu (held by caller) -> slot.mu -> catalogMu -> accountsMu -> slot.stateMu -> leaf locks.
+	// Taking slot.mu BEFORE catalogMu and accountsMu prevents deadlock against
+	// ViewLibrary callbacks holding slot.mu.RLock() while reading catalogMu/accountsMu.
 	slot.mu.Lock()
+	s.catalogMu.Lock()
 	s.accountsMu.Lock()
 
 	// 1. Delete all sessions for uid.
@@ -1136,20 +1137,23 @@ func (s *Store) eraseUser(v *userErase, m mutation) error {
 			delete(s.sessions, hash)
 		}
 	}
-	// 2. Delete all share links for uid.
+	// 2. Delete all share links and catalog submissions for uid.
 	s.deleteUserShareLinksLocked(uid)
-	// 3. Delete all OAuth identities for uid.
+	s.deleteUserCatalogSubmissionsLocked(uid)
+	// 3. Scrub all user-local works and editions owned by uid.
+	s.scrubUserCatalogLocked(uid)
+	// 4. Delete all OAuth identities for uid.
 	for _, key := range s.identitiesByUser[uid] {
 		delete(s.identities, key)
 	}
 	delete(s.identitiesByUser, uid)
-	// 4. Scrub all access tokens for uid (preserving dense s.tokens slots).
+	// 5. Scrub all access tokens for uid (preserving dense s.tokens slots).
 	for _, tid := range s.tokensByUser[uid] {
 		if exists(tid, len(s.tokens)) && s.tokens[tid] != nil {
 			s.scrubTokenSlotLocked(tid, v.at)
 		}
 	}
-	// 5. Tombstone s.users[uid].
+	// 6. Tombstone s.users[uid].
 	old := s.users[uid]
 	delete(s.handles, normalizeName(old.Handle))
 	delete(s.emails, normalizeName(old.Email))
@@ -1162,7 +1166,7 @@ func (s *Store) eraseUser(v *userErase, m mutation) error {
 		ErasedAt:  v.at,
 	}
 
-	// 6. Advance LSN and deterministically retire the user's library slot exactly once.
+	// 7. Advance LSN and deterministically retire the user's library slot exactly once.
 	var eraseLSN uint64
 	if m.mode == recovery {
 		eraseLSN = m.lsn
@@ -1174,6 +1178,7 @@ func (s *Store) eraseUser(v *userErase, m mutation) error {
 	s.advanceLastErasureLSN(eraseLSN)
 
 	s.accountsMu.Unlock()
+	s.catalogMu.Unlock()
 	slot.mu.Unlock()
 	return nil
 }

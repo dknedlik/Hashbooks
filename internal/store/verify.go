@@ -135,41 +135,95 @@ func (s *Store) verifyCatalog() error {
 		}
 	}
 	for i, w := range s.works[1:] {
+		wid := uint32(i + 1)
+		if w.isScrubbed() {
+			if w != (workSlot{}) || s.workOwners[wid] != 0 || s.workEdHead[wid] != 0 ||
+				s.workAliasHead[wid] != 0 || s.referenceEditionID[wid] != 0 {
+				return invariant("scrubbed work %d retains non-zero slot, owner, or links", wid)
+			}
+			if _, hasMeta := s.workMeta[wid]; hasMeta {
+				return invariant("scrubbed work %d retains workMeta", wid)
+			}
+			if _, hasPrivAuth := s.privateWorkAuthors[wid]; hasPrivAuth {
+				return invariant("scrubbed work %d retains private authors", wid)
+			}
+			continue
+		}
 		if w.flags&^workSlotFlagsMask != 0 {
-			return invariant("work %d has invalid flags 0x%x", i+1, w.flags)
+			return invariant("work %d has invalid flags 0x%x", wid, w.flags)
 		}
 		if !inSpan(w.keyOff, w.keyLen, len(s.workText)) || !inSpan(w.titleOff, w.titleLen, len(s.workText)) {
-			return invariant("work %d text span", i+1)
+			return invariant("work %d text span", wid)
+		}
+		owner := s.workOwners[wid]
+		if owner != 0 {
+			if !exists(owner, len(s.users)) || s.users[owner].Erased {
+				return invariant("user-local work %d references unknown or erased user %d", wid, owner)
+			}
+			if w.coverLocked() {
+				return invariant("user-local work %d has cover lock set", wid)
+			}
+			if s.workAliasHead[wid] != 0 {
+				return invariant("user-local work %d retains merged aliases", wid)
+			}
+			if w.authOff != 0 || w.authLen != 0 {
+				return invariant("user-local work %d references global workAuthors arena", wid)
+			}
+			if !w.hasAuthors() && len(s.privateWorkAuthors[wid]) != 0 {
+				return invariant("user-local work %d has private authors without hasAuthors flag", wid)
+			}
 		}
 		if w.keyLen != 0 {
-			k := string(s.workKeyBytes(uint32(i + 1)))
+			k := string(s.workKeyBytes(wid))
 			if model.CanonicalWorkKey(k) != k {
-				return invariant("work %d has unnormalized OL key %q", i+1, k)
+				return invariant("work %d has unnormalized OL key %q", wid, k)
 			}
 			if (strings.HasPrefix(k, "loc:") || strings.HasPrefix(k, "se:")) && !model.IsValidNonOLWorkKey(k) {
-				return invariant("work %d has invalid non-OL key %q", i+1, k)
+				return invariant("work %d has invalid non-OL key %q", wid, k)
 			}
 		}
-		off, n := w.authOff, uint32(w.authLen)
-		if n == math.MaxUint16 {
-			if !inSpan(off, 1, len(s.workAuthors)) {
-				return invariant("work %d extended author count offset", i+1)
+		if owner == 0 {
+			off, n := w.authOff, uint32(w.authLen)
+			if n == math.MaxUint16 {
+				if !inSpan(off, 1, len(s.workAuthors)) {
+					return invariant("work %d extended author count offset", wid)
+				}
+				off, n = off+1, s.workAuthors[off]
+				if n < math.MaxUint16 {
+					return invariant("work %d extended author count %d", wid, n)
+				}
 			}
-			off, n = off+1, s.workAuthors[off]
-			if n < math.MaxUint16 {
-				return invariant("work %d extended author count %d", i+1, n)
+			if !inSpan(off, n, len(s.workAuthors)) || (!w.hasAuthors() && n != 0) {
+				return invariant("work %d author span", wid)
 			}
-		}
-		if !inSpan(off, n, len(s.workAuthors)) || (!w.hasAuthors() && n != 0) {
-			return invariant("work %d author span", i+1)
-		}
-		for _, id := range s.workAuthors[off : off+n] {
-			if !exists(id, len(s.authors)) {
-				return invariant("work %d references author %d", i+1, id)
+			for _, id := range s.workAuthors[off : off+n] {
+				if !exists(id, len(s.authors)) {
+					return invariant("work %d references author %d", wid, id)
+				}
 			}
 		}
 	}
-	if err := verifyHash("work key", s.workKeyHash, len(s.works), s.workKeyCount, true, s.workKeyBytes); err != nil {
+	for wid, authors := range s.privateWorkAuthors {
+		if !exists(wid, len(s.works)) || s.works[wid].isScrubbed() || s.workOwners[wid] == 0 || !s.works[wid].hasAuthors() || len(authors) == 0 {
+			return invariant("privateWorkAuthors entry for work %d is invalid", wid)
+		}
+	}
+	for wid, owner := range s.workOwners {
+		if !exists(wid, len(s.works)) || s.works[wid].isScrubbed() || owner == 0 || !exists(owner, len(s.users)) || s.users[owner].Erased {
+			return invariant("workOwners entry (%d -> %d) invalid", wid, owner)
+		}
+	}
+	if err := verifyOwners("user-local work", s.userOwnedWorks, len(s.users), len(s.workOwners), func(wid uint32) uint32 {
+		return s.workOwners[wid]
+	}); err != nil {
+		return err
+	}
+	for wid := range s.workMeta {
+		if !exists(wid, len(s.works)) || s.works[wid].isScrubbed() {
+			return invariant("workMeta references unknown or scrubbed work %d", wid)
+		}
+	}
+	if err := verifyHash("work key", s.workKeyHash, len(s.works), s.workKeyCount, true, s.globalWorkKeyBytes); err != nil {
 		return err
 	}
 	if err := verifyHash("author", s.authorHash, len(s.authors), len(s.authors)-1, false, s.workAuthorBytes); err != nil {
@@ -184,8 +238,8 @@ func (s *Store) verifyCatalog() error {
 			}
 			continue
 		}
-		if !exists(a.targetWorkID, len(s.works)) {
-			return invariant("merged alias %d references unknown work %d", aid, a.targetWorkID)
+		if !exists(a.targetWorkID, len(s.works)) || s.works[a.targetWorkID].isScrubbed() || s.workOwners[a.targetWorkID] != 0 {
+			return invariant("merged alias %d references unknown, scrubbed, or user-local work %d", aid, a.targetWorkID)
 		}
 		if a.keyLen == 0 || !inSpan(a.keyOff, a.keyLen, len(s.mergedAliasText)) {
 			return invariant("merged alias %d text span", aid)
@@ -194,7 +248,7 @@ func (s *Store) verifyCatalog() error {
 		if !model.IsValidOLWorkKey(k) && !model.IsValidNonOLWorkKey(k) {
 			return invariant("merged alias %d has invalid key %q", aid, k)
 		}
-		if s.workKeyHash.find(k, s.workKeyBytes) != 0 {
+		if s.workKeyHash.find(k, s.globalWorkKeyBytes) != 0 {
 			return invariant("merged alias %d key %q collides with canonical work key", aid, k)
 		}
 		liveAliases++
@@ -220,10 +274,35 @@ func (s *Store) verifyCatalog() error {
 	if visitedAliases != s.mergedAliasCount {
 		return invariant("merged alias reverse lists cover %d of %d live aliases", visitedAliases, s.mergedAliasCount)
 	}
+	scrubbedEditions := 0
 	for i, e := range s.editions[1:] {
 		eid := uint32(i + 1)
-		if !exists(e.workID, len(s.works)) {
-			return invariant("edition %d references work %d", eid, e.workID)
+		if e.isScrubbed() {
+			if e != (editionSlot{}) || s.edNext[eid] != 0 || s.editionOwners[eid] != 0 {
+				return invariant("scrubbed edition %d retains non-zero slot, link, or owner", eid)
+			}
+			if _, hasCov := s.editionCovers[eid]; hasCov {
+				return invariant("scrubbed edition %d retains cover hash", eid)
+			}
+			if _, hasContrib := s.editionContribs[eid]; hasContrib {
+				return invariant("scrubbed edition %d retains contributors", eid)
+			}
+			scrubbedEditions++
+			continue
+		}
+		if !exists(e.workID, len(s.works)) || s.works[e.workID].isScrubbed() {
+			return invariant("edition %d references unknown or scrubbed work %d", eid, e.workID)
+		}
+		eOwner := s.editionOwners[eid]
+		if eOwner != 0 && (!exists(eOwner, len(s.users)) || s.users[eOwner].Erased) {
+			return invariant("user-local edition %d references unknown or erased user %d", eid, eOwner)
+		}
+		wOwner := s.workOwners[e.workID]
+		if wOwner != 0 && eOwner != wOwner {
+			return invariant("edition %d owner %d mismatches user-local work %d owner %d", eid, eOwner, e.workID, wOwner)
+		}
+		if wOwner == 0 && eOwner != 0 && e.flags&model.EditionFlagReference != 0 {
+			return invariant("user-local edition %d on global work %d has EditionFlagReference", eid, e.workID)
 		}
 		if e.flags&^model.EditionFlagsAllMask != 0 ||
 			e.flags&(model.EditionFlagReference|model.EditionFlagDelta) == (model.EditionFlagReference|model.EditionFlagDelta) {
@@ -238,28 +317,59 @@ func (s *Store) verifyCatalog() error {
 			}
 		}
 	}
+	for eid, owner := range s.editionOwners {
+		if !exists(eid, len(s.editions)) || s.editions[eid].isScrubbed() || owner == 0 || !exists(owner, len(s.users)) || s.users[owner].Erased {
+			return invariant("editionOwners entry (%d -> %d) invalid", eid, owner)
+		}
+	}
+	if err := verifyOwners("user-local edition", s.userOwnedEditions, len(s.users), len(s.editionOwners), func(eid uint32) uint32 {
+		return s.editionOwners[eid]
+	}); err != nil {
+		return err
+	}
 	for wid := 1; wid < len(s.works); wid++ {
 		refID := s.referenceEditionID[wid]
 		if refID == 0 {
 			continue
 		}
 		if !exists(refID, len(s.editions)) ||
+			s.editions[refID].isScrubbed() ||
 			s.editions[refID].workID != uint32(wid) ||
 			s.editions[refID].flags&model.EditionFlagReference == 0 {
 			return invariant("work %d referenceEditionID %d is invalid or not a reference edition", wid, refID)
 		}
 	}
-	if err := verifyLinks("work editions", len(s.works), len(s.editions), s.edNext,
-		func(i int) childEnds { return childEnds{first: s.workEdHead[i]} },
-		func(parent, child uint32) bool { return s.editions[child].workID == parent }, false); err != nil {
+	if err := verifyWorkEditionLinks(s.works, s.editions, s.workEdHead, s.edNext, scrubbedEditions); err != nil {
 		return err
 	}
 	for i, name := range [...]string{"ISBN13", "ISBN10", "ASIN", "OpenLibraryKey", "GoodreadsID"} {
-		if err := verifyHash(name, s.editionIDs[i], len(s.editions), s.editionIDCounts[i], true, s.editionKey(i)); err != nil {
+		if err := verifyHash(name, s.editionIDs[i], len(s.editions), s.editionIDCounts[i], true, s.globalEditionKey(i)); err != nil {
 			return err
 		}
 	}
 	return s.verifyAliasesAndOverridesLocked()
+}
+
+func verifyWorkEditionLinks(works []workSlot, editions []editionSlot, workEdHead, edNext []uint32, scrubbedEditions int) error {
+	if len(edNext) != len(editions) {
+		return invariant("work editions child link count")
+	}
+	seen := make([]bool, len(editions))
+	visited := 0
+	for wid := 1; wid < len(works); wid++ {
+		for eid := workEdHead[wid]; eid != 0; eid = edNext[eid] {
+			if !exists(eid, len(editions)) || seen[eid] || editions[eid].isScrubbed() || editions[eid].workID != uint32(wid) {
+				return invariant("work editions parent %d has invalid, scrubbed, or repeated child %d", wid, eid)
+			}
+			seen[eid] = true
+			visited++
+		}
+	}
+	want := len(editions) - 1 - scrubbedEditions
+	if visited != want {
+		return invariant("work editions visited %d of %d live children", visited, want)
+	}
+	return nil
 }
 
 func verifyIndex[R any, K comparable](name string, records []R, index map[K]uint32, key func(R) K, optional bool) error {
@@ -325,6 +435,15 @@ func (s *Store) verifyAccounts() error {
 			}
 			if len(s.shareLinksByUser[uid]) != 0 {
 				return invariant("erased user %d retains %d share links", uid, len(s.shareLinksByUser[uid]))
+			}
+			if len(s.submissionsByUser[uid]) != 0 {
+				return invariant("erased user %d retains %d catalog submissions", uid, len(s.submissionsByUser[uid]))
+			}
+			if len(s.userOwnedWorks[uid]) != 0 {
+				return invariant("erased user %d retains %d user-local works", uid, len(s.userOwnedWorks[uid]))
+			}
+			if len(s.userOwnedEditions[uid]) != 0 {
+				return invariant("erased user %d retains %d user-local editions", uid, len(s.userOwnedEditions[uid]))
 			}
 		} else {
 			if u.ErasedAt != 0 || model.IsReservedHandle(u.Handle) {
@@ -431,7 +550,7 @@ func (s *Store) verifyAccounts() error {
 			return invariant("share link ID index cannot resolve ID %d", link.ID)
 		}
 	}
-	return verifyOwners("share link", s.shareLinksByUser, len(s.users), len(s.shareLinks), func(id uint32) uint32 {
+	if err := verifyOwners("share link", s.shareLinksByUser, len(s.users), len(s.shareLinks), func(id uint32) uint32 {
 		hash, ok := s.shareLinksByID[id]
 		if !ok {
 			return 0
@@ -441,6 +560,67 @@ func (s *Store) verifyAccounts() error {
 			return 0
 		}
 		return link.UserID
+	}); err != nil {
+		return err
+	}
+	return s.verifyCatalogSubmissionsLocked()
+}
+
+func (s *Store) verifyCatalogSubmissionsLocked() error {
+	if len(s.submissions) > s.maxTotalSubmissions() {
+		return invariant("catalog submissions count %d exceeds limit %d", len(s.submissions), s.maxTotalSubmissions())
+	}
+	nextSub := s.peekNextSubmissionID()
+	var openUserCounts map[uint32]int
+	var openAutoCounts map[uint32]int
+	var seenOpen map[openSubmissionKey]uint32
+	for id, sub := range s.submissions {
+		if id == 0 || id == math.MaxUint32 || sub.ID != id || sub.ID >= nextSub {
+			return invariant("catalog submission %d has invalid ID or exceeds nextSubmissionID %d", id, nextSub)
+		}
+		if err := sub.Validate(); err != nil {
+			return invariant("catalog submission %d invalid: %v", id, err)
+		}
+		if !exists(sub.UserID, len(s.users)) || s.users[sub.UserID].Erased {
+			return invariant("catalog submission %d references invalid or erased user %d", id, sub.UserID)
+		}
+		if err := s.validateSubmissionCatalogRefsLocked(sub.UserID, sub.WorkID, sub.EditionID); err != nil {
+			return invariant("catalog submission %d catalog ref invalid: %v", id, err)
+		}
+		if sub.Status == model.SubmissionOpen {
+			if seenOpen == nil {
+				seenOpen = make(map[openSubmissionKey]uint32)
+			}
+			key := makeOpenSubmissionKey(sub)
+			if prevID, dup := seenOpen[key]; dup {
+				return invariant("duplicate open catalog submission %d duplicates %d", id, prevID)
+			}
+			seenOpen[key] = id
+			if sub.Kind == model.SubmissionUnverifiedISBNAlias {
+				if openAutoCounts == nil {
+					openAutoCounts = make(map[uint32]int)
+				}
+				openAutoCounts[sub.UserID]++
+				if openAutoCounts[sub.UserID] > MaxOpenAutoEvidenceSubmissions {
+					return invariant("user %d open auto-evidence submissions %d exceed cap %d", sub.UserID, openAutoCounts[sub.UserID], MaxOpenAutoEvidenceSubmissions)
+				}
+			} else {
+				if openUserCounts == nil {
+					openUserCounts = make(map[uint32]int)
+				}
+				openUserCounts[sub.UserID]++
+				if openUserCounts[sub.UserID] > MaxOpenUserSubmissions {
+					return invariant("user %d open user submissions %d exceed cap %d", sub.UserID, openUserCounts[sub.UserID], MaxOpenUserSubmissions)
+				}
+			}
+		}
+	}
+	return verifyOwners("catalog submission", s.submissionsByUser, len(s.users), len(s.submissions), func(id uint32) uint32 {
+		sub, ok := s.submissions[id]
+		if !ok || sub.ID != id {
+			return 0
+		}
+		return sub.UserID
 	})
 }
 
@@ -693,7 +873,9 @@ func (s *Store) verifyLibrariesStreaming() error {
 			continue
 		}
 		path := userGenPath(s.dir, user, desc.gen)
-		lib, err := readUserGenFileDesc(path, desc, s.maxBookID, s.maxReadID, s.maxLogID, s.maxJobID, s.checkWorkEdition)
+		lib, err := readUserGenFileDesc(path, desc, s.maxBookID, s.maxReadID, s.maxLogID, s.maxJobID, func(work, ed uint32) error {
+			return s.checkWorkEditionForUser(user, work, ed)
+		})
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				return fmt.Errorf("%w %q", errMissingUserGen, path)
@@ -724,7 +906,7 @@ func (s *Store) verifyLibrary(user uint32, lib *userLibrary, expectedActiveImpor
 			return err
 		}
 	}
-	if err := s.verifyLibraryCatalogRefsLocked(lib); err != nil {
+	if err := s.verifyLibraryCatalogRefsLocked(user, lib); err != nil {
 		return err
 	}
 	for _, b := range lib.books[1:] {

@@ -573,7 +573,7 @@ func (s *Store) applyReplaySearchDirty() {
 	ids := slices.Sorted(maps.Keys(dirty))
 	x := &s.search
 	for _, id := range ids {
-		if !exists(id, len(s.works)) {
+		if !exists(id, len(s.works)) || s.works[id].isScrubbed() || s.workOwners[id] != 0 {
 			continue
 		}
 		if id <= x.baseDocs {
