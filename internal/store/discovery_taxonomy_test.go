@@ -172,8 +172,8 @@ func TestMergedOLKeysLifecycleAndUniqueness(t *testing.T) {
 	expect(t, capture(s.PutWork(model.Work{Key: "/works/OL2W", Title: "Alias Eq Canon", MergedOLKeys: []string{"/works/OL2W"}})).err, ErrInvalid)
 	expect(t, capture(s.PutWork(model.Work{Key: "OL2W", Title: "Bare Canon Eq Alias", MergedOLKeys: []string{"/works/OL2W"}})).err, ErrInvalid)
 	expect(t, capture(s.PutWork(model.Work{Key: "/works/OL2W", Title: "Bare Alias", MergedOLKeys: []string{"OL20W"}})).err, ErrInvalid)
-	expect(t, capture(s.PutWork(model.Work{Key: "/works/OL2W", Title: "Loc Alias Rejected", MergedOLKeys: []string{"loc:lccn0001"}})).err, ErrInvalid)
-	expect(t, capture(s.PutWork(model.Work{Key: "/works/OL2W", Title: "SE Alias Rejected", MergedOLKeys: []string{"se:homer/the-odyssey"}})).err, ErrInvalid)
+	expect(t, capture(s.PutWork(model.Work{Key: "/works/OL2W", Title: "Malformed Loc Alias", MergedOLKeys: []string{"loc:"}})).err, ErrInvalid)
+	expect(t, capture(s.PutWork(model.Work{Key: "/works/OL2W", Title: "Malformed SE Alias", MergedOLKeys: []string{"se:homer/the odyssey"}})).err, ErrInvalid)
 	expect(t, capture(s.PutWork(model.Work{Key: "/works/OL2W", Title: "Bad Alias", MergedOLKeys: []string{"not-a-valid-key"}})).err, ErrInvalid)
 
 	// Bare OL canonical key normalizes to /works/OL...W so /works/OL...W alias collides cleanly,
@@ -1028,8 +1028,8 @@ func TestSeedBuilderDiscoveryTaxonomyAliasesAndIDFreeEdition(t *testing.T) {
 	// Unified uniqueness checks in SeedBuilder (including bare OL normalization & non-OL alias rejection).
 	expect(t, capture(b.AddWork(model.Work{Key: "/works/OL9001W", Title: "Canon Collides Alias"})).err, ErrConflict)
 	expect(t, capture(b.AddWork(model.Work{Key: "OL9001W", Title: "Bare Canon Collides Alias"})).err, ErrConflict)
-	expect(t, capture(b.AddWork(model.Work{Key: "/works/OL9004W", Title: "Loc Alias Rejected", MergedOLKeys: []string{"loc:n79012345"}})).err, ErrInvalid)
-	expect(t, capture(b.AddWork(model.Work{Key: "/works/OL9004W", Title: "SE Alias Rejected", MergedOLKeys: []string{"se:homer/the-iliad"}})).err, ErrInvalid)
+	expect(t, capture(b.AddWork(model.Work{Key: "/works/OL9004W", Title: "Malformed Loc Alias", MergedOLKeys: []string{"loc:"}})).err, ErrInvalid)
+	expect(t, capture(b.AddWork(model.Work{Key: "/works/OL9004W", Title: "Malformed SE Alias", MergedOLKeys: []string{"se:homer/the iliad"}})).err, ErrInvalid)
 	expect(t, capture(b.AddWork(model.Work{Key: "/works/OL9005W", Title: "Alias Collides Alias", MergedOLKeys: []string{"/works/OL9002W"}})).err, ErrConflict)
 	expect(t, capture(b.AddWork(model.Work{Key: "loc:", Title: "Bad Loc Key"})).err, ErrInvalid)
 	expect(t, capture(b.AddWork(model.Work{Key: "se:bad key", Title: "Bad SE Key"})).err, ErrInvalid)

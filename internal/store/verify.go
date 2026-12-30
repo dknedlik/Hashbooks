@@ -120,13 +120,14 @@ func verifyHash(name string, h idHash, n, count int, optional bool, key func(uin
 
 func (s *Store) verifyCatalog() error {
 	if len(s.works) == 0 || len(s.authors) == 0 || len(s.editions) == 0 ||
-		len(s.workEdHead) != len(s.works) || len(s.edNext) != len(s.editions) ||
+		len(s.workEdHead) != len(s.works) || len(s.referenceEditionID) != len(s.works) ||
+		len(s.edNext) != len(s.editions) ||
 		len(s.workAliasHead) != len(s.works) || len(s.mergedAliases) == 0 ||
 		len(s.mergedAliasNext) != len(s.mergedAliases) {
-		return invariant("catalog slot, edition link, or alias dimensions")
+		return invariant("catalog slot, edition link, reference map, or alias dimensions")
 	}
-	if s.mergedAliases[0] != (mergedAlias{}) || s.mergedAliasNext[0] != 0 {
-		return invariant("merged alias sentinel corrupted")
+	if s.mergedAliases[0] != (mergedAlias{}) || s.mergedAliasNext[0] != 0 || s.referenceEditionID[0] != 0 {
+		return invariant("merged alias or reference edition sentinel corrupted")
 	}
 	for i, a := range s.authors[1:] {
 		if !inSpan(a.off, a.len, len(s.authorText)) {
@@ -134,6 +135,9 @@ func (s *Store) verifyCatalog() error {
 		}
 	}
 	for i, w := range s.works[1:] {
+		if w.flags&^workSlotFlagsMask != 0 {
+			return invariant("work %d has invalid flags 0x%x", i+1, w.flags)
+		}
 		if !inSpan(w.keyOff, w.keyLen, len(s.workText)) || !inSpan(w.titleOff, w.titleLen, len(s.workText)) {
 			return invariant("work %d text span", i+1)
 		}
@@ -187,8 +191,8 @@ func (s *Store) verifyCatalog() error {
 			return invariant("merged alias %d text span", aid)
 		}
 		k := string(s.mergedAliasKeyBytes(aid))
-		if !model.IsValidOLWorkKey(k) {
-			return invariant("merged alias %d has invalid OL key %q", aid, k)
+		if !model.IsValidOLWorkKey(k) && !model.IsValidNonOLWorkKey(k) {
+			return invariant("merged alias %d has invalid key %q", aid, k)
 		}
 		if s.workKeyHash.find(k, s.workKeyBytes) != 0 {
 			return invariant("merged alias %d key %q collides with canonical work key", aid, k)
@@ -217,13 +221,32 @@ func (s *Store) verifyCatalog() error {
 		return invariant("merged alias reverse lists cover %d of %d live aliases", visitedAliases, s.mergedAliasCount)
 	}
 	for i, e := range s.editions[1:] {
+		eid := uint32(i + 1)
 		if !exists(e.workID, len(s.works)) {
-			return invariant("edition %d references work %d", i+1, e.workID)
+			return invariant("edition %d references work %d", eid, e.workID)
+		}
+		if e.flags&^model.EditionFlagsAllMask != 0 ||
+			e.flags&(model.EditionFlagReference|model.EditionFlagDelta) == (model.EditionFlagReference|model.EditionFlagDelta) {
+			return invariant("edition %d has invalid flags 0x%x", eid, e.flags)
+		}
+		if e.flags&model.EditionFlagReference != 0 && s.referenceEditionID[e.workID] != eid {
+			return invariant("work %d referenceEditionID %d does not match reference edition %d", e.workID, s.referenceEditionID[e.workID], eid)
 		}
 		for field, span := range e.text {
 			if !inSpan(span.off, span.len, len(s.editionText)) {
-				return invariant("edition %d text span %d", i+1, field)
+				return invariant("edition %d text span %d", eid, field)
 			}
+		}
+	}
+	for wid := 1; wid < len(s.works); wid++ {
+		refID := s.referenceEditionID[wid]
+		if refID == 0 {
+			continue
+		}
+		if !exists(refID, len(s.editions)) ||
+			s.editions[refID].workID != uint32(wid) ||
+			s.editions[refID].flags&model.EditionFlagReference == 0 {
+			return invariant("work %d referenceEditionID %d is invalid or not a reference edition", wid, refID)
 		}
 	}
 	if err := verifyLinks("work editions", len(s.works), len(s.editions), s.edNext,
@@ -703,6 +726,16 @@ func (s *Store) verifyLibrary(user uint32, lib *userLibrary, expectedActiveImpor
 	}
 	if err := s.verifyLibraryCatalogRefsLocked(lib); err != nil {
 		return err
+	}
+	for _, b := range lib.books[1:] {
+		if err := b.Validate(); err != nil {
+			return invariant("user %d book %d invalid: %v", user, b.ID, err)
+		}
+	}
+	for _, r := range lib.reads[1:] {
+		if err := r.Validate(); err != nil {
+			return invariant("user %d read %d invalid: %v", user, r.ID, err)
+		}
 	}
 	var actualActive uint32
 	for i := range lib.jobs {

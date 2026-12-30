@@ -812,6 +812,11 @@ func (d Date) String() string {
 	return fmt.Sprintf("%04d-%02d-%02d", d/10000, d/100%100, d%100)
 }
 
+const (
+	WorkFlagCoverLocked uint8 = 1 << 0
+	WorkFlagsAllMask    uint8 = WorkFlagCoverLocked
+)
+
 type Work struct {
 	ID             uint32
 	Key            string
@@ -824,6 +829,7 @@ type Work struct {
 	MedianPages    uint32
 	SeedPopularity uint16 `json:"-"`
 	MergedOLKeys   []string
+	Flags          uint8
 }
 
 type Classification struct {
@@ -854,6 +860,12 @@ type Contributor struct {
 	Role string
 }
 
+const (
+	EditionFlagReference uint8 = 1 << 0
+	EditionFlagDelta     uint8 = 1 << 1
+	EditionFlagsAllMask  uint8 = EditionFlagReference | EditionFlagDelta
+)
+
 type Edition struct {
 	ID                 uint32
 	WorkID             uint32
@@ -873,6 +885,7 @@ type Edition struct {
 	CoverSHA256        [32]byte
 	OpenLibraryCoverID uint32
 	Contributors       []Contributor
+	Flags              uint8
 }
 
 const MaxPinnedFavorites uint8 = 5
@@ -894,6 +907,7 @@ type UserBook struct {
 	ReviewHasSpoilers             bool
 	Favorite                      bool
 	FavoriteRank                  uint8
+	FormatOverride                Format
 }
 
 var _ [64]byte = [unsafe.Sizeof(UserBook{})]byte{}
@@ -911,6 +925,7 @@ type ReadThrough struct {
 	Outcome                                   Outcome
 	DNFKind                                   DNFKind
 	Rating                                    Rating
+	FormatOverride                            Format
 	StartedDate                               Date
 	EndedDate                                 Date
 	DNFPercent                                uint8
@@ -1157,6 +1172,9 @@ func (w Work) Validate() error {
 	if strings.TrimSpace(w.Title) == "" || !w.ToneMask.Valid() || !w.GenreThemes.Valid() {
 		return errors.New("invalid work title or taxonomy facets")
 	}
+	if w.Flags&^WorkFlagsAllMask != 0 {
+		return errors.New("invalid work flags")
+	}
 	if (strings.HasPrefix(w.Key, "loc:") || strings.HasPrefix(w.Key, "se:")) && !IsValidNonOLWorkKey(w.Key) {
 		return errors.New("invalid non-OL work key")
 	}
@@ -1167,7 +1185,7 @@ func (w Work) Validate() error {
 			seen = make(map[string]struct{}, len(w.MergedOLKeys))
 		}
 		for i, alias := range w.MergedOLKeys {
-			if !IsValidOLWorkKey(alias) {
+			if !IsValidOLWorkKey(alias) && !IsValidNonOLWorkKey(alias) {
 				return errors.New("invalid merged work key")
 			}
 			if alias == w.Key || alias == canonKey {
@@ -1215,6 +1233,12 @@ func (e Edition) Validate() error {
 	if e.WorkID == 0 || !e.Format.Valid() || !e.Abridged.Valid() {
 		return errors.New("invalid edition work, format, or abridged state")
 	}
+	if e.Flags&^EditionFlagsAllMask != 0 {
+		return errors.New("invalid edition flags")
+	}
+	if e.Flags&(EditionFlagReference|EditionFlagDelta) == (EditionFlagReference | EditionFlagDelta) {
+		return errors.New("edition cannot be both reference and delta")
+	}
 	if e.ISBN13 != "" && !isbnDigits(e.ISBN13, 13) {
 		return errors.New("ISBN13 must contain 13 digits")
 	}
@@ -1241,7 +1265,7 @@ func (b UserBookText) Validate() error {
 
 func (b UserBook) Validate() error {
 	if b.UserID == 0 || b.WorkID == 0 || !b.Status.Valid() || !b.Rating.Valid() ||
-		!b.OwnedFormats.Valid() ||
+		!b.OwnedFormats.Valid() || !b.FormatOverride.Valid() ||
 		!ValidProfileOverride(b.ProfileOverrideMask, b.ProfileOverride) ||
 		!b.ToneOverride.Valid() || (!b.ToneOverridden && b.ToneOverride != 0) ||
 		b.DeletedAt < 0 || b.FavoriteRank > MaxPinnedFavorites {
@@ -1251,7 +1275,7 @@ func (b UserBook) Validate() error {
 }
 
 func (r ReadThrough) Validate() error {
-	if r.UserBookID == 0 || r.UserID == 0 || r.WorkID == 0 || !r.Outcome.Valid() || !r.DNFKind.Valid() || !r.Rating.Valid() || r.DNFPercent > 100 ||
+	if r.UserBookID == 0 || r.UserID == 0 || r.WorkID == 0 || !r.Outcome.Valid() || !r.DNFKind.Valid() || !r.Rating.Valid() || !r.FormatOverride.Valid() || r.DNFPercent > 100 ||
 		!r.StartedDate.Valid() || !r.EndedDate.Valid() ||
 		(r.StartedDate != 0 && r.EndedDate != 0 && r.EndedDate < r.StartedDate) {
 		return errors.New("invalid read-through book, owner, work, outcome, DNF kind/percentage, rating, or dates")

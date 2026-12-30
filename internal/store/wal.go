@@ -1182,6 +1182,9 @@ func (s *Store) recordGroupAccesses(op byte, record any, user uint32, slot *user
 		addID(opWork, v.WorkID, false)
 		values := editionStrings(v)
 		update := exists(v.ID, len(s.editions))
+		if v.Flags&model.EditionFlagReference != 0 && v.WorkID != 0 {
+			add(groupKey{op: opEdition, id: v.WorkID, sub: 1}, true)
+		}
 		for i, value := range values[:editionIDCount] {
 			addKey(opEdition, uint32(i), value)
 			if update {

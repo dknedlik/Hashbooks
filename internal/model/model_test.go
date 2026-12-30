@@ -334,17 +334,17 @@ func TestEffectiveOverrides(t *testing.T) {
 func TestEntityValidation(t *testing.T) {
 	type entity interface{ Validate() error }
 	valid := []entity{
-		Work{Title: "A", Key: "/works/OL1W", Year: -2100, ReadingProfile: DemandDemanding | PaceUnhurried, ToneMask: ToneAtmospheric | ToneReflective, GenreThemes: AllGenreThemesMask, MergedOLKeys: []string{"/works/OL2W", "/works/OL3W"}},
+		Work{Title: "A", Key: "/works/OL1W", Year: -2100, ReadingProfile: DemandDemanding | PaceUnhurried, ToneMask: ToneAtmospheric | ToneReflective, GenreThemes: AllGenreThemesMask, MergedOLKeys: []string{"/works/OL2W", "/works/OL3W", "loc:12345", "se:homer/iliad"}, Flags: WorkFlagCoverLocked},
 		Work{Title: "B", Key: "loc:98765", MergedOLKeys: []string{}},
-		Work{Title: "C", Key: "se:homer/iliad", MergedOLKeys: []string{"/works/OL4W"}},
+		Work{Title: "C", Key: "se:homer/iliad", MergedOLKeys: []string{"/works/OL4W", "loc:98765"}},
 		Work{Title: "D", Key: "legacy-work-key", MergedOLKeys: []string{"/works/OL5W"}},
 		Classification{ReadingProfile: PacePropulsive, ToneMask: ToneWitty, GenreThemes: GenreFiction | GenreMystery, Source: ClassificationCurated},
-		Edition{WorkID: 1, ISBN13: "9781234567890", Abridged: AbridgedUnabridged},
-		Edition{WorkID: 1, Abridged: AbridgedYes},
+		Edition{WorkID: 1, ISBN13: "9781234567890", Abridged: AbridgedUnabridged, Flags: EditionFlagReference},
+		Edition{WorkID: 1, Abridged: AbridgedYes, Flags: EditionFlagDelta},
 		User{Key: "k", Handle: "Reader"},
-		UserBook{UserID: 1, WorkID: 1, Status: StatusPaused, ProfileOverrideMask: ProfileOverrideDemand, ProfileOverride: DemandAccessible, ToneOverridden: true, ToneOverride: ToneHopeful, Favorite: true, FavoriteRank: MaxPinnedFavorites, DeletedAt: 1700000000},
+		UserBook{UserID: 1, WorkID: 1, Status: StatusPaused, ProfileOverrideMask: ProfileOverrideDemand, ProfileOverride: DemandAccessible, ToneOverridden: true, ToneOverride: ToneHopeful, Favorite: true, FavoriteRank: MaxPinnedFavorites, DeletedAt: 1700000000, FormatOverride: FormatPaperback},
 		UserBookText{UserBookID: 1, Translator: strings.Repeat("a", MaxTranslatorBytes)},
-		ReadThrough{UserID: 1, WorkID: 1, UserBookID: 1, Outcome: OutcomeFinished, DNFKind: DNFSoft, Rating: 20, Reflection: "Memorable ending"},
+		ReadThrough{UserID: 1, WorkID: 1, UserBookID: 1, Outcome: OutcomeFinished, DNFKind: DNFSoft, Rating: 20, FormatOverride: FormatAudiobook, Reflection: "Memorable ending"},
 		ProgressLog{ReadThroughID: 1, Unit: UnitPercent, Value: 100},
 		ProgressLog{ReadThroughID: 1, Unit: UnitAnnotation, Value: 0},
 		ProgressLog{ReadThroughID: 1, Unit: UnitAnnotation, Value: 450},
@@ -366,19 +366,30 @@ func TestEntityValidation(t *testing.T) {
 		Work{Title: "A", GenreThemes: 1 << 27},
 		Work{Title: "A", Key: "loc:"},
 		Work{Title: "A", Key: "se:bad key"},
+		Work{Title: "A", Key: "/works/OL1W", Flags: 1 << 1},
+		Work{Title: "A", Key: "/works/OL1W", Flags: 0xff},
 		Work{Title: "A", Key: "/works/OL1W", MergedOLKeys: []string{"/works/OL1W"}},
 		Work{Title: "A", Key: "OL1W", MergedOLKeys: []string{"/works/OL1W"}},
 		Work{Title: "A", Key: " /works/OL1W ", MergedOLKeys: []string{"/works/OL1W"}},
+		Work{Title: "A", Key: "loc:12345", MergedOLKeys: []string{"loc:12345"}},
+		Work{Title: "A", Key: "se:homer/iliad", MergedOLKeys: []string{"se:homer/iliad"}},
 		Work{Title: "A", Key: "/works/OL1W", MergedOLKeys: []string{"OL2W"}},
-		Work{Title: "A", Key: "/works/OL1W", MergedOLKeys: []string{"loc:12345"}},
-		Work{Title: "A", Key: "/works/OL1W", MergedOLKeys: []string{"se:homer/iliad"}},
+		Work{Title: "A", Key: "/works/OL1W", MergedOLKeys: []string{"loc:"}},
+		Work{Title: "A", Key: "/works/OL1W", MergedOLKeys: []string{"loc:bad space"}},
+		Work{Title: "A", Key: "/works/OL1W", MergedOLKeys: []string{"se:"}},
+		Work{Title: "A", Key: "/works/OL1W", MergedOLKeys: []string{"se:bad\tkey"}},
 		Work{Title: "A", Key: "/works/OL1W", MergedOLKeys: []string{"/works/OL2W", "/works/OL2W"}},
+		Work{Title: "A", Key: "/works/OL1W", MergedOLKeys: []string{"loc:12345", "loc:12345"}},
 		Work{Title: "A", Key: "/works/OL1W", MergedOLKeys: []string{"bad-alias"}},
 		Classification{ToneMask: ToneAtmospheric | ToneHopeful | ToneTense},
 		Classification{GenreThemes: 1 << 27},
 		Edition{}, Edition{WorkID: 1, ISBN13: "978123456789X"}, Edition{WorkID: 1, Abridged: AbridgedYes + 1},
+		Edition{WorkID: 1, Flags: EditionFlagReference | EditionFlagDelta},
+		Edition{WorkID: 1, Flags: 1 << 2},
+		Edition{WorkID: 1, Flags: 0xff},
 		User{Key: "k", Handle: " "}, User{Handle: "reader"},
 		UserBook{WorkID: 1}, UserBook{UserID: 1, WorkID: 1, Rating: 21},
+		UserBook{UserID: 1, WorkID: 1, FormatOverride: FormatPaperback + 1},
 		UserBook{UserID: 1, WorkID: 1, DeletedAt: -1},
 		UserBook{UserID: 1, WorkID: 1, FavoriteRank: MaxPinnedFavorites + 1},
 		UserBook{UserID: 1, WorkID: 1, ProfileOverrideMask: 0x10},
@@ -390,6 +401,7 @@ func TestEntityValidation(t *testing.T) {
 		ReadThrough{UserID: 1, WorkID: 1, UserBookID: 1, EndedDate: 20260229},
 		ReadThrough{UserID: 1, WorkID: 1, UserBookID: 1, DNFKind: DNFSoft + 1},
 		ReadThrough{UserID: 1, WorkID: 1, UserBookID: 1, Rating: 21},
+		ReadThrough{UserID: 1, WorkID: 1, UserBookID: 1, FormatOverride: FormatPaperback + 1},
 		ProgressLog{}, ProgressLog{ReadThroughID: 1, Unit: UnitPercent, Value: 101},
 		ProgressLog{ReadThroughID: 1, Unit: UnitAnnotation + 1, Value: 0},
 		ProgressNote{Kind: NoteQuote + 1, Text: "bad"},
@@ -427,8 +439,8 @@ func TestHotEntitiesPointerFree(t *testing.T) {
 			t.Errorf("%T must remain pointer-free", v)
 		}
 	}
-	if got := unsafe.Sizeof(UserBook{}); got > 64 {
-		t.Fatalf("unsafe.Sizeof(UserBook{}) = %d, want <= 64", got)
+	if got := unsafe.Sizeof(UserBook{}); got != 64 {
+		t.Fatalf("unsafe.Sizeof(UserBook{}) = %d, want 64", got)
 	}
 	if got := unsafe.Sizeof(ReadThrough{}); got != 56 {
 		t.Fatalf("unsafe.Sizeof(ReadThrough{}) = %d, want 56", got)

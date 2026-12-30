@@ -3,6 +3,7 @@ package store
 import (
 	"math"
 	"slices"
+	"unsafe"
 
 	"hashbooks/internal/model"
 )
@@ -27,7 +28,11 @@ type editionSlot struct {
 	publishYear                                         int16
 	format                                              model.Format
 	abridged                                            model.AbridgedState
+	flags                                               uint8
 }
+
+var _ [88]byte = [unsafe.Sizeof(editionSlot{})]byte{}
+var _ [4]byte = [unsafe.Alignof(editionSlot{})]byte{}
 
 func editionStrings(e *model.Edition) [editionTextCount]string {
 	return [...]string{e.ISBN13, e.ISBN10, e.ASIN, e.OpenLibraryKey, e.GoodreadsID, e.Title, e.Publisher, e.Language}
@@ -68,6 +73,23 @@ func (s *Store) putEdition(op byte, e *model.Edition, m mutation) error {
 		slot = s.editions[e.ID]
 		if slot.workID != e.WorkID {
 			return ErrInvalid
+		}
+	}
+	if e.Flags&model.EditionFlagReference != 0 {
+		if existingRef := s.referenceEditionID[e.WorkID]; existingRef != 0 && existingRef != e.ID {
+			return ErrConflict
+		}
+	}
+	if update {
+		if slot.flags != e.Flags {
+			return ErrInvalid
+		}
+		if slot.flags&model.EditionFlagReference != 0 && s.works[e.WorkID].coverLocked() {
+			oldCover := s.editionCovers[e.ID]
+			if (oldCover != [32]byte{} || slot.openLibraryCoverID != 0) &&
+				(e.CoverSHA256 != oldCover || e.OpenLibraryCoverID != slot.openLibraryCoverID) {
+				return ErrCoverLocked
+			}
 		}
 	}
 	values := editionStrings(e)
@@ -117,11 +139,15 @@ func (s *Store) putEdition(op byte, e *model.Edition, m mutation) error {
 	}
 	slot.workID, slot.format, slot.abridged, slot.publishYear = e.WorkID, e.Format, e.Abridged, e.PublishYear
 	slot.pageCount, slot.audioSeconds, slot.openLibraryCoverID = e.PageCount, e.AudioSeconds, e.OpenLibraryCoverID
+	slot.flags = e.Flags
 	saveValue(&s.editions, e.ID, slot)
 	s.editionsCount.Store(int64(len(s.editions) - 1))
 	if !update {
 		s.edNext = append(s.edNext, s.workEdHead[e.WorkID])
 		s.workEdHead[e.WorkID] = e.ID
+		if e.Flags&model.EditionFlagReference != 0 {
+			s.referenceEditionID[e.WorkID] = e.ID
+		}
 	}
 	for i, value := range values[:editionIDCount] {
 		if changed[i] && value != "" {
@@ -216,7 +242,7 @@ func (s *Store) getEdition(id uint32) (model.Edition, bool) {
 		OpenLibraryKey: text(edOpenLibrary), GoodreadsID: text(edGoodreads),
 		Publisher: text(edPublisher), PublishYear: e.publishYear, Language: text(edLanguage),
 		PageCount: e.pageCount, AudioSeconds: e.audioSeconds, OpenLibraryCoverID: e.openLibraryCoverID,
-		CoverSHA256: s.editionCovers[id], Contributors: slices.Clone(s.editionContribs[id])}, true
+		CoverSHA256: s.editionCovers[id], Contributors: slices.Clone(s.editionContribs[id]), Flags: e.flags}, true
 }
 
 func (s *Store) ListEditions(workID uint32) []model.Edition {

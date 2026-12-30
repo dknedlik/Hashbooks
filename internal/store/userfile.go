@@ -855,9 +855,9 @@ func verifyUserGenFileStructural(path string, expected userGenDesc) error {
 func pzu1KnownTagLimit(op byte) int {
 	switch op {
 	case opBook:
-		return 25
+		return 26
 	case opRead:
-		return 13
+		return 14
 	case opLog:
 		return 5
 	case opUserBookText:
@@ -954,6 +954,11 @@ func validatePZU1RecordStructural(op byte, src []byte, smartShelfNext uint32, la
 					return false
 				}
 				toneOverride = model.ToneMask(num)
+			case 26: // FormatOverride (uint8 <= FormatPaperback)
+				num, n := binary.Uvarint(value)
+				if n <= 0 || n != len(value) || num > uint64(model.FormatPaperback) {
+					return false
+				}
 			}
 		case opRead:
 			switch tag {
@@ -965,6 +970,11 @@ func validatePZU1RecordStructural(op byte, src []byte, smartShelfNext uint32, la
 			case 12: // Rating (uint8 <= 20)
 				num, n := binary.Uvarint(value)
 				if n <= 0 || n != len(value) || num > 20 {
+					return false
+				}
+			case 14: // FormatOverride (uint8 <= FormatPaperback)
+				num, n := binary.Uvarint(value)
+				if n <= 0 || n != len(value) || num > uint64(model.FormatPaperback) {
 					return false
 				}
 			}

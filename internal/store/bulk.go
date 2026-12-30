@@ -57,6 +57,7 @@ type SeedBuilder struct {
 
 	seenWorkKeys map[string]struct{}
 	seenEdIDs    [editionIDCount]map[string]struct{}
+	seenRefWork  []uint64
 
 	// Arena bounds mirroring Store.putWork / Store.putEdition checks.
 	workTextBytes        uint64
@@ -283,6 +284,11 @@ func (b *SeedBuilder) AddEdition(ed model.Edition) (uint32, error) {
 	if ed.WorkID == 0 || ed.WorkID > b.workCount {
 		return 0, fmt.Errorf("%w: edition references unknown work ID %d", ErrNotFound, ed.WorkID)
 	}
+	if ed.Flags&model.EditionFlagReference != 0 && len(b.seenRefWork) != 0 {
+		if b.seenRefWork[ed.WorkID>>6]&(uint64(1)<<(ed.WorkID&63)) != 0 {
+			return 0, fmt.Errorf("%w: work %d already has a reference edition", ErrConflict, ed.WorkID)
+		}
+	}
 
 	values := editionStrings(&ed)
 	for i, val := range values[:editionIDCount] {
@@ -303,6 +309,12 @@ func (b *SeedBuilder) AddEdition(ed model.Edition) (uint32, error) {
 
 	if err := b.writeRecord(b.edsBW, opEdition, &ed); err != nil {
 		return 0, err
+	}
+	if ed.Flags&model.EditionFlagReference != 0 {
+		if b.seenRefWork == nil {
+			b.seenRefWork = make([]uint64, (uint64(b.workCount)+64)/64)
+		}
+		b.seenRefWork[ed.WorkID>>6] |= uint64(1) << (ed.WorkID & 63)
 	}
 	for i, val := range values[:editionIDCount] {
 		if val != "" {
@@ -394,6 +406,7 @@ func (b *SeedBuilder) Close() (SeedStats, error) {
 	for i := range b.seenEdIDs {
 		b.seenEdIDs[i] = nil
 	}
+	b.seenRefWork = nil
 	b.seenAuthorNames = nil
 
 	if err := checkEmptySeedDir(b.dir); err != nil {

@@ -28,6 +28,7 @@ var (
 	ErrConflict    = errors.New("conflict")
 	ErrInvalid     = errors.New("invalid record")
 	ErrForbidden   = errors.New("forbidden")
+	ErrCoverLocked = errors.New("cover locked")
 	ErrCorrupt     = errors.New("corrupt store")
 	ErrBarrierSync = errors.New("store: erasure barrier sync failed")
 )
@@ -63,6 +64,7 @@ type Store struct {
 	editionText         []byte
 	deadEditionText     int
 	workEdHead, edNext  []uint32
+	referenceEditionID  []uint32
 	editionIDs          [editionIDCount]idHash
 	editionIDCounts     [editionIDCount]int
 	editionCovers       map[uint32][32]byte
@@ -455,7 +457,7 @@ func newStore(dir string) *Store {
 		dir:       dir,
 		startTime: time.Now(),
 		works:     make([]workSlot, 1), authors: make([]textSpan, 1), editions: make([]editionSlot, 1),
-		workEdHead: make([]uint32, 1), edNext: make([]uint32, 1),
+		workEdHead: make([]uint32, 1), edNext: make([]uint32, 1), referenceEditionID: make([]uint32, 1),
 		mergedAliases: make([]mergedAlias, 1), mergedAliasNext: make([]uint32, 1), workAliasHead: make([]uint32, 1),
 		users: make([]model.User, 1), libs: make([]*userSlot, 1),
 		tokens: make([]*accessTokenState, 1),

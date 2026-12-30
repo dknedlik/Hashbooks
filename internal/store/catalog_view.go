@@ -30,6 +30,22 @@ type EditionNumericInfo struct {
 	PublishYear  int16
 }
 
+// EffectiveEditionNumericInfo holds the pointer-free numeric and cover fields
+// of a read-only effective edition projection (resolving editionID == 0 to the
+// work's reference edition and applying delta inheritance rules).
+type EffectiveEditionNumericInfo struct {
+	CoverSHA256        [32]byte
+	EditionID          uint32
+	PageCount          uint32
+	AudioSeconds       uint32
+	OpenLibraryCoverID uint32
+	PublishYear        int16
+	Format             model.Format
+	Abridged           model.AbridgedState
+	Flags              uint8
+	HasCover           bool
+}
+
 // CatalogView provides read-only, lock-held access to catalog arenas and maps.
 // It is only valid for the duration of the ViewCatalog callback; callers must
 // never retain or expose slices backed by store arenas.
@@ -74,6 +90,131 @@ func (cv CatalogView) EditionNumeric(id uint32) (EditionNumericInfo, bool) {
 		AudioSeconds: e.audioSeconds,
 		PublishYear:  e.publishYear,
 	}, true
+}
+
+// IsWorkCoverLocked reports whether workID exists and has WorkFlagCoverLocked set.
+// Zero heap allocations.
+func (cv CatalogView) IsWorkCoverLocked(workID uint32) bool {
+	if !exists(workID, len(cv.s.works)) {
+		return false
+	}
+	return cv.s.works[workID].coverLocked()
+}
+
+// ReferenceEditionID returns the reference edition ID for workID, or 0 if none.
+// Zero heap allocations.
+func (cv CatalogView) ReferenceEditionID(workID uint32) uint32 {
+	if !exists(workID, len(cv.s.referenceEditionID)) {
+		return 0
+	}
+	return cv.s.referenceEditionID[workID]
+}
+
+// EditionFlags returns the persisted model.Edition.Flags bitmask for editionID,
+// or 0 if editionID does not exist. Zero heap allocations.
+func (cv CatalogView) EditionFlags(editionID uint32) uint8 {
+	if !exists(editionID, len(cv.s.editions)) {
+		return 0
+	}
+	return cv.s.editions[editionID].flags
+}
+
+func (cv CatalogView) resolveEffectiveEdition(workID, editionID uint32) (resolvedID, refID uint32, ed editionSlot, inheritDelta bool, ok bool) {
+	if !exists(workID, len(cv.s.works)) {
+		return 0, 0, editionSlot{}, false, false
+	}
+	refID = cv.s.referenceEditionID[workID]
+	resolvedID = editionID
+	if resolvedID == 0 {
+		resolvedID = refID
+	}
+	if !exists(resolvedID, len(cv.s.editions)) {
+		return 0, 0, editionSlot{}, false, false
+	}
+	ed = cv.s.editions[resolvedID]
+	if ed.workID != workID {
+		return 0, 0, editionSlot{}, false, false
+	}
+	inheritDelta = ed.flags&model.EditionFlagDelta != 0 &&
+		ed.flags&model.EditionFlagReference == 0 &&
+		refID != 0 && refID != resolvedID &&
+		exists(refID, len(cv.s.editions))
+	return resolvedID, refID, ed, inheritDelta, true
+}
+
+func (cv CatalogView) effectiveNumericFromResolved(resolvedID, refID uint32, ed editionSlot, inheritDelta bool) EffectiveEditionNumericInfo {
+	pageCount := ed.pageCount
+	coverSHA := cv.s.editionCovers[resolvedID]
+	olCoverID := ed.openLibraryCoverID
+	if inheritDelta {
+		ref := cv.s.editions[refID]
+		if coverSHA == [32]byte{} && olCoverID == 0 {
+			coverSHA = cv.s.editionCovers[refID]
+			olCoverID = ref.openLibraryCoverID
+		}
+		if pageCount == 0 && ed.format != model.FormatAudiobook {
+			pageCount = ref.pageCount
+		}
+	}
+	return EffectiveEditionNumericInfo{
+		CoverSHA256:        coverSHA,
+		EditionID:          resolvedID,
+		PageCount:          pageCount,
+		AudioSeconds:       ed.audioSeconds,
+		OpenLibraryCoverID: olCoverID,
+		PublishYear:        ed.publishYear,
+		Format:             ed.format,
+		Abridged:           ed.abridged,
+		Flags:              ed.flags,
+		HasCover:           coverSHA != [32]byte{} || olCoverID != 0,
+	}
+}
+
+// EffectiveEditionNumeric returns an allocation-free read-only projection of
+// the effective numeric and cover fields for (workID, editionID).
+//
+// Resolution and inheritance rules (shared with EffectiveEdition):
+//   - If editionID == 0, resolves to ReferenceEditionID(workID) if nonzero.
+//   - If the resolved edition has EditionFlagDelta (non-reference) and workID has
+//     a reference edition:
+//   - Cover (CoverSHA256 / OpenLibraryCoverID) is inherited ONLY when both are zero.
+//   - PageCount is inherited ONLY when PageCount == 0 and Format != FormatAudiobook.
+//   - AudioSeconds, PublishYear, Abridged, Format, and Flags are NEVER inherited.
+func (cv CatalogView) EffectiveEditionNumeric(workID, editionID uint32) (EffectiveEditionNumericInfo, bool) {
+	resolvedID, refID, ed, inheritDelta, ok := cv.resolveEffectiveEdition(workID, editionID)
+	if !ok {
+		return EffectiveEditionNumericInfo{}, false
+	}
+	return cv.effectiveNumericFromResolved(resolvedID, refID, ed, inheritDelta), true
+}
+
+// EffectiveEdition returns a full read-only projected model.Edition for
+// (workID, editionID) using the same resolution and delta-inheritance rules as
+// EffectiveEditionNumeric, plus Title inheritance when the delta edition's
+// Title is empty.
+//
+// Identifiers (ISBN13, ISBN10, ASIN, OpenLibraryKey, GoodreadsID), AudioSeconds,
+// Publisher, PublishYear, Abridged, Language, and Contributors are NEVER inherited.
+//
+// IMPORTANT: The returned model.Edition is a read-only projection and MUST NEVER
+// be written back via Store.PutEdition.
+func (cv CatalogView) EffectiveEdition(workID, editionID uint32) (model.Edition, bool) {
+	resolvedID, refID, ed, inheritDelta, ok := cv.resolveEffectiveEdition(workID, editionID)
+	if !ok {
+		return model.Edition{}, false
+	}
+	num := cv.effectiveNumericFromResolved(resolvedID, refID, ed, inheritDelta)
+	out, ok := cv.s.getEdition(resolvedID)
+	if !ok {
+		return model.Edition{}, false
+	}
+	out.PageCount = num.PageCount
+	out.CoverSHA256 = num.CoverSHA256
+	out.OpenLibraryCoverID = num.OpenLibraryCoverID
+	if inheritDelta && out.Title == "" {
+		out.Title = string(cv.s.editionBytes(refID, edTitle))
+	}
+	return out, true
 }
 
 // LookupWorkByKeyOrAlias resolves either a canonical Work.Key or a merged alias

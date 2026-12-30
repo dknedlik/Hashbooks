@@ -159,8 +159,8 @@ func setTLV(tlvs []rawTLV, tag byte, val []byte) []rawTLV {
 // Independent expected-tag tables (intentionally decoupled from prod pzu1KnownTagLimit
 // so schema/codec drift is caught independently).
 var expectedPZU1MaxTags = map[byte]int{
-	opBook:                  25,
-	opRead:                  13,
+	opBook:                  26,
+	opRead:                  14,
 	opLog:                   5, // tag 6 is WAL-only and forbidden in PZU1
 	opUserBookText:          6,
 	opReadThroughReason:     3,
@@ -176,8 +176,8 @@ var expectedSnapshotV2MaxTags = map[byte]int{
 	recCounts:        6,
 	recGlobalSeq:     10,
 	recUserGen:       10,
-	opWork:           15,
-	opEdition:        18,
+	opWork:           16,
+	opEdition:        19,
 	opWorkMeta:       7,
 	opClassification: 2,
 	opUser:           12,

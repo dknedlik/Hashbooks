@@ -10,8 +10,10 @@ import (
 )
 
 const (
-	workFlagHasAuthors uint8 = 1 << 0
-	workFlagClassified uint8 = 1 << 1
+	workFlagHasAuthors  uint8 = 1 << 0
+	workFlagClassified  uint8 = 1 << 1
+	workFlagCoverLocked uint8 = 1 << 2
+	workSlotFlagsMask   uint8 = workFlagHasAuthors | workFlagClassified | workFlagCoverLocked
 )
 
 type workSlot struct {
@@ -38,8 +40,16 @@ type mergedAlias struct {
 
 var _ [12]byte = [unsafe.Sizeof(mergedAlias{})]byte{}
 
-func (w workSlot) hasAuthors() bool { return w.flags&workFlagHasAuthors != 0 }
-func (w workSlot) classified() bool { return w.flags&workFlagClassified != 0 }
+func (w workSlot) hasAuthors() bool  { return w.flags&workFlagHasAuthors != 0 }
+func (w workSlot) classified() bool  { return w.flags&workFlagClassified != 0 }
+func (w workSlot) coverLocked() bool { return w.flags&workFlagCoverLocked != 0 }
+
+func (w workSlot) modelFlags() uint8 {
+	if w.coverLocked() {
+		return model.WorkFlagCoverLocked
+	}
+	return 0
+}
 
 func (w *workSlot) setHasAuthors(v bool) {
 	if v {
@@ -54,6 +64,14 @@ func (w *workSlot) setClassified(v bool) {
 		w.flags |= workFlagClassified
 	} else {
 		w.flags &^= workFlagClassified
+	}
+}
+
+func (w *workSlot) setCoverLocked(v bool) {
+	if v {
+		w.flags |= workFlagCoverLocked
+	} else {
+		w.flags &^= workFlagCoverLocked
 	}
 }
 
@@ -144,6 +162,11 @@ func (s *Store) putWork(op byte, w *model.Work, m mutation) error {
 		// Updating an existing work via PutWork preserves existing taxonomy fields;
 		// taxonomy mutations on existing works go strictly through PutClassification.
 		w.ReadingProfile, w.ToneMask, w.GenreThemes = old.readingProfile, old.toneMask, old.genreThemes
+		// WorkFlagCoverLocked is immutable once set; preserve it unconditionally
+		// so no update path can accidentally or intentionally unlock a locked work.
+		if old.coverLocked() {
+			w.Flags |= model.WorkFlagCoverLocked
+		}
 	}
 	if err := w.Validate(); err != nil {
 		return invalid(err)
@@ -277,6 +300,7 @@ func (s *Store) putWork(op byte, w *model.Work, m mutation) error {
 	slot.year, slot.medianPages, slot.popularity = w.Year, w.MedianPages, w.SeedPopularity
 	slot.readingProfile, slot.toneMask, slot.genreThemes = w.ReadingProfile, w.ToneMask, w.GenreThemes
 	slot.setHasAuthors(w.Authors != nil)
+	slot.setCoverLocked(w.Flags&model.WorkFlagCoverLocked != 0)
 	if keyChanged {
 		if old.keyLen != 0 {
 			s.workKeyHash.remove(string(s.workKeyBytes(w.ID)), s.workKeyBytes)
@@ -311,6 +335,7 @@ func (s *Store) putWork(op byte, w *model.Work, m mutation) error {
 	if !updating {
 		s.workEdHead = append(s.workEdHead, 0)
 		s.workAliasHead = append(s.workAliasHead, 0)
+		s.referenceEditionID = append(s.referenceEditionID, 0)
 	}
 	saveValue(&s.works, w.ID, slot)
 	s.worksCount.Store(int64(len(s.works) - 1))
@@ -473,6 +498,7 @@ func (s *Store) getWork(id uint32) (model.Work, bool) {
 		MedianPages:    slot.medianPages,
 		SeedPopularity: slot.popularity,
 		MergedOLKeys:   s.workAliasStrings(id),
+		Flags:          slot.modelFlags(),
 	}
 	if slot.hasAuthors() {
 		ids := s.authorIDs(slot)

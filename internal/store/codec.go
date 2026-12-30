@@ -316,6 +316,7 @@ func (c *codec) work(v *model.Work) {
 		nil, nil, nil, nil, // Retired tags 6..9 (Moods, Pace, GenreThemes u64, Focus)
 		&v.MedianPages, &v.SeedPopularity,
 		(*uint8)(&v.ReadingProfile), (*uint8)(&v.ToneMask), (*uint32)(&v.GenreThemes), &v.MergedOLKeys,
+		&v.Flags,
 	)
 }
 
@@ -373,7 +374,8 @@ func (s *Store) encodedMaterializedWorkSize(w *model.Work, updating bool) uint64
 		tlvUint64Len(uint64(w.SeedPopularity)) +
 		tlvUint64Len(uint64(w.ReadingProfile)) +
 		tlvUint64Len(uint64(w.ToneMask)) +
-		tlvUint64Len(uint64(w.GenreThemes))
+		tlvUint64Len(uint64(w.GenreThemes)) +
+		tlvUint64Len(uint64(w.Flags))
 	switch {
 	case w.MergedOLKeys != nil:
 		if len(w.MergedOLKeys) > 0 {
@@ -397,7 +399,8 @@ func (s *Store) materializedWorkEncodedSize(id uint32, profile model.ReadingProf
 		tlvUint64Len(uint64(slot.popularity)) +
 		tlvUint64Len(uint64(profile)) +
 		tlvUint64Len(uint64(tone)) +
-		tlvUint64Len(uint64(genres))
+		tlvUint64Len(uint64(genres)) +
+		tlvUint64Len(uint64(slot.modelFlags()))
 	if slot.hasAuthors() {
 		var payload uint64
 		for _, aid := range s.authorIDs(slot) {
@@ -425,7 +428,7 @@ func (c *codec) edition(v *model.Edition) {
 	c.fields(&v.ID, &v.WorkID, (*uint8)(&v.Format), &v.ISBN13, &v.PageCount, &v.AudioSeconds,
 		&v.Title, &v.ISBN10, &v.ASIN, &v.OpenLibraryKey, &v.GoodreadsID,
 		&v.Publisher, &v.PublishYear, &v.Language, &v.CoverSHA256, &v.OpenLibraryCoverID, &v.Contributors,
-		(*uint8)(&v.Abridged))
+		(*uint8)(&v.Abridged), &v.Flags)
 }
 
 func (c *codec) user(v *model.User) {
@@ -453,13 +456,14 @@ func (c *codec) book(v *model.UserBook) {
 		nil, nil, nil, // Retired tags 15..17 (FocusOverridden, FocusOverride, CharTraits)
 		&v.ReviewHasSpoilers, &v.Favorite, &v.DeletedAt, &v.FavoriteRank,
 		&v.ProfileOverrideMask, (*uint8)(&v.ProfileOverride), &v.ToneOverridden, (*uint8)(&v.ToneOverride),
+		(*uint8)(&v.FormatOverride),
 	)
 }
 
 func (c *codec) read(v *model.ReadThrough) {
 	c.fields(&v.ID, &v.UserBookID, &v.UserID, &v.WorkID, &v.EditionID, (*uint8)(&v.Outcome),
 		(*int32)(&v.StartedDate), (*int32)(&v.EndedDate), &v.DNFPercent, &v.DNFPages,
-		(*uint8)(&v.DNFKind), (*uint8)(&v.Rating), &v.Reflection)
+		(*uint8)(&v.DNFKind), (*uint8)(&v.Rating), &v.Reflection, (*uint8)(&v.FormatOverride))
 }
 
 func (c *codec) log(v *model.ProgressLog) {
@@ -687,13 +691,14 @@ func (c *codec) bookUnique(v *model.UserBook) {
 		nil, nil, nil, // Retired tags 15..17
 		&v.ReviewHasSpoilers, &v.Favorite, &v.DeletedAt, &v.FavoriteRank,
 		&v.ProfileOverrideMask, (*uint8)(&v.ProfileOverride), &v.ToneOverridden, (*uint8)(&v.ToneOverride),
+		(*uint8)(&v.FormatOverride),
 	)
 }
 
 func (c *codec) readUnique(v *model.ReadThrough) {
 	c.fieldsUnique(&v.ID, &v.UserBookID, &v.UserID, &v.WorkID, &v.EditionID, (*uint8)(&v.Outcome),
 		(*int32)(&v.StartedDate), (*int32)(&v.EndedDate), &v.DNFPercent, &v.DNFPages,
-		(*uint8)(&v.DNFKind), (*uint8)(&v.Rating), &v.Reflection)
+		(*uint8)(&v.DNFKind), (*uint8)(&v.Rating), &v.Reflection, (*uint8)(&v.FormatOverride))
 }
 
 func (c *codec) globalSeqUnique(v *globalSeqRecord) {
