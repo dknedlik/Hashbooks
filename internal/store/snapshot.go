@@ -832,6 +832,21 @@ func (w *snapshotWriter) record(kind byte, value any) {
 	w.write(p)
 }
 
+func (w *snapshotWriter) rawRecord(kind byte, payload []byte) {
+	if w.err != nil {
+		return
+	}
+	if len(payload) > maxPayload {
+		w.err = ErrInvalid
+		return
+	}
+	var hdr [recHeader]byte
+	hdr[0] = kind
+	byteOrder.PutUint32(hdr[1:], uint32(len(payload)))
+	w.write(hdr[:])
+	w.write(payload)
+}
+
 func (w *snapshotWriter) write(p []byte) {
 	if w.err != nil {
 		return
@@ -915,6 +930,16 @@ func (s *Store) writeSnapshotV2WithState(f *os.File, now int64, snapLSN uint64, 
 			w.record(opClassification, &classificationRecord{id, meta.Classification})
 		}
 	}
+	chunkCap := s.aliasChunkMaxBytes()
+	if len(s.isbnAliases) > 0 && w.err == nil {
+		writeISBNAliasChunks(&w, s.isbnAliases, chunkCap)
+	}
+	if len(s.titleAliases) > 1 && w.err == nil {
+		writeTitleAliasChunks(&w, s.titleAliasArena, s.titleAliases, chunkCap)
+	}
+	if len(s.keyOverrides) > 0 && w.err == nil {
+		writeKeyOverrides(&w, s.keyOverrides)
+	}
 	for i := 1; i < len(s.users) && w.err == nil; i++ {
 		w.record(opUser, &s.users[i])
 	}
@@ -938,6 +963,9 @@ func (s *Store) writeSnapshotV2WithState(f *os.File, now int64, snapLSN uint64, 
 
 // writeSnapshotV1 emits the legacy monolithic PZS1 v1 snapshot (used only for golden v1).
 func (s *Store) writeSnapshotV1(f *os.File, now int64) error {
+	if len(s.isbnAliases) > 0 || len(s.titleAliases) > 1 || len(s.keyOverrides) > 0 {
+		return fmt.Errorf("%w: PZS1 v1 snapshot cannot serialize v2 alias or key override tables", ErrInvalid)
+	}
 	bw := getBufioWriter(f)
 	defer putBufioWriter(bw)
 	w := snapshotWriter{buf: bw, sum: crc32.NewIEEE()}
@@ -1433,6 +1461,7 @@ func readSnapshotBodyV2(
 		sumJobs         uint64
 		erasedUsers     []uint64
 		erasedUserCount uint32
+		lastISBNAlias   uint64
 		entry           [recHeader]byte
 		payload         []byte
 	)
@@ -1465,15 +1494,18 @@ func readSnapshotBodyV2(
 		if _, err := io.ReadFull(reader, entry[:]); err != nil {
 			return snapshotMeta{}, wrapReadCorrupt("snapshot record header", err)
 		}
+		op := entry[0]
 		size := int64(byteOrder.Uint32(entry[1:]))
 		if size > body.N || size > maxPayload {
 			return snapshotMeta{}, fmt.Errorf("%w: snapshot record length", ErrCorrupt)
+		}
+		if (op == opISBNAliasChunk || op == opTitleAliasChunk) && size > defaultAliasChunkMaxBytes {
+			return snapshotMeta{}, fmt.Errorf("%w: snapshot v2 alias chunk length %d exceeds %d", ErrCorrupt, size, defaultAliasChunkMaxBytes)
 		}
 		payload = resize(payload, int(size))
 		if _, err := io.ReadFull(reader, payload); err != nil {
 			return snapshotMeta{}, wrapReadCorrupt("snapshot record", err)
 		}
-		op := entry[0]
 		switch op {
 		case recCounts:
 			c := codec{src: payload, decoding: true}
@@ -1576,6 +1608,48 @@ func readSnapshotBodyV2(
 				}
 			}
 			continue
+		case opISBNAliasChunk:
+			if !haveCounts || !haveGlobalSeq || seenUserGen || seen[0] != total[0] {
+				return snapshotMeta{}, fmt.Errorf("%w: snapshot v2 unexpected isbn alias chunk", ErrCorrupt)
+			}
+			var dst *[]isbnAliasEntry
+			if s != nil {
+				dst = &s.isbnAliases
+			}
+			if err := decodeISBNAliasChunk(payload, total[0], &lastISBNAlias, dst); err != nil {
+				return snapshotMeta{}, fmt.Errorf("%w: snapshot v2 record type %d: %v", ErrCorrupt, op, err)
+			}
+			continue
+
+		case opTitleAliasChunk:
+			if !haveCounts || !haveGlobalSeq || seenUserGen || seen[0] != total[0] {
+				return snapshotMeta{}, fmt.Errorf("%w: snapshot v2 unexpected title alias chunk", ErrCorrupt)
+			}
+			var dstArena *[]byte
+			var dstEntries *[]titleAliasEntry
+			if s != nil {
+				dstArena = &s.titleAliasArena
+				dstEntries = &s.titleAliases
+			}
+			if err := decodeTitleAliasChunk(payload, total[0], dstArena, dstEntries); err != nil {
+				return snapshotMeta{}, fmt.Errorf("%w: snapshot v2 record type %d: %v", ErrCorrupt, op, err)
+			}
+			continue
+
+		case opKeyOverride:
+			if !haveCounts || !haveGlobalSeq || seenUserGen || seen[0] != total[0] {
+				return snapshotMeta{}, fmt.Errorf("%w: snapshot v2 unexpected key override", ErrCorrupt)
+			}
+			ov, err := decodeKeyOverrideRecord(payload)
+			if err != nil {
+				return snapshotMeta{}, fmt.Errorf("%w: snapshot v2 record type %d: %v", ErrCorrupt, op, err)
+			}
+			if s != nil {
+				if err := s.addKeyOverrideRecovery(ov); err != nil {
+					return snapshotMeta{}, fmt.Errorf("%w: snapshot v2 record type %d: %v", ErrCorrupt, op, err)
+				}
+			}
+			continue
 		}
 
 		if !haveCounts || !haveGlobalSeq || seenUserGen || !validSnapshotOpV2(op) {
@@ -1651,6 +1725,10 @@ func readSnapshotBodyV2(
 		return snapshotMeta{}, fmt.Errorf("%w: snapshot checksum", ErrCorrupt)
 	}
 	if s != nil {
+		s.rebuildTitleAliasIndex()
+		if err := s.verifyISBNAliasEditionOwnershipLocked(); err != nil {
+			return snapshotMeta{}, err
+		}
 		s.lsn.Store(lsn)
 	}
 	return snapshotMeta{
@@ -1697,7 +1775,8 @@ func scanSnapshotV2UserFlags(src []byte) (hasTOTP, erased, ok bool) {
 func validSnapshotOp(op byte) bool {
 	switch op {
 	case opUpdateUser, opSessionDelete, opDeleteUserSessions, opRevokeAccessToken, opDeleteUserShelf, opDeleteSmartShelf, opBatch,
-		opDeleteAuthIdentity, opScrubAccessToken, opShareLink, opDeleteShareLink, opEraseUser:
+		opDeleteAuthIdentity, opScrubAccessToken, opShareLink, opDeleteShareLink, opEraseUser,
+		opISBNAliasChunk, opTitleAliasChunk, opKeyOverride:
 		return false
 	default:
 		return validOp(op)
@@ -1706,7 +1785,9 @@ func validSnapshotOp(op byte) bool {
 
 func validSnapshotOpV2(op byte) bool {
 	switch op {
-	case opWork, opEdition, opWorkMeta, opClassification, opUser, opAuthIdentity, opSessionPut, opAccessToken, opShareLink:
+	case opWork, opEdition, opWorkMeta, opClassification,
+		opISBNAliasChunk, opTitleAliasChunk, opKeyOverride,
+		opUser, opAuthIdentity, opSessionPut, opAccessToken, opShareLink:
 		return true
 	default:
 		return false
@@ -1773,6 +1854,12 @@ func (s *Store) reserveSnapshot(total counts) {
 	s.mergedAliasCount = 0
 	s.deadMergedAliasText = 0
 	s.deadMergedAliases = 0
+	s.isbnAliases = nil
+	s.titleAliasArena = nil
+	s.titleAliases = nil
+	s.titleAliasBuckets = nil
+	s.keyOverrides = nil
+	s.keyOverrideByFrom = nil
 	s.edNext = make([]uint32, 1, eCap)
 	s.users = make([]model.User, 1, uCap)
 	s.libs = make([]*userSlot, 1, uCap)
@@ -1798,6 +1885,12 @@ func (s *Store) reserveSnapshotV2(total counts) {
 	s.mergedAliasCount = 0
 	s.deadMergedAliasText = 0
 	s.deadMergedAliases = 0
+	s.isbnAliases = nil
+	s.titleAliasArena = nil
+	s.titleAliases = nil
+	s.titleAliasBuckets = nil
+	s.keyOverrides = nil
+	s.keyOverrideByFrom = nil
 	s.edNext = make([]uint32, 1, eCap)
 	s.users = make([]model.User, 1, uCap)
 	s.libs = make([]*userSlot, 1, uCap)

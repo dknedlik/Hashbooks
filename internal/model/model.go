@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 	"unsafe"
 )
 
@@ -812,6 +813,111 @@ func (d Date) String() string {
 	return fmt.Sprintf("%04d-%02d-%02d", d/10000, d/100%100, d%100)
 }
 
+// TitleAliasKind classifies the provenance of an immutable catalog title alias.
+// Zero is invalid; values 1..8 match the Stage 3.5 alias taxonomy.
+type TitleAliasKind uint8
+
+const (
+	TitleAliasCanonical                  TitleAliasKind = 1
+	TitleAliasOLArchiveEdition           TitleAliasKind = 2
+	TitleAliasLeadingArticleStripped     TitleAliasKind = 3
+	TitleAliasSubtitleStripped           TitleAliasKind = 4
+	TitleAliasMerged                     TitleAliasKind = 5
+	TitleAliasDArtagnanThreeMusketeers   TitleAliasKind = 6
+	TitleAliasDArtagnanTwentyYearsAfter  TitleAliasKind = 7
+	TitleAliasDArtagnanVicomteBragelonne TitleAliasKind = 8
+)
+
+func (k TitleAliasKind) Valid() bool {
+	return k >= TitleAliasCanonical && k <= TitleAliasDArtagnanVicomteBragelonne
+}
+
+func (k TitleAliasKind) String() string {
+	switch k {
+	case TitleAliasCanonical:
+		return "canonical"
+	case TitleAliasOLArchiveEdition:
+		return "ol_archive_edition_title"
+	case TitleAliasLeadingArticleStripped:
+		return "leading_article_stripped"
+	case TitleAliasSubtitleStripped:
+		return "subtitle_stripped"
+	case TitleAliasMerged:
+		return "merged_title_alias"
+	case TitleAliasDArtagnanThreeMusketeers:
+		return "dartagnan_three_musketeers"
+	case TitleAliasDArtagnanTwentyYearsAfter:
+		return "dartagnan_twenty_years_after"
+	case TitleAliasDArtagnanVicomteBragelonne:
+		return "dartagnan_vicomte_bragelonne"
+	default:
+		return fmt.Sprintf("TitleAliasKind(%d)", k)
+	}
+}
+
+func ParseTitleAliasKind(s string) (TitleAliasKind, bool) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "canonical":
+		return TitleAliasCanonical, true
+	case "ol_archive_edition_title":
+		return TitleAliasOLArchiveEdition, true
+	case "leading_article_stripped":
+		return TitleAliasLeadingArticleStripped, true
+	case "subtitle_stripped":
+		return TitleAliasSubtitleStripped, true
+	case "merged_title_alias":
+		return TitleAliasMerged, true
+	case "dartagnan_three_musketeers":
+		return TitleAliasDArtagnanThreeMusketeers, true
+	case "dartagnan_twenty_years_after":
+		return TitleAliasDArtagnanTwentyYearsAfter, true
+	case "dartagnan_vicomte_bragelonne":
+		return TitleAliasDArtagnanVicomteBragelonne, true
+	default:
+		return 0, false
+	}
+}
+
+const (
+	MaxKeyOverrideKeyBytes    = 128
+	MaxKeyOverrideRuleBytes   = 128
+	MaxKeyOverrideAuthorBytes = 256
+)
+
+// KeyOverride represents an immutable seed-time work-key redirect rule persisted
+// in PZS1 v2 snapshots.
+type KeyOverride struct {
+	FromKey            string
+	ToKey              string
+	Rule               string
+	RequiresAuthor     string
+	ExcludesDerivative bool
+}
+
+func (k KeyOverride) Validate() error {
+	if len(k.FromKey) == 0 || len(k.FromKey) > MaxKeyOverrideKeyBytes ||
+		(!IsValidOLWorkKey(k.FromKey) && !IsValidNonOLWorkKey(k.FromKey)) {
+		return errors.New("invalid key override FromKey")
+	}
+	if len(k.ToKey) == 0 || len(k.ToKey) > MaxKeyOverrideKeyBytes ||
+		(!IsValidOLWorkKey(k.ToKey) && !IsValidNonOLWorkKey(k.ToKey)) {
+		return errors.New("invalid key override ToKey")
+	}
+	if k.FromKey == k.ToKey {
+		return errors.New("key override FromKey must differ from ToKey")
+	}
+	if len(k.Rule) > MaxKeyOverrideRuleBytes || !utf8.ValidString(k.Rule) {
+		return errors.New("invalid key override Rule")
+	}
+	if len(k.RequiresAuthor) > MaxKeyOverrideAuthorBytes || !utf8.ValidString(k.RequiresAuthor) {
+		return errors.New("invalid key override RequiresAuthor")
+	}
+	if !utf8.ValidString(k.FromKey) || !utf8.ValidString(k.ToKey) {
+		return errors.New("invalid UTF-8 in key override keys")
+	}
+	return nil
+}
+
 const (
 	WorkFlagCoverLocked uint8 = 1 << 0
 	WorkFlagsAllMask    uint8 = WorkFlagCoverLocked
@@ -1129,6 +1235,107 @@ func ISBN13To10(isbn13 string) (string, bool) {
 		check = 'X'
 	}
 	return stem + string(check), true
+}
+
+const (
+	minISBN13Uint64 uint64 = 9780000000000
+	maxISBN13Uint64 uint64 = 9799999999999
+)
+
+// ValidISBN13Uint64 reports whether v is a 13-digit 978/979 ISBN-13 with a valid
+// mod-10 check digit.
+func ValidISBN13Uint64(v uint64) bool {
+	if v < minISBN13Uint64 || v > maxISBN13Uint64 {
+		return false
+	}
+	var sum uint64
+	weight := uint64(1)
+	for x := v; x > 0; x /= 10 {
+		sum += (x % 10) * weight
+		weight = 4 - weight
+	}
+	return sum%10 == 0
+}
+
+// CanonicalISBN13Uint64 cleans hyphens/spaces (and optional CSV ="..." quoting)
+// from raw and converts a valid 13-digit 978/979 ISBN-13 or valid 10-digit ISBN-10
+// (with full check-digit validation) into its canonical uint64 ISBN-13 value.
+func CanonicalISBN13Uint64(raw string) (uint64, bool) {
+	s := strings.TrimSpace(raw)
+	if strings.HasPrefix(s, `="`) && strings.HasSuffix(s, `"`) && len(s) >= 3 {
+		s = s[2 : len(s)-1]
+	}
+	var buf [13]byte
+	n := 0
+	for _, r := range s {
+		if r == '-' || unicode.IsSpace(r) {
+			continue
+		}
+		if n == len(buf) {
+			return 0, false
+		}
+		switch {
+		case r >= '0' && r <= '9':
+			buf[n] = byte(r)
+		case r == 'x' || r == 'X':
+			buf[n] = 'X'
+		default:
+			return 0, false
+		}
+		n++
+	}
+	switch n {
+	case 13:
+		if buf[0] != '9' || buf[1] != '7' || (buf[2] != '8' && buf[2] != '9') {
+			return 0, false
+		}
+		var v uint64
+		sum := 0
+		for i := range 13 {
+			b := buf[i]
+			if b < '0' || b > '9' {
+				return 0, false
+			}
+			d := int(b - '0')
+			v = v*10 + uint64(d)
+			sum += d * (1 + 2*(i%2))
+		}
+		if sum%10 != 0 {
+			return 0, false
+		}
+		return v, true
+	case 10:
+		sum10 := 0
+		for i := range 9 {
+			b := buf[i]
+			if b < '0' || b > '9' {
+				return 0, false
+			}
+			sum10 += (10 - i) * int(b-'0')
+		}
+		last := 10
+		if buf[9] != 'X' {
+			if buf[9] < '0' || buf[9] > '9' {
+				return 0, false
+			}
+			last = int(buf[9] - '0')
+		}
+		if (sum10+last)%11 != 0 {
+			return 0, false
+		}
+		check := 38 // ISBN-13 weighted sum of prefix 978.
+		v := uint64(978)
+		for i := range 9 {
+			d := int(buf[i] - '0')
+			check += (3 - 2*(i%2)) * d
+			v = v*10 + uint64(d)
+		}
+		cd := (10 - check%10) % 10
+		v = v*10 + uint64(cd)
+		return v, true
+	default:
+		return 0, false
+	}
 }
 
 func ValidISBN(s string) string {

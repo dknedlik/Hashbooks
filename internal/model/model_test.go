@@ -738,3 +738,155 @@ func TestPhase4AccountModels(t *testing.T) {
 		}
 	}
 }
+
+func TestStage4Slice1bTitleAliasKindAndKeyOverride(t *testing.T) {
+	if TitleAliasKind(0).Valid() {
+		t.Fatal("TitleAliasKind(0) must be invalid")
+	}
+	if TitleAliasKind(9).Valid() {
+		t.Fatal("TitleAliasKind(9) must be invalid")
+	}
+	if got := TitleAliasKind(0).String(); got != "TitleAliasKind(0)" {
+		t.Fatalf("TitleAliasKind(0).String() = %q", got)
+	}
+	if got := TitleAliasKind(99).String(); got != "TitleAliasKind(99)" {
+		t.Fatalf("TitleAliasKind(99).String() = %q", got)
+	}
+
+	kinds := []struct {
+		k    TitleAliasKind
+		name string
+	}{
+		{TitleAliasCanonical, "canonical"},
+		{TitleAliasOLArchiveEdition, "ol_archive_edition_title"},
+		{TitleAliasLeadingArticleStripped, "leading_article_stripped"},
+		{TitleAliasSubtitleStripped, "subtitle_stripped"},
+		{TitleAliasMerged, "merged_title_alias"},
+		{TitleAliasDArtagnanThreeMusketeers, "dartagnan_three_musketeers"},
+		{TitleAliasDArtagnanTwentyYearsAfter, "dartagnan_twenty_years_after"},
+		{TitleAliasDArtagnanVicomteBragelonne, "dartagnan_vicomte_bragelonne"},
+	}
+	for i, tc := range kinds {
+		if uint8(tc.k) != uint8(i+1) {
+			t.Fatalf("kind %s has value %d, want %d", tc.name, tc.k, i+1)
+		}
+		if !tc.k.Valid() {
+			t.Fatalf("kind %d (%s) not valid", tc.k, tc.name)
+		}
+		if tc.k.String() != tc.name {
+			t.Fatalf("kind %d String() = %q, want %q", tc.k, tc.k.String(), tc.name)
+		}
+		got, ok := ParseTitleAliasKind("  " + strings.ToUpper(tc.name) + " ")
+		if !ok || got != tc.k {
+			t.Fatalf("ParseTitleAliasKind(%q) = (%v, %v), want (%v, true)", tc.name, got, ok, tc.k)
+		}
+	}
+	if _, ok := ParseTitleAliasKind("unknown"); ok {
+		t.Fatal("ParseTitleAliasKind(unknown) succeeded")
+	}
+	if _, ok := ParseTitleAliasKind(""); ok {
+		t.Fatal("ParseTitleAliasKind('') succeeded")
+	}
+
+	validOverrides := []KeyOverride{
+		{FromKey: "/works/OL1W", ToKey: "/works/OL2W"},
+		{FromKey: "loc:n12345", ToKey: "/works/OL99W", Rule: "editions_merge", RequiresAuthor: "alexandre dumas", ExcludesDerivative: true},
+		{FromKey: "/works/OL10W", ToKey: "se:dumas/three-musketeers", Rule: strings.Repeat("r", MaxKeyOverrideRuleBytes), RequiresAuthor: strings.Repeat("a", MaxKeyOverrideAuthorBytes)},
+	}
+	for _, ov := range validOverrides {
+		if err := ov.Validate(); err != nil {
+			t.Errorf("KeyOverride %+v rejected: %v", ov, err)
+		}
+	}
+
+	invalidOverrides := []KeyOverride{
+		{FromKey: "", ToKey: "/works/OL2W"},
+		{FromKey: "/works/OL1W", ToKey: ""},
+		{FromKey: "/works/OL1W", ToKey: "/works/OL1W"},
+		{FromKey: "OL1W", ToKey: "/works/OL2W"},          // unnormalized OL key
+		{FromKey: "/works/OL1W", ToKey: "OL2W"},          // unnormalized OL key
+		{FromKey: "bad:key", ToKey: "/works/OL2W"},       // unknown prefix
+		{FromKey: "/works/OL1W", ToKey: "loc:has space"}, // whitespace in non-OL key
+		{FromKey: "loc:" + strings.Repeat("x", MaxKeyOverrideKeyBytes), ToKey: "/works/OL2W"},
+		{FromKey: "/works/OL1W", ToKey: "loc:" + strings.Repeat("x", MaxKeyOverrideKeyBytes)},
+		{FromKey: "/works/OL1W", ToKey: "/works/OL2W", Rule: strings.Repeat("r", MaxKeyOverrideRuleBytes+1)},
+		{FromKey: "/works/OL1W", ToKey: "/works/OL2W", RequiresAuthor: strings.Repeat("a", MaxKeyOverrideAuthorBytes+1)},
+		{FromKey: "/works/OL1W", ToKey: "/works/OL2W", Rule: "\xff\xfe"},
+		{FromKey: "/works/OL1W", ToKey: "/works/OL2W", RequiresAuthor: "\xff"},
+	}
+	for _, ov := range invalidOverrides {
+		if err := ov.Validate(); err == nil {
+			t.Errorf("invalid KeyOverride %+v accepted", ov)
+		}
+	}
+}
+
+func TestStage4Slice1bCanonicalAndValidISBN13Uint64(t *testing.T) {
+	validCases := []struct {
+		raw  string
+		want uint64
+	}{
+		{"9780441172719", 9780441172719},
+		{"978-0-441-17271-9", 9780441172719},
+		{" 978 0 441 17271 9 ", 9780441172719},
+		{`="978-0-441-17271-9"`, 9780441172719},
+		{"9791090636071", 9791090636071},
+		{"979-10-90636-07-1", 9791090636071},
+		{"0441172717", 9780441172719},
+		{"0-441-17271-7", 9780441172719},
+		{"080442957X", 9780804429573},
+		{"0-8044-2957-x", 9780804429573},
+		{"0 8044 2957 X", 9780804429573},
+		{`="0-8044-2957-x"`, 9780804429573},
+		{"9780000000002", 9780000000002}, // min valid 978
+		{"9799999999990", 9799999999990}, // max valid 979
+	}
+	for _, tc := range validCases {
+		got, ok := CanonicalISBN13Uint64(tc.raw)
+		if !ok || got != tc.want {
+			t.Errorf("CanonicalISBN13Uint64(%q) = (%d, %v), want (%d, true)", tc.raw, got, ok, tc.want)
+		}
+		if !ValidISBN13Uint64(tc.want) {
+			t.Errorf("ValidISBN13Uint64(%d) = false, want true", tc.want)
+		}
+	}
+
+	invalidRaw := []string{
+		"",
+		"   ",
+		"9780441172718", // bad check digit
+		"9791090636070", // bad check digit
+		"9770441172710", // wrong prefix (977)
+		"9800000000002", // wrong prefix (980)
+		"0441172718",    // bad ISBN-10 check digit
+		"0804429570",    // bad ISBN-10 check digit (should be X)
+		"0X04429571",    // X not in last position
+		"978044117271X", // X in ISBN-13
+		"123456789",     // 9 digits
+		"12345678901",   // 11 digits
+		"97804411727190",
+		"978-0-441-17271-a",
+		"placeholder-isbn",
+	}
+	for _, raw := range invalidRaw {
+		if got, ok := CanonicalISBN13Uint64(raw); ok {
+			t.Errorf("CanonicalISBN13Uint64(%q) = (%d, true), want false", raw, got)
+		}
+	}
+
+	invalidUint := []uint64{
+		0,
+		1234567890,
+		9779999999998,
+		9780000000000, // bad check digit
+		9780441172718, // bad check digit
+		9799999999999, // bad check digit
+		9800000000000,
+		^uint64(0),
+	}
+	for _, v := range invalidUint {
+		if ValidISBN13Uint64(v) {
+			t.Errorf("ValidISBN13Uint64(%d) = true, want false", v)
+		}
+	}
+}

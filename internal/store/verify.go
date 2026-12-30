@@ -259,7 +259,7 @@ func (s *Store) verifyCatalog() error {
 			return err
 		}
 	}
-	return nil
+	return s.verifyAliasesAndOverridesLocked()
 }
 
 func verifyIndex[R any, K comparable](name string, records []R, index map[K]uint32, key func(R) K, optional bool) error {

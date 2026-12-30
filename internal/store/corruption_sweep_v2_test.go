@@ -180,6 +180,7 @@ var expectedSnapshotV2MaxTags = map[byte]int{
 	opEdition:        19,
 	opWorkMeta:       7,
 	opClassification: 2,
+	opKeyOverride:    5,
 	opUser:           12,
 	opAuthIdentity:   6,
 	opSessionPut:     6,

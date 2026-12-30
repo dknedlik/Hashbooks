@@ -105,6 +105,36 @@ func (s *Store) putEdition(op byte, e *model.Edition, m mutation) error {
 			return ErrConflict
 		}
 	}
+	// Unified canonical ISBN-13 ownership invariant:
+	//  - Always reject claiming an ISBN-13 (via ISBN13 or equivalent ISBN10) owned by
+	//    a different work in immutable isbn_aliases (allowed when aliasWorkID == e.WorkID).
+	//  - On live mutations (m.mode != recovery), also reject cross-format concrete
+	//    edition conflicts across different works (ISBN10 <-> ISBN13); recovery tolerates
+	//    pre-existing legacy concrete pairs so older snapshots/WALs upgrade cleanly.
+	if changed[edISBN13] && e.ISBN13 != "" {
+		if _, _, conflict := s.checkISBNStringAliasConflictLocked(e.WorkID, e.ISBN13); conflict {
+			return ErrConflict
+		}
+		if m.mode != recovery {
+			if alt10, ok := model.ISBN13To10(e.ISBN13); ok {
+				if otherID := s.editionIDs[edISBN10].find(alt10, s.editionKey(edISBN10)); otherID != 0 && otherID != e.ID && s.editions[otherID].workID != e.WorkID {
+					return ErrConflict
+				}
+			}
+		}
+	}
+	if changed[edISBN10] && e.ISBN10 != "" {
+		if _, _, conflict := s.checkISBNStringAliasConflictLocked(e.WorkID, e.ISBN10); conflict {
+			return ErrConflict
+		}
+		if m.mode != recovery {
+			if alt13, ok := model.ISBN10To13(e.ISBN10); ok {
+				if otherID := s.editionIDs[edISBN13].find(alt13, s.editionKey(edISBN13)); otherID != 0 && otherID != e.ID && s.editions[otherID].workID != e.WorkID {
+					return ErrConflict
+				}
+			}
+		}
+	}
 	if size > math.MaxUint32 {
 		return ErrInvalid
 	}

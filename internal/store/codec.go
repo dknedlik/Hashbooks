@@ -54,6 +54,11 @@ const (
 	// Discovery/taxonomy extensions (35+).
 	opReadThroughTranslator // 35: WAL + PZU1 section 11 (sparse per-read translator)
 
+	// Stage 4 immutable catalog lookup tables (36..38): PZS1 v2 snapshot-only.
+	opISBNAliasChunk  // 36: PZS1 v2 snapshot-only (chunked delta-encoded ISBN-13 -> WorkID)
+	opTitleAliasChunk // 37: PZS1 v2 snapshot-only (chunked normalized title/author -> WorkID + kind)
+	opKeyOverride     // 38: PZS1 v2 snapshot-only (TLV KeyOverride record)
+
 	maxPayload = 16 << 20
 	// maxBatchOps bounds the sub-operation count in a single WAL opBatch frame.
 	// Compatibility note (H3): readers at this version accept older WALs whose
@@ -88,6 +93,9 @@ type codec struct {
 }
 
 var _ [35]byte = [opReadThroughTranslator]byte{}
+var _ [36]byte = [opISBNAliasChunk]byte{}
+var _ [37]byte = [opTitleAliasChunk]byte{}
+var _ [38]byte = [opKeyOverride]byte{}
 
 func validOp(op byte) bool {
 	return (op >= opWork && op <= opSmartShelfSeq && op != recCounts) ||
@@ -303,6 +311,8 @@ func (c *codec) record(record any) {
 		c.classification(v)
 	case *classificationRecord:
 		c.fields(&v.WorkID, &v.Classification)
+	case *model.KeyOverride:
+		c.keyOverrideUnique(v)
 	default:
 		c.bad = true
 	}
@@ -709,6 +719,10 @@ func (c *codec) globalSeqUnique(v *globalSeqRecord) {
 func (c *codec) userGenDescUnique(v *userGenDesc) {
 	c.fieldsUnique(&v.userID, &v.gen, &v.includedLSN, &v.byteLen, &v.crc32,
 		&v.bookCount, &v.readCount, &v.logCount, &v.jobCount, &v.activeImportCount)
+}
+
+func (c *codec) keyOverrideUnique(v *model.KeyOverride) {
+	c.fieldsUnique(&v.FromKey, &v.ToKey, &v.Rule, &v.RequiresAuthor, &v.ExcludesDerivative)
 }
 
 func lengthValue(src []byte) (value, rest []byte, ok bool) {

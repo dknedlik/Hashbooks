@@ -222,6 +222,37 @@ func (s *Store) putWork(op byte, w *model.Work, m mutation) error {
 			aliasesChanged = !s.workAliasesEqual(w.ID, w.MergedOLKeys)
 		}
 	}
+	// Preserve immutable KeyOverride.ToKey referential integrity across work updates.
+	if updating && len(s.keyOverrides) > 0 && (keyChanged || aliasesChanged) {
+		keyRetained := func(k string) bool {
+			if k == w.Key {
+				return true
+			}
+			if w.MergedOLKeys != nil {
+				return slices.Contains(w.MergedOLKeys, k)
+			}
+			for aid := s.workAliasHead[w.ID]; aid != 0; aid = s.mergedAliasNext[aid] {
+				if string(s.mergedAliasKeyBytes(aid)) == k {
+					return true
+				}
+			}
+			return false
+		}
+		if keyChanged && old.keyLen != 0 {
+			oldKey := string(old.keySpan().bytes(s.workText))
+			if s.isKeyOverrideTargetLocked(oldKey) && !keyRetained(oldKey) {
+				return ErrConflict
+			}
+		}
+		if aliasesChanged {
+			for aid := s.workAliasHead[w.ID]; aid != 0; aid = s.mergedAliasNext[aid] {
+				oldAlias := string(s.mergedAliasKeyBytes(aid))
+				if s.isKeyOverrideTargetLocked(oldAlias) && !keyRetained(oldAlias) {
+					return ErrConflict
+				}
+			}
+		}
+	}
 
 	if textLen > math.MaxUint32 {
 		return ErrInvalid

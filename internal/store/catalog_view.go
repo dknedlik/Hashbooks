@@ -234,6 +234,99 @@ func (cv CatalogView) LookupWorkByKeyOrAlias(key string) (uint32, bool) {
 	return 0, false
 }
 
+// LookupISBNAlias resolves a canonical uint64 ISBN-13 in the immutable seed-time
+// isbn_aliases table under catalogMu.RLock(). Zero heap allocations.
+func (cv CatalogView) LookupISBNAlias(isbn13 uint64) (workID uint32, ok bool) {
+	return cv.s.lookupISBNAliasLocked(isbn13)
+}
+
+// LookupTitleAliases invokes fn for every immutable seed-time title alias whose
+// normalized title equals normTitle byte-for-byte (hash collisions are filtered
+// by full byte equality). Stops early when fn returns false.
+//
+// Zero heap allocations.
+//
+// IMPORTANT: normAuthor is a borrowed slice backed by Store.titleAliasArena and
+// is valid ONLY for the duration of the fn callback. Callers MUST NOT retain,
+// expose, or mutate normAuthor beyond fn.
+func (cv CatalogView) LookupTitleAliases(normTitle string, fn func(normAuthor []byte, workID uint32, kind model.TitleAliasKind) bool) {
+	if fn == nil || normTitle == "" || len(cv.s.titleAliasBuckets) == 0 {
+		return
+	}
+	mask := uint64(len(cv.s.titleAliasBuckets) - 1)
+	b := fnv64a(normTitle) & mask
+	arena := cv.s.titleAliasArena
+	entries := cv.s.titleAliases
+	for idx := cv.s.titleAliasBuckets[b]; idx != 0; idx = entries[idx].next {
+		e := entries[idx]
+		if int(e.titleLen) != len(normTitle) {
+			continue
+		}
+		if string(arena[e.titleOff:e.titleOff+uint32(e.titleLen)]) != normTitle {
+			continue
+		}
+		var auth []byte
+		if e.authLen > 0 {
+			auth = arena[e.authOff : e.authOff+uint32(e.authLen) : e.authOff+uint32(e.authLen)]
+		}
+		if !fn(auth, e.workID, e.kind) {
+			return
+		}
+	}
+}
+
+// LookupKeyOverride resolves an immutable seed-time KeyOverride by FromKey
+// under catalogMu.RLock(). Zero heap allocations for canonical keys and bare
+// "OL<digits>W" keys.
+func (cv CatalogView) LookupKeyOverride(fromKey string) (model.KeyOverride, bool) {
+	if fromKey == "" || len(cv.s.keyOverrideByFrom) == 0 {
+		return model.KeyOverride{}, false
+	}
+	if idx, ok := cv.s.keyOverrideByFrom[fromKey]; ok {
+		return cv.s.keyOverrides[idx], true
+	}
+	trimmed := strings.TrimSpace(fromKey)
+	if trimmed != fromKey {
+		if idx, ok := cv.s.keyOverrideByFrom[trimmed]; ok {
+			return cv.s.keyOverrides[idx], true
+		}
+	}
+	const olPrefix = "/works/"
+	if len(trimmed) >= 4 && len(trimmed) <= model.MaxKeyOverrideKeyBytes-len(olPrefix) &&
+		trimmed[0] == 'O' && trimmed[1] == 'L' && trimmed[len(trimmed)-1] == 'W' {
+		for i := 2; i < len(trimmed)-1; i++ {
+			if trimmed[i] < '0' || trimmed[i] > '9' {
+				return model.KeyOverride{}, false
+			}
+		}
+		var buf [model.MaxKeyOverrideKeyBytes]byte
+		copy(buf[:], olPrefix)
+		n := len(olPrefix) + copy(buf[len(olPrefix):], trimmed)
+		if idx, ok := cv.s.keyOverrideByFrom[string(buf[:n])]; ok {
+			return cv.s.keyOverrides[idx], true
+		}
+	}
+	return model.KeyOverride{}, false
+}
+
+// ISBNAliasCount returns the number of entries in the immutable isbn_aliases table.
+func (cv CatalogView) ISBNAliasCount() int {
+	return len(cv.s.isbnAliases)
+}
+
+// TitleAliasCount returns the number of entries in the immutable title_aliases table.
+func (cv CatalogView) TitleAliasCount() int {
+	if len(cv.s.titleAliases) <= 1 {
+		return 0
+	}
+	return len(cv.s.titleAliases) - 1
+}
+
+// KeyOverrideCount returns the number of entries in the immutable key_overrides table.
+func (cv CatalogView) KeyOverrideCount() int {
+	return len(cv.s.keyOverrides)
+}
+
 // EditionLanguageEqualsFold reports whether editionID's Language matches lang
 // under strings.EqualFold. Zero heap allocations.
 func (cv CatalogView) EditionLanguageEqualsFold(editionID uint32, lang string) bool {

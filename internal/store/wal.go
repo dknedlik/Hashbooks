@@ -912,7 +912,7 @@ func (s *Store) flushGroupLocked(batch []*commitReq, directBatch *batchCommit) i
 			continue
 		}
 
-		var keys [16]groupAccess
+		var keys [24]groupAccess
 		if !validOp(r.op) {
 			r.err = ErrInvalid
 			continue
@@ -1190,6 +1190,24 @@ func (s *Store) recordGroupAccesses(op byte, record any, user uint32, slot *user
 			if update {
 				addKey(opEdition, uint32(i), string(s.editionBytes(v.ID, i)))
 			}
+		}
+		// Canonical ISBN-13 conflict key serializes concurrent ISBN-10 vs ISBN-13
+		// claims across different works. Because valid 978/979 ISBN-13 values have
+		// upper 32 bits in 2277..2281, sub never collides with 0 (ID/string keys)
+		// or 1 (EditionFlagReference).
+		addCanonISBN := func(raw string) {
+			if raw == "" {
+				return
+			}
+			if canon13, ok := model.CanonicalISBN13Uint64(raw); ok {
+				add(groupKey{op: opEdition, id: uint32(canon13), sub: uint32(canon13 >> 32)}, true)
+			}
+		}
+		addCanonISBN(v.ISBN13)
+		addCanonISBN(v.ISBN10)
+		if update {
+			addCanonISBN(string(s.editionBytes(v.ID, edISBN13)))
+			addCanonISBN(string(s.editionBytes(v.ID, edISBN10)))
 		}
 	case *model.User:
 		addID(opUser, v.ID, true)

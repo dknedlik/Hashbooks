@@ -70,6 +70,16 @@ type Store struct {
 	editionCovers       map[uint32][32]byte
 	editionContribs     map[uint32][]model.Contributor
 
+	// Stage 4 immutable seed-time catalog lookup tables (loaded from PZS1 v2
+	// snapshots, preserved across Compact/Backup/Salvage, never mutated via WAL).
+	isbnAliases       []isbnAliasEntry
+	titleAliasArena   []byte
+	titleAliases      []titleAliasEntry
+	titleAliasBuckets []uint32
+	keyOverrides      []model.KeyOverride
+	keyOverrideByFrom map[string]uint32
+	aliasChunkLimit   int // Test override; 0 means defaultAliasChunkMaxBytes (2 MiB).
+
 	searchMu         sync.RWMutex
 	search           searchIndex
 	searchIdxMu      sync.Mutex
