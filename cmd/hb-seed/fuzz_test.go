@@ -69,7 +69,7 @@ func FuzzParseWorkLine(f *testing.F) {
 		`/type/work	/works/OL102W	2	2024-01-01	{"title":"Obj Null","description":{"type":"/type/text","value":null}}`,
 		// Nulls inside every array field.
 		`/type/work	/works/OL103W	1	2024-01-01	{"title":"Null Arrays","authors":[null,{"key":"/authors/OL10A"},{"author":{"key":"/authors/OL20A"}},null],"covers":[null,-5,0,999],"subjects":[null,"",null,"Classics"],"series":[null,"","Series One"]}`,
-		// BCE and weird dates.
+		// BC and weird dates.
 		`/type/work	/works/OL104W	1	2024-01-01	{"title":"Weird C","first_publish_date":"c1845","authors":[{"key":"/authors/OL10A"}]}`,
 		`/type/work	/works/OL105W	1	2024-01-01	{"title":"Weird BC","first_publish_date":"430 B.C.","authors":[{"key":"/authors/OL20A"}]}`,
 		`/type/work	/works/OL106W	1	2024-01-01	{"title":"Weird Q","first_publish_date":"199?"}`,
@@ -157,7 +157,7 @@ func FuzzParseEditionLine(f *testing.F) {
 		`/type/edition	/books/OL1004M	1	2024-01-01	{"title":"NegPages","works":[{"key":"/works/OL100W"}],"number_of_pages":-10}`,
 		`/type/edition	/books/OL1005M	1	2024-01-01	{"title":"HugePages","works":[{"key":"/works/OL100W"}],"number_of_pages":999999999999}`,
 		`/type/edition	/books/OL1006M	1	2024-01-01	{"title":"ZeroPages","works":[{"key":"/works/OL100W"}],"number_of_pages":0}`,
-		// BCE and weird publish dates.
+		// BC and weird publish dates.
 		`/type/edition	/books/OL1007M	1	2024-01-01	{"title":"DateC","works":[{"key":"/works/OL100W"}],"publish_date":"c1845"}`,
 		`/type/edition	/books/OL1008M	1	2024-01-01	{"title":"DateBC","works":[{"key":"/works/OL100W"}],"publish_date":"430 B.C."}`,
 		`/type/edition	/books/OL1009M	1	2024-01-01	{"title":"DateQ","works":[{"key":"/works/OL100W"}],"publish_date":"199?"}`,

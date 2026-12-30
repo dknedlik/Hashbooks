@@ -15,6 +15,9 @@
         {{if .CurrentEdition.Contributors}}
           <p class="small muted">Contributors: {{range $i, $c := .CurrentEdition.Contributors}}{{if $i}}, {{end}}{{$c.Name}}{{if $c.Role}} ({{$c.Role}}){{end}}{{end}}</p>
         {{end}}
+        {{if .Detail.Translator}}
+          <p class="small muted">Translation: {{.Detail.Translator}}</p>
+        {{end}}
         {{if .Detail.WorkMeta.SeriesName}}
           <p class="small muted"><a class="tag" href="/shelf?series={{urlquery .Detail.WorkMeta.SeriesName}}">{{.Detail.WorkMeta.SeriesName}}{{if .Detail.WorkMeta.SeriesPosition}} #{{.Detail.WorkMeta.SeriesPosition}}{{end}}</a></p>
         {{end}}
@@ -60,6 +63,12 @@
             <button class="btn btn-sm" type="submit">Start re-read</button>
           </form>
         {{end}}
+        {{if .CSRFCoverRefetch}}
+          <form method="post" action="/book/{{.Detail.Work.ID}}/cover/refetch">
+            <input type="hidden" name="csrf" value="{{.CSRFCoverRefetch}}">
+            <button class="btn btn-sm" type="submit">Refresh cover</button>
+          </form>
+        {{end}}
       </div>
 
       <form method="post" action="/book/{{.Detail.Work.ID}}/status" class="row">
@@ -94,10 +103,9 @@
       {{end}}
 
       <div class="tag-list">
-        {{range moodList .Detail.EffectiveMoods}}<a class="tag" href="/shelf?mood={{.}}">{{.}}{{if $.Detail.UserBook.MoodsOverridden}} (custom){{end}}</a>{{end}}
-        {{if .Detail.EffectivePace}}<span class="tag">Pace: {{paceName .Detail.EffectivePace}}{{if .Detail.UserBook.PaceOverridden}} (custom){{end}}</span>{{end}}
-        {{if .Detail.EffectiveFocus}}<span class="tag">Focus: {{focusName .Detail.EffectiveFocus}}{{if .Detail.UserBook.FocusOverridden}} (custom){{end}}</span>{{end}}
-        {{range genreList .Detail.Work.GenreThemes}}<a class="tag" href="/shelf?genre={{.}}">{{.}}</a>{{end}}
+        {{range .ProfileBadges}}<a class="tag" href="/shelf?profile={{.Key}}">{{.Label}}{{if .Custom}} (custom){{end}}</a>{{end}}
+        {{range toneList .Detail.EffectiveTone}}<a class="tag" href="/shelf?tone={{.}}">{{toneLabel .}}{{if $.Detail.UserBook.ToneOverridden}} (custom){{end}}</a>{{end}}
+        {{range genreList .Detail.Work.GenreThemes}}<a class="tag" href="/shelf?genre={{.}}">{{genreLabel .}}</a>{{end}}
       </div>
 
       {{if classificationSource .Detail.WorkMeta.Classification.Source}}
@@ -224,22 +232,6 @@
           <label for="cw-note">Content warning note</label>
           <input id="cw-note" name="content_warning_note" type="text" value="{{.Detail.UserBookText.ContentWarningNote}}">
         </div>
-        <details>
-          <summary class="small muted">Character notes</summary>
-          <div class="grid-2">
-            {{range .CharTraitFields}}
-              <div class="field">
-                <label for="trait-{{.Name}}">{{.Label}}</label>
-                <select id="trait-{{.Name}}" name="{{.Name}}">
-                  <option value="unset"{{if eq .Value "unset"}} selected{{end}}>Unset</option>
-                  <option value="yes"{{if eq .Value "yes"}} selected{{end}}>Yes</option>
-                  <option value="no"{{if eq .Value "no"}} selected{{end}}>No</option>
-                  <option value="complicated"{{if eq .Value "complicated"}} selected{{end}}>Complicated</option>
-                </select>
-              </div>
-            {{end}}
-          </div>
-        </details>
         <button class="btn btn-primary btn-sm" type="submit">Save review</button>
       </form>
     </section>
@@ -342,46 +334,53 @@
       {{end}}
 
       <details>
-        <summary class="small muted">Personal mood, pace &amp; focus overrides</summary>
+        <summary class="small muted">{{if .Detail.Translator}}Edit translation{{else}}Add translation{{end}}</summary>
+        <form method="post" action="/book/{{.Detail.Work.ID}}/translator" class="stack">
+          <input type="hidden" name="csrf" value="{{.CSRFTranslator}}">
+          <div class="field">
+            <label for="book-translator">Translator (private note, leave blank to clear)</label>
+            <input id="book-translator" name="translator" type="text" maxlength="256" value="{{.Detail.Translator}}" placeholder="e.g. Emily Wilson">
+          </div>
+          <button class="btn btn-sm" type="submit">Save translation</button>
+        </form>
+      </details>
+
+      <details>
+        <summary class="small muted">Correct this</summary>
         <form method="post" action="/book/{{.Detail.Work.ID}}/overrides" class="stack">
           <input type="hidden" name="csrf" value="{{.CSRFOverrides}}">
+          <p class="tiny muted">Private personal overrides for this book. Never modifies the shared catalog.</p>
+          <div class="grid-2">
+            {{range .ProfileAxisControls}}
+              <div class="field">
+                <label for="ov-{{.Key}}">{{.Label}}</label>
+                <select id="ov-{{.Key}}" name="{{.Key}}">
+                  <option value=""{{if eq .Selected ""}} selected{{end}}>Catalog default</option>
+                  {{if eq .Selected "keep"}}<option value="keep" selected>Keep current setting</option>{{end}}
+                  <option value="{{.ExtAKey}}"{{if eq .Selected .ExtAKey}} selected{{end}}>{{.ExtALabel}}</option>
+                  <option value="{{.ExtBKey}}"{{if eq .Selected .ExtBKey}} selected{{end}}>{{.ExtBLabel}}</option>
+                  <option value="unknown"{{if eq .Selected "unknown"}} selected{{end}}>Unknown</option>
+                </select>
+              </div>
+            {{end}}
+          </div>
           <label class="check-row">
-            <input type="checkbox" name="moods_overridden" value="1"{{if .Detail.UserBook.MoodsOverridden}} checked{{end}}>
-            <span>Override moods</span>
+            <input type="checkbox" name="tone_overridden" value="1"{{if .Detail.UserBook.ToneOverridden}} checked{{end}}>
+            <span>Override tones (select up to 2)</span>
           </label>
           <label class="check-row">
-            <input type="checkbox" name="clear_moods_override" value="1">
-            <span>Reset moods to catalog default</span>
+            <input type="checkbox" name="clear_tone_override" value="1">
+            <span>Reset tones to catalog default</span>
           </label>
           <div class="chip-grid">
-            {{range $i, $m := .Moods}}
+            {{range .Tones}}
               <label class="chip-check">
-                <input type="checkbox" name="moods" value="{{$m}}"{{if hasMood $.MoodCheckboxMask (moodBit $m)}} checked{{end}}>
-                <span>{{$m}}</span>
+                <input type="checkbox" name="tones" value="{{.Value}}"{{if hasTone $.ToneCheckboxMask (toneBit .Value)}} checked{{end}}>
+                <span>{{.Label}}</span>
               </label>
             {{end}}
           </div>
-          <div class="grid-2">
-            <div class="field">
-              <label for="ov-pace">Pace</label>
-              <select id="ov-pace" name="pace">
-                <option value="">Use catalog default</option>
-                {{range .Paces}}
-                  <option value="{{.Value}}"{{if and $.Detail.UserBook.PaceOverridden (eq $.EffectivePaceK .Value)}} selected{{end}}>{{.Label}}</option>
-                {{end}}
-              </select>
-            </div>
-            <div class="field">
-              <label for="ov-focus">Focus</label>
-              <select id="ov-focus" name="focus">
-                <option value="">Use catalog default</option>
-                {{range .Focuses}}
-                  <option value="{{.Value}}"{{if and $.Detail.UserBook.FocusOverridden (eq $.EffectiveFocusK .Value)}} selected{{end}}>{{.Label}}</option>
-                {{end}}
-              </select>
-            </div>
-          </div>
-          <button class="btn btn-sm" type="submit">Save overrides</button>
+          <button class="btn btn-sm" type="submit">Save corrections</button>
         </form>
       </details>
     </section>
@@ -444,6 +443,7 @@
               {{if .Edition.Format}}<span class="tag">{{formatName .Edition.Format}}</span>{{end}}
             </div>
             {{if .Reflection}}<p class="small">{{.Reflection}}</p>{{end}}
+            {{if .Translator}}<p class="small muted">Translation: {{.Translator}}</p>{{end}}
             {{if .DNFReason}}<p class="small muted">Reason: {{.DNFReason}}</p>{{end}}
             <details>
               <summary class="tiny muted">Edit read-through</summary>
@@ -453,6 +453,10 @@
                   <div class="field">
                     <label for="rt-rating-{{.ID}}">Read rating (0–5 stars, e.g. 4 or 4.5)</label>
                     <input id="rt-rating-{{.ID}}" name="rating" type="text" inputmode="decimal" value="{{if .Rating}}{{ratingStr .Rating}}{{end}}" placeholder="Unrated">
+                  </div>
+                  <div class="field">
+                    <label for="rt-translator-{{.ID}}">Translator (optional)</label>
+                    <input id="rt-translator-{{.ID}}" name="translator" type="text" maxlength="256" value="{{.Translator}}" placeholder="e.g. Emily Wilson">
                   </div>
                   {{if eq (outcomeStr .Outcome) "DNF"}}
                   <div class="field">

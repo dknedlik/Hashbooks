@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"math/bits"
+	"math/rand/v2"
 	"slices"
 	"strings"
 	"sync"
@@ -78,17 +79,66 @@ type ProgressResult struct {
 type RateReviewInput struct {
 	Rating                                       model.Rating
 	ReviewHasSpoilers                            bool
-	CharTraits                                   model.CharTraits
 	ReviewText, PrivateNotes, ContentWarningNote string
+	Translator                                   *string
 }
 
 type OverridesInput struct {
-	MoodsOverridden bool
-	MoodOverrides   model.MoodMask
-	PaceOverridden  bool
-	PaceOverride    model.Pace
-	FocusOverridden bool
-	FocusOverride   model.Focus
+	ProfileOverrideMask uint8
+	ProfileOverride     model.ReadingProfile
+	ToneOverridden      bool
+	ToneOverride        model.ToneMask
+}
+
+// sanitizeTranslator trims surrounding spaces, rejects ASCII control bytes
+// (< 0x20 or 0x7f), and enforces model.MaxTranslatorBytes.
+func sanitizeTranslator(raw string) (string, error) {
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < 0x20 || raw[i] == 0x7f {
+			return "", ErrInvalid
+		}
+	}
+	s := strings.TrimSpace(raw)
+	if len(s) > model.MaxTranslatorBytes {
+		return "", ErrInvalid
+	}
+	return s, nil
+}
+
+// ResolveWorkByKey resolves either a canonical Work.Key or a merged alias key
+// to its work ID via CatalogView.LookupWorkByKeyOrAlias.
+func (s *Service) ResolveWorkByKey(key string) (uint32, bool) {
+	trimmed := strings.TrimSpace(key)
+	if trimmed == "" {
+		return 0, false
+	}
+	canonical := model.CanonicalWorkKey(trimmed)
+	var id uint32
+	var ok bool
+	s.st.ViewCatalog(func(cv store.CatalogView) {
+		id, ok = cv.LookupWorkByKeyOrAlias(canonical)
+	})
+	return id, ok
+}
+
+// GetWorkByKey resolves a canonical Work.Key or merged alias key and returns
+// the materialized Work under a single ViewCatalog read lock.
+func (s *Service) GetWorkByKey(key string) (model.Work, bool) {
+	trimmed := strings.TrimSpace(key)
+	if trimmed == "" {
+		return model.Work{}, false
+	}
+	canonical := model.CanonicalWorkKey(trimmed)
+	var work model.Work
+	var ok bool
+	s.st.ViewCatalog(func(cv store.CatalogView) {
+		var id uint32
+		id, ok = cv.LookupWorkByKeyOrAlias(canonical)
+		if ok {
+			work, ok = cv.GetWork(id)
+		}
+	})
+	return work, ok
 }
 
 func dateOf(t time.Time) model.Date {
@@ -525,107 +575,138 @@ func (s *Service) LogProgress(userID, workID uint32, in LogProgressInput) (Progr
 }
 
 func (s *Service) RateAndReview(userID, workID uint32, in RateReviewInput) (model.UserBook, error) {
+	var cleanedTranslator string
+	if in.Translator != nil {
+		var err error
+		cleanedTranslator, err = sanitizeTranslator(*in.Translator)
+		if err != nil {
+			return model.UserBook{}, err
+		}
+	}
 	defer s.lockUser(userID)()
 	state, err := s.readingState(userID, workID)
 	if err != nil {
 		return model.UserBook{}, err
 	}
 	b := state.book
-	b.Rating, b.ReviewHasSpoilers, b.CharTraits = in.Rating, in.ReviewHasSpoilers, in.CharTraits
+	b.Rating, b.ReviewHasSpoilers = in.Rating, in.ReviewHasSpoilers
 	b.UpdatedAt = s.now().Unix()
 	if b.ID == 0 {
 		b.AddedAt = b.UpdatedAt
 	}
+	translator := state.text.Translator
+	if in.Translator != nil {
+		translator = cleanedTranslator
+	}
 	return s.st.CommitUserBookAndText(userID, b, model.UserBookText{
-		UserBookID: b.ID, ReviewText: in.ReviewText, PrivateNotes: in.PrivateNotes, ContentWarningNote: in.ContentWarningNote,
+		UserBookID:         b.ID,
+		ReviewText:         in.ReviewText,
+		PrivateNotes:       in.PrivateNotes,
+		ContentWarningNote: in.ContentWarningNote,
+		Translator:         translator,
 	})
 }
 
 func (s *Service) SetOverrides(userID, workID uint32, in OverridesInput) (model.UserBook, error) {
+	if !model.ValidProfileOverride(in.ProfileOverrideMask, in.ProfileOverride) ||
+		!in.ToneOverride.Valid() || (!in.ToneOverridden && in.ToneOverride != 0) {
+		return model.UserBook{}, ErrInvalid
+	}
 	return s.editBook(userID, workID, func(b *model.UserBook) {
-		b.MoodsOverridden, b.MoodOverrides = in.MoodsOverridden, in.MoodOverrides
-		b.PaceOverridden, b.PaceOverride = in.PaceOverridden, in.PaceOverride
-		b.FocusOverridden, b.FocusOverride = in.FocusOverridden, in.FocusOverride
+		b.ProfileOverrideMask, b.ProfileOverride = in.ProfileOverrideMask, in.ProfileOverride
+		b.ToneOverridden, b.ToneOverride = in.ToneOverridden, in.ToneOverride
 	})
 }
 
-// CharTraitPatch specifies per-trait updates to a book's CharTraits bitfield.
-// Nil fields are left unchanged; non-nil fields (including TriUnset) overwrite
-// the corresponding trait.
-type CharTraitPatch struct {
-	StrongDev *model.TriState
-	Loveable  *model.TriState
-	Diverse   *model.TriState
-	Flawed    *model.TriState
+// SetUserBookTranslator updates (or clears when empty/spaces) the private
+// book-level translator note on a live book without disturbing review or notes.
+func (s *Service) SetUserBookTranslator(userID, workID uint32, translator string) error {
+	cleaned, err := sanitizeTranslator(translator)
+	if err != nil {
+		return err
+	}
+	defer s.lockUser(userID)()
+	state, err := s.readingState(userID, workID)
+	if err != nil {
+		return err
+	}
+	text := state.text
+	text.UserBookID = state.book.ID
+	text.Translator = cleaned
+	return s.st.PutUserBookText(userID, text)
 }
 
-func (p *CharTraitPatch) valid() bool {
-	if p == nil {
-		return true
+// SetReadThroughTranslator updates (or clears when empty/spaces) the private
+// per-read translator note on an owned ReadThrough of a live book.
+func (s *Service) SetReadThroughTranslator(userID, workID, readThroughID uint32, translator string) error {
+	if readThroughID == 0 {
+		return ErrNotFound
 	}
-	for _, v := range []*model.TriState{p.StrongDev, p.Loveable, p.Diverse, p.Flawed} {
-		if v != nil && *v > model.TriComplicated {
-			return false
+	cleaned, err := sanitizeTranslator(translator)
+	if err != nil {
+		return err
+	}
+	defer s.lockUser(userID)()
+	err = s.st.ViewLibrary(userID, func(v store.LibraryView) error {
+		b, ok := v.GetBook(workID)
+		if !ok || !isLiveBook(b) {
+			return ErrNotFound
 		}
+		found := false
+		v.ReadThroughs(b.ID, func(r model.ReadThrough) bool {
+			if r.ID == readThroughID {
+				found = true
+				return false
+			}
+			return true
+		})
+		if !found {
+			return ErrNotFound
+		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
-	return true
-}
-
-func (p *CharTraitPatch) isEmpty() bool {
-	return p == nil || (p.StrongDev == nil && p.Loveable == nil && p.Diverse == nil && p.Flawed == nil)
-}
-
-// Apply returns base with any non-nil trait fields from p applied.
-func (p *CharTraitPatch) Apply(base model.CharTraits) model.CharTraits {
-	if p == nil {
-		return base
-	}
-	if p.StrongDev != nil {
-		base = base.Set(model.TraitStrongDev, *p.StrongDev)
-	}
-	if p.Loveable != nil {
-		base = base.Set(model.TraitLoveable, *p.Loveable)
-	}
-	if p.Diverse != nil {
-		base = base.Set(model.TraitDiverse, *p.Diverse)
-	}
-	if p.Flawed != nil {
-		base = base.Set(model.TraitFlawed, *p.Flawed)
-	}
-	return base
+	return s.st.PutReadThroughTranslator(userID, readThroughID, cleaned)
 }
 
 type PatchBookInput struct {
-	Rating             *model.Rating
-	ReviewHasSpoilers  *bool
-	CharTraits         *model.CharTraits
-	CharTraitPatch     *CharTraitPatch
-	ReviewText         *string
-	PrivateNotes       *string
-	ContentWarningNote *string
-	MoodsOverridden    *bool
-	MoodOverrides      *model.MoodMask
-	ClearMoodsOverride *bool
-	PaceOverridden     *bool
-	PaceOverride       *model.Pace
-	FocusOverridden    *bool
-	FocusOverride      *model.Focus
-	Favorite           *bool
-	FavoriteRank       *uint8
+	Rating              *model.Rating
+	ReviewHasSpoilers   *bool
+	ReviewText          *string
+	PrivateNotes        *string
+	ContentWarningNote  *string
+	Translator          *string
+	ProfileOverrideMask *uint8
+	ProfileOverride     *model.ReadingProfile
+	ToneOverridden      *bool
+	ToneOverride        *model.ToneMask
+	ClearToneOverride   *bool
+	Favorite            *bool
+	FavoriteRank        *uint8
 }
 
-func validateMoodAndFavoritePatch(
-	moodsOverridden *bool,
-	moodOverrides *model.MoodMask,
-	clearMoodsOverride *bool,
+func validateTaxonomyAndFavoritePatch(
+	profileMask *uint8,
+	profileOverride *model.ReadingProfile,
+	toneOverridden *bool,
+	toneOverride *model.ToneMask,
+	clearToneOverride *bool,
 	favorite *bool,
 	favoriteRank *uint8,
 ) error {
-	if moodOverrides != nil && !moodOverrides.Valid() {
+	if profileMask != nil && *profileMask&^model.ProfileOverrideAllMask != 0 {
 		return ErrInvalid
 	}
-	if clearMoodsOverride != nil && *clearMoodsOverride {
-		if (moodsOverridden != nil && *moodsOverridden) || (moodOverrides != nil && *moodOverrides != 0) {
+	if profileMask != nil && profileOverride != nil && !model.ValidProfileOverride(*profileMask, *profileOverride) {
+		return ErrInvalid
+	}
+	if toneOverride != nil && !toneOverride.Valid() {
+		return ErrInvalid
+	}
+	if clearToneOverride != nil && *clearToneOverride {
+		if (toneOverridden != nil && *toneOverridden) || (toneOverride != nil && *toneOverride != 0) {
 			return ErrInvalid
 		}
 	}
@@ -636,6 +717,47 @@ func validateMoodAndFavoritePatch(
 		return ErrInvalid
 	}
 	return nil
+}
+
+func applyTaxonomyPatch(
+	b *model.UserBook,
+	profileMask *uint8,
+	profileOverride *model.ReadingProfile,
+	toneOverridden *bool,
+	toneOverride *model.ToneMask,
+	clearToneOverride *bool,
+) (touched bool, err error) {
+	if profileMask != nil {
+		b.ProfileOverrideMask = *profileMask
+		if profileOverride != nil {
+			b.ProfileOverride = *profileOverride
+		} else {
+			b.ProfileOverride &= model.ReadingProfile(model.SpreadProfileOverrideMask(*profileMask))
+		}
+		touched = true
+	} else if profileOverride != nil {
+		if !model.ValidProfileOverride(b.ProfileOverrideMask, *profileOverride) {
+			return false, ErrInvalid
+		}
+		b.ProfileOverride = *profileOverride
+		touched = true
+	}
+	if clearToneOverride != nil && *clearToneOverride {
+		b.ToneOverridden, b.ToneOverride = false, 0
+		touched = true
+	}
+	if toneOverridden != nil {
+		b.ToneOverridden = *toneOverridden
+		if !*toneOverridden && toneOverride == nil {
+			b.ToneOverride = 0
+		}
+		touched = true
+	}
+	if toneOverride != nil {
+		b.ToneOverride = *toneOverride
+		touched = true
+	}
+	return touched, nil
 }
 
 // displacedFavoriteBooks returns copies of any other live books in userID's
@@ -661,9 +783,9 @@ func (s *Service) displacedFavoriteBooks(userID, workID uint32, rank uint8, now 
 }
 
 // commitBookBundle atomically commits target along with any displaced pinned
-// favorite books and optional text, read-through, and DNF reason updates in a
-// single store.CommitUserBookBundle call (one opBatch WAL frame, one fsync,
-// one slot.mu write lock hold, all-or-nothing rollback).
+// favorite books and optional text, read-through, DNF reason, and read
+// translator updates in a single store.CommitUserBookBundle call (one opBatch
+// WAL frame, one fsync, one slot.mu write lock hold, all-or-nothing rollback).
 // Caller must hold s.lockUser(userID).
 func (s *Service) commitBookBundle(
 	userID, workID uint32,
@@ -672,6 +794,7 @@ func (s *Service) commitBookBundle(
 	text *model.UserBookText,
 	read *model.ReadThrough,
 	dnfReason *string,
+	readTranslator *string,
 ) (model.UserBook, error) {
 	if pinRank > model.MaxPinnedFavorites {
 		return model.UserBook{}, ErrInvalid
@@ -726,6 +849,16 @@ func (s *Service) commitBookBundle(
 			Text:          *dnfReason,
 		}}
 	}
+	if readTranslator != nil {
+		var rid uint32
+		if read != nil {
+			rid = read.ID
+		}
+		bundle.ReadTranslators = []store.ReadTranslatorUpdate{{
+			ReadThroughID: rid,
+			Text:          *readTranslator,
+		}}
+	}
 
 	res, err := s.st.CommitUserBookBundle(userID, bundle)
 	if err != nil {
@@ -744,7 +877,7 @@ func (s *Service) applyFavoriteRank(userID, workID uint32, target model.UserBook
 	if rank > 0 {
 		target.Favorite = true
 	}
-	return s.commitBookBundle(userID, workID, target, rank, nil, nil, nil)
+	return s.commitBookBundle(userID, workID, target, rank, nil, nil, nil, nil)
 }
 
 // SetFavorite updates a live book's Favorite flag and optional pinned
@@ -774,11 +907,20 @@ func (s *Service) SetFavorite(userID, workID uint32, favorite bool, rank uint8) 
 
 func (s *Service) PatchRateReviewAndOverrides(userID, workID uint32, in PatchBookInput) (model.UserBook, error) {
 	if (in.Rating != nil && !in.Rating.Valid()) ||
-		!in.CharTraitPatch.valid() ||
-		validateMoodAndFavoritePatch(in.MoodsOverridden, in.MoodOverrides, in.ClearMoodsOverride, in.Favorite, in.FavoriteRank) != nil ||
-		(in.PaceOverride != nil && !in.PaceOverride.Valid()) ||
-		(in.FocusOverride != nil && !in.FocusOverride.Valid()) {
+		validateTaxonomyAndFavoritePatch(
+			in.ProfileOverrideMask, in.ProfileOverride,
+			in.ToneOverridden, in.ToneOverride, in.ClearToneOverride,
+			in.Favorite, in.FavoriteRank,
+		) != nil {
 		return model.UserBook{}, ErrInvalid
+	}
+	var cleanedTranslator string
+	if in.Translator != nil {
+		var err error
+		cleanedTranslator, err = sanitizeTranslator(*in.Translator)
+		if err != nil {
+			return model.UserBook{}, err
+		}
 	}
 	defer s.lockUser(userID)()
 	state, err := s.readingState(userID, workID)
@@ -794,12 +936,6 @@ func (s *Service) PatchRateReviewAndOverrides(userID, workID uint32, in PatchBoo
 	if in.ReviewHasSpoilers != nil {
 		b.ReviewHasSpoilers, touchBook = *in.ReviewHasSpoilers, true
 	}
-	if in.CharTraits != nil {
-		b.CharTraits, touchBook = *in.CharTraits, true
-	}
-	if !in.CharTraitPatch.isEmpty() {
-		b.CharTraits, touchBook = in.CharTraitPatch.Apply(b.CharTraits), true
-	}
 	if in.ReviewText != nil {
 		text.ReviewText, touchText = *in.ReviewText, true
 	}
@@ -809,26 +945,19 @@ func (s *Service) PatchRateReviewAndOverrides(userID, workID uint32, in PatchBoo
 	if in.ContentWarningNote != nil {
 		text.ContentWarningNote, touchText = *in.ContentWarningNote, true
 	}
-	if in.MoodsOverridden != nil {
-		b.MoodsOverridden, touchBook = *in.MoodsOverridden, true
+	if in.Translator != nil {
+		text.Translator, touchText = cleanedTranslator, true
 	}
-	if in.MoodOverrides != nil {
-		b.MoodOverrides, touchBook = *in.MoodOverrides, true
+	taxTouched, err := applyTaxonomyPatch(
+		&b,
+		in.ProfileOverrideMask, in.ProfileOverride,
+		in.ToneOverridden, in.ToneOverride, in.ClearToneOverride,
+	)
+	if err != nil {
+		return model.UserBook{}, err
 	}
-	if in.ClearMoodsOverride != nil && *in.ClearMoodsOverride {
-		b.MoodsOverridden, b.MoodOverrides, touchBook = false, 0, true
-	}
-	if in.PaceOverridden != nil {
-		b.PaceOverridden, touchBook = *in.PaceOverridden, true
-	}
-	if in.PaceOverride != nil {
-		b.PaceOverride, touchBook = *in.PaceOverride, true
-	}
-	if in.FocusOverridden != nil {
-		b.FocusOverridden, touchBook = *in.FocusOverridden, true
-	}
-	if in.FocusOverride != nil {
-		b.FocusOverride, touchBook = *in.FocusOverride, true
+	if taxTouched {
+		touchBook = true
 	}
 	if in.Favorite != nil {
 		b.Favorite, touchBook = *in.Favorite, true
@@ -848,7 +977,7 @@ func (s *Service) PatchRateReviewAndOverrides(userID, workID uint32, in PatchBoo
 		return model.UserBook{}, ErrInvalid
 	}
 	if touchBook && touchText {
-		return s.commitBookBundle(userID, workID, b, pinRank, &text, nil, nil)
+		return s.commitBookBundle(userID, workID, b, pinRank, &text, nil, nil, nil)
 	}
 	if touchBook {
 		if pinRank > 0 {
@@ -869,40 +998,38 @@ func (s *Service) PatchRateReviewAndOverrides(userID, workID uint32, in PatchBoo
 // UpdateBookInput specifies fields for a non-destructive atomic partial update
 // of an existing library book. Nil pointer fields are left unchanged.
 type UpdateBookInput struct {
-	Status             *model.Status
-	EditionID          *uint32
-	Shelves            *uint64
-	OwnedFormats       *model.OwnedFormats
-	StartedDate        *model.Date
-	EndedDate          *model.Date
-	DNFKind            *model.DNFKind
-	DNFPercent         *uint8
-	DNFPages           *uint32
-	DNFReason          *string
-	ReadRating         *model.Rating
-	Reflection         *string
-	Rating             *model.Rating
-	ReviewHasSpoilers  *bool
-	CharTraits         *model.CharTraits
-	CharTraitPatch     *CharTraitPatch
-	ReviewText         *string
-	PrivateNotes       *string
-	ContentWarningNote *string
-	MoodsOverridden    *bool
-	MoodOverrides      *model.MoodMask
-	ClearMoodsOverride *bool
-	PaceOverridden     *bool
-	PaceOverride       *model.Pace
-	FocusOverridden    *bool
-	FocusOverride      *model.Focus
-	Favorite           *bool
-	FavoriteRank       *uint8
+	Status              *model.Status
+	EditionID           *uint32
+	Shelves             *uint64
+	OwnedFormats        *model.OwnedFormats
+	StartedDate         *model.Date
+	EndedDate           *model.Date
+	DNFKind             *model.DNFKind
+	DNFPercent          *uint8
+	DNFPages            *uint32
+	DNFReason           *string
+	ReadTranslator      *string
+	ReadRating          *model.Rating
+	Reflection          *string
+	Rating              *model.Rating
+	ReviewHasSpoilers   *bool
+	ReviewText          *string
+	PrivateNotes        *string
+	ContentWarningNote  *string
+	Translator          *string
+	ProfileOverrideMask *uint8
+	ProfileOverride     *model.ReadingProfile
+	ToneOverridden      *bool
+	ToneOverride        *model.ToneMask
+	ClearToneOverride   *bool
+	Favorite            *bool
+	FavoriteRank        *uint8
 }
 
 // UpdateBook atomically updates only the explicitly supplied fields on an
 // existing live UserBook (and optionally its active ReadThrough / text / DNF
-// reason) without AddBook's overwrite behavior. Returns ErrNotFound if the work
-// is missing or soft-deleted.
+// reason / read translator) without AddBook's overwrite behavior. Returns
+// ErrNotFound if the work is missing or soft-deleted.
 func (s *Service) UpdateBook(userID, workID uint32, in UpdateBookInput) (model.UserBook, error) {
 	if (in.Status != nil && !in.Status.Valid()) ||
 		(in.OwnedFormats != nil && !in.OwnedFormats.Valid()) ||
@@ -914,11 +1041,28 @@ func (s *Service) UpdateBook(userID, workID uint32, in UpdateBookInput) (model.U
 		(in.ReadRating != nil && !in.ReadRating.Valid()) ||
 		(in.Reflection != nil && len(*in.Reflection) > MaxReflectionBytes) ||
 		(in.Rating != nil && !in.Rating.Valid()) ||
-		!in.CharTraitPatch.valid() ||
-		validateMoodAndFavoritePatch(in.MoodsOverridden, in.MoodOverrides, in.ClearMoodsOverride, in.Favorite, in.FavoriteRank) != nil ||
-		(in.PaceOverride != nil && !in.PaceOverride.Valid()) ||
-		(in.FocusOverride != nil && !in.FocusOverride.Valid()) {
+		validateTaxonomyAndFavoritePatch(
+			in.ProfileOverrideMask, in.ProfileOverride,
+			in.ToneOverridden, in.ToneOverride, in.ClearToneOverride,
+			in.Favorite, in.FavoriteRank,
+		) != nil {
 		return model.UserBook{}, ErrInvalid
+	}
+	var cleanedTranslator string
+	if in.Translator != nil {
+		var err error
+		cleanedTranslator, err = sanitizeTranslator(*in.Translator)
+		if err != nil {
+			return model.UserBook{}, err
+		}
+	}
+	var cleanedReadTranslator *string
+	if in.ReadTranslator != nil {
+		tr, err := sanitizeTranslator(*in.ReadTranslator)
+		if err != nil {
+			return model.UserBook{}, err
+		}
+		cleanedReadTranslator = &tr
 	}
 	var edID uint32
 	if in.EditionID != nil && *in.EditionID != 0 {
@@ -954,12 +1098,6 @@ func (s *Service) UpdateBook(userID, workID uint32, in UpdateBookInput) (model.U
 	if in.ReviewHasSpoilers != nil {
 		b.ReviewHasSpoilers, touchBook = *in.ReviewHasSpoilers, true
 	}
-	if in.CharTraits != nil {
-		b.CharTraits, touchBook = *in.CharTraits, true
-	}
-	if !in.CharTraitPatch.isEmpty() {
-		b.CharTraits, touchBook = in.CharTraitPatch.Apply(b.CharTraits), true
-	}
 	if in.ReviewText != nil {
 		text.ReviewText, touchText = *in.ReviewText, true
 	}
@@ -969,26 +1107,19 @@ func (s *Service) UpdateBook(userID, workID uint32, in UpdateBookInput) (model.U
 	if in.ContentWarningNote != nil {
 		text.ContentWarningNote, touchText = *in.ContentWarningNote, true
 	}
-	if in.MoodsOverridden != nil {
-		b.MoodsOverridden, touchBook = *in.MoodsOverridden, true
+	if in.Translator != nil {
+		text.Translator, touchText = cleanedTranslator, true
 	}
-	if in.MoodOverrides != nil {
-		b.MoodOverrides, touchBook = *in.MoodOverrides, true
+	taxTouched, err := applyTaxonomyPatch(
+		&b,
+		in.ProfileOverrideMask, in.ProfileOverride,
+		in.ToneOverridden, in.ToneOverride, in.ClearToneOverride,
+	)
+	if err != nil {
+		return model.UserBook{}, err
 	}
-	if in.ClearMoodsOverride != nil && *in.ClearMoodsOverride {
-		b.MoodsOverridden, b.MoodOverrides, touchBook = false, 0, true
-	}
-	if in.PaceOverridden != nil {
-		b.PaceOverridden, touchBook = *in.PaceOverridden, true
-	}
-	if in.PaceOverride != nil {
-		b.PaceOverride, touchBook = *in.PaceOverride, true
-	}
-	if in.FocusOverridden != nil {
-		b.FocusOverridden, touchBook = *in.FocusOverridden, true
-	}
-	if in.FocusOverride != nil {
-		b.FocusOverride, touchBook = *in.FocusOverride, true
+	if taxTouched {
+		touchBook = true
 	}
 	if in.Favorite != nil {
 		b.Favorite, touchBook = *in.Favorite, true
@@ -1018,7 +1149,7 @@ func (s *Service) UpdateBook(userID, workID uint32, in UpdateBookInput) (model.U
 			isTerminal := *in.Status == model.StatusFinished || *in.Status == model.StatusDNF
 			if isTerminal && *in.Status == b.Status && state.active.ID == 0 && started == 0 && ended == 0 {
 				if in.DNFKind != nil || in.DNFPercent != nil || in.DNFPages != nil || in.DNFReason != nil ||
-					in.ReadRating != nil || in.Reflection != nil {
+					in.ReadTranslator != nil || in.ReadRating != nil || in.Reflection != nil {
 					return model.UserBook{}, ErrInvalid
 				}
 				break
@@ -1051,7 +1182,7 @@ func (s *Service) UpdateBook(userID, workID uint32, in UpdateBookInput) (model.U
 				read.StartedDate = started
 				readChanged = true
 			}
-			if read != state.active || read.ID == 0 {
+			if read != state.active || read.ID == 0 || cleanedReadTranslator != nil {
 				readChanged = true
 			}
 			if read.StartedDate != 0 && read.EndedDate != 0 && read.EndedDate < read.StartedDate {
@@ -1067,7 +1198,7 @@ func (s *Service) UpdateBook(userID, workID uint32, in UpdateBookInput) (model.U
 				read.EditionID = edID
 				readChanged = true
 			}
-			if in.ReadRating != nil || in.Reflection != nil {
+			if in.ReadRating != nil || in.Reflection != nil || cleanedReadTranslator != nil {
 				if state.active.ID == 0 {
 					return model.UserBook{}, ErrInvalid
 				}
@@ -1087,7 +1218,7 @@ func (s *Service) UpdateBook(userID, workID uint32, in UpdateBookInput) (model.U
 		}
 		if in.StartedDate != nil || in.EndedDate != nil || in.DNFKind != nil ||
 			in.DNFPercent != nil || in.DNFPages != nil || in.DNFReason != nil ||
-			in.ReadRating != nil || in.Reflection != nil {
+			cleanedReadTranslator != nil || in.ReadRating != nil || in.Reflection != nil {
 			if state.active.ID == 0 {
 				return model.UserBook{}, ErrInvalid
 			}
@@ -1121,7 +1252,7 @@ func (s *Service) UpdateBook(userID, workID uint32, in UpdateBookInput) (model.U
 			readChanged = true
 		}
 	}
-	if in.DNFReason != nil && !readChanged {
+	if (in.DNFReason != nil || cleanedReadTranslator != nil) && !readChanged {
 		return model.UserBook{}, ErrInvalid
 	}
 	if readChanged && read.Outcome != model.OutcomeDNF && read.DNFKind != model.DNFUnspecified {
@@ -1138,10 +1269,10 @@ func (s *Service) UpdateBook(userID, workID uint32, in UpdateBookInput) (model.U
 		if touchText {
 			textPtr = &text
 		}
-		return s.commitBookBundle(userID, workID, b, pinRank, textPtr, &read, in.DNFReason)
+		return s.commitBookBundle(userID, workID, b, pinRank, textPtr, &read, in.DNFReason, cleanedReadTranslator)
 	}
 	if touchBook && touchText {
-		return s.commitBookBundle(userID, workID, b, pinRank, &text, nil, nil)
+		return s.commitBookBundle(userID, workID, b, pinRank, &text, nil, nil, nil)
 	}
 	if touchBook {
 		if pinRank > 0 {
@@ -1193,8 +1324,8 @@ func (s *Service) ChangeEdition(userID, workID, editionID uint32) (model.UserBoo
 //
 // When wipeText is true, RemoveBook also scrubs all user-authored free text
 // attached to the book inside the same user lock:
-//   - UserBookText (ReviewText, PrivateNotes, ContentWarningNote)
-//   - ReadThrough.Reflection and DNFReason on every read-through of the book
+//   - UserBookText (ReviewText, PrivateNotes, ContentWarningNote, Translator)
+//   - ReadThrough.Reflection, DNFReason, and ReadTranslator on every read-through of the book
 //   - Every ProgressNote record on every progress log of those read-throughs
 //
 // Wipe operations are committed atomically via store.CommitUserBookBundle: when
@@ -1207,11 +1338,12 @@ func (s *Service) ChangeEdition(userID, workID, editionID uint32) (model.UserBoo
 func (s *Service) RemoveBook(userID, workID uint32, wipeText bool) error {
 	defer s.lockUser(userID)()
 	var (
-		b       model.UserBook
-		texts   []model.UserBookText
-		reads   []model.ReadThrough
-		reasons []store.ReadReasonUpdate
-		notes   []store.ProgressNoteUpdate
+		b               model.UserBook
+		texts           []model.UserBookText
+		reads           []model.ReadThrough
+		reasons         []store.ReadReasonUpdate
+		readTranslators []store.ReadTranslatorUpdate
+		notes           []store.ProgressNoteUpdate
 	)
 	err := s.st.ViewLibrary(userID, func(v store.LibraryView) error {
 		var ok bool
@@ -1225,7 +1357,7 @@ func (s *Service) RemoveBook(userID, workID uint32, wipeText bool) error {
 		if !wipeText {
 			return nil
 		}
-		if t, ok := v.BookText(b.ID); ok && (t.ReviewText != "" || t.PrivateNotes != "" || t.ContentWarningNote != "") {
+		if t, ok := v.BookText(b.ID); ok && (t.ReviewText != "" || t.PrivateNotes != "" || t.ContentWarningNote != "" || t.Translator != "") {
 			texts = append(texts, model.UserBookText{UserBookID: b.ID})
 		}
 		v.ReadThroughs(b.ID, func(r model.ReadThrough) bool {
@@ -1235,6 +1367,9 @@ func (s *Service) RemoveBook(userID, workID uint32, wipeText bool) error {
 			}
 			if reason, ok := v.DNFReason(r.ID); ok && reason != "" {
 				reasons = append(reasons, store.ReadReasonUpdate{ReadThroughID: r.ID, Text: ""})
+			}
+			if tr, ok := v.ReadTranslator(r.ID); ok && tr != "" {
+				readTranslators = append(readTranslators, store.ReadTranslatorUpdate{ReadThroughID: r.ID, Text: ""})
 			}
 			v.ProgressLogs(r.ID, func(p model.ProgressLog) bool {
 				if note, ok := v.ProgressNoteRecord(p.ID); ok && note != (model.ProgressNote{}) {
@@ -1264,7 +1399,7 @@ func (s *Service) RemoveBook(userID, workID uint32, wipeText bool) error {
 		return err
 	}
 
-	wipeOps := len(texts) + len(reads) + len(reasons) + len(notes)
+	wipeOps := len(texts) + len(reads) + len(reasons) + len(readTranslators) + len(notes)
 	totalOps := wipeOps
 	if needBookUpdate {
 		totalOps++
@@ -1274,10 +1409,11 @@ func (s *Service) RemoveBook(userID, workID uint32, wipeText bool) error {
 	}
 	if totalOps <= store.ImportBatchMaxOps {
 		bundle := store.UserBookBundle{
-			Texts:      texts,
-			Reads:      reads,
-			DNFReasons: reasons,
-			Notes:      notes,
+			Texts:           texts,
+			Reads:           reads,
+			DNFReasons:      reasons,
+			ReadTranslators: readTranslators,
+			Notes:           notes,
 		}
 		if needBookUpdate {
 			bundle.Books = []model.UserBook{b}
@@ -1288,8 +1424,8 @@ func (s *Service) RemoveBook(userID, workID uint32, wipeText bool) error {
 
 	// Oversized wipe (> store.ImportBatchMaxOps): commit wipe chunks first and
 	// include the soft-deleted UserBook in the final chunk.
-	ti, ri, di, ni := 0, 0, 0, 0
-	for ti < len(texts) || ri < len(reads) || di < len(reasons) || ni < len(notes) {
+	ti, ri, di, rti, ni := 0, 0, 0, 0, 0
+	for ti < len(texts) || ri < len(reads) || di < len(reasons) || rti < len(readTranslators) || ni < len(notes) {
 		var chunk store.UserBookBundle
 		rem := store.ImportBatchMaxOps
 		if n := min(rem, len(texts)-ti); n > 0 {
@@ -1307,12 +1443,17 @@ func (s *Service) RemoveBook(userID, workID uint32, wipeText bool) error {
 			di += n
 			rem -= n
 		}
+		if n := min(rem, len(readTranslators)-rti); n > 0 {
+			chunk.ReadTranslators = readTranslators[rti : rti+n]
+			rti += n
+			rem -= n
+		}
 		if n := min(rem, len(notes)-ni); n > 0 {
 			chunk.Notes = notes[ni : ni+n]
 			ni += n
 			rem -= n
 		}
-		moreWipes := ti < len(texts) || ri < len(reads) || di < len(reasons) || ni < len(notes)
+		moreWipes := ti < len(texts) || ri < len(reads) || di < len(reasons) || rti < len(readTranslators) || ni < len(notes)
 		if !moreWipes && needBookUpdate && rem > 0 {
 			chunk.Books = []model.UserBook{b}
 			needBookUpdate = false
@@ -1359,6 +1500,7 @@ type ReadThroughPatch struct {
 	DNFPercent  *uint8
 	DNFPages    *uint32
 	DNFReason   *string
+	Translator  *string
 	Rating      *model.Rating
 	Reflection  *string
 	StartedDate *model.Date
@@ -1366,8 +1508,8 @@ type ReadThroughPatch struct {
 }
 
 // UpdateReadThrough validates ownership and updates an individual ReadThrough
-// (and optional DNFReason) on a live book in userID's library. Per-read Rating
-// is independent of UserBook.Rating (0 stays unset).
+// (and optional DNFReason / Translator) on a live book in userID's library.
+// Per-read Rating is independent of UserBook.Rating (0 stays unset).
 func (s *Service) UpdateReadThrough(userID, workID, readThroughID uint32, in ReadThroughPatch) (model.ReadThrough, error) {
 	if readThroughID == 0 {
 		return model.ReadThrough{}, ErrNotFound
@@ -1381,6 +1523,14 @@ func (s *Service) UpdateReadThrough(userID, workID, readThroughID uint32, in Rea
 		(in.StartedDate != nil && !in.StartedDate.Valid()) ||
 		(in.EndedDate != nil && !in.EndedDate.Valid()) {
 		return model.ReadThrough{}, ErrInvalid
+	}
+	var cleanedTranslator *string
+	if in.Translator != nil {
+		tr, err := sanitizeTranslator(*in.Translator)
+		if err != nil {
+			return model.ReadThrough{}, err
+		}
+		cleanedTranslator = &tr
 	}
 	if in.EditionID != nil {
 		if _, _, err := s.catalog(workID, *in.EditionID); err != nil {
@@ -1447,22 +1597,39 @@ func (s *Service) UpdateReadThrough(userID, workID, readThroughID uint32, in Rea
 		return model.ReadThrough{}, ErrInvalid
 	}
 	readChanged := rt != orig
-	if !readChanged && in.DNFReason == nil {
+	if !readChanged && in.DNFReason == nil && cleanedTranslator == nil {
 		return rt, nil
 	}
-	if readChanged && in.DNFReason != nil {
+	if readChanged && (in.DNFReason != nil || cleanedTranslator != nil) {
 		b.UpdatedAt = s.now().Unix()
 		_, committedRead, err := s.st.CommitUserBookReading(userID, store.UserBookReadingCommit{
-			Book:      b,
-			Read:      &rt,
-			DNFReason: in.DNFReason,
+			Book:           b,
+			Read:           &rt,
+			DNFReason:      in.DNFReason,
+			ReadTranslator: cleanedTranslator,
 		})
 		return committedRead, err
 	}
 	if readChanged {
 		return s.st.PutReadThrough(userID, rt)
 	}
-	if err := s.st.PutReadThroughReason(userID, rt.ID, *in.DNFReason); err != nil {
+	if in.DNFReason != nil && cleanedTranslator != nil {
+		_, err := s.st.CommitUserBookBundle(userID, store.UserBookBundle{
+			DNFReasons:      []store.ReadReasonUpdate{{ReadThroughID: rt.ID, Text: *in.DNFReason}},
+			ReadTranslators: []store.ReadTranslatorUpdate{{ReadThroughID: rt.ID, Text: *cleanedTranslator}},
+		})
+		if err != nil {
+			return model.ReadThrough{}, err
+		}
+		return rt, nil
+	}
+	if in.DNFReason != nil {
+		if err := s.st.PutReadThroughReason(userID, rt.ID, *in.DNFReason); err != nil {
+			return model.ReadThrough{}, err
+		}
+		return rt, nil
+	}
+	if err := s.st.PutReadThroughTranslator(userID, rt.ID, *cleanedTranslator); err != nil {
 		return model.ReadThrough{}, err
 	}
 	return rt, nil
@@ -1904,6 +2071,7 @@ func (s *Service) SaveSmartShelf(userID uint32, shelf model.SmartShelf) (model.S
 	shelf.Author = model.NormalizeWhitespace(shelf.Author)
 	shelf.Series = model.NormalizeWhitespace(shelf.Series)
 	shelf.Contributor = model.NormalizeWhitespace(shelf.Contributor)
+	shelf.Language = strings.TrimSpace(shelf.Language)
 	shelf.Query = model.NormalizeWhitespace(shelf.Query)
 	shelf.Sort = strings.TrimSpace(shelf.Sort)
 	if !model.ValidSmartShelfSort(shelf.Sort) || shelf.Validate() != nil {
@@ -1923,30 +2091,36 @@ func (s *Service) DeleteSmartShelf(userID, id uint32) error {
 // SmartShelfFilter converts a saved SmartShelf into a BooksFilter.
 func SmartShelfFilter(s model.SmartShelf) BooksFilter {
 	f := BooksFilter{
-		ShelfSlot:    int(s.ShelfSlot),
-		Format:       s.Format,
-		YearFinished: int(s.YearFinished),
-		Mood:         s.Mood,
-		Pace:         s.Pace,
-		Focus:        s.Focus,
-		GenreTheme:   s.GenreTheme,
-		MinRating:    s.MinRating,
-		MaxRating:    s.MaxRating,
-		OwnedOnly:    s.OwnedOnly,
-		FavoriteOnly: s.FavoriteOnly,
-		MinPages:     s.MinPages,
-		MaxPages:     s.MaxPages,
-		MinPubYear:   s.MinPubYear,
-		MaxPubYear:   s.MaxPubYear,
-		Author:       s.Author,
-		Series:       s.Series,
-		Contributor:  s.Contributor,
-		DNFKind:      s.DNFKind,
-		Abridged:     s.Abridged,
-		HasNotes:     s.HasNotes,
-		HasQuote:     s.HasQuote,
-		Query:        s.Query,
-		Sort:         s.Sort,
+		ShelfSlot:         int(s.ShelfSlot),
+		Format:            s.Format,
+		YearFinished:      int(s.YearFinished),
+		GenreThemeInclude: model.GenreThemeMask(s.GenreThemeInclude),
+		GenreThemeExclude: model.GenreThemeMask(s.GenreThemeExclude),
+		ProfileInclude:    s.ProfileInclude,
+		ProfileExclude:    s.ProfileExclude,
+		ToneInclude:       s.ToneInclude,
+		ToneExclude:       s.ToneExclude,
+		TaxonomyFlags:     s.TaxonomyFlags,
+		MinRating:         s.MinRating,
+		MaxRating:         s.MaxRating,
+		OwnedOnly:         s.OwnedOnly,
+		FavoriteOnly:      s.FavoriteOnly,
+		MinPages:          s.MinPages,
+		MaxPages:          s.MaxPages,
+		MinPubYear:        s.MinPubYear,
+		MaxPubYear:        s.MaxPubYear,
+		Author:            s.Author,
+		Series:            s.Series,
+		Contributor:       s.Contributor,
+		DNFKind:           s.DNFKind,
+		AbridgedFilter:    s.AbridgedFilter,
+		Language:          s.Language,
+		MinAudioSeconds:   s.MinAudioSeconds,
+		MaxAudioSeconds:   s.MaxAudioSeconds,
+		HasNotes:          s.HasNotes,
+		HasQuote:          s.HasQuote,
+		Query:             s.Query,
+		Sort:              s.Sort,
 	}
 	if s.HasStatus {
 		st := s.Status
@@ -1960,10 +2134,13 @@ type BooksFilter struct {
 	ShelfSlot            int // -1 disables shelf filtering.
 	Format               model.Format
 	YearFinished         int
-	Mood                 model.MoodMask
-	Pace                 model.Pace
-	Focus                model.Focus
-	GenreTheme           model.GenreThemeMask
+	GenreThemeInclude    model.GenreThemeMask
+	GenreThemeExclude    model.GenreThemeMask
+	ProfileInclude       uint16
+	ProfileExclude       uint16
+	ToneInclude          model.ToneMask
+	ToneExclude          model.ToneMask
+	TaxonomyFlags        uint8
 	MinRating, MaxRating model.Rating
 	OwnedOnly            bool
 	FavoriteOnly         bool
@@ -1980,28 +2157,34 @@ type BooksFilter struct {
 	// DNFKind, when non-zero, matches books with Status == StatusDNF whose
 	// latest OutcomeDNF read-through has that DNFKind (matching GetStats).
 	DNFKind model.DNFKind
-	// Abridged, when non-zero, matches books whose selected edition's Abridged
-	// state equals Abridged.
-	Abridged model.AbridgedState
+	// AbridgedFilter filters the selected edition's abridgement state
+	// (Any=0, Unabridged=1, Abridged=2, Unknown=3). EditionID==0 matches Any and Unknown.
+	AbridgedFilter model.AbridgedFilter
+	// Language matches the selected edition's Language case-insensitively (max 32 bytes).
+	Language string
+	// MinAudioSeconds / MaxAudioSeconds filter the selected edition's actual AudioSeconds.
+	MinAudioSeconds uint32
+	MaxAudioSeconds uint32
 	// HasNotes matches books with at least one non-empty ProgressNote (Thought or Quote).
 	HasNotes bool
 	// HasQuote matches books with at least one non-empty ProgressNote of Kind == NoteQuote.
-	HasQuote      bool
+	HasQuote bool
+	// PickThree samples up to 3 matching TBR books without replacement before pagination.
+	PickThree     bool
 	Query, Sort   string
 	Limit, Offset int
 }
 
 type BookSummary struct {
-	Work           model.Work
-	Edition        model.Edition
-	DisplayTitle   string
-	CoverEditionID uint32
-	CoverSHA256    [32]byte
-	UserBook       model.UserBook
-	LastFinished   model.Date
-	EffectiveMoods model.MoodMask
-	EffectivePace  model.Pace
-	EffectiveFocus model.Focus
+	Work             model.Work
+	Edition          model.Edition
+	DisplayTitle     string
+	CoverEditionID   uint32
+	CoverSHA256      [32]byte
+	UserBook         model.UserBook
+	LastFinished     model.Date
+	EffectiveProfile model.ReadingProfile
+	EffectiveTone    model.ToneMask
 }
 
 type BooksPage struct {
@@ -2013,6 +2196,7 @@ type ReadThroughDetail struct {
 	model.ReadThrough
 	Edition      model.Edition    `json:"edition"`
 	DNFReason    string           `json:"dnf_reason"`
+	Translator   string           `json:"translator,omitempty"`
 	ProgressLogs []ProgressResult `json:"progress_logs"`
 }
 
@@ -2041,10 +2225,10 @@ type BookDetail struct {
 	HasUserBook      bool
 	UserBook         model.UserBook
 	UserBookText     model.UserBookText
+	Translator       string
 	ReadThroughs     []ReadThroughDetail
-	EffectiveMoods   model.MoodMask
-	EffectivePace    model.Pace
-	EffectiveFocus   model.Focus
+	EffectiveProfile model.ReadingProfile
+	EffectiveTone    model.ToneMask
 	Shelves          []model.UserShelf
 }
 
@@ -2063,6 +2247,7 @@ func copyBook(v store.LibraryView, b model.UserBook, logs, text bool) libraryBoo
 		r := ReadThroughDetail{ReadThrough: read}
 		if text {
 			r.DNFReason, _ = v.DNFReason(read.ID)
+			r.Translator, _ = v.ReadTranslator(read.ID)
 		}
 		if logs {
 			v.ProgressLogs(read.ID, func(log model.ProgressLog) bool {
@@ -2111,20 +2296,115 @@ func (s *Service) summary(b model.UserBook) BookSummary {
 	edition, _ := s.st.GetEdition(b.EditionID)
 	return BookSummary{
 		Work: work, Edition: edition, UserBook: b,
-		EffectiveMoods: model.EffectiveMoods(work.Moods, b),
-		EffectivePace:  model.EffectivePace(work.Pace, b),
-		EffectiveFocus: model.EffectiveFocus(work.Focus, b),
+		EffectiveProfile: model.EffectiveProfile(work.ReadingProfile, b),
+		EffectiveTone:    model.EffectiveTone(work.ToneMask, b),
 	}
 }
 
-func (b BookSummary) matchesFacets(shelf int, mood model.MoodMask, pace model.Pace, focus model.Focus, genre model.GenreThemeMask) bool {
-	return (shelf == -1 || b.UserBook.Shelves&(uint64(1)<<shelf) != 0) &&
-		b.EffectiveMoods.Has(mood) && (pace == 0 || b.EffectivePace == pace) &&
-		(focus == 0 || b.EffectiveFocus == focus) && b.Work.GenreThemes.Has(genre)
+func isWorkUnclassified(p model.ReadingProfile, t model.ToneMask, g model.GenreThemeMask) bool {
+	return p == 0 && t == 0 && g == 0
 }
 
-func validFacets(shelf int, format model.Format, mood model.MoodMask, pace model.Pace, focus model.Focus, genre model.GenreThemeMask) bool {
-	return shelf >= -1 && shelf < 64 && format.Valid() && mood.Valid() && pace.Valid() && focus.Valid() && genre.Valid()
+// matchesGenreThemeFilter evaluates OR within each taxonomy group (Kind, Genre,
+// Subject, Form) and AND across distinct groups. Exclude rejects known matches
+// while retaining 0 (Unknown).
+func matchesGenreThemeFilter(mask, include, exclude model.GenreThemeMask) bool {
+	if exclude != 0 && mask&exclude != 0 {
+		return false
+	}
+	if include != 0 {
+		if inc := include & model.KindMask; inc != 0 && mask&inc == 0 {
+			return false
+		}
+		if inc := include & model.GenreMask; inc != 0 && mask&inc == 0 {
+			return false
+		}
+		if inc := include & model.SubjectMask; inc != 0 && mask&inc == 0 {
+			return false
+		}
+		if inc := include & model.FormMask; inc != 0 && mask&inc == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// matchesToneFilter evaluates OR within include tones and rejects excluded
+// tones while retaining 0 (Unknown).
+func matchesToneFilter(effTone, include, exclude model.ToneMask) bool {
+	if exclude != 0 && effTone&exclude != 0 {
+		return false
+	}
+	if include != 0 && effTone&include == 0 {
+		return false
+	}
+	return true
+}
+
+// matchesTaxonomyFlags evaluates TaxonomyFlags bitmask filters.
+// TaxonomyFlagUnclassifiedOnly checks w.ReadingProfile==0 && w.ToneMask==0 &&
+// w.GenreThemes==0 strictly independent of WorkNumericInfo.Classified.
+func matchesTaxonomyFlags(
+	workProfile model.ReadingProfile,
+	workTone model.ToneMask,
+	workGenres model.GenreThemeMask,
+	effTone model.ToneMask,
+	flags uint8,
+) bool {
+	if flags&model.TaxonomyFlagUnclassifiedOnly != 0 && !isWorkUnclassified(workProfile, workTone, workGenres) {
+		return false
+	}
+	if flags&model.TaxonomyFlagUnknownTone != 0 && effTone != 0 {
+		return false
+	}
+	if flags&model.TaxonomyFlagUnknownGenre != 0 && workGenres&(model.GenreMask|model.SubjectMask|model.FormMask) != 0 {
+		return false
+	}
+	if flags&model.TaxonomyFlagUnknownKind != 0 && workGenres&model.KindMask != 0 {
+		return false
+	}
+	return true
+}
+
+func validDiscoveryFacets(
+	shelf int,
+	format model.Format,
+	genreInclude, genreExclude model.GenreThemeMask,
+	profileInclude, profileExclude uint16,
+	toneInclude, toneExclude model.ToneMask,
+	taxonomyFlags uint8,
+) bool {
+	return shelf >= -1 && shelf < 64 &&
+		format.Valid() &&
+		genreInclude.Valid() && genreExclude.Valid() &&
+		model.ValidProfileInclude(profileInclude) && model.ValidProfileExclude(profileExclude) &&
+		toneInclude.ValidFilter() && toneExclude.ValidFilter() &&
+		model.ValidTaxonomyFlags(taxonomyFlags)
+}
+
+func (b BookSummary) matchesDiscoveryFacets(
+	shelf int,
+	genreInclude, genreExclude model.GenreThemeMask,
+	profileInclude, profileExclude uint16,
+	toneInclude, toneExclude model.ToneMask,
+	taxonomyFlags uint8,
+) bool {
+	return (shelf == -1 || b.UserBook.Shelves&(uint64(1)<<shelf) != 0) &&
+		matchesGenreThemeFilter(b.Work.GenreThemes, genreInclude, genreExclude) &&
+		model.MatchesProfileFilter(b.EffectiveProfile, profileInclude, profileExclude) &&
+		matchesToneFilter(b.EffectiveTone, toneInclude, toneExclude) &&
+		matchesTaxonomyFlags(b.Work.ReadingProfile, b.Work.ToneMask, b.Work.GenreThemes, b.EffectiveTone, taxonomyFlags)
+}
+
+func pickThreeInPlace[T any](entries []T) []T {
+	if len(entries) <= 3 {
+		return entries
+	}
+	for i := range 3 {
+		j := i + rand.IntN(len(entries)-i)
+		entries[i], entries[j] = entries[j], entries[i]
+	}
+	return entries[:3]
 }
 
 const (
@@ -2164,6 +2444,14 @@ type titleSortEntry struct {
 	candIdx    uint32
 	workID     uint32
 	bookID     uint32
+	lowerTitle string // non-empty only when title contains non-ASCII bytes
+}
+
+type authorSortEntry struct {
+	candIdx    uint32
+	workID     uint32
+	bookID     uint32
+	hasAuthor  bool
 	lowerTitle string // non-empty only when title contains non-ASCII bytes
 }
 
@@ -2222,19 +2510,18 @@ func materializeSummary(cv store.CatalogView, cand shelfCandidate) BookSummary {
 		if !edsFetched {
 			eds = cv.ListEditions(cand.book.WorkID)
 		}
-		dispTitle = DisplayTitleForWork(work.Title, edition, eds)
+		dispTitle = displayTitleFromEditions(work.Title, edition, eds)
 	}
 	return BookSummary{
-		Work:           work,
-		Edition:        edition,
-		DisplayTitle:   dispTitle,
-		CoverEditionID: coverEditionID,
-		CoverSHA256:    coverSHA,
-		UserBook:       cand.book,
-		LastFinished:   cand.lastFinished,
-		EffectiveMoods: model.EffectiveMoods(work.Moods, cand.book),
-		EffectivePace:  model.EffectivePace(work.Pace, cand.book),
-		EffectiveFocus: model.EffectiveFocus(work.Focus, cand.book),
+		Work:             work,
+		Edition:          edition,
+		DisplayTitle:     dispTitle,
+		CoverEditionID:   coverEditionID,
+		CoverSHA256:      coverSHA,
+		UserBook:         cand.book,
+		LastFinished:     cand.lastFinished,
+		EffectiveProfile: model.EffectiveProfile(work.ReadingProfile, cand.book),
+		EffectiveTone:    model.EffectiveTone(work.ToneMask, cand.book),
 	}
 }
 
@@ -2251,21 +2538,28 @@ func (s *Service) ListRemovedBooks(userID uint32, limit, offset int) (BooksPage,
 }
 
 func (s *Service) ListBooks(userID uint32, f BooksFilter) (BooksPage, error) {
-	if !validFacets(f.ShelfSlot, f.Format, f.Mood, f.Pace, f.Focus, f.GenreTheme) ||
+	if !validDiscoveryFacets(
+		f.ShelfSlot, f.Format,
+		f.GenreThemeInclude, f.GenreThemeExclude,
+		f.ProfileInclude, f.ProfileExclude,
+		f.ToneInclude, f.ToneExclude,
+		f.TaxonomyFlags,
+	) ||
 		f.Offset < 0 || f.Limit < 0 || f.YearFinished < 0 || f.YearFinished > 9999 ||
 		!f.MinRating.Valid() || !f.MaxRating.Valid() || (f.MaxRating != 0 && f.MinRating > f.MaxRating) ||
 		(f.MinPages > 0 && f.MaxPages > 0 && f.MinPages > f.MaxPages) ||
+		(f.MinAudioSeconds > 0 && f.MaxAudioSeconds > 0 && f.MinAudioSeconds > f.MaxAudioSeconds) ||
 		(f.MinPubYear != 0 && f.MaxPubYear != 0 && f.MinPubYear > f.MaxPubYear) ||
 		(f.Status != nil && !f.Status.Valid()) ||
-		!f.DNFKind.Valid() || !f.Abridged.Valid() ||
-		len(f.Contributor) > 128 ||
+		!f.DNFKind.Valid() || !f.AbridgedFilter.Valid() ||
+		len(f.Contributor) > 128 || len(f.Language) > 32 ||
 		(f.IncludeRemoved && f.RemovedOnly) ||
 		!model.ValidBooksSort(f.Sort) {
 		return BooksPage{}, ErrInvalid
 	}
 
 	// Step 1: scan compact pointer-free user candidates inside ViewLibrary
-	// (no Shelves slice, no ReadThroughDetail slice allocations).
+	// (no Shelves slice, no BookText/ReadTranslator reads, no ReadThroughDetail allocs).
 	needReads := f.YearFinished != 0 || f.Sort == "finished_desc" ||
 		f.DNFKind != model.DNFUnspecified || f.HasNotes || f.HasQuote
 	needScanAllReads := f.YearFinished != 0 || f.Sort == "finished_desc" || f.DNFKind != model.DNFUnspecified
@@ -2287,6 +2581,9 @@ func (s *Service) ListBooks(userID uint32, f BooksFilter) (BooksPage, error) {
 				return true
 			}
 			if f.FavoriteOnly && !b.Favorite {
+				return true
+			}
+			if f.PickThree && b.Status != model.StatusTBR {
 				return true
 			}
 			if f.DNFKind != model.DNFUnspecified && b.Status != model.StatusDNF {
@@ -2381,15 +2678,20 @@ func (s *Service) ListBooks(userID uint32, f BooksFilter) (BooksPage, error) {
 	if f.Contributor != "" {
 		contributorFilter = strings.ToLower(strings.TrimSpace(f.Contributor))
 	}
+	langFilter := strings.TrimSpace(f.Language)
 	seriesSort := seriesFilter != "" && f.Sort == ""
-	needWorkNum := f.Mood != 0 || f.Pace != 0 || f.Focus != 0 || f.GenreTheme != 0 ||
-		f.MinPages > 0 || f.MaxPages > 0 || f.MinPubYear != 0 || f.MaxPubYear != 0 || seriesSort ||
+	needWorkNum := f.GenreThemeInclude != 0 || f.GenreThemeExclude != 0 ||
+		f.ProfileInclude != 0 || f.ProfileExclude != 0 ||
+		f.ToneInclude != 0 || f.ToneExclude != 0 ||
+		f.TaxonomyFlags != 0 ||
+		f.MinPages > 0 || f.MaxPages > 0 ||
+		f.MinPubYear != 0 || f.MaxPubYear != 0 || seriesSort ||
 		f.Sort == "pages_asc" || f.Sort == "pages_desc" ||
 		f.Sort == "pub_year_asc" || f.Sort == "pub_year_desc"
-	needEdNum := f.Format != 0 || f.Abridged != model.AbridgedUnknown ||
-		f.MinPages > 0 || f.MaxPages > 0 || f.MinPubYear != 0 || f.MaxPubYear != 0 ||
-		f.Sort == "pages_asc" || f.Sort == "pages_desc" ||
-		f.Sort == "pub_year_asc" || f.Sort == "pub_year_desc"
+	needEdNum := f.Format != 0 || f.AbridgedFilter != model.AbridgedFilterAny ||
+		f.MinPages > 0 || f.MaxPages > 0 ||
+		f.MinAudioSeconds > 0 || f.MaxAudioSeconds > 0 ||
+		f.Sort == "pages_asc" || f.Sort == "pages_desc"
 
 	// Step 2: filter, sort compact pointer-free keys, slice [start:end], and
 	// materialize Work/Edition ONLY for visible rows inside one ViewCatalog call.
@@ -2403,23 +2705,45 @@ func (s *Service) ListBooks(userID uint32, f BooksFilter) (BooksPage, error) {
 			if needEdNum {
 				en, _ = cv.EditionNumeric(b.EditionID)
 			}
+			// Same-edition fidelity: Format, AbridgedFilter, Language, AudioSeconds
+			// all evaluate against b.EditionID. For EditionID == 0, en is zero so
+			// Format/AudioSeconds/Language/Unabridged/Abridged do not match while
+			// AbridgedFilterAny and AbridgedFilterUnknown match.
 			if f.Format != 0 && en.Format != f.Format {
 				return wn, en, "", false
 			}
-			if f.Abridged != model.AbridgedUnknown && en.Abridged != f.Abridged {
+			if f.AbridgedFilter != model.AbridgedFilterAny && !f.AbridgedFilter.Matches(en.Abridged) {
 				return wn, en, "", false
 			}
-			if f.Mood != 0 && !model.EffectiveMoods(wn.Moods, b).Has(f.Mood) {
+			if langFilter != "" && !cv.EditionLanguageEqualsFold(b.EditionID, langFilter) {
 				return wn, en, "", false
 			}
-			if f.Pace != 0 && model.EffectivePace(wn.Pace, b) != f.Pace {
+			if f.MinAudioSeconds > 0 || f.MaxAudioSeconds > 0 {
+				if f.MinAudioSeconds > 0 && en.AudioSeconds < f.MinAudioSeconds {
+					return wn, en, "", false
+				}
+				if f.MaxAudioSeconds > 0 && (en.AudioSeconds == 0 || en.AudioSeconds > f.MaxAudioSeconds) {
+					return wn, en, "", false
+				}
+			}
+			if (f.GenreThemeInclude != 0 || f.GenreThemeExclude != 0) &&
+				!matchesGenreThemeFilter(wn.GenreThemes, f.GenreThemeInclude, f.GenreThemeExclude) {
 				return wn, en, "", false
 			}
-			if f.Focus != 0 && model.EffectiveFocus(wn.Focus, b) != f.Focus {
+			if (f.ProfileInclude != 0 || f.ProfileExclude != 0) &&
+				!model.MatchesProfileFilter(model.EffectiveProfile(wn.ReadingProfile, b), f.ProfileInclude, f.ProfileExclude) {
 				return wn, en, "", false
 			}
-			if f.GenreTheme != 0 && !wn.GenreThemes.Has(f.GenreTheme) {
-				return wn, en, "", false
+			if f.ToneInclude != 0 || f.ToneExclude != 0 || f.TaxonomyFlags != 0 {
+				effTone := model.EffectiveTone(wn.ToneMask, b)
+				if (f.ToneInclude != 0 || f.ToneExclude != 0) &&
+					!matchesToneFilter(effTone, f.ToneInclude, f.ToneExclude) {
+					return wn, en, "", false
+				}
+				if f.TaxonomyFlags != 0 &&
+					!matchesTaxonomyFlags(wn.ReadingProfile, wn.ToneMask, wn.GenreThemes, effTone, f.TaxonomyFlags) {
+					return wn, en, "", false
+				}
 			}
 			if f.MinPages > 0 || f.MaxPages > 0 {
 				pages := firstID(en.PageCount, wn.MedianPages)
@@ -2430,14 +2754,8 @@ func (s *Service) ListBooks(userID uint32, f BooksFilter) (BooksPage, error) {
 					return wn, en, "", false
 				}
 			}
-			if f.MinPubYear != 0 || f.MaxPubYear != 0 {
-				pubYear := wn.Year
-				if pubYear == 0 {
-					pubYear = en.PublishYear
-				}
-				if pubYear == 0 || (f.MinPubYear != 0 && pubYear < f.MinPubYear) || (f.MaxPubYear != 0 && pubYear > f.MaxPubYear) {
-					return wn, en, "", false
-				}
+			if (f.MinPubYear != 0 || f.MaxPubYear != 0) && !model.MatchesYearRange(wn.Year, f.MinPubYear, f.MaxPubYear) {
+				return wn, en, "", false
 			}
 			if authorFilter != "" && !cv.WorkAnyAuthorContainsFold(b.WorkID, authorFilter) {
 				return wn, en, "", false
@@ -2479,32 +2797,88 @@ func (s *Service) ListBooks(userID uint32, f BooksFilter) (BooksPage, error) {
 					lowerTitle: cv.WorkTitleLowerIfNonASCII(b.WorkID),
 				})
 			}
+			if f.PickThree {
+				entries = pickThreeInPlace(entries)
+			} else {
+				slices.SortFunc(entries, func(a, b seriesSortEntry) int {
+					var order int
+					switch {
+					case a.hasNum && b.hasNum:
+						order = cmp.Compare(a.num, b.num)
+					case a.hasNum:
+						order = -1
+					case b.hasNum:
+						order = 1
+					}
+					if order == 0 {
+						order = cmp.Compare(a.year, b.year)
+					}
+					if order == 0 {
+						order = cv.CompareWorkTitlePrelowered(a.workID, a.lowerTitle, b.workID, b.lowerTitle)
+					}
+					if order == 0 {
+						order = cmp.Compare(a.bookID, b.bookID)
+					}
+					return order
+				})
+			}
 			total = len(entries)
 			if total == 0 {
 				rows = []BookSummary{}
 				return
 			}
-			slices.SortFunc(entries, func(a, b seriesSortEntry) int {
-				var order int
-				switch {
-				case a.hasNum && b.hasNum:
-					order = cmp.Compare(a.num, b.num)
-				case a.hasNum:
-					order = -1
-				case b.hasNum:
-					order = 1
+			start, end := pageBounds(total, f.Offset, f.Limit)
+			rows = make([]BookSummary, end-start)
+			for i, e := range entries[start:end] {
+				rows[i] = materializeSummary(cv, cands[e.candIdx])
+			}
+		case f.Sort == "author_asc" || f.Sort == "author_desc":
+			desc := f.Sort == "author_desc"
+			entries := make([]authorSortEntry, 0, len(cands))
+			for i := range cands {
+				b := cands[i].book
+				if _, _, _, ok := filterCand(b); !ok {
+					continue
 				}
-				if order == 0 {
-					order = cmp.Compare(a.year, b.year)
-				}
-				if order == 0 {
-					order = cv.CompareWorkTitlePrelowered(a.workID, a.lowerTitle, b.workID, b.lowerTitle)
-				}
-				if order == 0 {
-					order = cmp.Compare(a.bookID, b.bookID)
-				}
-				return order
-			})
+				entries = append(entries, authorSortEntry{
+					candIdx:    uint32(i),
+					workID:     b.WorkID,
+					bookID:     b.ID,
+					hasAuthor:  cv.WorkHasAuthor(b.WorkID),
+					lowerTitle: cv.WorkTitleLowerIfNonASCII(b.WorkID),
+				})
+			}
+			if f.PickThree {
+				entries = pickThreeInPlace(entries)
+			} else {
+				slices.SortFunc(entries, func(a, b authorSortEntry) int {
+					if a.hasAuthor != b.hasAuthor {
+						if a.hasAuthor {
+							return -1
+						}
+						return 1
+					}
+					var order int
+					if a.hasAuthor {
+						order = cv.CompareWorkPrimaryAuthor(a.workID, b.workID)
+						if desc {
+							order = -order
+						}
+					}
+					if order == 0 {
+						order = cv.CompareWorkTitlePrelowered(a.workID, a.lowerTitle, b.workID, b.lowerTitle)
+					}
+					if order != 0 {
+						return order
+					}
+					return cmp.Compare(a.bookID, b.bookID)
+				})
+			}
+			total = len(entries)
+			if total == 0 {
+				rows = []BookSummary{}
+				return
+			}
 			start, end := pageBounds(total, f.Offset, f.Limit)
 			rows = make([]BookSummary, end-start)
 			for i, e := range entries[start:end] {
@@ -2525,21 +2899,25 @@ func (s *Service) ListBooks(userID uint32, f BooksFilter) (BooksPage, error) {
 					lowerTitle: cv.WorkTitleLowerIfNonASCII(b.WorkID),
 				})
 			}
+			if f.PickThree {
+				entries = pickThreeInPlace(entries)
+			} else {
+				slices.SortFunc(entries, func(a, b titleSortEntry) int {
+					order := cv.CompareWorkTitlePrelowered(a.workID, a.lowerTitle, b.workID, b.lowerTitle)
+					if desc {
+						order = -order
+					}
+					if order != 0 {
+						return order
+					}
+					return cmp.Compare(a.bookID, b.bookID)
+				})
+			}
 			total = len(entries)
 			if total == 0 {
 				rows = []BookSummary{}
 				return
 			}
-			slices.SortFunc(entries, func(a, b titleSortEntry) int {
-				order := cv.CompareWorkTitlePrelowered(a.workID, a.lowerTitle, b.workID, b.lowerTitle)
-				if desc {
-					order = -order
-				}
-				if order != 0 {
-					return order
-				}
-				return cmp.Compare(a.bookID, b.bookID)
-			})
 			start, end := pageBounds(total, f.Offset, f.Limit)
 			rows = make([]BookSummary, end-start)
 			for i, e := range entries[start:end] {
@@ -2580,22 +2958,14 @@ func (s *Service) ListBooks(userID uint32, f BooksFilter) (BooksPage, error) {
 				case "pages_desc":
 					primary = int64(firstID(en.PageCount, wn.MedianPages))
 				case "pub_year_asc":
-					pubYear := wn.Year
-					if pubYear == 0 {
-						pubYear = en.PublishYear
-					}
-					if pubYear != 0 {
-						primary = -int64(pubYear)
+					if wn.Year != 0 {
+						primary = -int64(wn.Year)
 					} else {
 						primary = math.MinInt64
 					}
 				case "pub_year_desc":
-					pubYear := wn.Year
-					if pubYear == 0 {
-						pubYear = en.PublishYear
-					}
-					if pubYear != 0 {
-						primary = int64(pubYear)
+					if wn.Year != 0 {
+						primary = int64(wn.Year)
 					} else {
 						primary = math.MinInt64
 					}
@@ -2614,17 +2984,21 @@ func (s *Service) ListBooks(userID uint32, f BooksFilter) (BooksPage, error) {
 					primary: primary,
 				})
 			}
+			if f.PickThree {
+				entries = pickThreeInPlace(entries)
+			} else {
+				slices.SortFunc(entries, func(a, b numSortEntry) int {
+					if order := cmp.Compare(b.primary, a.primary); order != 0 {
+						return order
+					}
+					return cmp.Compare(a.bookID, b.bookID)
+				})
+			}
 			total = len(entries)
 			if total == 0 {
 				rows = []BookSummary{}
 				return
 			}
-			slices.SortFunc(entries, func(a, b numSortEntry) int {
-				if order := cmp.Compare(b.primary, a.primary); order != 0 {
-					return order
-				}
-				return cmp.Compare(a.bookID, b.bookID)
-			})
 			start, end := pageBounds(total, f.Offset, f.Limit)
 			rows = make([]BookSummary, end-start)
 			for i, e := range entries[start:end] {
@@ -2852,9 +3226,11 @@ func (s *Service) GetBookDetail(userID, workID uint32) (BookDetail, error) {
 	return BookDetail{
 		Work: work, WorkMeta: meta, Editions: editions, CurrentEdition: currentEdition,
 		SimilarWorks: s.SimilarWorks(workID, 6), OverlappingReads: overlappingReads,
-		HasUserBook: b.ID != 0, UserBook: b, UserBookText: entry.text, ReadThroughs: s.enrichReads(entry.reads, work),
-		EffectiveMoods: model.EffectiveMoods(work.Moods, b), EffectivePace: model.EffectivePace(work.Pace, b),
-		EffectiveFocus: model.EffectiveFocus(work.Focus, b), Shelves: bookShelves(shelves, b.Shelves),
+		HasUserBook: b.ID != 0, UserBook: b, UserBookText: entry.text, Translator: entry.text.Translator,
+		ReadThroughs:     s.enrichReads(entry.reads, work),
+		EffectiveProfile: model.EffectiveProfile(work.ReadingProfile, b),
+		EffectiveTone:    model.EffectiveTone(work.ToneMask, b),
+		Shelves:          bookShelves(shelves, b.Shelves),
 	}, nil
 }
 
@@ -2995,13 +3371,13 @@ func (s *Service) SimilarWorks(workID uint32, limit int) []SimilarWork {
 			if !ok {
 				return 0, false
 			}
-			score := int32(4*bits.OnesCount64(uint64(base.Moods&cand.Moods)) +
-				3*bits.OnesCount64(uint64(base.GenreThemes&cand.GenreThemes)))
-			if base.Pace != model.PaceUnknown && base.Pace == cand.Pace {
-				score += 2
-			}
-			if base.Focus != model.FocusUnknown && base.Focus == cand.Focus {
-				score += 2
+			score := int32(4*bits.OnesCount8(uint8(base.ToneMask&cand.ToneMask)) +
+				3*bits.OnesCount32(uint32(base.GenreThemes&cand.GenreThemes)))
+			for a := range model.ProfileAxis(4) {
+				bv := base.ReadingProfile.Axis(a)
+				if (bv == model.AxisExtremeA || bv == model.AxisExtremeB) && bv == cand.ReadingProfile.Axis(a) {
+					score += 2
+				}
 			}
 			if cv.WorksShareAuthorFold(workID, candID) {
 				score += 2
@@ -3213,19 +3589,12 @@ func planImportedBookMerge(
 		}
 	}
 	b.OwnedFormats |= in.Book.OwnedFormats
-	if !b.MoodsOverridden && in.Book.MoodsOverridden {
-		b.MoodsOverridden, b.MoodOverrides = true, in.Book.MoodOverrides
+	if addMask := in.Book.ProfileOverrideMask &^ b.ProfileOverrideMask; addMask != 0 {
+		b.ProfileOverrideMask |= addMask
+		b.ProfileOverride = b.ProfileOverride.ApplyOverride(addMask, in.Book.ProfileOverride)
 	}
-	if !b.PaceOverridden && in.Book.PaceOverridden {
-		b.PaceOverridden, b.PaceOverride = true, in.Book.PaceOverride
-	}
-	if !b.FocusOverridden && in.Book.FocusOverridden {
-		b.FocusOverridden, b.FocusOverride = true, in.Book.FocusOverride
-	}
-	for _, shift := range []uint8{model.TraitStrongDev, model.TraitLoveable, model.TraitDiverse, model.TraitFlawed} {
-		if b.CharTraits.Get(shift) == model.TriUnset {
-			b.CharTraits = b.CharTraits.Set(shift, in.Book.CharTraits.Get(shift))
-		}
+	if !b.ToneOverridden && in.Book.ToneOverridden {
+		b.ToneOverridden, b.ToneOverride = true, in.Book.ToneOverride
 	}
 
 	nextText := oldText
@@ -3238,6 +3607,13 @@ func planImportedBookMerge(
 	}
 	if oldText.ContentWarningNote == "" {
 		nextText.ContentWarningNote = in.Text.ContentWarningNote
+	}
+	if oldText.Translator == "" && in.Text.Translator != "" {
+		cleaned, err := sanitizeTranslator(in.Text.Translator)
+		if err != nil {
+			return plannedBookMerge{}, err
+		}
+		nextText.Translator = cleaned
 	}
 
 	candTaken := shelves.taken

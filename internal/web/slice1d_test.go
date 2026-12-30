@@ -13,7 +13,7 @@ import (
 	"hashbooks/internal/service"
 )
 
-func TestFormatYearBCEAndMinInt16(t *testing.T) {
+func TestFormatYearBCAndMinInt16(t *testing.T) {
 	cases := []struct {
 		in   int16
 		want string
@@ -21,17 +21,17 @@ func TestFormatYearBCEAndMinInt16(t *testing.T) {
 		{0, ""},
 		{1965, "1965"},
 		{1, "1"},
-		{-1, "1 BCE"},
-		{-450, "450 BCE"},
-		{-32768, "32768 BCE"},
+		{-1, "1 BC"},
+		{-450, "450 BC"},
+		{-32768, "32768 BC"},
 	}
 	for _, tc := range cases {
 		if got := formatYear(tc.in); got != tc.want {
 			t.Errorf("formatYear(%d) = %q, want %q", tc.in, got, tc.want)
 		}
 	}
-	if got := formatYearParam("-32768"); got != "32768 BCE" {
-		t.Errorf("formatYearParam(-32768) = %q, want 32768 BCE", got)
+	if got := formatYearParam("-32768"); got != "32768 BC" {
+		t.Errorf("formatYearParam(-32768) = %q, want 32768 BC", got)
 	}
 	if got := formatYearParam("1990"); got != "1990" {
 		t.Errorf("formatYearParam(1990) = %q, want 1990", got)
@@ -128,7 +128,7 @@ func TestJournalRoutesThemesAndValidation(t *testing.T) {
 	}
 	assertZeroJSAndCSP(t, "/journal/2026", recAnn, true)
 	annBody := recAnn.Body.String()
-	for _, want := range []string{"Jan 1–Dec 31, 2026", "The Histories", "430 BCE", "5th century BCE", "Herodotus", "640 pages", "Currently paused"} {
+	for _, want := range []string{"Jan 1–Dec 31, 2026", "The Histories", "430 BC", "5th century BC", "Herodotus", "640 pages", "Currently paused"} {
 		if !strings.Contains(annBody, want) {
 			t.Errorf("GET /journal/2026 missing %q", want)
 		}
@@ -216,7 +216,7 @@ func TestBookDetailEnrichmentsAndAddManualDuplicateWarning(t *testing.T) {
 	}
 	assertZeroJSAndCSP(t, "/book/enrichments", recBook, true)
 	body := recBook.Body.String()
-	for _, want := range []string{"Emily Wilson (Translator)", "Original: 800 BCE", "Edition: 2017", "Also reading at the same time", "The Iliad"} {
+	for _, want := range []string{"Emily Wilson (Translator)", "Original: 800 BC", "Edition: 2017", "Also reading at the same time", "The Iliad"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("GET /book/%d missing %q", w1.ID, want)
 		}
@@ -327,7 +327,7 @@ func TestBookDetailEnrichmentsAndAddManualDuplicateWarning(t *testing.T) {
 		t.Fatalf("GET %s = %d", loc, recNew.Code)
 	}
 	newBody := recNew.Body.String()
-	for _, want := range []string{"A New Verse Translation", "Odysseus sails home.", "Epic Cycle #2", "Emily Wilson (Translator)", "Claire Danes (Narrator)", "Original: 800 BCE"} {
+	for _, want := range []string{"A New Verse Translation", "Odysseus sails home.", "Epic Cycle #2", "Emily Wilson (Translator)", "Claire Danes (Narrator)", "Original: 800 BC"} {
 		if !strings.Contains(newBody, want) {
 			t.Errorf("GET %s missing %q", loc, want)
 		}

@@ -180,7 +180,7 @@ func TestOLArchiveShadowOracle(t *testing.T) {
 
 		pubYear := int16(1850 + rng.IntN(175))
 		if i%40 == 0 {
-			pubYear = -int16(100 + rng.IntN(700)) // BCE year
+			pubYear = -int16(100 + rng.IntN(700)) // BC year
 		}
 		works = append(works, WorkRecord{
 			OLWorkNum:        curWorkNum,

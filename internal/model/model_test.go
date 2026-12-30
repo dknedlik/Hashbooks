@@ -14,7 +14,10 @@ func TestValues(t *testing.T) {
 			Outcome(n).Valid() != (n <= 2) || ProgressUnit(n).Valid() != (n <= 3) ||
 			DNFKind(n).Valid() != (n <= 2) || NoteKind(n).Valid() != (n <= 1) ||
 			AbridgedState(n).Valid() != (n <= 2) ||
-			Pace(n).Valid() != (n <= 3) || Rating(n).Valid() != (n <= 20) {
+			AbridgedFilter(n).Valid() != (n <= 3) ||
+			ProfileAxis(n).Valid() != (n <= 3) ||
+			AxisValue(n).Valid() != (n <= 3) ||
+			Rating(n).Valid() != (n <= 20) {
 			t.Errorf("enum bounds at %d", n)
 		}
 	}
@@ -31,30 +34,262 @@ func TestValues(t *testing.T) {
 	if AbridgedUnknown.String() != "unknown" || AbridgedUnabridged.String() != "unabridged" || AbridgedYes.String() != "abridged" {
 		t.Fatal("AbridgedState.String() mismatch")
 	}
+	if AbridgedFilterAny.String() != "any" || AbridgedFilterUnabridged.String() != "unabridged" ||
+		AbridgedFilterAbridged.String() != "abridged" || AbridgedFilterUnknown.String() != "unknown" {
+		t.Fatal("AbridgedFilter.String() mismatch")
+	}
 	for i, want := range []string{"unrated", "0.25", "0.5", "0.75", "1.0", "1.25", "1.5", "1.75", "2.0", "2.25", "2.5", "2.75", "3.0", "3.25", "3.5", "3.75", "4.0", "4.25", "4.5", "4.75", "5.0"} {
 		if got := Rating(i).String(); got != want {
 			t.Errorf("rating %d = %q, want %q", i, got, want)
 		}
 	}
-	names := []string{"adventurous", "atmospheric", "challenging", "dark", "emotional", "funny", "hopeful", "informative", "inspiring", "lighthearted", "mysterious", "reflective", "relaxing", "sad", "suspenseful", "tense"}
-	bits := []MoodMask{MoodAdventurous, MoodAtmospheric, MoodChallenging, MoodDark, MoodEmotional, MoodFunny, MoodHopeful, MoodInformative, MoodInspiring, MoodLighthearted, MoodMysterious, MoodReflective, MoodRelaxing, MoodSad, MoodSuspenseful, MoodTense}
-	var mask MoodMask
-	for i, name := range names {
-		got, ok := ParseMood(name)
-		if !ok || got != bits[i] || got != 1<<i {
-			t.Fatalf("ParseMood(%q) = %d, %t", name, got, ok)
+}
+
+func TestReadingProfileAndFilters(t *testing.T) {
+	if DemandAccessible != 0x01 || DemandDemanding != 0x02 || DemandNeither != 0x03 ||
+		PaceUnhurried != 0x04 || PacePropulsive != 0x08 || PaceNeither != 0x0c ||
+		ContinuityDipIn != 0x10 || ContinuityCumulative != 0x20 || ContinuityNeither != 0x30 ||
+		EmotionalWeightGentle != 0x40 || EmotionalWeightHeavy != 0x80 || EmotionalWeightNeither != 0xc0 {
+		t.Fatal("ReadingProfile bit positions mismatch")
+	}
+
+	p := ReadingProfile(0).
+		WithAxis(AxisDemand, AxisExtremeA).
+		WithAxis(AxisPace, AxisExtremeB).
+		WithAxis(AxisContinuity, AxisExtremeA).
+		WithAxis(AxisEmotionalWeight, AxisExtremeB)
+	if p != DemandAccessible|PacePropulsive|ContinuityDipIn|EmotionalWeightHeavy {
+		t.Fatalf("packed profile = 0x%02x", uint8(p))
+	}
+	if p.Demand() != AxisExtremeA || p.Pace() != AxisExtremeB ||
+		p.Continuity() != AxisExtremeA || p.EmotionalWeight() != AxisExtremeB {
+		t.Fatal("axis getters mismatch")
+	}
+	if p.AxisString(AxisDemand) != "accessible" || p.AxisString(AxisPace) != "propulsive" ||
+		p.AxisString(AxisContinuity) != "dip_in" || p.AxisString(AxisEmotionalWeight) != "heavy" {
+		t.Fatal("AxisString mismatch")
+	}
+
+	// Parsers accept dip_in / dip-in and axis aliases.
+	for _, s := range []string{"dip_in", "dip-in", "DIP-IN", "dip in", "dipin"} {
+		if v, ok := ParseAxisValue(AxisContinuity, s); !ok || v != AxisExtremeA {
+			t.Errorf("ParseAxisValue(Continuity, %q) = %v, %t", s, v, ok)
 		}
-		mask |= got
+		if ax, v, ok := ParseProfilePole(s); !ok || ax != AxisContinuity || v != AxisExtremeA {
+			t.Errorf("ParseProfilePole(%q) = %v, %v, %t", s, ax, v, ok)
+		}
 	}
-	if !mask.Valid() || (MoodMask(1) << 16).Valid() || !mask.Has(MoodDark|MoodSad) ||
-		MoodDark.Has(MoodDark|MoodSad) || !slices.Equal(mask.Strings(), names) {
-		t.Fatal("mood mask behavior")
+	if _, ok := ParseAxisValue(AxisDemand, "dip-in"); ok {
+		t.Fatal("cross-axis pole accepted")
 	}
-	if parsed, ok := ParseMood("  DARk "); !ok || parsed != MoodDark {
-		t.Fatal("normalizing mood")
+	for _, s := range []string{"emotional_weight", "emotional-weight", "emotionalweight"} {
+		if ax, ok := ParseProfileAxis(s); !ok || ax != AxisEmotionalWeight {
+			t.Errorf("ParseProfileAxis(%q) = %v, %t", s, ax, ok)
+		}
 	}
-	if parsed, ok := ParseMood("unknown"); ok || parsed != 0 {
-		t.Fatal("unknown mood accepted")
+
+	// ApplyOverride replaces only masked axes.
+	base := DemandAccessible | PaceUnhurried | ContinuityCumulative | EmotionalWeightGentle
+	ov := DemandDemanding | EmotionalWeightHeavy
+	got := base.ApplyOverride(ProfileOverrideDemand|ProfileOverrideEmotionalWeight, ov)
+	want := DemandDemanding | PaceUnhurried | ContinuityCumulative | EmotionalWeightHeavy
+	if got != want {
+		t.Fatalf("ApplyOverride = 0x%02x, want 0x%02x", uint8(got), uint8(want))
+	}
+	// Clearing an axis to Unknown via override.
+	cleared := base.ApplyOverride(ProfileOverridePace, 0)
+	if cleared.Pace() != AxisUnknown || cleared.Demand() != AxisExtremeA {
+		t.Fatalf("clearing via ApplyOverride failed: 0x%02x", uint8(cleared))
+	}
+
+	// ValidProfileOverride checks.
+	if !ValidProfileOverride(0, 0) || !ValidProfileOverride(ProfileOverridePace, PacePropulsive) || !ValidProfileOverride(ProfileOverridePace, 0) {
+		t.Fatal("valid overrides rejected")
+	}
+	if ValidProfileOverride(0x10, 0) {
+		t.Fatal("high nibble in ProfileOverrideMask accepted")
+	}
+	if ValidProfileOverride(ProfileOverrideDemand, PacePropulsive) {
+		t.Fatal("override bits for unset axis accepted")
+	}
+
+	// Profile filter masks & algebra.
+	if ProfileExcludeUnknownBits != 0x0249 {
+		t.Fatalf("ProfileExcludeUnknownBits = 0x%04x, want 0x0249", ProfileExcludeUnknownBits)
+	}
+	if !ValidProfileInclude(0x0fff) || ValidProfileInclude(0x1000) {
+		t.Fatal("ValidProfileInclude bounds")
+	}
+	if !ValidProfileExclude(0x0fff&^0x0249) || ValidProfileExclude(0x1000) {
+		t.Fatal("ValidProfileExclude bounds")
+	}
+	for _, bit := range []uint16{
+		ProfileFilterDemandUnknown,
+		ProfileFilterPaceUnknown,
+		ProfileFilterContinuityUnknown,
+		ProfileFilterEmotionalWeightUnknown,
+	} {
+		if ValidProfileExclude(bit) {
+			t.Errorf("ValidProfileExclude accepted unknown bit 0x%04x", bit)
+		}
+	}
+	if ProfileFilterBit(AxisDemand, AxisNeither) != 0 {
+		t.Fatal("ProfileFilterBit must return 0 for AxisNeither")
+	}
+
+	// OR within axis, AND across axes.
+	bookP := DemandAccessible | PacePropulsive | EmotionalWeightGentle
+	if !MatchesProfileFilter(bookP, ProfileFilterDemandAccessible|ProfileFilterDemandDemanding, 0) {
+		t.Fatal("OR within axis failed")
+	}
+	if !MatchesProfileFilter(bookP, ProfileFilterDemandAccessible|ProfileFilterPacePropulsive, 0) {
+		t.Fatal("AND across axes failed")
+	}
+	if MatchesProfileFilter(bookP, ProfileFilterDemandAccessible|ProfileFilterPaceUnhurried, 0) {
+		t.Fatal("AND across axes falsely matched")
+	}
+	// Exclude rejects known matches and retains 00 Unknown.
+	if MatchesProfileFilter(bookP, 0, ProfileFilterPacePropulsive) {
+		t.Fatal("exclude did not reject matching known pole")
+	}
+	if !MatchesProfileFilter(bookP, 0, ProfileFilterContinuityCumulative) {
+		t.Fatal("exclude did not retain 00 Unknown")
+	}
+	// 11 Neither is internal-only: never matched by Unknown/extA/extB include, not excluded by extA/extB.
+	neitherP := DemandNeither
+	if MatchesProfileFilter(neitherP, ProfileFilterDemandUnknown|ProfileFilterDemandAccessible|ProfileFilterDemandDemanding, 0) {
+		t.Fatal("AxisNeither falsely matched include mask")
+	}
+	if !MatchesProfileFilter(neitherP, 0, ProfileFilterDemandAccessible|ProfileFilterDemandDemanding) {
+		t.Fatal("AxisNeither falsely excluded")
+	}
+	// Unknown include bit matches 00 Unknown only.
+	if !MatchesProfileFilter(0, ProfileFilterDemandUnknown, 0) {
+		t.Fatal("Unknown include bit did not match 00 Unknown")
+	}
+	if MatchesProfileFilter(DemandAccessible, ProfileFilterDemandUnknown, 0) {
+		t.Fatal("Unknown include bit matched known value")
+	}
+}
+
+func TestToneMaskAndGenreThemeMask(t *testing.T) {
+	tones := []string{"atmospheric", "hopeful", "reflective", "tense", "witty"}
+	toneBits := []ToneMask{ToneAtmospheric, ToneHopeful, ToneReflective, ToneTense, ToneWitty}
+	var allTones ToneMask
+	for i, name := range tones {
+		got, ok := ParseTone(name)
+		if !ok || got != toneBits[i] || got != 1<<i {
+			t.Fatalf("ParseTone(%q) = %d, %t", name, got, ok)
+		}
+		allTones |= got
+	}
+	if allTones != AllTonesMask || !allTones.ValidFilter() || allTones.Valid() {
+		t.Fatal("ToneMask stored vs filter validity mismatch")
+	}
+	if !(ToneAtmospheric | ToneWitty).Valid() {
+		t.Fatal("2 tones should be valid")
+	}
+	if (ToneAtmospheric | ToneHopeful | ToneWitty).Valid() {
+		t.Fatal("3 tones should fail stored Valid()")
+	}
+	if !(ToneAtmospheric | ToneHopeful | ToneWitty).ValidFilter() {
+		t.Fatal("3 tones should pass ValidFilter()")
+	}
+	if ToneMask(0x20).Valid() || ToneMask(0x20).ValidFilter() {
+		t.Fatal("bit 5 should be invalid for ToneMask")
+	}
+	if !slices.Equal(allTones.Names(), tones) {
+		t.Fatalf("ToneMask.Names() = %v", allTones.Names())
+	}
+
+	// Verify all 27 GenreThemeMask bits bit-for-bit.
+	if KindMask != 0x00000003 || GenreMask != 0x00001ffc ||
+		SubjectMask != 0x003fe000 || FormMask != 0x07c00000 ||
+		AllGenreThemesMask != 0x07ffffff ||
+		KindMask|GenreMask|SubjectMask|FormMask != AllGenreThemesMask {
+		t.Fatal("GenreThemeMask group masks mismatch")
+	}
+	var allGenres GenreThemeMask
+	for i, name := range genreThemes {
+		mask, ok := ParseGenreTheme(name)
+		if !ok || mask != 1<<i {
+			t.Fatalf("genre %d %q = 0x%x, %t", i, name, mask, ok)
+		}
+		allGenres |= mask
+	}
+	if allGenres != AllGenreThemesMask || !allGenres.Valid() || (GenreThemeMask(1) << 27).Valid() ||
+		!allGenres.Has(GenreFiction|GenreShortStories) || !slices.Equal(allGenres.Strings(), genreThemes[:]) {
+		t.Fatal("GenreThemeMask 27-bit validation failed")
+	}
+	// Golden JSONL spellings and friendly slugs.
+	for input, want := range map[string]GenreThemeMask{
+		"SciFi":            GenreSciFi,
+		"science-fiction":  GenreSciFi,
+		"Nature/Travel":    GenreNatureTravel,
+		"nature-travel":    GenreNatureTravel,
+		"Arts/Culture":     GenreArtsCulture,
+		"arts-culture":     GenreArtsCulture,
+		"Society/Politics": GenreSocietyPolitics,
+		"society-politics": GenreSocietyPolitics,
+		"ShortStories":     GenreShortStories,
+		"short-stories":    GenreShortStories,
+		"Non-Fiction":      GenreNonfiction,
+	} {
+		if got, ok := ParseGenreTheme(input); !ok || got != want {
+			t.Errorf("ParseGenreTheme(%q) = 0x%x, %t; want 0x%x", input, got, ok, want)
+		}
+	}
+}
+
+func TestEraPresetsAndYearRange(t *testing.T) {
+	if len(EraPresets) != 6 {
+		t.Fatalf("len(EraPresets) = %d, want 6", len(EraPresets))
+	}
+	ancient, ok := FindEraPreset("ancient")
+	if !ok || ancient.MinYear != -32768 || ancient.MaxYear != 499 || ancient.Label != "BC–499 AD" {
+		t.Fatalf("unexpected ancient preset: %+v", ancient)
+	}
+	if !MatchesYearRange(-2100, ancient.MinYear, ancient.MaxYear) ||
+		!MatchesYearRange(499, ancient.MinYear, ancient.MaxYear) ||
+		MatchesYearRange(0, ancient.MinYear, ancient.MaxYear) ||
+		MatchesYearRange(500, ancient.MinYear, ancient.MaxYear) {
+		t.Fatal("MatchesYearRange ancient behavior failed")
+	}
+	if !MatchesYearRange(0, 0, 0) || MatchesYearRange(0, 2000, 0) || MatchesYearRange(0, 0, 1900) {
+		t.Fatal("MatchesYearRange zero-year behavior failed")
+	}
+	if !AbridgedFilterAny.Matches(AbridgedUnknown) || !AbridgedFilterUnknown.Matches(AbridgedUnknown) ||
+		AbridgedFilterUnknown.Matches(AbridgedUnabridged) || !AbridgedFilterAbridged.Matches(AbridgedYes) {
+		t.Fatal("AbridgedFilter.Matches failed")
+	}
+}
+
+func TestWorkKeys(t *testing.T) {
+	for _, k := range []string{"loc:12345", "loc:n79012345", "se:jane-austen/pride-and-prejudice", "se:homer_iliad"} {
+		if !IsValidNonOLWorkKey(k) || !ValidateWorkKey(k) || NormalizeWorkKey(k) != k {
+			t.Errorf("non-OL work key %q rejected", k)
+		}
+		if NormalizeOLWorkKey(k) != "" {
+			t.Errorf("NormalizeOLWorkKey must not accept %q", k)
+		}
+	}
+	if !ValidateWorkKey("/works/OL123W") || !IsValidOLWorkKey("/works/OL123W") || NormalizeWorkKey("OL123W") != "/works/OL123W" {
+		t.Fatal("OL work key validation failed")
+	}
+	if CanonicalWorkKey("OL123W") != "/works/OL123W" || CanonicalWorkKey(" /works/OL123W ") != "/works/OL123W" ||
+		CanonicalWorkKey("loc:12345") != "loc:12345" || CanonicalWorkKey("se:homer/iliad") != "se:homer/iliad" ||
+		CanonicalWorkKey("legacy-key") != "legacy-key" || CanonicalWorkKey("") != "" {
+		t.Fatal("CanonicalWorkKey normalization failed")
+	}
+	for _, nonOL := range []string{"", "loc:12345", "se:homer/iliad", "OL123W", " /works/OL123W ", "/works/OL123M", "random"} {
+		if IsValidOLWorkKey(nonOL) {
+			t.Errorf("IsValidOLWorkKey(%q) = true, want false", nonOL)
+		}
+	}
+	for _, bad := range []string{"", "loc:", "se:", "loc:has space", "se:has\nnewline", "OL123W", "/works/OL123M", "random"} {
+		if ValidateWorkKey(bad) {
+			t.Errorf("ValidateWorkKey(%q) = true, want false", bad)
+		}
 	}
 }
 
@@ -75,28 +310,40 @@ func TestDate(t *testing.T) {
 }
 
 func TestEffectiveOverrides(t *testing.T) {
-	b := UserBook{MoodOverrides: MoodDark, PaceOverride: PaceFast}
-	if EffectiveMoods(MoodFunny, b) != MoodFunny || EffectivePace(PaceSlow, b) != PaceSlow {
-		t.Fatal("inactive overrides should inherit")
+	b := UserBook{
+		ProfileOverrideMask: ProfileOverridePace,
+		ProfileOverride:     PacePropulsive,
 	}
-	b.MoodsOverridden, b.PaceOverridden = true, true
-	if EffectiveMoods(MoodFunny, b) != MoodDark || EffectivePace(PaceSlow, b) != PaceFast {
-		t.Fatal("active overrides should replace")
+	if EffectiveProfile(DemandAccessible|PaceUnhurried, b) != DemandAccessible|PacePropulsive {
+		t.Fatal("profile override did not replace masked axis")
 	}
-	b.MoodOverrides, b.PaceOverride = 0, PaceUnknown
-	if EffectiveMoods(MoodFunny, b) != 0 || EffectivePace(PaceSlow, b) != PaceUnknown {
-		t.Fatal("active empty overrides should clear")
+	if EffectiveTone(ToneHopeful, b) != ToneHopeful {
+		t.Fatal("inactive tone override should inherit")
+	}
+	b.ToneOverridden = true
+	b.ToneOverride = ToneTense | ToneAtmospheric
+	if EffectiveTone(ToneHopeful, b) != ToneTense|ToneAtmospheric {
+		t.Fatal("active tone override should replace")
+	}
+	b.ToneOverride = 0
+	if EffectiveTone(ToneHopeful, b) != 0 {
+		t.Fatal("active empty tone override should clear")
 	}
 }
 
 func TestEntityValidation(t *testing.T) {
 	type entity interface{ Validate() error }
 	valid := []entity{
-		Work{Title: "A", Year: -750, Moods: ^MoodMask(0), GenreThemes: ^GenreThemeMask(0)},
+		Work{Title: "A", Key: "/works/OL1W", Year: -2100, ReadingProfile: DemandDemanding | PaceUnhurried, ToneMask: ToneAtmospheric | ToneReflective, GenreThemes: AllGenreThemesMask, MergedOLKeys: []string{"/works/OL2W", "/works/OL3W"}},
+		Work{Title: "B", Key: "loc:98765", MergedOLKeys: []string{}},
+		Work{Title: "C", Key: "se:homer/iliad", MergedOLKeys: []string{"/works/OL4W"}},
+		Work{Title: "D", Key: "legacy-work-key", MergedOLKeys: []string{"/works/OL5W"}},
+		Classification{ReadingProfile: PacePropulsive, ToneMask: ToneWitty, GenreThemes: GenreFiction | GenreMystery, Source: ClassificationCurated},
 		Edition{WorkID: 1, ISBN13: "9781234567890", Abridged: AbridgedUnabridged},
 		Edition{WorkID: 1, Abridged: AbridgedYes},
 		User{Key: "k", Handle: "Reader"},
-		UserBook{UserID: 1, WorkID: 1, Status: StatusPaused, Favorite: true, FavoriteRank: MaxPinnedFavorites, DeletedAt: 1700000000},
+		UserBook{UserID: 1, WorkID: 1, Status: StatusPaused, ProfileOverrideMask: ProfileOverrideDemand, ProfileOverride: DemandAccessible, ToneOverridden: true, ToneOverride: ToneHopeful, Favorite: true, FavoriteRank: MaxPinnedFavorites, DeletedAt: 1700000000},
+		UserBookText{UserBookID: 1, Translator: strings.Repeat("a", MaxTranslatorBytes)},
 		ReadThrough{UserID: 1, WorkID: 1, UserBookID: 1, Outcome: OutcomeFinished, DNFKind: DNFSoft, Rating: 20, Reflection: "Memorable ending"},
 		ProgressLog{ReadThroughID: 1, Unit: UnitPercent, Value: 100},
 		ProgressLog{ReadThroughID: 1, Unit: UnitAnnotation, Value: 0},
@@ -105,6 +352,7 @@ func TestEntityValidation(t *testing.T) {
 		ProgressNote{Kind: NoteQuote, AnchorUnit: UnitPages, Location: "p. 47", Text: "Quoted passage"},
 		ProgressNote{Kind: NoteQuote, AnchorUnit: UnitPercent, Location: "42%", Text: "Halfway mark"},
 		ProgressNote{Kind: NoteThought, AnchorUnit: UnitAudioSeconds, Location: "01:15:00", Text: "Great narration"},
+		ImportJob{UserID: 1, Source: ImportStoryGraphCSV, SkippedLegacyCols: SkipColAllMask},
 	}
 	for _, v := range valid {
 		if err := v.Validate(); err != nil {
@@ -112,12 +360,32 @@ func TestEntityValidation(t *testing.T) {
 		}
 	}
 	for _, v := range []entity{
-		Work{Title: " "}, Work{Title: "A", Pace: 255},
+		Work{Title: " "},
+		Work{Title: "A", ToneMask: ToneAtmospheric | ToneHopeful | ToneWitty},
+		Work{Title: "A", ToneMask: 0x20},
+		Work{Title: "A", GenreThemes: 1 << 27},
+		Work{Title: "A", Key: "loc:"},
+		Work{Title: "A", Key: "se:bad key"},
+		Work{Title: "A", Key: "/works/OL1W", MergedOLKeys: []string{"/works/OL1W"}},
+		Work{Title: "A", Key: "OL1W", MergedOLKeys: []string{"/works/OL1W"}},
+		Work{Title: "A", Key: " /works/OL1W ", MergedOLKeys: []string{"/works/OL1W"}},
+		Work{Title: "A", Key: "/works/OL1W", MergedOLKeys: []string{"OL2W"}},
+		Work{Title: "A", Key: "/works/OL1W", MergedOLKeys: []string{"loc:12345"}},
+		Work{Title: "A", Key: "/works/OL1W", MergedOLKeys: []string{"se:homer/iliad"}},
+		Work{Title: "A", Key: "/works/OL1W", MergedOLKeys: []string{"/works/OL2W", "/works/OL2W"}},
+		Work{Title: "A", Key: "/works/OL1W", MergedOLKeys: []string{"bad-alias"}},
+		Classification{ToneMask: ToneAtmospheric | ToneHopeful | ToneTense},
+		Classification{GenreThemes: 1 << 27},
 		Edition{}, Edition{WorkID: 1, ISBN13: "978123456789X"}, Edition{WorkID: 1, Abridged: AbridgedYes + 1},
 		User{Key: "k", Handle: " "}, User{Handle: "reader"},
 		UserBook{WorkID: 1}, UserBook{UserID: 1, WorkID: 1, Rating: 21},
 		UserBook{UserID: 1, WorkID: 1, DeletedAt: -1},
 		UserBook{UserID: 1, WorkID: 1, FavoriteRank: MaxPinnedFavorites + 1},
+		UserBook{UserID: 1, WorkID: 1, ProfileOverrideMask: 0x10},
+		UserBook{UserID: 1, WorkID: 1, ProfileOverrideMask: 0, ProfileOverride: DemandAccessible},
+		UserBook{UserID: 1, WorkID: 1, ToneOverridden: false, ToneOverride: ToneWitty},
+		UserBook{UserID: 1, WorkID: 1, ToneOverridden: true, ToneOverride: ToneAtmospheric | ToneHopeful | ToneWitty},
+		UserBookText{UserBookID: 1, Translator: strings.Repeat("a", MaxTranslatorBytes+1)},
 		ReadThrough{UserID: 1, WorkID: 1, UserBookID: 1, StartedDate: 20261231, EndedDate: 20260101},
 		ReadThrough{UserID: 1, WorkID: 1, UserBookID: 1, EndedDate: 20260229},
 		ReadThrough{UserID: 1, WorkID: 1, UserBookID: 1, DNFKind: DNFSoft + 1},
@@ -127,6 +395,7 @@ func TestEntityValidation(t *testing.T) {
 		ProgressNote{Kind: NoteQuote + 1, Text: "bad"},
 		ProgressNote{Kind: NoteThought, AnchorUnit: UnitAnnotation, Text: "bad anchor"},
 		ProgressNote{Kind: NoteQuote, AnchorUnit: UnitAnnotation + 1, Text: "oob anchor"},
+		ImportJob{UserID: 1, Source: ImportStoryGraphCSV, SkippedLegacyCols: 0x80},
 	} {
 		if err := v.Validate(); err == nil {
 			t.Errorf("%T %+v accepted", v, v)
@@ -153,12 +422,16 @@ func TestHotEntitiesPointerFree(t *testing.T) {
 			return false
 		}
 	}
-	// UserBook and ProgressLog remain strictly pointer-free; ReadThrough carries
-	// an optional Reflection string in Phase 2.
 	for _, v := range []any{UserBook{}, ProgressLog{}} {
 		if !pointerFree(reflect.TypeOf(v)) {
 			t.Errorf("%T must remain pointer-free", v)
 		}
+	}
+	if got := unsafe.Sizeof(UserBook{}); got > 64 {
+		t.Fatalf("unsafe.Sizeof(UserBook{}) = %d, want <= 64", got)
+	}
+	if got := unsafe.Sizeof(ReadThrough{}); got != 56 {
+		t.Fatalf("unsafe.Sizeof(ReadThrough{}) = %d, want 56", got)
 	}
 	if got := unsafe.Sizeof(ProgressLog{}); got != 24 {
 		t.Fatalf("unsafe.Sizeof(ProgressLog{}) = %d, want 24", got)
@@ -180,36 +453,6 @@ func TestLayer2Values(t *testing.T) {
 		if _, err := ParseRating(input); err == nil {
 			t.Errorf("ParseRating(%q) accepted", input)
 		}
-	}
-
-	traits := CharTraits(0).Set(TraitFlawed, TriYes).Set(TraitDiverse, TriComplicated).Set(TraitLoveable, TriNo).Set(TraitStrongDev, TriYes)
-	if traits.Get(TraitFlawed) != TriYes || traits.Get(TraitDiverse) != TriComplicated || traits.Get(TraitLoveable) != TriNo ||
-		traits.Set(TraitStrongDev, TriUnset).Get(TraitStrongDev) != TriUnset || traits.Get(TraitStrongDev) != TriYes {
-		t.Fatal("character traits did not remain independent")
-	}
-	var genres GenreThemeMask
-	for i, name := range genreThemes {
-		mask, ok := ParseGenreTheme(name)
-		if !ok || mask != 1<<i {
-			t.Errorf("genre %q = %v, %t", name, mask, ok)
-		}
-		genres |= mask
-	}
-	if !genres.Valid() || (GenreThemeMask(1) << 24).Valid() || !genres.Has(GenreWar|GenreClassics) ||
-		!slices.Equal(genres.Strings(), genreThemes[:]) {
-		t.Fatal("invalid genre mask behavior")
-	}
-	b := UserBook{FocusOverride: FocusPlot}
-	if EffectiveFocus(FocusCharacter, b) != FocusCharacter {
-		t.Fatal("inactive focus did not inherit")
-	}
-	b.FocusOverridden = true
-	if EffectiveFocus(FocusCharacter, b) != FocusPlot {
-		t.Fatal("active focus did not override")
-	}
-	b.FocusOverride = FocusUnknown
-	if EffectiveFocus(FocusCharacter, b) != FocusUnknown {
-		t.Fatal("active empty focus did not clear")
 	}
 
 	if got := CleanISBN(` ="0-8044 2957-x" `); got != "080442957X" {
@@ -291,6 +534,7 @@ func TestValidBooksSortAndSmartShelfValidation(t *testing.T) {
 		"", "added_desc", "updated_desc", "finished_desc",
 		"rating_desc", "rating_asc",
 		"title_asc", "title_desc",
+		"author_asc", "author_desc",
 		"pages_asc", "pages_desc",
 		"pub_year_asc", "pub_year_desc",
 		"deleted_desc", "favorite_rank_asc",
@@ -304,7 +548,7 @@ func TestValidBooksSortAndSmartShelfValidation(t *testing.T) {
 			t.Errorf("ValidSmartShelfSort(%q) = %v, want %v", s, !wantSmart, wantSmart)
 		}
 	}
-	for _, bad := range []string{"bogus", "ADDED_DESC", "title", "pages", "pub_year", "favorite_rank_desc", "deleted_asc", " "} {
+	for _, bad := range []string{"bogus", "ADDED_DESC", "title", "author", "pages", "pub_year", "favorite_rank_desc", "deleted_asc", " "} {
 		if ValidBooksSort(bad) {
 			t.Errorf("ValidBooksSort(%q) = true, want false", bad)
 		}
@@ -315,23 +559,33 @@ func TestValidBooksSortAndSmartShelfValidation(t *testing.T) {
 
 	valid := []SmartShelf{
 		{
-			Name:         "Translated Favorites",
-			ShelfSlot:    -1,
-			FavoriteOnly: true,
-			Contributor:  "Bill Johnston",
-			DNFKind:      DNFSoft,
-			Abridged:     AbridgedUnabridged,
-			HasNotes:     true,
-			HasQuote:     true,
-			Sort:         "favorite_rank_asc",
+			Name:              "Translated Favorites",
+			ShelfSlot:         -1,
+			FavoriteOnly:      true,
+			Contributor:       "Bill Johnston",
+			DNFKind:           DNFSoft,
+			AbridgedFilter:    AbridgedFilterUnabridged,
+			GenreThemeInclude: uint32(GenreFiction | GenreLiterary),
+			GenreThemeExclude: uint32(GenreHorror),
+			ProfileInclude:    ProfileFilterDemandDemanding | ProfileFilterPaceUnhurried,
+			ProfileExclude:    ProfileFilterEmotionalWeightHeavy,
+			ToneInclude:       ToneAtmospheric | ToneReflective | ToneHopeful,
+			ToneExclude:       ToneTense,
+			TaxonomyFlags:     TaxonomyFlagUnknownKind,
+			Language:          "en",
+			MinAudioSeconds:   3600,
+			MaxAudioSeconds:   72000,
+			HasNotes:          true,
+			HasQuote:          true,
+			Sort:              "favorite_rank_asc",
 		},
 		{
-			Name:        "Max Contributor Length",
-			ShelfSlot:   0,
-			Contributor: strings.Repeat("a", 128),
-			DNFKind:     DNFHard,
-			Abridged:    AbridgedYes,
-			Sort:        "pub_year_desc",
+			Name:           "Max Contributor Length",
+			ShelfSlot:      0,
+			Contributor:    strings.Repeat("a", 128),
+			DNFKind:        DNFHard,
+			AbridgedFilter: AbridgedFilterUnknown,
+			Sort:           "pub_year_desc",
 		},
 		{
 			Name:      "Pages Asc",
@@ -357,7 +611,16 @@ func TestValidBooksSortAndSmartShelfValidation(t *testing.T) {
 
 	invalid := []SmartShelf{
 		{Name: "Bad DNFKind", ShelfSlot: -1, DNFKind: DNFSoft + 1},
-		{Name: "Bad Abridged", ShelfSlot: -1, Abridged: AbridgedYes + 1},
+		{Name: "Bad AbridgedFilter", ShelfSlot: -1, AbridgedFilter: AbridgedFilterUnknown + 1},
+		{Name: "Bad GenreInclude", ShelfSlot: -1, GenreThemeInclude: 1 << 27},
+		{Name: "Bad GenreExclude", ShelfSlot: -1, GenreThemeExclude: 1 << 27},
+		{Name: "Bad ProfileInclude", ShelfSlot: -1, ProfileInclude: 1 << 12},
+		{Name: "Bad ProfileExclude UnknownBit", ShelfSlot: -1, ProfileExclude: ProfileFilterPaceUnknown},
+		{Name: "Bad ToneInclude", ShelfSlot: -1, ToneInclude: 0x20},
+		{Name: "Bad ToneExclude", ShelfSlot: -1, ToneExclude: 0x20},
+		{Name: "Bad TaxonomyFlags", ShelfSlot: -1, TaxonomyFlags: 0x10},
+		{Name: "Bad AudioRange", ShelfSlot: -1, MinAudioSeconds: 100, MaxAudioSeconds: 50},
+		{Name: "Too Long Language", ShelfSlot: -1, Language: strings.Repeat("e", 33)},
 		{Name: "Too Long Contributor", ShelfSlot: -1, Contributor: strings.Repeat("a", 129)},
 		{Name: "Too Long Sort", ShelfSlot: -1, Sort: strings.Repeat("s", 33)},
 	}
@@ -382,12 +645,11 @@ func TestPhase4AccountModels(t *testing.T) {
 		t.Fatalf("ErasedHandle(7) = %q, want ~deleted-7", got)
 	}
 
-	// AccessToken ScopeShare + scrubbed tombstone validation.
 	hash := [32]byte{1}
 	validTokens := []AccessToken{
 		{UserID: 1, TokenHash: hash, Scopes: ScopeShare},
 		{UserID: 1, TokenHash: hash, Scopes: ScopeRead | ScopeWrite | ScopeShare},
-		{UserID: 1, Scopes: ScopeRead, RevokedAt: 100}, // scrubbed tombstone
+		{UserID: 1, Scopes: ScopeRead, RevokedAt: 100},
 	}
 	for _, tok := range validTokens {
 		if err := tok.Validate(); err != nil {
@@ -395,10 +657,10 @@ func TestPhase4AccountModels(t *testing.T) {
 		}
 	}
 	invalidTokens := []AccessToken{
-		{UserID: 1, TokenHash: hash, Scopes: 1 << 3},                       // unknown scope bit
-		{UserID: 1, Scopes: ScopeRead},                                     // zero hash, not revoked
-		{UserID: 1, Scopes: ScopeRead, RevokedAt: 100, Label: "still-set"}, // zero hash with label
-		{UserID: 1, Scopes: ScopeRead, RevokedAt: 100, LastUsedAt: 50},     // zero hash with last_used
+		{UserID: 1, TokenHash: hash, Scopes: 1 << 3},
+		{UserID: 1, Scopes: ScopeRead},
+		{UserID: 1, Scopes: ScopeRead, RevokedAt: 100, Label: "still-set"},
+		{UserID: 1, Scopes: ScopeRead, RevokedAt: 100, LastUsedAt: 50},
 	}
 	for _, tok := range invalidTokens {
 		if err := tok.Validate(); err == nil {
@@ -406,7 +668,6 @@ func TestPhase4AccountModels(t *testing.T) {
 		}
 	}
 
-	// User erased validation.
 	erasedOK := User{Key: "usr_1", Handle: ErasedHandle(1), Erased: true, ErasedAt: 1000}
 	if err := erasedOK.Validate(); err != nil {
 		t.Fatalf("valid erased user rejected: %v", err)
@@ -427,7 +688,6 @@ func TestPhase4AccountModels(t *testing.T) {
 		}
 	}
 
-	// ShareKind & ShareLink validation.
 	if ShareKind(0).Valid() || !ShareKindWrapYear.Valid() || !ShareKindWrapMonth.Valid() || !ShareKindFavorites.Valid() || ShareKind(4).Valid() {
 		t.Fatal("ShareKind.Valid() mismatch")
 	}

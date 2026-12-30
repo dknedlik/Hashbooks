@@ -1193,9 +1193,9 @@ func TestPhase4SafeCSVCellHardening(t *testing.T) {
 	if err != nil || len(rows) != 2 {
 		t.Fatalf("ExportCSV rows=%d err=%v", len(rows), err)
 	}
-	// title(0), authors(1), review(11), private_notes(12), dnf_reason(22)
+	// title(0), authors(1), review(11), private_notes(12), dnf_reason(24)
 	// Note: encoding/csv.Reader normalizes embedded CRLF to LF inside quoted fields.
-	if rows[1][0] != "'\n=cmd" || rows[1][1] != "'  +1" || rows[1][11] != "'\t@SUM" || rows[1][12] != "'\n-1" || rows[1][22] != "'  +1" {
+	if rows[1][0] != "'\n=cmd" || rows[1][1] != "'  +1" || rows[1][11] != "'\t@SUM" || rows[1][12] != "'\n-1" || rows[1][24] != "'  +1" {
 		t.Fatalf("ExportCSV neutralization mismatch: %q", rows[1])
 	}
 
@@ -1210,8 +1210,8 @@ func TestPhase4SafeCSVCellHardening(t *testing.T) {
 	if err != nil || len(rRows) != 2 {
 		t.Fatalf("ExportReadsCSV rows=%d err=%v", len(rRows), err)
 	}
-	// title(1), authors(2), dnf_reason(12), reflection(16)
-	if rRows[1][1] != "'\n=cmd" || rRows[1][2] != "'  +1" || rRows[1][12] != "'  +1" || rRows[1][16] != "'\n-1" {
+	// title(1), authors(2), dnf_reason(12), reflection(17)
+	if rRows[1][1] != "'\n=cmd" || rRows[1][2] != "'  +1" || rRows[1][12] != "'  +1" || rRows[1][17] != "'\n-1" {
 		t.Fatalf("ExportReadsCSV neutralization mismatch: %q", rRows[1])
 	}
 

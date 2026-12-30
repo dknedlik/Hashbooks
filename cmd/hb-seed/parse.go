@@ -194,7 +194,7 @@ func pickBestCover(covers []int64, meta *coverMetaTable) (coverID uint32, droppe
 // deriveFirstPublishYear computes a fallback FirstPublishYear from dated
 // editions using scratch to avoid per-work heap allocations. It applies a
 // typo-outlier guard so a single corrupted year cannot skew modern works while
-// preserving genuine BCE and early-modern works.
+// preserving genuine BC and early-modern works.
 func deriveFirstPublishYear(eds []olarchive.EditionRecord, scratch []int16) (int16, []int16) {
 	years := scratch[:0]
 	for i := range eds {
@@ -625,7 +625,7 @@ func (s *olSeries) UnmarshalJSON(data []byte) error {
 }
 
 var (
-	bcePattern   = regexp.MustCompile(`(?i)(?:^|[\s(\[,c.])([0-9]{1,4})\s*(?:b\.?\s*c\.?\s*e?\.?|before\s+common\s+era)`)
+	bcPattern    = regexp.MustCompile(`(?i)(?:^|[\s(\[,c.])([0-9]{1,4})\s*(?:b\.?\s*c\.?\s*e?\.?|before\s+common\s+era)`)
 	negYearRe    = regexp.MustCompile(`^\s*-[0-9]{1,4}\b`)
 	yearPattern  = regexp.MustCompile(`\b([0-9]{3,4})\b`)
 	formatSuffix = regexp.MustCompile(`(?i)\s*\[(sound recording|electronic resource)\]\s*$`)
@@ -637,7 +637,7 @@ func isWordByte(c byte) bool {
 	return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
 }
 
-// parseYear extracts a signed publication year (handling BCE/negative dates) into int16.
+// parseYear extracts a signed publication year (handling BC/negative dates) into int16.
 func parseYear(s string) int16 {
 	s = strings.TrimSpace(s)
 	if s == "" {
@@ -673,7 +673,7 @@ func parseYear(s string) int16 {
 		}
 	}
 	if hasB {
-		if m := bcePattern.FindStringSubmatch(s); m != nil {
+		if m := bcPattern.FindStringSubmatch(s); m != nil {
 			if y, err := strconv.Atoi(m[1]); err == nil && y > 0 && y <= -minPlausibleYear {
 				return int16(-y)
 			}

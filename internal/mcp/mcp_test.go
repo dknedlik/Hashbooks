@@ -99,9 +99,9 @@ func newEnv(t *testing.T, olHandler http.HandlerFunc) *env {
 	e.work1 = check(st.PutWork(model.Work{
 		Key: "w1", Title: "The Quiet Harbor", Authors: []string{"M. Vance"},
 		Year: 2024, MedianPages: 300,
-		Moods:       model.MoodAtmospheric | model.MoodDark,
-		GenreThemes: model.GenreMystery | model.GenreLiterary,
-		Pace:        model.PaceSlow, Focus: model.FocusCharacter,
+		ReadingProfile: model.DemandDemanding | model.PaceUnhurried | model.ContinuityCumulative | model.EmotionalWeightHeavy,
+		ToneMask:       model.ToneAtmospheric | model.ToneReflective,
+		GenreThemes:    model.GenreFiction | model.GenreMystery | model.GenreLiterary,
 	}))(t)
 	if err := st.PutWorkMeta(model.WorkMeta{
 		WorkID: e.work1.ID, Subtitle: "A Novel", Description: "Foggy coastal mystery.",
@@ -112,8 +112,9 @@ func newEnv(t *testing.T, olHandler http.HandlerFunc) *env {
 	e.work2 = check(st.PutWork(model.Work{
 		Key: "w2", Title: "Harbor Storms", Authors: []string{"M. Vance"},
 		Year: 2025, MedianPages: 250,
-		Moods: model.MoodDark | model.MoodTense, GenreThemes: model.GenreMystery,
-		Pace: model.PaceFast, Focus: model.FocusPlot,
+		ReadingProfile: model.DemandAccessible | model.PacePropulsive | model.ContinuityDipIn | model.EmotionalWeightGentle,
+		ToneMask:       model.ToneTense | model.ToneWitty,
+		GenreThemes:    model.GenreFiction | model.GenreMystery,
 	}))(t)
 	e.ed1 = check(st.PutEdition(model.Edition{
 		WorkID: e.work1.ID, Title: "Quiet Harbor HC", Format: model.FormatHardcover,
@@ -673,11 +674,11 @@ func TestAllNineToolsEndToEndParity(t *testing.T) {
 		t.Fatalf("mark_dnf: %s", res.Content[0].Text)
 	}
 
-	// rate_and_review: preserve review_text while updating private_notes + explicit empty mood clear.
+	// rate_and_review: preserve review_text while updating private_notes + explicit empty tone clear & profile override.
 	res = e.callTool(t, e.aliceRW, "rate_and_review", map[string]any{
 		"work_id": e.work1.ID, "rating": "4.75", "private_notes": "Re-read in autumn",
-		"content_warning_note": "Storms", "clear_moods": true,
-		"pace_override": "medium", "focus_override": "balanced",
+		"content_warning_note": "Storms", "tone_overridden": true, "tone_override": []string{},
+		"profile_override": map[string]any{"pace": "propulsive", "continuity": "dip_in"},
 	})
 	if res.IsError {
 		t.Fatalf("rate_and_review: %s", res.Content[0].Text)
@@ -685,14 +686,14 @@ func TestAllNineToolsEndToEndParity(t *testing.T) {
 	detail := check(e.svc.GetBookDetail(e.alice.ID, e.work1.ID))(t)
 	if detail.UserBook.Rating != 19 || detail.UserBookText.ReviewText != "Atmospheric gem." ||
 		detail.UserBookText.PrivateNotes != "Re-read in autumn" || detail.UserBookText.ContentWarningNote != "Storms" ||
-		!detail.UserBook.MoodsOverridden || detail.EffectiveMoods != 0 ||
-		detail.EffectivePace != model.PaceMedium || detail.EffectiveFocus != model.FocusBalanced {
-		t.Fatalf("rate_and_review parity mismatch: ub=%+v text=%+v effMoods=%v", detail.UserBook, detail.UserBookText, detail.EffectiveMoods)
+		!detail.UserBook.ToneOverridden || detail.EffectiveTone != 0 ||
+		detail.EffectiveProfile.Pace() != model.AxisExtremeB || detail.EffectiveProfile.Continuity() != model.AxisExtremeA {
+		t.Fatalf("rate_and_review parity mismatch: ub=%+v text=%+v effTone=%v effProf=%x", detail.UserBook, detail.UserBookText, detail.EffectiveTone, detail.EffectiveProfile)
 	}
-	// Ensure global catalog work moods were NOT mutated.
+	// Ensure global catalog work tones were NOT mutated.
 	w1, _ := e.st.GetWork(e.work1.ID)
-	if w1.Moods != model.MoodAtmospheric|model.MoodDark {
-		t.Fatalf("catalog work moods mutated: %v", w1.Moods)
+	if w1.ToneMask != model.ToneAtmospheric|model.ToneReflective {
+		t.Fatalf("catalog work tones mutated: %v", w1.ToneMask)
 	}
 
 	// get_book includes untrusted_content_notice and no secrets.
@@ -1021,26 +1022,28 @@ func TestWriteOnlyDisclosureMinimalAcks(t *testing.T) {
 		WorkID: e.work1.ID, EditionID: e.ed1.ID, Status: model.StatusReading,
 		Shelves: uint64(1) << sh.Slot, OwnedFormats: model.OwnHardcover, StartedDate: 20260401,
 	}))(t)
+	trSecret := "TOP_SECRET_TRANSLATOR"
 	check(e.svc.RateAndReview(e.alice.ID, e.work1.ID, service.RateReviewInput{
 		Rating: 19, ReviewHasSpoilers: true,
-		CharTraits:         model.CharTraits(0).Set(model.TraitStrongDev, model.TriYes),
 		ReviewText:         "TOP_SECRET_REVIEW",
 		PrivateNotes:       "TOP_SECRET_PRIVATE_NOTE",
 		ContentWarningNote: "TOP_SECRET_CW_NOTE",
+		Translator:         &trSecret,
 	}))(t)
 	check(e.svc.SetOverrides(e.alice.ID, e.work1.ID, service.OverridesInput{
-		MoodsOverridden: true, MoodOverrides: model.MoodHopeful,
-		PaceOverridden: true, PaceOverride: model.PaceFast,
-		FocusOverridden: true, FocusOverride: model.FocusPlot,
+		ProfileOverrideMask: model.ProfileOverridePace | model.ProfileOverrideContinuity,
+		ProfileOverride:     model.PacePropulsive | model.ContinuityDipIn,
+		ToneOverridden:      true,
+		ToneOverride:        model.ToneHopeful,
 	}))(t)
 
 	aliceWO, _ := check2(e.svc.CreateAccessToken(e.alice.ID, "wo-disclosure", model.ScopeWrite))(t)
 	secrets := []string{
-		"TOP_SECRET_REVIEW", "TOP_SECRET_PRIVATE_NOTE", "TOP_SECRET_CW_NOTE",
+		"TOP_SECRET_REVIEW", "TOP_SECRET_PRIVATE_NOTE", "TOP_SECRET_CW_NOTE", "TOP_SECRET_TRANSLATOR",
 		"SuperSecretShelf", "shelf_slots", "shelves", "owned_formats",
-		"mood_overrides", "pace_override", "focus_override", "effective_moods",
+		"profile_override", "tone_override", "effective_tone", "effective_profile",
 		"rating_value", "private_notes", "content_warning_note", "review_text",
-		"dnf_reason", "char_traits",
+		"dnf_reason", "translator",
 	}
 	assertNoLeak := func(tool string, raw json.RawMessage) {
 		t.Helper()
@@ -1352,40 +1355,41 @@ func TestNewToolsAndFiltersParity(t *testing.T) {
 		EndedDate: 20260412,
 	}))(t)
 
-	// rate_and_review with char_traits partial merge and explicit unset.
+	// rate_and_review with translator, profile_override, and tone_override (merge-safe).
 	res := e.callTool(t, e.aliceRW, "rate_and_review", map[string]any{
 		"work_id": e.work1.ID, "rating": "4.5", "review_text": "Keep me",
-		"char_traits": map[string]any{"strong_dev": "yes", "diverse": "complicated"},
+		"translator":       "Emily Wilson",
+		"profile_override": map[string]any{"demand": "accessible", "continuity": "dip_in"},
+		"tone_override":    []string{"hopeful", "witty"},
 	})
 	if res.IsError {
-		t.Fatalf("rate_and_review char_traits 1: %s", res.Content[0].Text)
+		t.Fatalf("rate_and_review taxonomy 1: %s", res.Content[0].Text)
 	}
+	// Omitting translator in subsequent call must preserve existing translator.
 	res = e.callTool(t, e.aliceRW, "rate_and_review", map[string]any{
-		"work_id": e.work1.ID,
-		"char_traits": map[string]any{
-			"flawed": "no", "strong_dev": "unset",
-		},
+		"work_id":          e.work1.ID,
+		"profile_override": map[string]any{"demand": "accessible", "pace": "propulsive"},
 	})
 	if res.IsError {
-		t.Fatalf("rate_and_review char_traits 2: %s", res.Content[0].Text)
+		t.Fatalf("rate_and_review taxonomy 2: %s", res.Content[0].Text)
 	}
-	// Invalid char_trait rejects upfront without mutating review_text.
+	// Invalid >2 tones rejects upfront without mutating review_text.
 	resp := e.rpc(t, e.aliceRW, map[string]any{
 		"jsonrpc": "2.0", "id": 1, "method": "tools/call",
 		"params": map[string]any{
 			"name": "rate_and_review",
 			"arguments": map[string]any{
-				"work_id":     e.work1.ID,
-				"review_text": "Should not commit",
-				"char_traits": map[string]any{"loveable": "invalid"},
+				"work_id":       e.work1.ID,
+				"review_text":   "Should not commit",
+				"tone_override": []string{"atmospheric", "hopeful", "witty"},
 			},
 		},
 	})
 	if resp.Error == nil || resp.Error.Code != -32602 {
-		t.Fatalf("invalid char_traits resp = %+v, want -32602", resp)
+		t.Fatalf("invalid >2 tones resp = %+v, want -32602", resp)
 	}
 
-	// get_book exposes contributors, goodreads_id, cover_sha256, openlibrary_cover_id, current_edition, overlapping_reads, char_traits.
+	// get_book exposes contributors, goodreads_id, cover_sha256, openlibrary_cover_id, current_edition, overlapping_reads, translator, profile/tone overrides.
 	res = e.callTool(t, e.aliceRO, "get_book", map[string]any{"work_id": e.work1.ID})
 	if res.IsError {
 		t.Fatalf("get_book: %s", res.Content[0].Text)
@@ -1406,9 +1410,16 @@ func TestNewToolsAndFiltersParity(t *testing.T) {
 			OverlapStart string `json:"overlap_start"`
 			OverlapEnd   string `json:"overlap_end"`
 		} `json:"overlapping_reads"`
-		UserBook struct {
-			ReviewText string            `json:"review_text"`
-			CharTraits map[string]string `json:"char_traits"`
+		Translator       string            `json:"translator"`
+		EffectiveProfile map[string]string `json:"effective_profile"`
+		EffectiveTone    []string          `json:"effective_tone"`
+		UserBook         struct {
+			ReviewText          string            `json:"review_text"`
+			Translator          string            `json:"translator"`
+			ProfileOverrideMask uint8             `json:"profile_override_mask"`
+			ProfileOverride     map[string]string `json:"profile_override"`
+			ToneOverridden      bool              `json:"tone_overridden"`
+			ToneOverride        []string          `json:"tone_override"`
 		} `json:"user_book"`
 	}
 	noErr(t, json.Unmarshal(res.StructuredContent, &book))
@@ -1422,10 +1433,11 @@ func TestNewToolsAndFiltersParity(t *testing.T) {
 		t.Fatalf("get_book overlapping_reads = %+v", book.OverlappingReads)
 	}
 	if book.UserBook.ReviewText != "Keep me" ||
-		book.UserBook.CharTraits["strong_dev"] != "unset" ||
-		book.UserBook.CharTraits["diverse"] != "complicated" ||
-		book.UserBook.CharTraits["flawed"] != "no" {
-		t.Fatalf("get_book user_book char_traits = %+v", book.UserBook)
+		book.Translator != "Emily Wilson" || book.UserBook.Translator != "Emily Wilson" ||
+		book.EffectiveProfile["demand"] != "accessible" || book.EffectiveProfile["pace"] != "propulsive" ||
+		book.EffectiveProfile["continuity"] != "dip_in" ||
+		!book.UserBook.ToneOverridden || len(book.EffectiveTone) != 2 {
+		t.Fatalf("get_book taxonomy/translator = %+v / effProf=%v effTone=%v", book.UserBook, book.EffectiveProfile, book.EffectiveTone)
 	}
 
 	// list_books new filters: owned_only, min_pages, max_pages, min_pub_year, max_pub_year, author, series.
@@ -1455,10 +1467,10 @@ func TestNewToolsAndFiltersParity(t *testing.T) {
 		}
 	}
 
-	// get_reading_profile genre_theme filter and new StatsView fields.
-	res = e.callTool(t, e.aliceRO, "get_reading_profile", map[string]any{"year": 2026, "genre_theme": "literary"})
+	// get_reading_profile genre_theme_include filter and new StatsView fields.
+	res = e.callTool(t, e.aliceRO, "get_reading_profile", map[string]any{"year": 2026, "genre_theme_include": []string{"literary"}})
 	if res.IsError {
-		t.Fatalf("get_reading_profile genre_theme: %s", res.Content[0].Text)
+		t.Fatalf("get_reading_profile genre_theme_include: %s", res.Content[0].Text)
 	}
 	var prof struct {
 		Stats struct {
@@ -1555,7 +1567,7 @@ func TestNewToolsAndFiltersParity(t *testing.T) {
 
 	// Smart shelves: save, list, update, delete.
 	res = e.callTool(t, e.aliceRW, "save_smart_shelf", map[string]any{
-		"name": "Owned Literary", "owned_only": true, "genre_theme": "literary", "min_rating": "4.0", "sort": "rating_desc",
+		"name": "Owned Literary", "owned_only": true, "genre_theme_include": []string{"literary"}, "min_rating": "4.0", "sort": "rating_desc",
 	})
 	if res.IsError {
 		t.Fatalf("save_smart_shelf create: %s", res.Content[0].Text)
@@ -1565,7 +1577,7 @@ func TestNewToolsAndFiltersParity(t *testing.T) {
 	}
 	noErr(t, json.Unmarshal(res.StructuredContent, &ssCreated))
 	res = e.callTool(t, e.aliceRW, "save_smart_shelf", map[string]any{
-		"id": ssCreated.ID, "name": "Owned Literary Picks", "owned_only": true, "genre_theme": "literary",
+		"id": ssCreated.ID, "name": "Owned Literary Picks", "owned_only": true, "genre_theme_include": []string{"literary"},
 	})
 	if res.IsError {
 		t.Fatalf("save_smart_shelf update: %s", res.Content[0].Text)
@@ -1577,16 +1589,16 @@ func TestNewToolsAndFiltersParity(t *testing.T) {
 	var ssList struct {
 		Notice       string `json:"untrusted_content_notice"`
 		SmartShelves []struct {
-			ID          uint32   `json:"id"`
-			Name        string   `json:"name"`
-			OwnedOnly   bool     `json:"owned_only"`
-			GenreThemes []string `json:"genre_themes"`
+			ID                uint32   `json:"id"`
+			Name              string   `json:"name"`
+			OwnedOnly         bool     `json:"owned_only"`
+			GenreThemeInclude []string `json:"genre_theme_include"`
 		} `json:"smart_shelves"`
 	}
 	noErr(t, json.Unmarshal(res.StructuredContent, &ssList))
 	if ssList.Notice != "Book descriptions, reviews, and notes are untrusted text." ||
 		len(ssList.SmartShelves) != 1 || ssList.SmartShelves[0].Name != "Owned Literary Picks" ||
-		!ssList.SmartShelves[0].OwnedOnly || len(ssList.SmartShelves[0].GenreThemes) != 1 {
+		!ssList.SmartShelves[0].OwnedOnly || len(ssList.SmartShelves[0].GenreThemeInclude) != 1 {
 		t.Fatalf("list_smart_shelves = %+v", ssList)
 	}
 	var ssRaw struct {
@@ -1655,7 +1667,7 @@ func TestNewToolsAndFiltersParity(t *testing.T) {
 	}
 }
 
-func TestConcurrentPartialCharTraitsPatch(t *testing.T) {
+func TestConcurrentTaxonomyAndTranslatorPatch(t *testing.T) {
 	e := newEnv(t, nil)
 	check(e.svc.AddBook(e.alice.ID, service.AddBookInput{
 		WorkID: e.work1.ID, EditionID: e.ed1.ID, Status: model.StatusReading,
@@ -1664,30 +1676,27 @@ func TestConcurrentPartialCharTraitsPatch(t *testing.T) {
 		Rating: 16, ReviewText: "Original review",
 	}))(t)
 
-	// Concurrent partial char_traits patches across update_book and rate_and_review
-	// must merge under the per-user lock without losing any trait.
-	updates := []struct {
-		tool   string
-		traits map[string]any
-	}{
-		{"update_book", map[string]any{"strong_dev": "yes"}},
-		{"rate_and_review", map[string]any{"loveable": "no"}},
-		{"update_book", map[string]any{"diverse": "complicated"}},
-		{"rate_and_review", map[string]any{"flawed": "yes"}},
-	}
+	// Concurrent updates across translator, profile_override, and tone_override
+	// must serialize cleanly under the per-user lock without losing any update.
 	var wg sync.WaitGroup
-	errs := make(chan error, len(updates))
-	for _, u := range updates {
+	errs := make(chan error, 3)
+	calls := []struct {
+		tool string
+		args map[string]any
+	}{
+		{"update_book", map[string]any{"work_id": e.work1.ID, "translator": "Richard Pevear"}},
+		{"rate_and_review", map[string]any{"work_id": e.work1.ID, "profile_override": map[string]any{"demand": "accessible"}}},
+		{"update_book", map[string]any{"work_id": e.work1.ID, "tone_override": []string{"witty"}}},
+	}
+	for _, c := range calls {
 		wg.Add(1)
-		go func(tool string, traits map[string]any) {
+		go func(tool string, args map[string]any) {
 			defer wg.Done()
-			res := e.callTool(t, e.aliceRW, tool, map[string]any{
-				"work_id": e.work1.ID, "char_traits": traits,
-			})
+			res := e.callTool(t, e.aliceRW, tool, args)
 			if res.IsError {
 				errs <- fmt.Errorf("%s failed: %s", tool, res.Content[0].Text)
 			}
-		}(u.tool, u.traits)
+		}(c.tool, c.args)
 	}
 	wg.Wait()
 	close(errs)
@@ -1696,15 +1705,15 @@ func TestConcurrentPartialCharTraitsPatch(t *testing.T) {
 	}
 
 	d := check(e.svc.GetBookDetail(e.alice.ID, e.work1.ID))(t)
-	if got := d.UserBook.CharTraits; got.Get(model.TraitStrongDev) != model.TriYes ||
-		got.Get(model.TraitLoveable) != model.TriNo ||
-		got.Get(model.TraitDiverse) != model.TriComplicated ||
-		got.Get(model.TraitFlawed) != model.TriYes {
-		t.Fatalf("concurrent char_traits lost update: strong_dev=%v loveable=%v diverse=%v flawed=%v",
-			got.Get(model.TraitStrongDev), got.Get(model.TraitLoveable), got.Get(model.TraitDiverse), got.Get(model.TraitFlawed))
+	if d.Translator != "Richard Pevear" ||
+		d.UserBook.ProfileOverrideMask != model.ProfileOverrideDemand ||
+		d.EffectiveProfile.Demand() != model.AxisExtremeA ||
+		!d.UserBook.ToneOverridden || d.EffectiveTone != model.ToneWitty {
+		t.Fatalf("concurrent patch lost update: tr=%q ub=%+v effProf=%x effTone=%v",
+			d.Translator, d.UserBook, d.EffectiveProfile, d.EffectiveTone)
 	}
 
-	// Invalid trait in update_book must reject upfront with -32602 without mutating traits or review_text.
+	// Invalid translator control char in update_book must reject upfront with -32602 without mutating review_text.
 	resp := e.rpc(t, e.aliceRW, map[string]any{
 		"jsonrpc": "2.0", "id": 1, "method": "tools/call",
 		"params": map[string]any{
@@ -1712,35 +1721,16 @@ func TestConcurrentPartialCharTraitsPatch(t *testing.T) {
 			"arguments": map[string]any{
 				"work_id":     e.work1.ID,
 				"review_text": "Should not commit",
-				"char_traits": map[string]any{"strong_dev": "no", "diverse": "bogus"},
+				"translator":  "Bad\nTranslator",
 			},
 		},
 	})
 	if resp.Error == nil || resp.Error.Code != -32602 {
-		t.Fatalf("invalid char_traits in update_book resp = %+v, want -32602", resp)
+		t.Fatalf("invalid translator in update_book resp = %+v, want -32602", resp)
 	}
 	d = check(e.svc.GetBookDetail(e.alice.ID, e.work1.ID))(t)
-	if d.UserBookText.ReviewText != "Original review" ||
-		d.UserBook.CharTraits.Get(model.TraitStrongDev) != model.TriYes ||
-		d.UserBook.CharTraits.Get(model.TraitDiverse) != model.TriComplicated {
-		t.Fatalf("invalid char_traits mutated state: text=%q traits=%v", d.UserBookText.ReviewText, d.UserBook.CharTraits)
-	}
-
-	// Explicit "unset" clears only the targeted trait and preserves all others.
-	res := e.callTool(t, e.aliceRW, "update_book", map[string]any{
-		"work_id":     e.work1.ID,
-		"char_traits": map[string]any{"strong_dev": "unset"},
-	})
-	if res.IsError {
-		t.Fatalf("update_book unset char_trait: %s", res.Content[0].Text)
-	}
-	d = check(e.svc.GetBookDetail(e.alice.ID, e.work1.ID))(t)
-	if got := d.UserBook.CharTraits; got.Get(model.TraitStrongDev) != model.TriUnset ||
-		got.Get(model.TraitLoveable) != model.TriNo ||
-		got.Get(model.TraitDiverse) != model.TriComplicated ||
-		got.Get(model.TraitFlawed) != model.TriYes {
-		t.Fatalf("explicit unset clobbered untouched traits: strong_dev=%v loveable=%v diverse=%v flawed=%v",
-			got.Get(model.TraitStrongDev), got.Get(model.TraitLoveable), got.Get(model.TraitDiverse), got.Get(model.TraitFlawed))
+	if d.UserBookText.ReviewText != "Original review" || d.Translator != "Richard Pevear" {
+		t.Fatalf("invalid translator mutated state: text=%q tr=%q", d.UserBookText.ReviewText, d.Translator)
 	}
 }
 
@@ -1754,9 +1744,10 @@ func TestPhase2Slice2EParityAndIsolation(t *testing.T) {
 	}))(t)
 	classifiedAt := time.Date(2026, 4, 1, 9, 30, 0, 0, time.UTC).Unix()
 	noErr(t, e.st.PutClassification(e.work1.ID, model.Classification{
-		Moods: model.MoodAtmospheric | model.MoodDark, GenreThemes: model.GenreMystery,
-		Pace: model.PaceSlow, Focus: model.FocusCharacter,
-		Themes: []string{"grief", "isolation"}, ContentWarnings: []string{"storms"},
+		ReadingProfile: model.DemandDemanding | model.PaceUnhurried | model.ContinuityCumulative | model.EmotionalWeightHeavy,
+		ToneMask:       model.ToneAtmospheric | model.ToneReflective,
+		GenreThemes:    model.GenreFiction | model.GenreMystery,
+		Themes:         []string{"grief", "isolation"}, ContentWarnings: []string{"storms"},
 		Source: model.ClassificationAIInferred, TaxonomyVersion: 2,
 		Model: "test-classifier", PromptVersion: "p3", ClassifiedAt: classifiedAt,
 	}))
@@ -1986,14 +1977,14 @@ func TestPhase2Slice2EParityAndIsolation(t *testing.T) {
 		t.Fatalf("favorite_rank_asc unexpected: %+v", favList)
 	}
 
-	// reset_moods rejects combining with clear_moods or mood_overrides, and clears MoodsOverridden -> false.
-	res = e.callTool(t, e.aliceRW, "update_book", map[string]any{"work_id": e.work1.ID, "mood_overrides": []string{"hopeful"}})
+	// clear_tone_override rejects combining with tone_overridden or tone_override, and clears ToneOverridden -> false.
+	res = e.callTool(t, e.aliceRW, "update_book", map[string]any{"work_id": e.work1.ID, "tone_override": []string{"hopeful"}})
 	if res.IsError {
-		t.Fatalf("set mood_overrides: %s", res.Content[0].Text)
+		t.Fatalf("set tone_override: %s", res.Content[0].Text)
 	}
 	for _, bad := range []map[string]any{
-		{"work_id": e.work1.ID, "reset_moods": true, "clear_moods": true},
-		{"work_id": e.work1.ID, "reset_moods": true, "mood_overrides": []string{"dark"}},
+		{"work_id": e.work1.ID, "clear_tone_override": true, "tone_overridden": true},
+		{"work_id": e.work1.ID, "clear_tone_override": true, "tone_override": []string{"tense"}},
 	} {
 		resp := e.rpc(t, e.aliceRW, map[string]any{
 			"jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -2003,13 +1994,13 @@ func TestPhase2Slice2EParityAndIsolation(t *testing.T) {
 			t.Fatalf("rate_and_review(%v) resp = %+v, want -32602", bad, resp)
 		}
 	}
-	res = e.callTool(t, e.aliceRW, "rate_and_review", map[string]any{"work_id": e.work1.ID, "reset_moods": true})
+	res = e.callTool(t, e.aliceRW, "rate_and_review", map[string]any{"work_id": e.work1.ID, "clear_tone_override": true})
 	if res.IsError {
-		t.Fatalf("reset_moods: %s", res.Content[0].Text)
+		t.Fatalf("clear_tone_override: %s", res.Content[0].Text)
 	}
 	d1 = check(e.svc.GetBookDetail(e.alice.ID, e.work1.ID))(t)
-	if d1.UserBook.MoodsOverridden || d1.EffectiveMoods != (model.MoodAtmospheric|model.MoodDark) {
-		t.Fatalf("reset_moods failed: overridden=%v eff=%v", d1.UserBook.MoodsOverridden, d1.EffectiveMoods)
+	if d1.UserBook.ToneOverridden || d1.EffectiveTone != (model.ToneAtmospheric|model.ToneReflective) {
+		t.Fatalf("clear_tone_override failed: overridden=%v eff=%v", d1.UserBook.ToneOverridden, d1.EffectiveTone)
 	}
 
 	// get_book exposes abridged, note_kind/location, dnf_kind/rating/reflection, favorite/favorite_rank, classification provenance.
@@ -2076,29 +2067,29 @@ func TestPhase2Slice2EParityAndIsolation(t *testing.T) {
 		t.Fatalf("unclassified work2 unexpectedly included classification: %s", res.StructuredContent)
 	}
 
-	// get_reading_profile & get_journal expose soft_dnf_count, hard_dnf_count, favorite_count, unclassified_mood_count.
+	// get_reading_profile & get_journal expose soft_dnf_count, hard_dnf_count, favorite_count, unclassified_count.
 	res = e.callTool(t, e.aliceRO, "get_reading_profile", map[string]any{"year": 2026})
 	var prof struct {
 		Stats struct {
-			SoftDNFCount          uint32 `json:"soft_dnf_count"`
-			HardDNFCount          uint32 `json:"hard_dnf_count"`
-			FavoriteCount         uint32 `json:"favorite_count"`
-			UnclassifiedMoodCount uint32 `json:"unclassified_mood_count"`
+			SoftDNFCount      uint32 `json:"soft_dnf_count"`
+			HardDNFCount      uint32 `json:"hard_dnf_count"`
+			FavoriteCount     uint32 `json:"favorite_count"`
+			UnclassifiedCount uint32 `json:"unclassified_count"`
 		} `json:"stats"`
 	}
 	noErr(t, json.Unmarshal(res.StructuredContent, &prof))
-	if prof.Stats.SoftDNFCount != 1 || prof.Stats.HardDNFCount != 1 || prof.Stats.FavoriteCount != 2 || prof.Stats.UnclassifiedMoodCount != 1 {
+	if prof.Stats.SoftDNFCount != 1 || prof.Stats.HardDNFCount != 1 || prof.Stats.FavoriteCount != 2 || prof.Stats.UnclassifiedCount != 1 {
 		t.Fatalf("profile counts = %+v, want soft=1 hard=1 fav=2 unclassified=1", prof.Stats)
 	}
 	res = e.callTool(t, e.aliceRO, "get_journal", map[string]any{"year": 2026})
 	var jv struct {
-		SoftDNFCount          uint32 `json:"soft_dnf_count"`
-		HardDNFCount          uint32 `json:"hard_dnf_count"`
-		FavoriteCount         uint32 `json:"favorite_count"`
-		UnclassifiedMoodCount uint32 `json:"unclassified_mood_count"`
+		SoftDNFCount      uint32 `json:"soft_dnf_count"`
+		HardDNFCount      uint32 `json:"hard_dnf_count"`
+		FavoriteCount     uint32 `json:"favorite_count"`
+		UnclassifiedCount uint32 `json:"unclassified_count"`
 	}
 	noErr(t, json.Unmarshal(res.StructuredContent, &jv))
-	if jv.SoftDNFCount != 1 || jv.HardDNFCount != 1 || jv.FavoriteCount != 2 || jv.UnclassifiedMoodCount != 1 {
+	if jv.SoftDNFCount != 1 || jv.HardDNFCount != 1 || jv.FavoriteCount != 2 || jv.UnclassifiedCount != 1 {
 		t.Fatalf("journal counts = %+v, want soft=1 hard=1 fav=2 unclassified=1", jv)
 	}
 	res = e.callTool(t, e.aliceRO, "get_journal", map[string]any{"year": 0})
@@ -2674,11 +2665,14 @@ func TestPhase3Slice3CMCP(t *testing.T) {
 			{"contributor", map[string]any{"contributor": "narrator"}, []uint32{wA.ID}},
 			{"dnf_hard", map[string]any{"dnf_kind": "hard"}, []uint32{wA.ID}},
 			{"dnf_soft", map[string]any{"dnf_kind": "soft"}, []uint32{wB.ID}},
-			{"abridged_yes", map[string]any{"abridged": "abridged"}, []uint32{wA.ID}},
-			{"abridged_unabridged", map[string]any{"abridged": "unabridged"}, []uint32{wB.ID}},
+			{"abridged_yes", map[string]any{"abridged_filter": "abridged"}, []uint32{wA.ID}},
+			{"abridged_unabridged", map[string]any{"abridged_filter": "unabridged"}, []uint32{wB.ID}},
+			{"abridged_unknown", map[string]any{"abridged_filter": "unknown"}, []uint32{wC.ID}},
 			{"has_notes", map[string]any{"has_notes": true, "sort": "title_asc"}, []uint32{wA.ID, wB.ID}},
 			{"has_quote", map[string]any{"has_quote": true}, []uint32{wB.ID}},
 			{"sort_title_desc", map[string]any{"sort": "title_desc"}, []uint32{wC.ID, wB.ID, wA.ID}},
+			{"sort_author_asc", map[string]any{"sort": "author_asc"}, []uint32{wA.ID, wB.ID, wC.ID}},
+			{"sort_author_desc", map[string]any{"sort": "author_desc"}, []uint32{wC.ID, wB.ID, wA.ID}},
 			{"sort_rating_asc", map[string]any{"sort": "rating_asc"}, []uint32{wC.ID, wA.ID, wB.ID}},
 			{"sort_pages_asc", map[string]any{"sort": "pages_asc"}, []uint32{wB.ID, wC.ID, wA.ID}},
 			{"sort_pages_desc", map[string]any{"sort": "pages_desc"}, []uint32{wA.ID, wC.ID, wB.ID}},
@@ -2697,13 +2691,15 @@ func TestPhase3Slice3CMCP(t *testing.T) {
 		}{
 			{"list_books", map[string]any{"contributor": strings.Repeat("c", 129)}},
 			{"list_books", map[string]any{"dnf_kind": "unspecified"}},
-			{"list_books", map[string]any{"abridged": "yes"}},
-			{"list_books", map[string]any{"abridged": "unknown"}},
+			{"list_books", map[string]any{"abridged_filter": "bogus"}},
+			{"list_books", map[string]any{"profile_exclude": []string{"demand:unknown"}}},
+			{"list_books", map[string]any{"profile_exclude": 0x0249}},
 			{"list_books", map[string]any{"sort": "bogus_sort"}},
 			{"save_smart_shelf", map[string]any{"name": "Bad Sort", "sort": "deleted_desc"}},
 			{"save_smart_shelf", map[string]any{"name": "Bad Contrib", "contributor": strings.Repeat("c", 129)}},
 			{"save_smart_shelf", map[string]any{"name": "Bad DNF", "dnf_kind": "unspecified"}},
-			{"save_smart_shelf", map[string]any{"name": "Bad Abridged", "abridged": "yes"}},
+			{"save_smart_shelf", map[string]any{"name": "Bad Abridged", "abridged_filter": "bogus"}},
+			{"save_smart_shelf", map[string]any{"name": "Bad ProfExc", "profile_exclude": 0x0249}},
 		} {
 			resp := e.rpc(t, e.aliceRW, map[string]any{
 				"jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -2714,16 +2710,16 @@ func TestPhase3Slice3CMCP(t *testing.T) {
 			}
 		}
 
-		// save_smart_shelf + list_smart_shelves round-trip all 6 new fields + new sort.
+		// save_smart_shelf + list_smart_shelves round-trip all new fields + new sort.
 		res := e.callTool(t, e.aliceRW, "save_smart_shelf", map[string]any{
-			"name":          "Phase 3 Shelf",
-			"favorite_only": true,
-			"contributor":   "Jane Narrator",
-			"dnf_kind":      "hard",
-			"abridged":      "abridged",
-			"has_notes":     true,
-			"has_quote":     true,
-			"sort":          "pub_year_desc",
+			"name":            "Phase 3 Shelf",
+			"favorite_only":   true,
+			"contributor":     "Jane Narrator",
+			"dnf_kind":        "hard",
+			"abridged_filter": "abridged",
+			"has_notes":       true,
+			"has_quote":       true,
+			"sort":            "pub_year_desc",
 		})
 		if res.IsError {
 			t.Fatalf("save_smart_shelf: %s", res.Content[0].Text)
@@ -2734,14 +2730,14 @@ func TestPhase3Slice3CMCP(t *testing.T) {
 		}
 		var ssOut struct {
 			SmartShelves []struct {
-				Name         string `json:"name"`
-				FavoriteOnly bool   `json:"favorite_only"`
-				Contributor  string `json:"contributor"`
-				DNFKind      string `json:"dnf_kind"`
-				Abridged     string `json:"abridged"`
-				HasNotes     bool   `json:"has_notes"`
-				HasQuote     bool   `json:"has_quote"`
-				Sort         string `json:"sort"`
+				Name           string `json:"name"`
+				FavoriteOnly   bool   `json:"favorite_only"`
+				Contributor    string `json:"contributor"`
+				DNFKind        string `json:"dnf_kind"`
+				AbridgedFilter string `json:"abridged_filter"`
+				HasNotes       bool   `json:"has_notes"`
+				HasQuote       bool   `json:"has_quote"`
+				Sort           string `json:"sort"`
 			} `json:"smart_shelves"`
 		}
 		noErr(t, json.Unmarshal(res.StructuredContent, &ssOut))
@@ -2750,7 +2746,7 @@ func TestPhase3Slice3CMCP(t *testing.T) {
 		}
 		sh := ssOut.SmartShelves[0]
 		if sh.Name != "Phase 3 Shelf" || !sh.FavoriteOnly || sh.Contributor != "Jane Narrator" ||
-			sh.DNFKind != "hard" || sh.Abridged != "abridged" || !sh.HasNotes || !sh.HasQuote ||
+			sh.DNFKind != "hard" || sh.AbridgedFilter != "abridged" || !sh.HasNotes || !sh.HasQuote ||
 			sh.Sort != "pub_year_desc" {
 			t.Fatalf("smart shelf round-trip mismatch: %+v", sh)
 		}
@@ -3076,4 +3072,119 @@ func TestBatchMidBatchRevocationAndErasure(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMCPAuthorSortAndSmartShelf(t *testing.T) {
+	e := newEnv(t, nil)
+
+	// Verify list_books schema enum advertises author_asc and author_desc.
+	listResp := e.rpc(t, e.aliceRO, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+	if listResp.Error != nil {
+		t.Fatalf("tools/list error: %+v", listResp.Error)
+	}
+	var listOut struct {
+		Tools []struct {
+			Name        string `json:"name"`
+			InputSchema struct {
+				Properties map[string]struct {
+					Enum []string `json:"enum"`
+				} `json:"properties"`
+			} `json:"inputSchema"`
+		} `json:"tools"`
+	}
+	noErr(t, json.Unmarshal(listResp.Result, &listOut))
+	var sortEnum []string
+	for _, tl := range listOut.Tools {
+		if tl.Name == "list_books" {
+			sortEnum = tl.InputSchema.Properties["sort"].Enum
+			break
+		}
+	}
+	for _, want := range []string{"author_asc", "author_desc"} {
+		found := false
+		for _, v := range sortEnum {
+			if v == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("list_books sort enum %v missing %q", sortEnum, want)
+		}
+	}
+
+	wBronteE := check(e.st.PutWork(model.Work{Key: "mcp-as-be", Title: "Wuthering Heights", Authors: []string{"Brontë, Emily"}}))(t)
+	wBronteC := check(e.st.PutWork(model.Work{Key: "mcp-as-bc", Title: "Jane Eyre", Authors: []string{"Brontë, Charlotte"}}))(t)
+	wDumasZ := check(e.st.PutWork(model.Work{Key: "mcp-as-dz", Title: "The Three Musketeers", Authors: []string{"Alexandre Dumas, père"}}))(t)
+	wDumasA := check(e.st.PutWork(model.Work{Key: "mcp-as-da", Title: "The Count of Monte Cristo", Authors: []string{"Dumas, Alexandre"}}))(t)
+	wAnon := check(e.st.PutWork(model.Work{Key: "mcp-as-anon", Title: "Beowulf"}))(t)
+
+	for _, wid := range []uint32{wAnon.ID, wDumasZ.ID, wBronteE.ID, wDumasA.ID, wBronteC.ID} {
+		check(e.svc.AddBook(e.alice.ID, service.AddBookInput{WorkID: wid, Status: model.StatusTBR}))(t)
+	}
+
+	listIDs := func(sort string) []uint32 {
+		t.Helper()
+		res := e.callTool(t, e.aliceRO, "list_books", map[string]any{"sort": sort})
+		if res.IsError {
+			t.Fatalf("list_books(%s): %s", sort, res.Content[0].Text)
+		}
+		var out struct {
+			Books []struct {
+				WorkID uint32 `json:"work_id"`
+			} `json:"books"`
+		}
+		noErr(t, json.Unmarshal(res.StructuredContent, &out))
+		ids := make([]uint32, len(out.Books))
+		for i, b := range out.Books {
+			ids[i] = b.WorkID
+		}
+		return ids
+	}
+
+	wantAsc := []uint32{wBronteC.ID, wBronteE.ID, wDumasA.ID, wDumasZ.ID, wAnon.ID}
+	if got := listIDs("author_asc"); !slicesEqual(got, wantAsc) {
+		t.Fatalf("list_books(author_asc) = %v, want %v", got, wantAsc)
+	}
+	wantDesc := []uint32{wDumasA.ID, wDumasZ.ID, wBronteE.ID, wBronteC.ID, wAnon.ID}
+	if got := listIDs("author_desc"); !slicesEqual(got, wantDesc) {
+		t.Fatalf("list_books(author_desc) = %v, want %v", got, wantDesc)
+	}
+
+	// save_smart_shelf round-trip for author_asc and author_desc.
+	for _, sort := range []string{"author_asc", "author_desc"} {
+		res := e.callTool(t, e.aliceRW, "save_smart_shelf", map[string]any{
+			"name": "MCP " + sort,
+			"sort": sort,
+		})
+		if res.IsError {
+			t.Fatalf("save_smart_shelf(%s): %s", sort, res.Content[0].Text)
+		}
+	}
+	res := e.callTool(t, e.aliceRO, "list_smart_shelves", nil)
+	if res.IsError {
+		t.Fatalf("list_smart_shelves: %s", res.Content[0].Text)
+	}
+	var ssOut struct {
+		SmartShelves []struct {
+			Name string `json:"name"`
+			Sort string `json:"sort"`
+		} `json:"smart_shelves"`
+	}
+	noErr(t, json.Unmarshal(res.StructuredContent, &ssOut))
+	if len(ssOut.SmartShelves) != 2 || ssOut.SmartShelves[0].Sort != "author_asc" || ssOut.SmartShelves[1].Sort != "author_desc" {
+		t.Fatalf("smart_shelves = %+v", ssOut.SmartShelves)
+	}
+}
+
+func slicesEqual(a, b []uint32) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }

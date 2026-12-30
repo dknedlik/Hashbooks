@@ -25,14 +25,15 @@ type userLibrary struct {
 	logs   []model.ProgressLog
 	byWork map[uint32]uint32
 
-	bookText       map[uint32]model.UserBookText
-	reasons        map[uint32]string
-	notes          map[uint32]model.ProgressNote
-	shelves        map[uint8]model.UserShelf
-	smartShelves   []model.SmartShelf
-	nextSmartShelf uint32
-	jobs           []model.ImportJob
-	rows           map[uint32]map[uint32]model.ImportRow
+	bookText        map[uint32]model.UserBookText
+	reasons         map[uint32]string
+	readTranslators map[uint32]string
+	notes           map[uint32]model.ProgressNote
+	shelves         map[uint8]model.UserShelf
+	smartShelves    []model.SmartShelf
+	nextSmartShelf  uint32
+	jobs            []model.ImportJob
+	rows            map[uint32]map[uint32]model.ImportRow
 
 	bookReads children
 	readLogs  children
@@ -140,6 +141,11 @@ func (v LibraryView) BookText(userBookID uint32) (model.UserBookText, bool) {
 func (v LibraryView) DNFReason(readThroughID uint32) (string, bool) {
 	r, ok := v.lib.reasons[readThroughID]
 	return r, ok
+}
+
+func (v LibraryView) ReadTranslator(readThroughID uint32) (string, bool) {
+	t, ok := v.lib.readTranslators[readThroughID]
+	return t, ok
 }
 
 func (v LibraryView) ProgressNote(progressLogID uint32) (string, bool) {
@@ -419,33 +425,35 @@ func (s *Store) CommitUserBookAndRead(userID uint32, book model.UserBook, read m
 }
 
 // UserBookReadingCommit describes a single-WAL-frame, single-fsync atomic
-// commit of a UserBook with optional ReadThrough, UserBookText, and DNFReason (M3/M6).
+// commit of a UserBook with optional ReadThrough, UserBookText, DNFReason, and ReadTranslator (M3/M6).
 type UserBookReadingCommit struct {
-	Book      model.UserBook
-	Read      *model.ReadThrough
-	Text      *model.UserBookText
-	DNFReason *string
+	Book           model.UserBook
+	Read           *model.ReadThrough
+	Text           *model.UserBookText
+	DNFReason      *string
+	ReadTranslator *string
 }
 
 // CommitUserBookReading atomically commits a UserBook together with an optional
-// ReadThrough, optional UserBookText, and optional DNFReason in one crash-atomic
-// opBatch WAL frame, one fsync, and one slot.mu write lock hold (M3/B1/H1).
+// ReadThrough, optional UserBookText, optional DNFReason, and optional ReadTranslator
+// in one crash-atomic opBatch WAL frame, one fsync, and one slot.mu write lock hold (M3/B1/H1).
 // Zero child parent IDs are linked intra-batch: book.ID -> read.UserBookID,
-// book.ID -> text.UserBookID, and read.ID -> reason.ReadThroughID.
+// book.ID -> text.UserBookID, read.ID -> reason.ReadThroughID, and read.ID -> translator.ReadThroughID.
 func (s *Store) CommitUserBookReading(userID uint32, in UserBookReadingCommit) (model.UserBook, model.ReadThrough, error) {
 	if in.Book.UserID != 0 && in.Book.UserID != userID {
 		return model.UserBook{}, model.ReadThrough{}, ErrForbidden
 	}
-	if in.DNFReason != nil && in.Read == nil {
+	if (in.DNFReason != nil || in.ReadTranslator != nil) && in.Read == nil {
 		return model.UserBook{}, model.ReadThrough{}, ErrInvalid
 	}
 	var (
-		book      = in.Book
-		read      model.ReadThrough
-		textRec   bookTextRecord
-		reasonRec dnfReasonRecord
-		opsBuf    [4]batchSubOp
-		nOps      int
+		book          = in.Book
+		read          model.ReadThrough
+		textRec       bookTextRecord
+		reasonRec     dnfReasonRecord
+		translatorRec readTranslatorRecord
+		opsBuf        [5]batchSubOp
+		nOps          int
 	)
 	book.UserID = userID
 	opsBuf[nOps] = batchSubOp{op: opBook, record: &book}
@@ -469,6 +477,11 @@ func (s *Store) CommitUserBookReading(userID uint32, in UserBookReadingCommit) (
 		opsBuf[nOps] = batchSubOp{op: opReadThroughReason, record: &reasonRec, linkParent: linkReadToReason}
 		nOps++
 	}
+	if in.ReadTranslator != nil {
+		translatorRec = readTranslatorRecord{user: userID, text: *in.ReadTranslator}
+		opsBuf[nOps] = batchSubOp{op: opReadThroughTranslator, record: &translatorRec, linkParent: linkReadToTranslator}
+		nOps++
+	}
 	if err := s.putBatchForUser(userID, opsBuf[:nOps]); err != nil {
 		return model.UserBook{}, model.ReadThrough{}, err
 	}
@@ -484,6 +497,15 @@ type ReadReasonUpdate struct {
 	Text          string
 }
 
+// ReadTranslatorUpdate sets (or clears when Text is empty/whitespace-only) the
+// per-read translator for a ReadThrough inside CommitUserBookBundle. When
+// ReadThroughID == 0, it links intra-batch to an unambiguous ReadThrough in
+// the same bundle.
+type ReadTranslatorUpdate struct {
+	ReadThroughID uint32
+	Text          string
+}
+
 // ProgressNoteUpdate sets (or clears when Note is zero) the structured
 // ProgressNote for an existing ProgressLog inside CommitUserBookBundle.
 type ProgressNoteUpdate struct {
@@ -491,19 +513,20 @@ type ProgressNoteUpdate struct {
 	Note          model.ProgressNote
 }
 
-// UserBookBundle groups per-user book, text, read-through, DNF reason, and
-// progress note mutations to commit atomically in a single opBatch WAL frame.
+// UserBookBundle groups per-user book, text, read-through, DNF reason,
+// read translator, and progress note mutations to commit atomically in a single opBatch WAL frame.
 type UserBookBundle struct {
-	Books      []model.UserBook
-	Texts      []model.UserBookText
-	Reads      []model.ReadThrough
-	DNFReasons []ReadReasonUpdate
-	Notes      []ProgressNoteUpdate
+	Books           []model.UserBook
+	Texts           []model.UserBookText
+	Reads           []model.ReadThrough
+	DNFReasons      []ReadReasonUpdate
+	ReadTranslators []ReadTranslatorUpdate
+	Notes           []ProgressNoteUpdate
 }
 
 // OpCount returns the total number of WAL sub-operations represented by b.
 func (b UserBookBundle) OpCount() int {
-	return len(b.Books) + len(b.Texts) + len(b.Reads) + len(b.DNFReasons) + len(b.Notes)
+	return len(b.Books) + len(b.Texts) + len(b.Reads) + len(b.DNFReasons) + len(b.ReadTranslators) + len(b.Notes)
 }
 
 // UserBookBundleResult returns the persisted Books and Reads from
@@ -515,24 +538,24 @@ type UserBookBundleResult struct {
 }
 
 // CommitUserBookBundle atomically commits 1..ImportBatchMaxOps book, text,
-// read-through, DNF reason, and progress note updates for userID in a single
-// WAL frame (opBatch when total sub-ops > 1), single fsync, and single slot.mu
-// write lock hold. It enforces strict single-user ownership, ImportBatchMaxOps
+// read-through, DNF reason, read translator, and progress note updates for userID
+// in a single WAL frame (opBatch when total sub-ops > 1), single fsync, and single
+// slot.mu write lock hold. It enforces strict single-user ownership, ImportBatchMaxOps
 // (256), and ImportBatchMaxPayload (16 MiB) with all-or-nothing Phase 1
 // validation before Phase 2 mutation.
 //
 // Zero parent IDs link intra-batch only when unambiguous:
 //   - Texts/Reads with UserBookID == 0 link to the sole newly created book
 //     (ID == 0) in b.Books, or the sole book when len(b.Books) == 1.
-//   - DNFReasons with ReadThroughID == 0 link to the sole newly created read
-//     (ID == 0) in b.Reads, or the sole read when len(b.Reads) == 1.
+//   - DNFReasons/ReadTranslators with ReadThroughID == 0 link to the sole newly
+//     created read (ID == 0) in b.Reads, or the sole read when len(b.Reads) == 1.
 //   - Notes always require an existing ProgressLogID (> 0).
 func (s *Store) CommitUserBookBundle(userID uint32, b UserBookBundle) (UserBookBundleResult, error) {
 	if userID == 0 {
 		return UserBookBundleResult{}, ErrNotFound
 	}
 	totalOps := 0
-	for _, n := range [...]int{len(b.Books), len(b.Texts), len(b.Reads), len(b.DNFReasons), len(b.Notes)} {
+	for _, n := range [...]int{len(b.Books), len(b.Texts), len(b.Reads), len(b.DNFReasons), len(b.ReadTranslators), len(b.Notes)} {
 		if n > maxBatchOps-totalOps {
 			return UserBookBundleResult{}, ErrInvalid
 		}
@@ -543,11 +566,12 @@ func (s *Store) CommitUserBookBundle(userID uint32, b UserBookBundle) (UserBookB
 	}
 
 	var (
-		copiedBooks   []model.UserBook
-		copiedTexts   []bookTextRecord
-		copiedReads   []model.ReadThrough
-		copiedReasons []dnfReasonRecord
-		copiedNotes   []progressNoteRecord
+		copiedBooks       []model.UserBook
+		copiedTexts       []bookTextRecord
+		copiedReads       []model.ReadThrough
+		copiedReasons     []dnfReasonRecord
+		copiedTranslators []readTranslatorRecord
+		copiedNotes       []progressNoteRecord
 	)
 	if len(b.Books) > 0 {
 		copiedBooks = make([]model.UserBook, len(b.Books))
@@ -560,6 +584,9 @@ func (s *Store) CommitUserBookBundle(userID uint32, b UserBookBundle) (UserBookB
 	}
 	if len(b.DNFReasons) > 0 {
 		copiedReasons = make([]dnfReasonRecord, len(b.DNFReasons))
+	}
+	if len(b.ReadTranslators) > 0 {
+		copiedTranslators = make([]readTranslatorRecord, len(b.ReadTranslators))
 	}
 	if len(b.Notes) > 0 {
 		copiedNotes = make([]progressNoteRecord, len(b.Notes))
@@ -610,6 +637,16 @@ func (s *Store) CommitUserBookBundle(userID uint32, b UserBookBundle) (UserBookB
 		copiedReasons[i] = dnfReasonRecord{user: userID, id: dr.ReadThroughID, text: dr.Text}
 	}
 
+	for i, rt := range b.ReadTranslators {
+		if rt.ReadThroughID == 0 && !canLinkRead {
+			return UserBookBundleResult{}, ErrInvalid
+		}
+		if len(rt.Text) > model.MaxTranslatorBytes {
+			return UserBookBundleResult{}, ErrInvalid
+		}
+		copiedTranslators[i] = readTranslatorRecord{user: userID, id: rt.ReadThroughID, text: rt.Text}
+	}
+
 	for i, pn := range b.Notes {
 		if err := pn.Note.Validate(); err != nil {
 			return UserBookBundleResult{}, invalid(err)
@@ -650,7 +687,7 @@ func (s *Store) CommitUserBookBundle(userID uint32, b UserBookBundle) (UserBookB
 	}
 
 	// 3. Emit Reads; when there is a single newly created read, emit it last among
-	// Reads so flushGroupLocked's stagedRead points to it for zero-ID DNFReason links.
+	// Reads so flushGroupLocked's stagedRead points to it for zero-ID child links.
 	appendReadOp := func(i int) {
 		if copiedReads[i].UserBookID == 0 {
 			ops = append(ops, batchSubOp{
@@ -690,7 +727,20 @@ func (s *Store) CommitUserBookBundle(userID uint32, b UserBookBundle) (UserBookB
 		})
 	}
 
-	// 5. Emit ProgressNotes.
+	// 5. Emit ReadTranslators.
+	for i := range copiedTranslators {
+		link := linkNone
+		if copiedTranslators[i].id == 0 {
+			link = linkReadToTranslator
+		}
+		ops = append(ops, batchSubOp{
+			op:         opReadThroughTranslator,
+			record:     &copiedTranslators[i],
+			linkParent: link,
+		})
+	}
+
+	// 6. Emit ProgressNotes.
 	for i := range copiedNotes {
 		ops = append(ops, batchSubOp{
 			op:         opProgressNote,
@@ -757,7 +807,8 @@ func EstimateImportBatchWALBytes(in ImportBatchCommit) uint64 {
 			size += 1 + binary.MaxVarintLen64 + 32 +
 				uint64(len(g.Text.ReviewText)) + 1 + binary.MaxVarintLen64 +
 				uint64(len(g.Text.PrivateNotes)) + 1 + binary.MaxVarintLen64 +
-				uint64(len(g.Text.ContentWarningNote)) + 1 + binary.MaxVarintLen64
+				uint64(len(g.Text.ContentWarningNote)) + 1 + binary.MaxVarintLen64 +
+				uint64(len(g.Text.Translator)) + 1 + binary.MaxVarintLen64
 		}
 		for _, rd := range g.Reads {
 			// ReadThrough scalar fields plus optional Reflection string TLV.

@@ -58,13 +58,33 @@ func refParseSeriesNumber(pos string) (float64, bool) {
 	return val, true
 }
 
+func refMatchesGenreTheme(mask, include, exclude model.GenreThemeMask) bool {
+	if exclude != 0 && mask&exclude != 0 {
+		return false
+	}
+	if include != 0 {
+		for _, grp := range [...]model.GenreThemeMask{model.KindMask, model.GenreMask, model.SubjectMask, model.FormMask} {
+			if inc := include & grp; inc != 0 && mask&inc == 0 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func refListBooks(t *testing.T, st *store.Store, userID uint32, f service.BooksFilter) (service.BooksPage, error) {
 	t.Helper()
-	if f.ShelfSlot < -1 || f.ShelfSlot >= 64 || !f.Format.Valid() || !f.Mood.Valid() || !f.Pace.Valid() || !f.Focus.Valid() || !f.GenreTheme.Valid() ||
+	if f.ShelfSlot < -1 || f.ShelfSlot >= 64 || !f.Format.Valid() ||
+		!f.GenreThemeInclude.Valid() || !f.GenreThemeExclude.Valid() ||
+		!model.ValidProfileInclude(f.ProfileInclude) || !model.ValidProfileExclude(f.ProfileExclude) ||
+		!f.ToneInclude.ValidFilter() || !f.ToneExclude.ValidFilter() ||
+		!model.ValidTaxonomyFlags(f.TaxonomyFlags) || !f.AbridgedFilter.Valid() ||
 		f.Offset < 0 || f.Limit < 0 || f.YearFinished < 0 || f.YearFinished > 9999 ||
 		!f.MinRating.Valid() || !f.MaxRating.Valid() || (f.MaxRating != 0 && f.MinRating > f.MaxRating) ||
 		(f.MinPages > 0 && f.MaxPages > 0 && f.MinPages > f.MaxPages) ||
+		(f.MinAudioSeconds > 0 && f.MaxAudioSeconds > 0 && f.MinAudioSeconds > f.MaxAudioSeconds) ||
 		(f.MinPubYear != 0 && f.MaxPubYear != 0 && f.MinPubYear > f.MaxPubYear) ||
+		len(f.Language) > 32 ||
 		(f.Status != nil && !f.Status.Valid()) {
 		return service.BooksPage{}, service.ErrInvalid
 	}
@@ -144,22 +164,29 @@ func refListBooks(t *testing.T, st *store.Store, userID uint32, f service.BooksF
 			dispTitle = service.DisplayTitleForWork(work.Title, edition, eds)
 		}
 		row := service.BookSummary{
-			Work:           work,
-			Edition:        edition,
-			DisplayTitle:   dispTitle,
-			CoverEditionID: coverEdID,
-			CoverSHA256:    coverSHA,
-			UserBook:       b,
-			EffectiveMoods: model.EffectiveMoods(work.Moods, b),
-			EffectivePace:  model.EffectivePace(work.Pace, b),
-			EffectiveFocus: model.EffectiveFocus(work.Focus, b),
+			Work:             work,
+			Edition:          edition,
+			DisplayTitle:     dispTitle,
+			CoverEditionID:   coverEdID,
+			CoverSHA256:      coverSHA,
+			UserBook:         b,
+			EffectiveProfile: model.EffectiveProfile(work.ReadingProfile, b),
+			EffectiveTone:    model.EffectiveTone(work.ToneMask, b),
 		}
 		if (f.Format != 0 && row.Edition.Format != f.Format) ||
+			(f.AbridgedFilter != model.AbridgedFilterAny && !f.AbridgedFilter.Matches(row.Edition.Abridged)) ||
+			(strings.TrimSpace(f.Language) != "" && (row.Edition.ID == 0 || !strings.EqualFold(row.Edition.Language, strings.TrimSpace(f.Language)))) ||
+			(f.MinAudioSeconds > 0 && row.Edition.AudioSeconds < f.MinAudioSeconds) ||
+			(f.MaxAudioSeconds > 0 && (row.Edition.AudioSeconds == 0 || row.Edition.AudioSeconds > f.MaxAudioSeconds)) ||
 			(f.ShelfSlot != -1 && row.UserBook.Shelves&(uint64(1)<<f.ShelfSlot) == 0) ||
-			!row.EffectiveMoods.Has(f.Mood) ||
-			(f.Pace != 0 && row.EffectivePace != f.Pace) ||
-			(f.Focus != 0 && row.EffectiveFocus != f.Focus) ||
-			!row.Work.GenreThemes.Has(f.GenreTheme) {
+			!refMatchesGenreTheme(row.Work.GenreThemes, f.GenreThemeInclude, f.GenreThemeExclude) ||
+			!model.MatchesProfileFilter(row.EffectiveProfile, f.ProfileInclude, f.ProfileExclude) ||
+			(f.ToneExclude != 0 && row.EffectiveTone&f.ToneExclude != 0) ||
+			(f.ToneInclude != 0 && row.EffectiveTone&f.ToneInclude == 0) ||
+			(f.TaxonomyFlags&model.TaxonomyFlagUnclassifiedOnly != 0 && (row.Work.ReadingProfile != 0 || row.Work.ToneMask != 0 || row.Work.GenreThemes != 0)) ||
+			(f.TaxonomyFlags&model.TaxonomyFlagUnknownTone != 0 && row.EffectiveTone != 0) ||
+			(f.TaxonomyFlags&model.TaxonomyFlagUnknownGenre != 0 && row.Work.GenreThemes&(model.GenreMask|model.SubjectMask|model.FormMask) != 0) ||
+			(f.TaxonomyFlags&model.TaxonomyFlagUnknownKind != 0 && row.Work.GenreThemes&model.KindMask != 0) {
 			continue
 		}
 		if f.MinPages > 0 || f.MaxPages > 0 {
@@ -174,14 +201,8 @@ func refListBooks(t *testing.T, st *store.Store, userID uint32, f service.BooksF
 				continue
 			}
 		}
-		if f.MinPubYear != 0 || f.MaxPubYear != 0 {
-			pubYear := row.Work.Year
-			if pubYear == 0 {
-				pubYear = row.Edition.PublishYear
-			}
-			if pubYear == 0 || (f.MinPubYear != 0 && pubYear < f.MinPubYear) || (f.MaxPubYear != 0 && pubYear > f.MaxPubYear) {
-				continue
-			}
+		if (f.MinPubYear != 0 || f.MaxPubYear != 0) && !model.MatchesYearRange(row.Work.Year, f.MinPubYear, f.MaxPubYear) {
+			continue
 		}
 		if authorFilter != "" && !slices.ContainsFunc(row.Work.Authors, func(a string) bool {
 			return strings.Contains(strings.ToLower(a), authorFilter)
@@ -320,13 +341,13 @@ func refSimilarWorks(st *store.Store, workID uint32, limit int) []service.Simila
 				continue
 			}
 			seen[candidate.ID] = true
-			score := 4*bits.OnesCount64(uint64(work.Moods&candidate.Moods)) +
-				3*bits.OnesCount64(uint64(work.GenreThemes&candidate.GenreThemes))
-			if work.Pace != model.PaceUnknown && work.Pace == candidate.Pace {
-				score += 2
-			}
-			if work.Focus != model.FocusUnknown && work.Focus == candidate.Focus {
-				score += 2
+			score := 4*bits.OnesCount8(uint8(work.ToneMask&candidate.ToneMask)) +
+				3*bits.OnesCount32(uint32(work.GenreThemes&candidate.GenreThemes))
+			for a := range model.ProfileAxis(4) {
+				bv := work.ReadingProfile.Axis(a)
+				if (bv == model.AxisExtremeA || bv == model.AxisExtremeB) && bv == candidate.ReadingProfile.Axis(a) {
+					score += 2
+				}
 			}
 			if slices.ContainsFunc(candidate.Authors, func(author string) bool {
 				return slices.ContainsFunc(work.Authors, func(original string) bool { return strings.EqualFold(author, original) })
@@ -367,43 +388,45 @@ func seedParityStore(t *testing.T) paritySeed {
 	sh1 := check(s.CreateShelf(user.ID, "Re-reads"))(t)
 
 	type spec struct {
-		key, title    string
-		authors       []string
-		year          int16
-		medianPages   uint32
-		moods         model.MoodMask
-		genres        model.GenreThemeMask
-		pace          model.Pace
-		focus         model.Focus
-		hasEdition    bool
-		edTitle       string
-		edFormat      model.Format
-		edPages       uint32
-		edYear        int16
-		seriesName    string
-		seriesPos     string
-		subjects      []string
-		status        model.Status
-		rating        model.Rating
-		shelves       uint64
-		owned         model.OwnedFormats
-		addedAt       int64
-		updatedAt     int64
-		moodOverride  bool
-		moodMask      model.MoodMask
-		paceOverride  bool
-		paceVal       model.Pace
-		focusOverride bool
-		focusVal      model.Focus
-		reads         []model.ReadThrough
+		key, title   string
+		authors      []string
+		year         int16
+		medianPages  uint32
+		profile      model.ReadingProfile
+		tones        model.ToneMask
+		genres       model.GenreThemeMask
+		hasEdition   bool
+		edTitle      string
+		edFormat     model.Format
+		edPages      uint32
+		edYear       int16
+		edLang       string
+		edAudio      uint32
+		edAbridged   model.AbridgedState
+		seriesName   string
+		seriesPos    string
+		subjects     []string
+		status       model.Status
+		rating       model.Rating
+		shelves      uint64
+		owned        model.OwnedFormats
+		addedAt      int64
+		updatedAt    int64
+		profMask     uint8
+		profOverride model.ReadingProfile
+		toneOver     bool
+		toneOverride model.ToneMask
+		reads        []model.ReadThrough
 	}
 
 	specs := []spec{
 		{
 			key: "w1", title: "Alpha Odyssey", authors: []string{"Ada Lovelace", "J. R. R. Tolkien"},
-			year: 1954, medianPages: 320, moods: model.MoodAdventurous | model.MoodDark,
-			genres: model.GenreFantasy | model.GenreClassics, pace: model.PaceMedium, focus: model.FocusPlot,
-			hasEdition: true, edTitle: "Alpha Deluxe Edition", edFormat: model.FormatHardcover, edPages: 410, edYear: 2020,
+			year: 1954, medianPages: 320,
+			profile:    model.DemandAccessible | model.PacePropulsive | model.ContinuityCumulative,
+			tones:      model.ToneAtmospheric | model.ToneTense,
+			genres:     model.GenreFiction | model.GenreFantasy,
+			hasEdition: true, edTitle: "Alpha Deluxe Edition", edFormat: model.FormatHardcover, edPages: 410, edYear: 2020, edLang: "eng", edAbridged: model.AbridgedUnabridged,
 			seriesName: "Chronicles of Alpha", seriesPos: "#1",
 			subjects: []string{"adventure", "magic rings", "quest"},
 			status:   model.StatusFinished, rating: 18, shelves: uint64(1) << sh0.Slot, owned: model.OwnHardcover,
@@ -415,17 +438,19 @@ func seedParityStore(t *testing.T) paritySeed {
 		},
 		{
 			key: "w2", title: "alpha odyssey", authors: []string{"ada lovelace"},
-			year: 1955, medianPages: 250, moods: model.MoodHopeful | model.MoodAdventurous,
-			genres: model.GenreFantasy, pace: model.PaceFast, focus: model.FocusCharacter,
-			hasEdition: true, edTitle: "Pocket Alpha", edFormat: model.FormatPaperback, edPages: 0, edYear: 1980,
+			year: 1955, medianPages: 250,
+			profile:    model.DemandAccessible | model.PacePropulsive,
+			tones:      model.ToneHopeful,
+			genres:     model.GenreFiction | model.GenreFantasy,
+			hasEdition: true, edTitle: "Pocket Alpha", edFormat: model.FormatPaperback, edPages: 0, edYear: 1980, edLang: "eng",
 			seriesName: "Chronicles of Alpha", seriesPos: "#1.5",
 			subjects: []string{"adventure", "magic", "journey"},
 			status:   model.StatusFinished, rating: 18, shelves: uint64(1)<<sh0.Slot | uint64(1)<<sh1.Slot, owned: model.OwnPaperback,
 			addedAt: 1000, updatedAt: 4000,
-			// Override moods/pace/focus away from work defaults.
-			moodOverride: true, moodMask: model.MoodDark | model.MoodSad,
-			paceOverride: true, paceVal: model.PaceSlow,
-			focusOverride: true, focusVal: model.FocusBalanced,
+			// Override profile & tone away from work defaults.
+			profMask:     model.ProfileOverridePace | model.ProfileOverrideEmotionalWeight,
+			profOverride: model.PaceUnhurried | model.EmotionalWeightHeavy,
+			toneOver:     true, toneOverride: model.ToneReflective | model.ToneAtmospheric,
 			reads: []model.ReadThrough{
 				{Outcome: model.OutcomeFinished, StartedDate: 20230501, EndedDate: 20230510},
 				{Outcome: model.OutcomeDNF, StartedDate: 20240601, EndedDate: 20240605},
@@ -433,9 +458,11 @@ func seedParityStore(t *testing.T) paritySeed {
 		},
 		{
 			key: "w3", title: "Beta İnterlude", authors: []string{"İstanbul Writer", "Émile Zola"},
-			year: 1901, medianPages: 0, moods: model.MoodAtmospheric | model.MoodReflective,
-			genres: model.GenreLiterary | model.GenreClassics, pace: model.PaceSlow, focus: model.FocusCharacter,
-			hasEdition: true, edTitle: "Édition Spéciale", edFormat: model.FormatEbook, edPages: 180, edYear: 2015,
+			year: 1901, medianPages: 0,
+			profile:    model.DemandDemanding | model.PaceUnhurried,
+			tones:      model.ToneAtmospheric | model.ToneReflective,
+			genres:     model.GenreFiction | model.GenreLiterary,
+			hasEdition: true, edTitle: "Édition Spéciale", edFormat: model.FormatEbook, edPages: 180, edYear: 2015, edLang: "fre",
 			seriesName: "Chronicles of Alpha", seriesPos: "1a",
 			subjects: []string{"paris", "society", "dramatic"},
 			status:   model.StatusReading, rating: 16, shelves: uint64(1) << sh1.Slot, owned: model.OwnEbook,
@@ -446,9 +473,11 @@ func seedParityStore(t *testing.T) paritySeed {
 		},
 		{
 			key: "w4", title: "الإمبراطورية القديمة", authors: []string{"نجيب محفوظ"},
-			year: -450, medianPages: 500, moods: model.MoodDark | model.MoodInformative,
-			genres: model.GenreHistory | model.GenreClassics, pace: model.PaceMedium, focus: model.FocusPlot,
-			hasEdition: true, edTitle: "Cairo Edition", edFormat: model.FormatAudiobook, edPages: 520, edYear: 2010,
+			year: -450, medianPages: 500,
+			profile:    model.DemandDemanding | model.ContinuityDipIn,
+			tones:      model.ToneReflective,
+			genres:     model.GenreNonfiction | model.GenreHistory,
+			hasEdition: true, edTitle: "Cairo Edition", edFormat: model.FormatAudiobook, edPages: 520, edYear: 2010, edLang: "ara", edAudio: 18000, edAbridged: model.AbridgedYes,
 			seriesName: "Chronicles of Alpha", seriesPos: "2",
 			subjects: []string{"ancient empire", "history", "cairo"},
 			status:   model.StatusFinished, rating: 20, shelves: uint64(1) << sh0.Slot, owned: model.OwnAudiobook,
@@ -459,9 +488,11 @@ func seedParityStore(t *testing.T) paritySeed {
 		},
 		{
 			key: "w5", title: "銀河鉄道の夜", authors: []string{"宮沢賢治"},
-			year: 0, medianPages: 0, moods: model.MoodSad | model.MoodAtmospheric,
-			genres: model.GenreSciFi | model.GenreLiterary, pace: model.PaceUnknown, focus: model.FocusUnknown,
-			hasEdition: true, edTitle: "Night Train", edFormat: model.FormatPrint, edPages: 120, edYear: 1934,
+			year: 0, medianPages: 0,
+			profile:    0,
+			tones:      model.ToneAtmospheric,
+			genres:     model.GenreFiction | model.GenreSciFi | model.GenreLiterary,
+			hasEdition: true, edTitle: "Night Train", edFormat: model.FormatPrint, edPages: 120, edYear: 1934, edLang: "jpn",
 			seriesName: "Chronicles of Alpha", seriesPos: "",
 			subjects: []string{"stars", "railway", "adventure"},
 			status:   model.StatusPaused, rating: 0, shelves: 0, owned: 0,
@@ -469,8 +500,10 @@ func seedParityStore(t *testing.T) paritySeed {
 		},
 		{
 			key: "w6", title: "Gamma Without Edition", authors: []string{"Ada Lovelace"},
-			year: 2005, medianPages: 300, moods: model.MoodDark | model.MoodTense,
-			genres: model.GenreMystery | model.GenreThriller, pace: model.PaceFast, focus: model.FocusPlot,
+			year: 2005, medianPages: 300,
+			profile:    model.PacePropulsive,
+			tones:      model.ToneTense,
+			genres:     model.GenreFiction | model.GenreMystery | model.GenreThriller,
 			hasEdition: false,
 			seriesName: "Chronicles of Alpha", seriesPos: "unnumbered",
 			subjects: []string{"mystery", "detective", "alpha"},
@@ -479,9 +512,11 @@ func seedParityStore(t *testing.T) paritySeed {
 		},
 		{
 			key: "w7", title: "Delta Chronicle", authors: []string{"ADA LOVELACE", "José Saramago"},
-			year: 2005, medianPages: 450, moods: model.MoodDark | model.MoodMysterious,
-			genres: model.GenreFantasy | model.GenreMystery, pace: model.PaceMedium, focus: model.FocusPlot,
-			hasEdition: true, edTitle: "Delta Omnibus", edFormat: model.FormatHardcover, edPages: 460, edYear: 2006,
+			year: 2005, medianPages: 450,
+			profile:    model.ContinuityNeither,
+			tones:      model.ToneAtmospheric,
+			genres:     model.GenreFiction | model.GenreFantasy | model.GenreMystery,
+			hasEdition: true, edTitle: "Delta Omnibus", edFormat: model.FormatHardcover, edPages: 460, edYear: 2006, edLang: "eng",
 			seriesName: "Chronicles of Alpha", seriesPos: "",
 			subjects: []string{"mystery", "magic", "chronicle"},
 			status:   model.StatusFinished, rating: 14, shelves: uint64(1) << sh0.Slot, owned: model.OwnPrint,
@@ -492,8 +527,10 @@ func seedParityStore(t *testing.T) paritySeed {
 		},
 		{
 			key: "w8", title: "Zero Page Mystery", authors: []string{"Unknown Scribe"},
-			year: 0, medianPages: 0, moods: model.MoodFunny | model.MoodLighthearted,
-			genres: model.GenreHumor, pace: model.PaceFast, focus: model.FocusBalanced,
+			year: 0, medianPages: 0,
+			profile:    0,
+			tones:      0,
+			genres:     0,
 			hasEdition: true, edTitle: "Special Mystery", edFormat: model.FormatEbook, edPages: 0, edYear: 0,
 			seriesName: "Other Series", seriesPos: "#3",
 			subjects: []string{"comedy", "satire"},
@@ -505,9 +542,11 @@ func seedParityStore(t *testing.T) paritySeed {
 		},
 		{
 			key: "w9", title: "Zeta Starlight", authors: []string{"R. K. Starr"},
-			year: -100, medianPages: 210, moods: model.MoodReflective | model.MoodHopeful,
-			genres: model.GenrePoetry, pace: model.PaceSlow, focus: model.FocusCharacter,
-			hasEdition: true, edTitle: "Zeta Hardcover", edFormat: model.FormatHardcover, edPages: 210, edYear: 1999,
+			year: -100, medianPages: 210,
+			profile:    model.PaceUnhurried | model.EmotionalWeightGentle,
+			tones:      model.ToneReflective | model.ToneHopeful,
+			genres:     model.GenrePoetry,
+			hasEdition: true, edTitle: "Zeta Hardcover", edFormat: model.FormatHardcover, edPages: 210, edYear: 1999, edLang: "eng",
 			seriesName: "Chronicles of Alpha", seriesPos: "1; 3",
 			subjects: []string{"stars", "night", "poetry"},
 			status:   model.StatusFinished, rating: 16, shelves: uint64(1) << sh1.Slot, owned: model.OwnHardcover,
@@ -518,9 +557,11 @@ func seedParityStore(t *testing.T) paritySeed {
 		},
 		{
 			key: "w10", title: "Résumé of Shadows", authors: []string{"ÉMILE ZOLA"},
-			year: 1885, medianPages: 600, moods: model.MoodDark | model.MoodEmotional,
-			genres: model.GenreClassics | model.GenreDrama, pace: model.PaceSlow, focus: model.FocusCharacter,
-			hasEdition: true, edTitle: "Shadows Pocket", edFormat: model.FormatPaperback, edPages: 612, edYear: 1975,
+			year: 1885, medianPages: 600,
+			profile:    model.DemandDemanding | model.EmotionalWeightHeavy,
+			tones:      model.ToneWitty,
+			genres:     model.GenreFiction | model.GenreDrama,
+			hasEdition: true, edTitle: "Shadows Pocket", edFormat: model.FormatPaperback, edPages: 612, edYear: 1975, edLang: "fre",
 			subjects: []string{"paris", "shadows", "dramatic"},
 			status:   model.StatusTBR, rating: 0, shelves: uint64(1) << sh0.Slot, owned: model.OwnPaperback,
 			addedAt: 2500, updatedAt: 2500,
@@ -532,7 +573,7 @@ func seedParityStore(t *testing.T) paritySeed {
 		w := check(st.PutWork(model.Work{
 			Key: sp.key, Title: sp.title, Authors: sp.authors,
 			Year: sp.year, MedianPages: sp.medianPages,
-			Moods: sp.moods, GenreThemes: sp.genres, Pace: sp.pace, Focus: sp.focus,
+			ReadingProfile: sp.profile, ToneMask: sp.tones, GenreThemes: sp.genres,
 		}))(t)
 		workIDs = append(workIDs, w.ID)
 		if sp.seriesName != "" || len(sp.subjects) > 0 {
@@ -545,6 +586,7 @@ func seedParityStore(t *testing.T) paritySeed {
 			ed := check(st.PutEdition(model.Edition{
 				WorkID: w.ID, Title: sp.edTitle, Format: sp.edFormat,
 				PageCount: sp.edPages, PublishYear: sp.edYear,
+				Language: sp.edLang, AudioSeconds: sp.edAudio, Abridged: sp.edAbridged,
 			}))(t)
 			edID = ed.ID
 		}
@@ -552,9 +594,8 @@ func seedParityStore(t *testing.T) paritySeed {
 			UserID: user.ID, WorkID: w.ID, EditionID: edID,
 			Status: sp.status, Rating: sp.rating, Shelves: sp.shelves, OwnedFormats: sp.owned,
 			AddedAt: sp.addedAt, UpdatedAt: sp.updatedAt,
-			MoodsOverridden: sp.moodOverride, MoodOverrides: sp.moodMask,
-			PaceOverridden: sp.paceOverride, PaceOverride: sp.paceVal,
-			FocusOverridden: sp.focusOverride, FocusOverride: sp.focusVal,
+			ProfileOverrideMask: sp.profMask, ProfileOverride: sp.profOverride,
+			ToneOverridden: sp.toneOver, ToneOverride: sp.toneOverride,
 		}))(t)
 		for _, r := range sp.reads {
 			r.UserID = user.ID
@@ -568,10 +609,11 @@ func seedParityStore(t *testing.T) paritySeed {
 	// Extra catalog works for SimilarWorks density (> 32 matches on shared tokens).
 	for i := range 45 {
 		w := check(st.PutWork(model.Work{
-			Key:     fmt.Sprintf("extra-%d", i),
-			Title:   fmt.Sprintf("Alpha Adventure %d", i),
-			Authors: []string{"Ada Lovelace", fmt.Sprintf("Coauthor %d", i)},
-			Moods:   model.MoodMask(1 << uint(i%6)),
+			Key:            fmt.Sprintf("extra-%d", i),
+			Title:          fmt.Sprintf("Alpha Adventure %d", i),
+			Authors:        []string{"Ada Lovelace", fmt.Sprintf("Coauthor %d", i)},
+			ReadingProfile: model.ReadingProfile(i % 16),
+			ToneMask:       model.ToneMask(1 << uint(i%5)),
 			GenreThemes: func() model.GenreThemeMask {
 				var g model.GenreThemeMask
 				if i%2 == 0 {
@@ -582,8 +624,6 @@ func seedParityStore(t *testing.T) paritySeed {
 				}
 				return g
 			}(),
-			Pace:  model.Pace(i % 4),
-			Focus: model.Focus(i % 4),
 		}))(t)
 		workIDs = append(workIDs, w.ID)
 	}
@@ -621,11 +661,17 @@ func TestListBooksParityExhaustive(t *testing.T) {
 		{ShelfSlot: -1, MinRating: 12, MaxRating: 18},
 		{ShelfSlot: -1, Format: model.FormatHardcover},
 		{ShelfSlot: -1, Format: model.FormatEbook},
-		{ShelfSlot: -1, Mood: model.MoodDark},
-		{ShelfSlot: -1, Mood: model.MoodSad},
-		{ShelfSlot: -1, Pace: model.PaceSlow},
-		{ShelfSlot: -1, Focus: model.FocusBalanced},
-		{ShelfSlot: -1, GenreTheme: model.GenreClassics},
+		{ShelfSlot: -1, ToneInclude: model.ToneAtmospheric},
+		{ShelfSlot: -1, ToneExclude: model.ToneTense},
+		{ShelfSlot: -1, ProfileInclude: model.ProfileFilterPaceUnhurried},
+		{ShelfSlot: -1, ProfileExclude: model.ProfileFilterEmotionalWeightHeavy},
+		{ShelfSlot: -1, GenreThemeInclude: model.GenreFiction | model.GenreFantasy | model.GenreMystery},
+		{ShelfSlot: -1, GenreThemeExclude: model.GenreHistory},
+		{ShelfSlot: -1, TaxonomyFlags: model.TaxonomyFlagUnclassifiedOnly},
+		{ShelfSlot: -1, TaxonomyFlags: model.TaxonomyFlagUnknownKind},
+		{ShelfSlot: -1, Language: "ENG"},
+		{ShelfSlot: -1, AbridgedFilter: model.AbridgedFilterUnknown},
+		{ShelfSlot: -1, MinAudioSeconds: 3600, MaxAudioSeconds: 36000},
 		{ShelfSlot: -1, MinPages: 200, MaxPages: 460},
 		{ShelfSlot: -1, MaxPages: 250},
 		{ShelfSlot: -1, MinPubYear: -500, MaxPubYear: 1955},
@@ -647,7 +693,7 @@ func TestListBooksParityExhaustive(t *testing.T) {
 		{ShelfSlot: -1, YearFinished: 2024},
 		{ShelfSlot: -1, YearFinished: 2022},
 		{ShelfSlot: -1, YearFinished: 1999},
-		{ShelfSlot: -1, Mood: model.MoodDark, Series: "alpha", Author: "ada"},
+		{ShelfSlot: -1, ToneInclude: model.ToneAtmospheric, Series: "alpha", Author: "ada"},
 		{ShelfSlot: -1, MinPages: 100, MaxPages: 500, MinPubYear: -200, MaxPubYear: 2020, Query: "alpha"},
 	}
 
@@ -703,10 +749,16 @@ func TestListBooksParityExhaustive(t *testing.T) {
 		{ShelfSlot: -2},
 		{ShelfSlot: 64},
 		{ShelfSlot: -1, Format: 99},
-		{ShelfSlot: -1, Mood: 1 << 30},
-		{ShelfSlot: -1, Pace: 99},
-		{ShelfSlot: -1, Focus: 99},
-		{ShelfSlot: -1, GenreTheme: 1 << 60},
+		{ShelfSlot: -1, ToneInclude: 1 << 6},
+		{ShelfSlot: -1, ToneExclude: 1 << 6},
+		{ShelfSlot: -1, ProfileInclude: 1 << 12},
+		{ShelfSlot: -1, ProfileExclude: model.ProfileFilterDemandUnknown},
+		{ShelfSlot: -1, GenreThemeInclude: 1 << 28},
+		{ShelfSlot: -1, GenreThemeExclude: 1 << 28},
+		{ShelfSlot: -1, TaxonomyFlags: 0x10},
+		{ShelfSlot: -1, AbridgedFilter: 9},
+		{ShelfSlot: -1, MinAudioSeconds: 500, MaxAudioSeconds: 100},
+		{ShelfSlot: -1, Language: strings.Repeat("e", 33)},
 		{ShelfSlot: -1, Offset: -1},
 		{ShelfSlot: -1, Limit: -1},
 		{ShelfSlot: -1, YearFinished: -1},

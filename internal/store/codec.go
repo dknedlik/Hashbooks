@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math/bits"
+	"strings"
 
 	"hashbooks/internal/model"
 )
@@ -50,6 +51,9 @@ const (
 	opDeleteShareLink    // 33: WAL-only
 	opEraseUser          // 34: WAL-only single atomic erasure frame
 
+	// Discovery/taxonomy extensions (35+).
+	opReadThroughTranslator // 35: WAL + PZU1 section 11 (sparse per-read translator)
+
 	maxPayload = 16 << 20
 	// maxBatchOps bounds the sub-operation count in a single WAL opBatch frame.
 	// Compatibility note (H3): readers at this version accept older WALs whose
@@ -83,16 +87,18 @@ type codec struct {
 	bad      bool
 }
 
+var _ [35]byte = [opReadThroughTranslator]byte{}
+
 func validOp(op byte) bool {
 	return (op >= opWork && op <= opSmartShelfSeq && op != recCounts) ||
 		op == opBatch ||
-		(op >= opDeleteAuthIdentity && op <= opEraseUser)
+		(op >= opDeleteAuthIdentity && op <= opReadThroughTranslator)
 }
 
 func validBatchSubOp(op byte) bool {
 	switch op {
 	case opBook, opRead, opLog,
-		opUserBookText, opReadThroughReason, opProgressNote,
+		opUserBookText, opReadThroughReason, opReadThroughTranslator, opProgressNote,
 		opUserShelf, opDeleteUserShelf,
 		opSmartShelf, opDeleteSmartShelf, opSmartShelfSeq,
 		opImportJob, opImportRow:
@@ -177,6 +183,8 @@ func decodeBatchSubRecord(op byte, payload []byte) (any, uint32, error) {
 		rec = new(bookTextRecord)
 	case opReadThroughReason:
 		rec = new(dnfReasonRecord)
+	case opReadThroughTranslator:
+		rec = new(readTranslatorRecord)
 	case opProgressNote:
 		rec = new(progressNoteRecord)
 	case opUserShelf, opDeleteUserShelf:
@@ -244,9 +252,17 @@ func (c *codec) record(record any) {
 	case *userErase:
 		c.fieldsUnique(&v.user, &v.at)
 	case *bookTextRecord:
-		c.fields(&v.user, &v.UserBookID, &v.ReviewText, &v.PrivateNotes, &v.ContentWarningNote)
+		c.fields(&v.user, &v.UserBookID, &v.ReviewText, &v.PrivateNotes, &v.ContentWarningNote, &v.Translator)
+		if c.decoding && len(v.Translator) > model.MaxTranslatorBytes {
+			c.bad = true
+		}
 	case *dnfReasonRecord:
 		c.fields(&v.user, &v.id, &v.text)
+	case *readTranslatorRecord:
+		c.fields(&v.user, &v.id, &v.text)
+		if c.decoding && len(v.text) > model.MaxTranslatorBytes {
+			c.bad = true
+		}
 	case *progressNoteRecord:
 		c.fields(&v.user, &v.id, &v.note.Text, (*uint8)(&v.note.Kind), &v.note.Location, (*uint8)(&v.note.AnchorUnit))
 		if c.decoding && v.note.Validate() != nil {
@@ -255,22 +271,14 @@ func (c *codec) record(record any) {
 	case *shelfRecord:
 		c.fields(&v.user, &v.Slot, &v.Name)
 	case *smartShelfRecord:
-		s := &v.shelf
-		c.fields(&v.user, &s.ID, &s.Name, &s.HasStatus, (*uint8)(&s.Status), &s.ShelfSlot,
-			(*uint8)(&s.Format), &s.YearFinished, (*uint64)(&s.Mood), (*uint8)(&s.Pace), (*uint8)(&s.Focus),
-			(*uint64)(&s.GenreTheme), (*uint8)(&s.MinRating), (*uint8)(&s.MaxRating), &s.OwnedOnly,
-			&s.MinPages, &s.MaxPages, &s.MinPubYear, &s.MaxPubYear, &s.Author, &s.Series, &s.Query, &s.Sort,
-			&s.FavoriteOnly, &s.Contributor, (*uint8)(&s.DNFKind), (*uint8)(&s.Abridged), &s.HasNotes, &s.HasQuote)
-		if c.decoding && (!s.DNFKind.Valid() || !s.Abridged.Valid() || len(s.Contributor) > 128) {
-			c.bad = true
-		}
+		c.smartShelf(&v.user, &v.shelf, false)
 	case *smartShelfDelete:
 		c.fields(&v.user, &v.id)
 	case *smartShelfSeq:
 		c.fields(&v.user, &v.next)
 	case *model.ImportJob:
 		c.fields(&v.ID, &v.UserID, (*uint8)(&v.Source), (*uint8)(&v.Status), &v.TotalRows, &v.MatchedRows,
-			&v.NeedsReviewRows, &v.SkippedRows, &v.ErrorText, &v.CreatedAt, &v.CompletedAt)
+			&v.NeedsReviewRows, &v.SkippedRows, &v.ErrorText, &v.CreatedAt, &v.CompletedAt, &v.SkippedLegacyCols)
 	case *model.ImportRow:
 		c.fields(&v.JobID, &v.RowIndex, &v.UserID, (*uint8)(&v.Status), &v.RawTitle, &v.RawAuthor, &v.RawISBN,
 			&v.RawFormat, &v.RawStatus, &v.RawJSON, &v.ResolvedWorkID, &v.ResolvedEditionID)
@@ -303,7 +311,114 @@ func (c *codec) record(record any) {
 // The argument position is the persisted tag (starting at 1). Append new
 // fields at the end and reserve removed positions with nil.
 func (c *codec) work(v *model.Work) {
-	c.fields(&v.ID, &v.Key, &v.Title, &v.Authors, &v.Year, (*uint64)(&v.Moods), (*uint8)(&v.Pace), (*uint64)(&v.GenreThemes), (*uint8)(&v.Focus), &v.MedianPages, &v.SeedPopularity)
+	c.fields(
+		&v.ID, &v.Key, &v.Title, &v.Authors, &v.Year,
+		nil, nil, nil, nil, // Retired tags 6..9 (Moods, Pace, GenreThemes u64, Focus)
+		&v.MedianPages, &v.SeedPopularity,
+		(*uint8)(&v.ReadingProfile), (*uint8)(&v.ToneMask), (*uint32)(&v.GenreThemes), &v.MergedOLKeys,
+	)
+}
+
+func uvarintLen(u uint64) uint64 {
+	return uint64(max(1, (bits.Len64(u)+6)/7))
+}
+
+func tlvUint64Len(u uint64) uint64 {
+	if u == 0 {
+		return 0
+	}
+	return 2 + uvarintLen(u)
+}
+
+func tlvInt64Len(i int64) uint64 {
+	if i == 0 {
+		return 0
+	}
+	ux := uint64(i) << 1
+	if i < 0 {
+		ux = ^ux
+	}
+	return 2 + uvarintLen(ux)
+}
+
+func tlvStringLen(n uint64) uint64 {
+	if n == 0 {
+		return 0
+	}
+	return 1 + uvarintLen(n) + n
+}
+
+func tlvStringSliceLen(ss []string) uint64 {
+	if ss == nil {
+		return 0
+	}
+	var payload uint64
+	for _, s := range ss {
+		n := uint64(len(s))
+		payload += uvarintLen(n) + n
+	}
+	return 1 + uvarintLen(payload) + payload
+}
+
+// encodedMaterializedWorkSize computes the exact TLV payload size of the complete
+// model.Work that snapshot compaction will materialize via s.getWork after w is
+// applied (including preserved aliases when updating with w.MergedOLKeys == nil).
+func (s *Store) encodedMaterializedWorkSize(w *model.Work, updating bool) uint64 {
+	total := tlvUint64Len(uint64(w.ID)) +
+		tlvStringLen(uint64(len(w.Key))) +
+		tlvStringLen(uint64(len(w.Title))) +
+		tlvStringSliceLen(w.Authors) +
+		tlvInt64Len(int64(w.Year)) +
+		tlvUint64Len(uint64(w.MedianPages)) +
+		tlvUint64Len(uint64(w.SeedPopularity)) +
+		tlvUint64Len(uint64(w.ReadingProfile)) +
+		tlvUint64Len(uint64(w.ToneMask)) +
+		tlvUint64Len(uint64(w.GenreThemes))
+	switch {
+	case w.MergedOLKeys != nil:
+		if len(w.MergedOLKeys) > 0 {
+			total += tlvStringSliceLen(w.MergedOLKeys)
+		}
+	case updating && s.workAliasHead[w.ID] != 0:
+		total += s.encodedWorkAliasListLen(w.ID)
+	}
+	return total
+}
+
+// materializedWorkEncodedSize computes the exact TLV payload size of the complete
+// model.Work for existing work id with updated classification fields.
+func (s *Store) materializedWorkEncodedSize(id uint32, profile model.ReadingProfile, tone model.ToneMask, genres model.GenreThemeMask) uint64 {
+	slot := s.works[id]
+	total := tlvUint64Len(uint64(id)) +
+		tlvStringLen(uint64(slot.keyLen)) +
+		tlvStringLen(uint64(slot.titleLen)) +
+		tlvInt64Len(int64(slot.year)) +
+		tlvUint64Len(uint64(slot.medianPages)) +
+		tlvUint64Len(uint64(slot.popularity)) +
+		tlvUint64Len(uint64(profile)) +
+		tlvUint64Len(uint64(tone)) +
+		tlvUint64Len(uint64(genres))
+	if slot.hasAuthors() {
+		var payload uint64
+		for _, aid := range s.authorIDs(slot) {
+			n := uint64(s.authors[aid].len)
+			payload += uvarintLen(n) + n
+		}
+		total += 1 + uvarintLen(payload) + payload
+	}
+	if s.workAliasHead[id] != 0 {
+		total += s.encodedWorkAliasListLen(id)
+	}
+	return total
+}
+
+func (s *Store) encodedWorkAliasListLen(workID uint32) uint64 {
+	var payload uint64
+	for aid := s.workAliasHead[workID]; aid != 0; aid = s.mergedAliasNext[aid] {
+		n := uint64(s.mergedAliases[aid].keyLen)
+		payload += uvarintLen(n) + n
+	}
+	return 1 + uvarintLen(payload) + payload
 }
 
 func (c *codec) edition(v *model.Edition) {
@@ -331,11 +446,14 @@ func (c *codec) shareLinkUnique(v *model.ShareLink) {
 }
 
 func (c *codec) book(v *model.UserBook) {
-	c.fields(&v.ID, &v.UserID, &v.WorkID, &v.EditionID, (*uint8)(&v.Status), (*uint8)(&v.Rating),
-		&v.MoodsOverridden, (*uint64)(&v.MoodOverrides), &v.PaceOverridden, (*uint8)(&v.PaceOverride),
+	c.fields(
+		&v.ID, &v.UserID, &v.WorkID, &v.EditionID, (*uint8)(&v.Status), (*uint8)(&v.Rating),
+		nil, nil, nil, nil, // Retired tags 7..10 (MoodsOverridden, MoodOverrides, PaceOverridden, PaceOverride)
 		&v.AddedAt, &v.UpdatedAt, &v.Shelves, (*uint8)(&v.OwnedFormats),
-		&v.FocusOverridden, (*uint8)(&v.FocusOverride), (*uint8)(&v.CharTraits), &v.ReviewHasSpoilers,
-		&v.Favorite, &v.DeletedAt, &v.FavoriteRank)
+		nil, nil, nil, // Retired tags 15..17 (FocusOverridden, FocusOverride, CharTraits)
+		&v.ReviewHasSpoilers, &v.Favorite, &v.DeletedAt, &v.FavoriteRank,
+		&v.ProfileOverrideMask, (*uint8)(&v.ProfileOverride), &v.ToneOverridden, (*uint8)(&v.ToneOverride),
+	)
 }
 
 func (c *codec) read(v *model.ReadThrough) {
@@ -420,8 +538,37 @@ func (c *codec) workMeta(v *model.WorkMeta) {
 }
 
 func (c *codec) classification(v *model.Classification) {
-	c.fields((*uint64)(&v.Moods), (*uint64)(&v.GenreThemes), (*uint8)(&v.Pace), (*uint8)(&v.Focus),
-		&v.Themes, &v.ContentWarnings, (*uint8)(&v.Source), &v.TaxonomyVersion, &v.Model, &v.PromptVersion, &v.ClassifiedAt)
+	c.fields(
+		nil, nil, nil, nil, // Retired tags 1..4 (Moods, GenreThemes u64, Pace, Focus)
+		&v.Themes, &v.ContentWarnings, (*uint8)(&v.Source), &v.TaxonomyVersion, &v.Model, &v.PromptVersion, &v.ClassifiedAt,
+		(*uint8)(&v.ReadingProfile), (*uint8)(&v.ToneMask), (*uint32)(&v.GenreThemes),
+	)
+}
+
+func (c *codec) smartShelf(user *uint32, s *model.SmartShelf, unique bool) {
+	fn := c.fields
+	if unique {
+		fn = c.fieldsUnique
+	}
+	fn(
+		user, &s.ID, &s.Name, &s.HasStatus, (*uint8)(&s.Status), &s.ShelfSlot,
+		(*uint8)(&s.Format), &s.YearFinished,
+		nil, nil, nil, nil, // Retired tags 9..12 (Mood, Pace, Focus, GenreTheme)
+		(*uint8)(&s.MinRating), (*uint8)(&s.MaxRating), &s.OwnedOnly,
+		&s.MinPages, &s.MaxPages, &s.MinPubYear, &s.MaxPubYear, &s.Author, &s.Series, &s.Query, &s.Sort,
+		&s.FavoriteOnly, &s.Contributor, (*uint8)(&s.DNFKind),
+		nil, // Retired tag 27 (Abridged)
+		&s.HasNotes, &s.HasQuote,
+		&s.GenreThemeInclude, &s.GenreThemeExclude, &s.ProfileInclude, &s.ProfileExclude,
+		(*uint8)(&s.ToneInclude), (*uint8)(&s.ToneExclude), &s.TaxonomyFlags, (*uint8)(&s.AbridgedFilter),
+		&s.Language, &s.MinAudioSeconds, &s.MaxAudioSeconds,
+	)
+	if c.decoding && (!s.DNFKind.Valid() || !s.AbridgedFilter.Valid() || len(s.Contributor) > 128 || len(s.Language) > 32 ||
+		!model.GenreThemeMask(s.GenreThemeInclude).Valid() || !model.GenreThemeMask(s.GenreThemeExclude).Valid() ||
+		!model.ValidProfileInclude(s.ProfileInclude) || !model.ValidProfileExclude(s.ProfileExclude) ||
+		!s.ToneInclude.ValidFilter() || !s.ToneExclude.ValidFilter() || !model.ValidTaxonomyFlags(s.TaxonomyFlags)) {
+		c.bad = true
+	}
 }
 
 func (c *codec) contributor(v *model.Contributor) { c.fields(&v.Name, &v.Role) }
@@ -533,11 +680,14 @@ func (c *codec) fieldsUnique(fields ...any) {
 }
 
 func (c *codec) bookUnique(v *model.UserBook) {
-	c.fieldsUnique(&v.ID, &v.UserID, &v.WorkID, &v.EditionID, (*uint8)(&v.Status), (*uint8)(&v.Rating),
-		&v.MoodsOverridden, (*uint64)(&v.MoodOverrides), &v.PaceOverridden, (*uint8)(&v.PaceOverride),
+	c.fieldsUnique(
+		&v.ID, &v.UserID, &v.WorkID, &v.EditionID, (*uint8)(&v.Status), (*uint8)(&v.Rating),
+		nil, nil, nil, nil, // Retired tags 7..10
 		&v.AddedAt, &v.UpdatedAt, &v.Shelves, (*uint8)(&v.OwnedFormats),
-		&v.FocusOverridden, (*uint8)(&v.FocusOverride), (*uint8)(&v.CharTraits), &v.ReviewHasSpoilers,
-		&v.Favorite, &v.DeletedAt, &v.FavoriteRank)
+		nil, nil, nil, // Retired tags 15..17
+		&v.ReviewHasSpoilers, &v.Favorite, &v.DeletedAt, &v.FavoriteRank,
+		&v.ProfileOverrideMask, (*uint8)(&v.ProfileOverride), &v.ToneOverridden, (*uint8)(&v.ToneOverride),
+	)
 }
 
 func (c *codec) readUnique(v *model.ReadThrough) {
@@ -837,7 +987,7 @@ func (s *Store) applyPayloadLSN(op byte, payload []byte, snapshot bool, sparseLa
 				return ErrCorrupt
 			}
 			w, class := s.works[v.WorkID], v.Classification
-			if w.moods != class.Moods || w.genreThemes != class.GenreThemes || w.pace() != class.Pace || w.focus() != class.Focus {
+			if w.readingProfile != class.ReadingProfile || w.toneMask != class.ToneMask || w.genreThemes != class.GenreThemes {
 				return ErrCorrupt
 			}
 		}
@@ -1000,6 +1150,8 @@ func (s *Store) applyColdPayload(op byte, c *codec, snapshot bool, lsn uint64) e
 		record = new(bookTextRecord)
 	case opReadThroughReason:
 		record = new(dnfReasonRecord)
+	case opReadThroughTranslator:
+		record = new(readTranslatorRecord)
 	case opProgressNote:
 		record = new(progressNoteRecord)
 	case opUserShelf, opDeleteUserShelf:
@@ -1067,6 +1219,8 @@ func (s *Store) validColdSnapshotRecord(op byte, record any) bool {
 		return exists(v.user, len(s.libs)) && s.libs[v.user].lib != nil && hasBookText(v.UserBookText) && s.libs[v.user].lib.bookText[v.UserBookID].UserBookID == 0
 	case *dnfReasonRecord:
 		return op == opReadThroughReason && exists(v.user, len(s.libs)) && s.libs[v.user].lib != nil && v.text != "" && s.libs[v.user].lib.reasons[v.id] == ""
+	case *readTranslatorRecord:
+		return op == opReadThroughTranslator && exists(v.user, len(s.libs)) && s.libs[v.user].lib != nil && strings.TrimSpace(v.text) != "" && len(v.text) <= model.MaxTranslatorBytes && s.libs[v.user].lib.readTranslators[v.id] == ""
 	case *progressNoteRecord:
 		return op == opProgressNote && exists(v.user, len(s.libs)) && s.libs[v.user].lib != nil && v.note.Validate() == nil && hasProgressNote(v.note) && !hasProgressNote(s.libs[v.user].lib.notes[v.id])
 	case *shelfRecord:

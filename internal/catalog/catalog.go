@@ -53,16 +53,17 @@ type Catalog struct {
 	googleAPIHTTP   http.Client
 	googleCoverHTTP http.Client
 
-	searches     flight[[]SearchHit]
-	covers       flight[[32]byte]
-	googleCovers flight[googleQueryOutcome]
-	previews     flight[[]byte]
-	workCovers   flight[uint32]
-	classes      flight[model.Classification]
-	authorFlight flight[string]
-	workFlight   flight[olBook]
-	flights      *flightTracker
-	coverSlots   chan struct{}
+	searches      flight[[]SearchHit]
+	covers        flight[[32]byte]
+	googleCovers  flight[googleQueryOutcome]
+	refetchCovers flight[string]
+	previews      flight[[]byte]
+	workCovers    flight[uint32]
+	classes       flight[model.Classification]
+	authorFlight  flight[string]
+	workFlight    flight[olBook]
+	flights       *flightTracker
+	coverSlots    chan struct{}
 
 	cacheMu sync.Mutex
 	cache   map[string]*list.Element
@@ -219,6 +220,7 @@ func New(st *store.Store, svc *service.Service, opts Options) *Catalog {
 		searches:         flight[[]SearchHit]{tracker: flights},
 		covers:           flight[[32]byte]{tracker: flights},
 		googleCovers:     flight[googleQueryOutcome]{tracker: flights},
+		refetchCovers:    flight[string]{tracker: flights},
 		previews:         flight[[]byte]{tracker: flights},
 		workCovers:       flight[uint32]{tracker: flights},
 		classes:          flight[model.Classification]{tracker: flights},
@@ -722,6 +724,9 @@ func (tc *ttlCache[K]) delete(key K) {
 		delete(tc.entries, key)
 	}
 }
+
+// DisableRemote reports whether remote catalog and cover HTTP requests are disabled.
+func (c *Catalog) DisableRemote() bool { return c == nil || c.opts.DisableRemote }
 
 // Close stops background catalog workers (such as ScheduleEnsureWorkMeta) and
 // drains in-flight singleflight goroutines. It is safe to call multiple times.

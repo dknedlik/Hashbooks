@@ -39,26 +39,34 @@ var (
 // library read lock while reading catalog or accounts; writers never wait on a
 // library under those locks.
 type Store struct {
-	catalogMu          sync.RWMutex
-	works              []workSlot
-	workText           []byte
-	workAuthors        []uint32
-	authors            []textSpan
-	authorText         []byte
-	workKeyHash        idHash
-	authorHash         idHash
-	workKeyCount       int
-	deadWorkText       int
-	deadWorkAuthors    int
-	workMeta           map[uint32]model.WorkMeta
-	editions           []editionSlot
-	editionText        []byte
-	deadEditionText    int
-	workEdHead, edNext []uint32
-	editionIDs         [editionIDCount]idHash
-	editionIDCounts    [editionIDCount]int
-	editionCovers      map[uint32][32]byte
-	editionContribs    map[uint32][]model.Contributor
+	catalogMu           sync.RWMutex
+	works               []workSlot
+	workText            []byte
+	workAuthors         []uint32
+	authors             []textSpan
+	authorText          []byte
+	workKeyHash         idHash
+	authorHash          idHash
+	workKeyCount        int
+	deadWorkText        int
+	deadWorkAuthors     int
+	mergedAliasText     []byte
+	mergedAliases       []mergedAlias
+	mergedAliasNext     []uint32
+	workAliasHead       []uint32
+	mergedAliasHash     idHash
+	mergedAliasCount    int
+	deadMergedAliasText int
+	deadMergedAliases   int
+	workMeta            map[uint32]model.WorkMeta
+	editions            []editionSlot
+	editionText         []byte
+	deadEditionText     int
+	workEdHead, edNext  []uint32
+	editionIDs          [editionIDCount]idHash
+	editionIDCounts     [editionIDCount]int
+	editionCovers       map[uint32][32]byte
+	editionContribs     map[uint32][]model.Contributor
 
 	searchMu         sync.RWMutex
 	search           searchIndex
@@ -411,6 +419,9 @@ func Open(dir string, opts Options) (*Store, error) {
 	if s.deadWorkText != 0 || s.deadWorkAuthors != 0 {
 		s.repackWorkArenas()
 	}
+	if s.deadMergedAliasText != 0 || s.deadMergedAliases != 0 {
+		s.repackMergedAliases()
+	}
 	if loadedSidecar {
 		if s.replayOverflow || len(s.replayDirty) >= searchDeltaLimit {
 			s.replayDirty = nil
@@ -445,6 +456,7 @@ func newStore(dir string) *Store {
 		startTime: time.Now(),
 		works:     make([]workSlot, 1), authors: make([]textSpan, 1), editions: make([]editionSlot, 1),
 		workEdHead: make([]uint32, 1), edNext: make([]uint32, 1),
+		mergedAliases: make([]mergedAlias, 1), mergedAliasNext: make([]uint32, 1), workAliasHead: make([]uint32, 1),
 		users: make([]model.User, 1), libs: make([]*userSlot, 1),
 		tokens: make([]*accessTokenState, 1),
 		emails: make(map[string]uint32), identities: make(map[identityKey]model.AuthIdentity), identitiesByUser: make(map[uint32][]identityKey),
@@ -717,6 +729,8 @@ func (s *Store) mutateStaged(op byte, record any, m mutation, stage *batchStage)
 		return s.putBookText(v, m, stage)
 	case *dnfReasonRecord:
 		return s.putDNFReason(v, m, stage)
+	case *readTranslatorRecord:
+		return s.putReadTranslator(v, m, stage)
 	case *progressNoteRecord:
 		return s.putProgressNote(v, m, stage)
 	case *shelfRecord:
@@ -763,6 +777,8 @@ func recordUser(op byte, rec any, explicitUser uint32) (uint32, bool) {
 	case *bookTextRecord:
 		return v.user, true
 	case *dnfReasonRecord:
+		return v.user, true
+	case *readTranslatorRecord:
 		return v.user, true
 	case *progressNoteRecord:
 		return v.user, true

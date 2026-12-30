@@ -94,7 +94,7 @@ func sampleWorks() []WorkRecord {
 			Title:            "The Odyssey",
 			Subtitle:         "An Epic Poem",
 			Authors:          []string{"Homer"},
-			FirstPublishYear: -750, // BCE-safe signed year
+			FirstPublishYear: -750, // BC-safe signed year
 			SeedPopularity:   900,
 			CoverID:          111,
 			Description:      "The epic journey of Odysseus returning home to Ithaca.",
@@ -264,7 +264,7 @@ func TestRoundTripAndLookups(t *testing.T) {
 		t.Fatalf("Open WorkBlockCount = %d, want %d", r.Stats().WorkBlockCount, stats.WorkBlockCount)
 	}
 
-	// Exact work round-trip including BCE year, Unicode, series, contributors, abridged.
+	// Exact work round-trip including BC year, Unicode, series, contributors, abridged.
 	for _, want := range works {
 		got, ok, err := r.LookupWork(want.OLWorkNum)
 		if err != nil || !ok {

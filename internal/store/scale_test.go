@@ -54,7 +54,7 @@ func scaleWork(i int) model.Work {
 	surname := name.String()
 	author := given[i%len(given)] + " " + strings.ToUpper(surname[:1]) + surname[1:]
 	return model.Work{Key: "work-" + strconv.Itoa(i), Title: title, Authors: []string{author},
-		Moods: model.MoodAtmospheric, Pace: model.PaceMedium}
+		ReadingProfile: model.PaceUnhurried, ToneMask: model.ToneAtmospheric}
 }
 
 var scaleSearches = []struct {

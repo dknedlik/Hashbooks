@@ -54,8 +54,7 @@ func makeGoldenV2Fixture() goldenV2Fixture {
 		{
 			ID: 1, Key: "peloponnesian-war", Title: "History of the Peloponnesian War",
 			Authors: []string{"Thucydides"}, Year: -431,
-			Moods: ^model.MoodMask(0), GenreThemes: ^model.GenreThemeMask(0),
-			Pace: model.PaceSlow, Focus: model.FocusBalanced, MedianPages: 624, SeedPopularity: 850,
+			MedianPages: 624, SeedPopularity: 850,
 		},
 		{ID: 2, Key: "children-of-the-alley", Title: "أولاد حارتنا", Authors: []string{"نجيب محفوظ"}, Year: 1959},
 		{ID: 3, Key: "norwegian-wood", Title: "ノルウェイの森", Authors: []string{"村上春樹"}, Year: 1987},
@@ -64,8 +63,7 @@ func makeGoldenV2Fixture() goldenV2Fixture {
 		{
 			ID: 6, Key: "monte-cristo", Title: "Le Comte de Monte-Cristo",
 			Authors: []string{"Alexandre Dumas", "Auguste Maquet"}, Year: 1844,
-			Moods: model.MoodAdventurous | model.MoodTense, GenreThemes: model.GenreClassics | model.GenreAdventure,
-			Pace: model.PaceMedium, Focus: model.FocusPlot, MedianPages: 1276, SeedPopularity: 1234,
+			MedianPages: 1276, SeedPopularity: 1234,
 		},
 	}
 	meta := model.WorkMeta{
@@ -73,8 +71,7 @@ func makeGoldenV2Fixture() goldenV2Fixture {
 		Description: strings.Repeat("Compare the original French chapter headings with both English editions before recording cross-references.\n", 18),
 		Subjects:    []string{"Revenge", "France", "Marseille", "traduction"},
 		Classification: model.Classification{
-			Moods: model.MoodAdventurous | model.MoodTense, GenreThemes: model.GenreClassics | model.GenreAdventure,
-			Pace: model.PaceMedium, Focus: model.FocusPlot, Themes: []string{"justice", "identity"},
+			Themes:          []string{"justice", "identity"},
 			ContentWarnings: []string{"imprisonment"}, Source: model.ClassificationCurated,
 			TaxonomyVersion: 7, Model: "fixture-catalog", PromptVersion: "v2.0", ClassifiedAt: goldenV2Time,
 		},
@@ -140,15 +137,11 @@ func makeGoldenV2Fixture() goldenV2Fixture {
 		{
 			ID: 1, UserID: 1, WorkID: 6, EditionID: 1, Status: model.StatusPaused, Rating: 15,
 			Shelves: (1 << 63) | (1 << 3), OwnedFormats: model.OwnPaperback | model.OwnEbook | model.OwnAudiobook,
-			MoodsOverridden: true, MoodOverrides: 0, PaceOverridden: true, PaceOverride: model.PaceSlow,
-			FocusOverridden: true, FocusOverride: model.FocusCharacter,
-			CharTraits:        model.CharTraits(0).Set(model.TraitFlawed, model.TriComplicated).Set(model.TraitStrongDev, model.TriYes),
 			ReviewHasSpoilers: true, AddedAt: goldenV2Time + 3, UpdatedAt: goldenV2Time + 5,
 		},
 		{
 			ID: 2, UserID: 1, WorkID: 3, Status: model.StatusReading, Rating: 19,
 			Shelves: 1 << 3, OwnedFormats: model.OwnHardcover,
-			MoodsOverridden: true, MoodOverrides: model.MoodAtmospheric | model.MoodReflective,
 			AddedAt: goldenV2Time + 6, UpdatedAt: goldenV2Time + 7,
 		},
 	}
@@ -174,8 +167,7 @@ func makeGoldenV2Fixture() goldenV2Fixture {
 		{
 			ID: 1, Name: "Long Classics", HasStatus: true, Status: model.StatusPaused, ShelfSlot: 3,
 			Format: model.FormatPaperback, YearFinished: 2026,
-			Mood: model.MoodAdventurous, Pace: model.PaceMedium, Focus: model.FocusPlot,
-			GenreTheme: model.GenreClassics, MinRating: 12, MaxRating: 20, OwnedOnly: true,
+			MinRating: 12, MaxRating: 20, OwnedOnly: true,
 			MinPages: 400, MaxPages: 1500, MinPubYear: -500, MaxPubYear: 2000,
 			Author: "Dumas", Series: "Classics", Query: "Monte", Sort: "rating_desc",
 		},

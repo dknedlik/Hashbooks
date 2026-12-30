@@ -29,6 +29,17 @@ const (
 	ImportRowSkipped
 )
 
+const (
+	SkipColMoods     uint8 = 0x01
+	SkipColPace      uint8 = 0x02
+	SkipColFocus     uint8 = 0x04
+	SkipColStrongDev uint8 = 0x08
+	SkipColLoveable  uint8 = 0x10
+	SkipColDiverse   uint8 = 0x20
+	SkipColFlawed    uint8 = 0x40
+	SkipColAllMask   uint8 = 0x7f
+)
+
 type ImportJob struct {
 	ID, UserID                                           uint32
 	Source                                               ImportSource
@@ -37,6 +48,7 @@ type ImportJob struct {
 	ErrorText                                            string
 	CreatedAt                                            int64
 	CompletedAt                                          int64
+	SkippedLegacyCols                                    uint8
 }
 
 type ImportRow struct {
@@ -48,8 +60,9 @@ type ImportRow struct {
 
 func (j ImportJob) Validate() error {
 	if j.UserID == 0 || j.Source < ImportGoodreadsCSV || j.Source > ImportStoryGraphCSV ||
-		j.Status > ImportFailed || uint64(j.MatchedRows)+uint64(j.NeedsReviewRows)+uint64(j.SkippedRows) > uint64(j.TotalRows) {
-		return errors.New("invalid import job owner, source, status, or row counts")
+		j.Status > ImportFailed || uint64(j.MatchedRows)+uint64(j.NeedsReviewRows)+uint64(j.SkippedRows) > uint64(j.TotalRows) ||
+		j.SkippedLegacyCols&^SkipColAllMask != 0 {
+		return errors.New("invalid import job owner, source, status, row counts, or skipped legacy columns")
 	}
 	return nil
 }

@@ -848,6 +848,7 @@ func TestRefetchCoverReplacesCachedOLCoverAndPreservesOnFailure(t *testing.T) {
 		googleBooksBaseURL:    apiSrv.URL,
 		googleCoverAllowHosts: []string{coverHost},
 	})
+	installDeterministicAppleMiss(c)
 	t.Cleanup(func() { _ = c.Close() })
 
 	// Normal ResolveCover keeps cached OL cover without calling Google Books.
@@ -1006,8 +1007,10 @@ func TestGoogleBooksSaturatedRateLimiterBoundsWaitAndFallsBackToOL(t *testing.T)
 	}
 
 	// Verify detached flightCtx after caller cancellation also exits promptly via googleQueueTimeout.
+	// Use a separate work so ed's newly cached sibling cover does not satisfy ResolveCover locally.
+	w2 := checked(st.PutWork(model.Work{Title: "Saturated Book Two", Authors: []string{"Test Author"}}))(t)
 	ed2 := checked(st.PutEdition(model.Edition{
-		WorkID: w.ID,
+		WorkID: w2.ID,
 		ISBN13: "9780441569595",
 	}))(t)
 	cancelCtx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
@@ -1569,5 +1572,225 @@ func TestGoogleBooksPlaceholderFallsThroughToNextCandidateAndOL(t *testing.T) {
 	defer mu.Unlock()
 	if len(zooms) != 2 || zooms[0] != "2" || zooms[1] != "1" {
 		t.Fatalf("zoom attempts = %v, want [2 1]", zooms)
+	}
+}
+
+func TestRefetchCoverSingleflightAndBoundedDeadline(t *testing.T) {
+	t.Run("singleflight_coalesces_concurrent_refetches", func(t *testing.T) {
+		gbCover := encodeColoredPNG(t, 280, 420, color.RGBA{R: 40, G: 130, B: 210, A: 255})
+		var apiCalls atomic.Int32
+		var coverCalls atomic.Int32
+		started := make(chan struct{})
+		release := make(chan struct{})
+
+		coverSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			coverCalls.Add(1)
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(gbCover)
+		}))
+		t.Cleanup(coverSrv.Close)
+		coverHost := serverHost(t, coverSrv.URL)
+
+		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if apiCalls.Add(1) == 1 {
+				close(started)
+				<-release
+			}
+			_ = json.NewEncoder(w).Encode(googleBooksResponse{
+				TotalItems: 1,
+				Items: []googleBookVolume{{
+					ID: "sf-vol",
+					VolumeInfo: googleBookVolumeInfo{
+						Title:   "Dune",
+						Authors: []string{"Frank Herbert"},
+						ImageLinks: googleBookImageLinks{
+							Large: "http://" + coverHost + "/books/content?id=sf&zoom=1",
+						},
+					},
+				}},
+			})
+		}))
+		t.Cleanup(apiSrv.Close)
+
+		olSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			http.NotFound(w, nil)
+		}))
+		t.Cleanup(olSrv.Close)
+
+		c, st, _, _, _ := setup(t, Options{
+			HTTPClient:            coverSrv.Client(),
+			CoversBaseURL:         olSrv.URL,
+			OpenLibraryBaseURL:    olSrv.URL,
+			GoogleBooksAPIKey:     "test-key-sf",
+			GoogleBooksRatePerSec: 1000,
+			RemoteRatePerSec:      1000,
+			googleBooksBaseURL:    apiSrv.URL,
+			googleCoverAllowHosts: []string{coverHost},
+		})
+		installDeterministicAppleMiss(c)
+
+		w := checked(st.PutWork(model.Work{Title: "Dune", Authors: []string{"Frank Herbert"}}))(t)
+		ed := checked(st.PutEdition(model.Edition{WorkID: w.ID, ISBN13: "9780441172719"}))(t)
+
+		const workers = 10
+		digests := make([]string, workers)
+		errs := make([]error, workers)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for i := range workers {
+			go func(idx int) {
+				defer wg.Done()
+				digests[idx], errs[idx] = c.RefetchCover(t.Context(), ed)
+			}(i)
+		}
+
+		// Wait for the leader to enter the provider pass and let followers join the flight.
+		<-started
+		time.Sleep(40 * time.Millisecond)
+		close(release)
+		wg.Wait()
+
+		if apiCalls.Load() != 1 || coverCalls.Load() != 1 {
+			t.Fatalf("expected 1 coalesced provider pass, got api=%d cover=%d", apiCalls.Load(), coverCalls.Load())
+		}
+		for i := range workers {
+			if errs[i] != nil {
+				t.Fatalf("worker[%d] err = %v, want nil", i, errs[i])
+			}
+			if digests[i] == "" || digests[i] != digests[0] {
+				t.Fatalf("worker[%d] digest = %q, want %q", i, digests[i], digests[0])
+			}
+		}
+	})
+
+	t.Run("bounded_deadline_aborts_hanging_provider", func(t *testing.T) {
+		prev := coverRefetchTimeout
+		coverRefetchTimeout = 150 * time.Millisecond
+		t.Cleanup(func() { coverRefetchTimeout = prev })
+
+		hangSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			<-r.Context().Done()
+		}))
+		t.Cleanup(hangSrv.Close)
+
+		c, st, _, _, _ := setup(t, Options{
+			CoversBaseURL:         hangSrv.URL,
+			OpenLibraryBaseURL:    hangSrv.URL,
+			GoogleBooksAPIKey:     "test-key-hang",
+			GoogleBooksRatePerSec: 1000,
+			RemoteRatePerSec:      1000,
+			googleBooksBaseURL:    hangSrv.URL,
+		})
+		installDeterministicAppleMiss(c)
+
+		w := checked(st.PutWork(model.Work{Title: "Dune", Authors: []string{"Frank Herbert"}}))(t)
+		ed := checked(st.PutEdition(model.Edition{WorkID: w.ID, ISBN13: "9780441172719"}))(t)
+
+		start := time.Now()
+		_, err := c.RefetchCover(context.Background(), ed)
+		elapsed := time.Since(start)
+		if !errors.Is(err, ErrCoverTransient) || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("RefetchCover hanging provider err = %v, want ErrCoverTransient + DeadlineExceeded", err)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("RefetchCover took %v, want bounded near %v", elapsed, coverRefetchTimeout)
+		}
+	})
+}
+
+func TestRefetchCoverTransientErrorsReturnErrCoverTransient(t *testing.T) {
+	var appleStatus atomic.Int32
+	var gbStatus atomic.Int32
+	var olStatus atomic.Int32
+
+	appleSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		code := int(appleStatus.Load())
+		if code != http.StatusOK {
+			w.WriteHeader(code)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"resultCount":0,"results":[]}`))
+	}))
+	t.Cleanup(appleSrv.Close)
+
+	gbSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		code := int(gbStatus.Load())
+		if code != http.StatusOK {
+			w.WriteHeader(code)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(googleBooksResponse{TotalItems: 0})
+	}))
+	t.Cleanup(gbSrv.Close)
+
+	olSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		code := int(olStatus.Load())
+		if code == http.StatusNotFound {
+			http.NotFound(w, nil)
+			return
+		}
+		w.WriteHeader(code)
+	}))
+	t.Cleanup(olSrv.Close)
+
+	c, st, _, _, _ := setup(t, Options{
+		CoversBaseURL:         olSrv.URL,
+		OpenLibraryBaseURL:    olSrv.URL,
+		GoogleBooksAPIKey:     "test-key-transient",
+		GoogleBooksRatePerSec: 1000,
+		RemoteRatePerSec:      1000,
+		googleBooksBaseURL:    gbSrv.URL,
+	})
+	appleCfg := defaultAppleBooksConfig()
+	appleCfg.apiBaseURL = appleSrv.URL
+	appleCfg.apiAllowHosts = map[string]bool{serverHost(t, appleSrv.URL): true}
+	appleCfg.ratePerSec = 1000
+	appleCfg.subDeadline = 2 * time.Second
+	c.setAppleBooksConfig(appleCfg)
+
+	w := checked(st.PutWork(model.Work{Key: "/works/OL99999W", Title: "Dune", Authors: []string{"Frank Herbert"}}))(t)
+	ed := checked(st.PutEdition(model.Edition{WorkID: w.ID, ISBN13: "9780441172719", OpenLibraryCoverID: 555}))(t)
+
+	// 1. Clean permanent misses across all providers -> store.ErrNotFound (not ErrCoverTransient).
+	appleStatus.Store(http.StatusOK)
+	gbStatus.Store(http.StatusOK)
+	olStatus.Store(http.StatusNotFound)
+	if _, err := c.RefetchCover(t.Context(), ed); !errors.Is(err, store.ErrNotFound) || errors.Is(err, ErrCoverTransient) {
+		t.Fatalf("clean miss err = %v, want store.ErrNotFound (non-transient)", err)
+	}
+
+	// 2. Google Books 429 (with Apple & OL miss) -> ErrCoverTransient.
+	gbStatus.Store(http.StatusTooManyRequests)
+	if _, err := c.RefetchCover(t.Context(), ed); !errors.Is(err, ErrCoverTransient) {
+		t.Fatalf("Google 429 err = %v, want ErrCoverTransient", err)
+	}
+
+	// 3. Google Books 500 (with Apple & OL miss) -> ErrCoverTransient.
+	gbStatus.Store(http.StatusInternalServerError)
+	if _, err := c.RefetchCover(t.Context(), ed); !errors.Is(err, ErrCoverTransient) {
+		t.Fatalf("Google 500 err = %v, want ErrCoverTransient", err)
+	}
+
+	// 4. Open Library 500 and 429 (with Apple & GB miss) -> ErrCoverTransient.
+	gbStatus.Store(http.StatusOK)
+	olStatus.Store(http.StatusInternalServerError)
+	if _, err := c.RefetchCover(t.Context(), ed); !errors.Is(err, ErrCoverTransient) {
+		t.Fatalf("OL 500 err = %v, want ErrCoverTransient", err)
+	}
+	olStatus.Store(http.StatusTooManyRequests)
+	if _, err := c.RefetchCover(t.Context(), ed); !errors.Is(err, ErrCoverTransient) {
+		t.Fatalf("OL 429 err = %v, want ErrCoverTransient", err)
+	}
+
+	// 5. Apple Books 429 (and subsequent cooldown call) with GB & OL miss -> ErrCoverTransient.
+	olStatus.Store(http.StatusNotFound)
+	appleStatus.Store(http.StatusTooManyRequests)
+	if _, err := c.RefetchCover(t.Context(), ed); !errors.Is(err, ErrCoverTransient) {
+		t.Fatalf("Apple 429 err = %v, want ErrCoverTransient", err)
+	}
+	// Second call hits Apple cooldown without HTTP, still reports ErrCoverTransient.
+	if _, err := c.RefetchCover(t.Context(), ed); !errors.Is(err, ErrCoverTransient) {
+		t.Fatalf("Apple cooldown err = %v, want ErrCoverTransient", err)
 	}
 }

@@ -9,13 +9,23 @@ import (
 )
 
 type StatsFilter struct {
-	Year       int // Zero includes all years.
-	Format     model.Format
-	Mood       model.MoodMask
-	Pace       model.Pace
-	Focus      model.Focus
-	GenreTheme model.GenreThemeMask
-	ShelfSlot  int // -1 disables shelf filtering.
+	Year              int // Zero includes all years.
+	Format            model.Format
+	GenreThemeInclude model.GenreThemeMask
+	GenreThemeExclude model.GenreThemeMask
+	ProfileInclude    uint16
+	ProfileExclude    uint16
+	ToneInclude       model.ToneMask
+	ToneExclude       model.ToneMask
+	TaxonomyFlags     uint8
+	ShelfSlot         int // -1 disables shelf filtering.
+}
+
+type ProfileAxisCounts struct {
+	Unknown  uint32
+	ExtremeA uint32
+	ExtremeB uint32
+	Neither  uint32
 }
 
 type MonthStat struct {
@@ -37,30 +47,30 @@ type GoalProgress struct {
 }
 
 type StatsView struct {
-	Monthly               [12]MonthStat
-	Heatmap               []DayStat
-	BooksFinished         uint32
-	Pages, AudioMinutes   uint64
-	RatingHistogram       [21]uint32
-	AverageRating         float64
-	RatedCount            uint32
-	MoodCounts            [64]uint32
-	PaceCounts            [model.PaceFast + 1]uint32
-	FocusCounts           [model.FocusBalanced + 1]uint32
-	GenreCounts           [64]uint32
-	FormatCounts          [model.FormatPaperback + 1]uint32
-	TBRCount              uint32
-	ReadingCount          uint32
-	PausedCount           uint32
-	DNFCount              uint32
-	SoftDNFCount          uint32
-	HardDNFCount          uint32
-	OwnedCount            uint32
-	FavoriteCount         uint32
-	UnclassifiedMoodCount uint32
-	AvgDaysToFinish       float64
-	GoalProgress          *GoalProgress
-	AvailableYears        []int
+	Monthly             [12]MonthStat
+	Heatmap             []DayStat
+	BooksFinished       uint32
+	Pages, AudioMinutes uint64
+	RatingHistogram     [21]uint32
+	AverageRating       float64
+	RatedCount          uint32
+	KindCounts          [2]uint32
+	GenreThemeCounts    [27]uint32
+	ToneCounts          [5]uint32
+	ProfileCounts       [4]ProfileAxisCounts
+	FormatCounts        [model.FormatPaperback + 1]uint32
+	TBRCount            uint32
+	ReadingCount        uint32
+	PausedCount         uint32
+	DNFCount            uint32
+	SoftDNFCount        uint32
+	HardDNFCount        uint32
+	OwnedCount          uint32
+	FavoriteCount       uint32
+	UnclassifiedCount   uint32
+	AvgDaysToFinish     float64
+	GoalProgress        *GoalProgress
+	AvailableYears      []int
 }
 
 // Keep fractional pages and seconds until the final projection so small log
@@ -80,7 +90,13 @@ func (a *readingActivity) add(finished bool, pages, seconds float64) {
 }
 
 func (s *Service) GetStats(userID uint32, f StatsFilter) (StatsView, error) {
-	if f.Year < 0 || f.Year > 9999 || !validFacets(f.ShelfSlot, f.Format, f.Mood, f.Pace, f.Focus, f.GenreTheme) {
+	if f.Year < 0 || f.Year > 9999 || !validDiscoveryFacets(
+		f.ShelfSlot, f.Format,
+		f.GenreThemeInclude, f.GenreThemeExclude,
+		f.ProfileInclude, f.ProfileExclude,
+		f.ToneInclude, f.ToneExclude,
+		f.TaxonomyFlags,
+	) {
 		return StatsView{}, ErrInvalid
 	}
 	u, err := s.user(userID)
@@ -117,7 +133,13 @@ func (s *Service) GetStats(userID uint32, f StatsFilter) (StatsView, error) {
 	}
 	for _, entry := range books {
 		b := s.summary(entry.book)
-		facets := b.matchesFacets(f.ShelfSlot, f.Mood, f.Pace, f.Focus, f.GenreTheme)
+		facets := b.matchesDiscoveryFacets(
+			f.ShelfSlot,
+			f.GenreThemeInclude, f.GenreThemeExclude,
+			f.ProfileInclude, f.ProfileExclude,
+			f.ToneInclude, f.ToneExclude,
+			f.TaxonomyFlags,
+		)
 		var formats uint64
 		if len(entry.reads) == 0 && f.Year == 0 && facets && (f.Format == 0 || b.Edition.Format == f.Format) {
 			formats = 1 << b.Edition.Format
@@ -229,8 +251,8 @@ func (s *Service) GetStats(userID uint32, f StatsFilter) (StatsView, error) {
 			if b.UserBook.Favorite {
 				out.FavoriteCount++
 			}
-			if b.EffectiveMoods == 0 {
-				out.UnclassifiedMoodCount++
+			if isWorkUnclassified(b.Work.ReadingProfile, b.Work.ToneMask, b.Work.GenreThemes) {
+				out.UnclassifiedCount++
 			}
 		}
 		if formats == 0 {
@@ -241,11 +263,22 @@ func (s *Service) GetStats(userID uint32, f StatsFilter) (StatsView, error) {
 			out.RatedCount++
 			ratingSum += uint64(rating)
 		}
-		countBits(out.MoodCounts[:], uint64(b.EffectiveMoods))
-		countBits(out.GenreCounts[:], uint64(b.Work.GenreThemes))
+		countBits(out.KindCounts[:], uint64(b.Work.GenreThemes&model.KindMask))
+		countBits(out.GenreThemeCounts[:], uint64(b.Work.GenreThemes))
+		countBits(out.ToneCounts[:], uint64(b.EffectiveTone))
 		countBits(out.FormatCounts[:], formats)
-		out.PaceCounts[b.EffectivePace]++
-		out.FocusCounts[b.EffectiveFocus]++
+		for a := range model.ProfileAxis(4) {
+			switch b.EffectiveProfile.Axis(a) {
+			case model.AxisUnknown:
+				out.ProfileCounts[a].Unknown++
+			case model.AxisExtremeA:
+				out.ProfileCounts[a].ExtremeA++
+			case model.AxisExtremeB:
+				out.ProfileCounts[a].ExtremeB++
+			case model.AxisNeither:
+				out.ProfileCounts[a].Neither++
+			}
+		}
 	}
 	for i, m := range months {
 		out.Monthly[i] = MonthStat{time.Month(i + 1), m.finished, whole(m.pages), whole(m.seconds / 60)}

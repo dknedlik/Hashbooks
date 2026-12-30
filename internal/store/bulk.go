@@ -59,11 +59,13 @@ type SeedBuilder struct {
 	seenEdIDs    [editionIDCount]map[string]struct{}
 
 	// Arena bounds mirroring Store.putWork / Store.putEdition checks.
-	workTextBytes    uint64
-	workAuthorSlots  uint64
-	authorTextBytes  uint64
-	seenAuthorNames  map[string]struct{} // allocated only if authorTextBytes nears MaxUint32
-	editionTextBytes uint64
+	workTextBytes        uint64
+	workAuthorSlots      uint64
+	authorTextBytes      uint64
+	mergedAliasTextBytes uint64
+	mergedAliasCount     uint64
+	seenAuthorNames      map[string]struct{} // allocated only if authorTextBytes nears MaxUint32
+	editionTextBytes     uint64
 
 	scratch []byte
 }
@@ -178,6 +180,7 @@ func (b *SeedBuilder) AddWork(w model.Work) (uint32, error) {
 		return 0, fmt.Errorf("%w: expected work ID 0 or %d, got %d", ErrInvalid, nextID, w.ID)
 	}
 	w.ID = nextID
+	w.Key = model.CanonicalWorkKey(w.Key)
 	if err := w.Validate(); err != nil {
 		return 0, invalid(err)
 	}
@@ -186,10 +189,25 @@ func (b *SeedBuilder) AddWork(w model.Work) (uint32, error) {
 			return 0, fmt.Errorf("%w: duplicate work key %q", ErrConflict, w.Key)
 		}
 	}
+	var addedAliasText uint64
+	for _, alias := range w.MergedOLKeys {
+		if _, dup := b.seenWorkKeys[alias]; dup {
+			return 0, fmt.Errorf("%w: duplicate merged work key %q", ErrConflict, alias)
+		}
+		addedAliasText += uint64(len(alias))
+	}
 
 	nextWorkText := b.workTextBytes + uint64(len(w.Key)) + uint64(len(w.Title))
 	if nextWorkText > math.MaxUint32 {
 		return 0, fmt.Errorf("%w: work text arena exceeds uint32 limit", ErrInvalid)
+	}
+	nextAliasText := b.mergedAliasTextBytes + addedAliasText
+	if nextAliasText > math.MaxUint32 {
+		return 0, fmt.Errorf("%w: merged alias text arena exceeds uint32 limit", ErrInvalid)
+	}
+	nextAliasCount := b.mergedAliasCount + uint64(len(w.MergedOLKeys))
+	if nextAliasCount+1 > math.MaxUint32 {
+		return 0, fmt.Errorf("%w: merged alias table exceeds uint32 limit", ErrInvalid)
 	}
 	nextAuthorSlots := b.workAuthorSlots + uint64(authorSpanSize(len(w.Authors)))
 	if nextAuthorSlots > math.MaxUint32 {
@@ -221,12 +239,17 @@ func (b *SeedBuilder) AddWork(w model.Work) (uint32, error) {
 	if w.Key != "" {
 		b.seenWorkKeys[w.Key] = struct{}{}
 	}
+	for _, alias := range w.MergedOLKeys {
+		b.seenWorkKeys[alias] = struct{}{}
+	}
 	if b.seenAuthorNames != nil {
 		for _, name := range w.Authors {
 			b.seenAuthorNames[name] = struct{}{}
 		}
 	}
 	b.workTextBytes = nextWorkText
+	b.mergedAliasTextBytes = nextAliasText
+	b.mergedAliasCount = nextAliasCount
 	b.workAuthorSlots = nextAuthorSlots
 	b.authorTextBytes += addedAuthorText
 	b.workCount = nextID

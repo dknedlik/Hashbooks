@@ -127,7 +127,7 @@ type fuzzV2Baseline struct {
 	prev []byte
 }
 
-// fuzzV2PopulateStore seeds a multi-user v2 store with catalog works (incl. BCE),
+// fuzzV2PopulateStore seeds a multi-user v2 store with catalog works (incl. BC),
 // workMeta, classifications, editions, accounts/identities/sessions/tokens/TOTP,
 // active imports, deleted manual/smart shelves, and a sequence-only user.
 func fuzzV2PopulateStore(t testing.TB, dir string, withPrevAndWAL bool) fuzzV2Baseline {
@@ -138,26 +138,26 @@ func fuzzV2PopulateStore(t testing.TB, dir string, withPrevAndWAL bool) fuzzV2Ba
 
 	w1 := capture(s.PutWork(model.Work{
 		Key: "/works/OL1", Title: "The Iliad", Authors: []string{"Homer"},
-		Year: -750, Moods: model.MoodAdventurous | model.MoodDark, Pace: model.PaceMedium,
-		Focus: model.FocusCharacter, GenreThemes: model.GenreClassics, MedianPages: 560,
+		Year: -750, ReadingProfile: model.DemandDemanding | model.PaceUnhurried,
+		ToneMask: model.ToneAtmospheric, GenreThemes: model.GenreFiction | model.GenreWar, MedianPages: 560,
 	})).must(t)
 	w2 := capture(s.PutWork(model.Work{
 		Key: "/works/OL2", Title: "Dune 三体", Authors: []string{"Frank Herbert", "Émile"},
-		Year: 1965, Moods: model.MoodTense, Pace: model.PaceFast,
-		Focus: model.FocusPlot, GenreThemes: model.GenreSciFi, MedianPages: 412,
+		Year: 1965, ReadingProfile: model.PacePropulsive,
+		ToneMask: model.ToneTense, GenreThemes: model.GenreSciFi, MedianPages: 412,
 	})).must(t)
 	check(t, s.PutWorkMeta(model.WorkMeta{
 		WorkID: w1.ID, Subtitle: "Trojan War", Description: "Ancient epic",
 		SeriesName: "Epic Cycle", SeriesPosition: "1", Subjects: []string{"war", "myth"},
 		Classification: model.Classification{
-			Moods: model.MoodAdventurous, GenreThemes: model.GenreClassics, Pace: model.PaceMedium,
-			Focus: model.FocusCharacter, Themes: []string{"honor"}, ContentWarnings: []string{"battle"},
+			ReadingProfile: model.DemandDemanding | model.PaceUnhurried, ToneMask: model.ToneAtmospheric,
+			GenreThemes: model.GenreFiction | model.GenreWar, Themes: []string{"honor"}, ContentWarnings: []string{"battle"},
 			Source: model.ClassificationCurated,
 		},
 	}))
 	check(t, s.PutClassification(w1.ID, model.Classification{
-		Moods: model.MoodAdventurous, GenreThemes: model.GenreClassics, Pace: model.PaceMedium,
-		Focus: model.FocusCharacter, Themes: []string{"honor"}, Source: model.ClassificationCurated,
+		ReadingProfile: model.DemandDemanding | model.PaceUnhurried, ToneMask: model.ToneAtmospheric,
+		GenreThemes: model.GenreFiction | model.GenreWar, Themes: []string{"honor"}, Source: model.ClassificationCurated,
 	}))
 	e1 := capture(s.PutEdition(model.Edition{
 		WorkID: w1.ID, Title: "Iliad Hardcover", ISBN13: "9780140445923", ISBN10: "0140445927",
@@ -191,7 +191,7 @@ func fuzzV2PopulateStore(t testing.TB, dir string, withPrevAndWAL bool) fuzzV2Ba
 	ab1 := capture(s.PutUserBook(alice.ID, model.UserBook{
 		WorkID: w1.ID, EditionID: e1.ID, Status: model.StatusReading, Rating: 18,
 		Shelves: (1 << 0) | (1 << 63), OwnedFormats: model.OwnHardcover,
-		MoodsOverridden: true, MoodOverrides: model.MoodAdventurous, ReviewHasSpoilers: true,
+		ToneOverridden: true, ToneOverride: model.ToneAtmospheric, ReviewHasSpoilers: true,
 		AddedAt: -5, UpdatedAt: now,
 	})).must(t)
 	ar1 := capture(s.PutReadThrough(alice.ID, model.ReadThrough{
@@ -212,7 +212,7 @@ func fuzzV2PopulateStore(t testing.TB, dir string, withPrevAndWAL bool) fuzzV2Ba
 	check(t, s.PutUserShelf(alice.ID, model.UserShelf{Slot: 63, Name: "Queue"}))
 	sSh1 := capture(s.PutSmartShelf(alice.ID, model.SmartShelf{Name: "Delete Me", ShelfSlot: -1})).must(t)
 	check(t, s.DeleteSmartShelf(alice.ID, sSh1.ID))
-	capture(s.PutSmartShelf(alice.ID, model.SmartShelf{Name: "Epic Reads", ShelfSlot: 0, Pace: model.PaceMedium})).must(t)
+	capture(s.PutSmartShelf(alice.ID, model.SmartShelf{Name: "Epic Reads", ShelfSlot: 0, ProfileInclude: model.ProfileFilterPaceUnhurried})).must(t)
 	aj1 := capture(s.PutImportJob(alice.ID, model.ImportJob{
 		Source: model.ImportGoodreadsCSV, Status: model.ImportPending, TotalRows: 2, CreatedAt: now - 40,
 	})).must(t)

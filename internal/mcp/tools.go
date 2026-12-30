@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"time"
 
@@ -41,18 +42,17 @@ type toolSpec struct {
 }
 
 var (
-	statusNames     = [...]string{"tbr", "reading", "finished", "dnf", "paused"}
-	formatNames     = [...]string{"unknown", "print", "ebook", "audiobook", "hardcover", "paperback"}
-	paceNames       = [...]string{"unknown", "slow", "medium", "fast"}
-	focusNames      = [...]string{"unknown", "character", "plot", "balanced"}
-	unitNames       = [...]string{"pages", "percent", "audio_seconds", "annotation"}
-	dnfKindNames    = [...]string{"unspecified", "hard", "soft"}
-	abridgedNames   = [...]string{"unknown", "unabridged", "abridged"}
-	noteKindNames   = [...]string{"thought", "quote"}
-	outNames        = [...]string{"in_progress", "finished", "dnf"}
-	triStateNames   = [...]string{"unset", "yes", "no", "complicated"}
-	shareKindNames  = [...]string{"", "wrap_year", "wrap_month", "favorites"}
-	bulkActionNames = [...]string{
+	statusNames         = [...]string{"tbr", "reading", "finished", "dnf", "paused"}
+	formatNames         = [...]string{"unknown", "print", "ebook", "audiobook", "hardcover", "paperback"}
+	unitNames           = [...]string{"pages", "percent", "audio_seconds", "annotation"}
+	dnfKindNames        = [...]string{"unspecified", "hard", "soft"}
+	abridgedFilterNames = [...]string{"any", "unabridged", "abridged", "unknown"}
+	toneNames           = [...]string{"atmospheric", "hopeful", "reflective", "tense", "witty"}
+	eraPresetNames      = [...]string{"ancient", "500-1799", "1800-1899", "1900-1959", "1960-1999", "2000-present"}
+	noteKindNames       = [...]string{"thought", "quote"}
+	outNames            = [...]string{"in_progress", "finished", "dnf"}
+	shareKindNames      = [...]string{"", "wrap_year", "wrap_month", "favorites"}
+	bulkActionNames     = [...]string{
 		"set_status", "add_shelf", "remove_shelf", "set_favorite",
 		"add_owned_format", "remove_owned_format", "set_owned_formats",
 		"remove_book", "restore_book",
@@ -61,6 +61,7 @@ var (
 		"added_desc", "updated_desc", "finished_desc",
 		"rating_desc", "rating_asc",
 		"title_asc", "title_desc",
+		"author_asc", "author_desc",
 		"pages_asc", "pages_desc",
 		"pub_year_asc", "pub_year_desc",
 		"deleted_desc", "favorite_rank_asc",
@@ -76,29 +77,54 @@ var (
 
 var tools = []toolSpec{
 	{def("get_reading_profile", "Return reading stats, shelves, and safe user summary.", map[string]any{
-		"year": pInt("Calendar year (1-9999)."), "format": pEnum(formatNames[1:]), "mood": pStr("Effective mood."),
-		"pace": pEnum(paceNames[1:]), "focus": pEnum(focusNames[1:]), "genre_theme": pStr("Genre or theme."),
-		"shelf_slot": pInt("Shelf slot (0-63)."),
+		"year":                pInt("Calendar year (1-9999)."),
+		"format":              pEnum(formatNames[1:]),
+		"genre_theme_include": pArr("string", "27-bit taxonomy names/slugs to include (OR within Kind/Genre/Subject/Form, AND across groups)."),
+		"genre_theme_exclude": pArr("string", "27-bit taxonomy names/slugs to exclude (retains unknown)."),
+		"profile_include":     pAny("Reading profile filter poles (array of pole/<axis>:unknown strings or 12-bit mask 0..0x0fff)."),
+		"profile_exclude":     pAny("Reading profile poles to exclude (array of pole strings or 12-bit mask; unknown bits 0x0249 are forbidden)."),
+		"tone_include":        pArr("string", "Tones to include (OR): atmospheric, hopeful, reflective, tense, witty."),
+		"tone_exclude":        pArr("string", "Tones to exclude (retains unknown)."),
+		"taxonomy_flags":      pAny("Taxonomy flags bitmask (0..15) or array of flags: unclassified_only, unknown_tone, unknown_genre, unknown_kind."),
+		"shelf_slot":          pInt("Shelf slot (0-63)."),
 	}), model.ScopeRead, (*Server).handleGetReadingProfile},
 	{def("list_books", "List and filter books in the authenticated user's library.", map[string]any{
-		"status": pEnum(statusNames[:]), "shelf_slot": pInt("Shelf slot (0-63)."), "format": pEnum(formatNames[1:]),
-		"year_finished": pInt("Year finished (1-9999)."), "mood": pStr("Effective mood."), "pace": pEnum(paceNames[1:]),
-		"focus": pEnum(focusNames[1:]), "genre_theme": pStr("Genre or theme."),
-		"min_rating": pAny("Minimum rating (0.25-5.00 or 'unrated')."), "max_rating": pAny("Maximum rating."),
-		"owned_only":    pBool("Only books with an owned format."),
-		"favorite_only": pBool("Only favorited books."),
-		"removed_only":  pBool("Only soft-deleted books (trash)."),
-		"min_pages":     pInt("Minimum page count."), "max_pages": pInt("Maximum page count."),
-		"min_pub_year": pInt("Minimum publication year."), "max_pub_year": pInt("Maximum publication year."),
-		"author": pStr("Author substring filter."), "series": pStr("Series name substring filter."),
-		"contributor": pStr("Edition contributor substring filter (max 128 bytes)."),
-		"dnf_kind":    pEnum(dnfKindNames[1:]),
-		"abridged":    pEnum(abridgedNames[1:]),
-		"has_notes":   pBool("Only books with at least one reading note or quote."),
-		"has_quote":   pBool("Only books with at least one quote note."),
-		"query":       pStr("Search title, edition, authors."),
-		"sort":        pEnum(sortNames[:]),
-		"limit":       pInt("Max results."), "offset": pInt("Result offset."),
+		"status":              pEnum(statusNames[:]),
+		"shelf_slot":          pInt("Shelf slot (0-63)."),
+		"format":              pEnum(formatNames[1:]),
+		"year_finished":       pInt("Year finished (1-9999)."),
+		"genre_theme_include": pArr("string", "27-bit taxonomy names/slugs to include (OR within group, AND across groups)."),
+		"genre_theme_exclude": pArr("string", "27-bit taxonomy names/slugs to exclude (retains unknown)."),
+		"profile_include":     pAny("Reading profile filter poles (array of pole/<axis>:unknown strings or 12-bit mask 0..0x0fff)."),
+		"profile_exclude":     pAny("Reading profile poles to exclude (array of pole strings or 12-bit mask; unknown bits 0x0249 are forbidden)."),
+		"tone_include":        pArr("string", "Tones to include (OR): atmospheric, hopeful, reflective, tense, witty."),
+		"tone_exclude":        pArr("string", "Tones to exclude (retains unknown)."),
+		"taxonomy_flags":      pAny("Taxonomy flags bitmask (0..15) or array of flags: unclassified_only, unknown_tone, unknown_genre, unknown_kind."),
+		"min_rating":          pAny("Minimum rating (0.25-5.00 or 'unrated')."),
+		"max_rating":          pAny("Maximum rating."),
+		"owned_only":          pBool("Only books with an owned format."),
+		"favorite_only":       pBool("Only favorited books."),
+		"removed_only":        pBool("Only soft-deleted books (trash)."),
+		"min_pages":           pInt("Minimum page count."),
+		"max_pages":           pInt("Maximum page count."),
+		"min_pub_year":        pInt("Minimum original publication year (signed int16 BC/AD: -32768..9999; 0=unknown excluded when bounded). Era presets: ancient (-32768..499), 500-1799, 1800-1899, 1900-1959, 1960-1999, 2000-present."),
+		"max_pub_year":        pInt("Maximum original publication year (signed int16 BC/AD: -32768..9999; 0=unknown excluded when bounded). Era presets: ancient (-32768..499), 500-1799, 1800-1899, 1900-1959, 1960-1999, 2000-present."),
+		"era":                 pEnum(eraPresetNames[:]),
+		"author":              pStr("Author substring filter."),
+		"series":              pStr("Series name substring filter."),
+		"contributor":         pStr("Edition contributor substring filter (max 128 bytes)."),
+		"dnf_kind":            pEnum(dnfKindNames[1:]),
+		"abridged_filter":     pEnum(abridgedFilterNames[:]),
+		"language":            pStr("Selected edition language code filter (case-insensitive, max 32 bytes)."),
+		"min_audio_seconds":   pInt("Minimum selected-edition audio duration in seconds."),
+		"max_audio_seconds":   pInt("Maximum selected-edition audio duration in seconds."),
+		"has_notes":           pBool("Only books with at least one reading note or quote."),
+		"has_quote":           pBool("Only books with at least one quote note."),
+		"pick_three":          pBool("Sample up to 3 matching TBR books without replacement before pagination."),
+		"query":               pStr("Search title, edition, authors."),
+		"sort":                pEnum(sortNames[:]),
+		"limit":               pInt("Max results."),
+		"offset":              pInt("Result offset."),
 	}), model.ScopeRead, (*Server).handleListBooks},
 	{def("get_book", "Return book details, reading history, progress logs, and similar works.", map[string]any{
 		"work_id": pInt("Catalog work ID."),
@@ -120,7 +146,7 @@ var tools = []toolSpec{
 		"offset":  pInt("Result offset."),
 	}), model.ScopeRead, (*Server).handleListNotes},
 	{def("add_book", "Add a local work or materialize an Open Library book.", map[string]any{
-		"work_id": pInt("Catalog work ID."), "work_key": pStr("Open Library work key."),
+		"work_id": pInt("Catalog work ID."), "work_key": pStr("Canonical or merged work key (Open Library, loc:, or se:)."),
 		"edition_key": pStr("Open Library edition key."), "isbn": pStr("ISBN-10 or ISBN-13."),
 		"edition_id": pInt("Edition ID."), "status": pEnum(statusNames[:]),
 		"shelves": pAny("Shelf slots array (0-63) or uint64 bitmask."), "owned_formats": pArr("string", "Owned formats."),
@@ -133,18 +159,22 @@ var tools = []toolSpec{
 		"started_date":  pStr("Start date (YYYY-MM-DD)."), "ended_date": pStr("End date (YYYY-MM-DD)."),
 		"dnf_kind":    pEnum(dnfKindNames[:]),
 		"dnf_percent": pInt("DNF percent (0-100)."), "dnf_pages": pInt("DNF pages."), "dnf_reason": pStr("DNF reason."),
-		"read_rating": pAny("Per-read rating (0.25-5.00 or 'unrated')."), "reflection": pStr("Per-read reflection."),
+		"read_translator": pStr("Private translator note for the active read-through (max 256 bytes, no control chars; omit to preserve)."),
+		"read_rating":     pAny("Per-read rating (0.25-5.00 or 'unrated')."), "reflection": pStr("Per-read reflection."),
 		"rating": pAny("Rating (0.25-5.00 or 'unrated')."), "review_text": pStr("Review text."),
 		"review_has_spoilers": pBool("Spoiler flag."), "private_notes": pStr("Private notes."),
-		"content_warning_note": pStr("Content warning note."), "char_traits": pCharTraits(),
-		"favorite": pBool("Favorite flag."), "favorite_rank": pInt("Pinned favorite rank (0-5)."),
-		"mood_overrides": pArr("string", "Personal mood overrides."), "clear_moods": pBool("Override moods to empty."),
-		"reset_moods":   pBool("Clear personal mood override and inherit catalog moods."),
-		"pace_override": pStr("Pace override or '' to reset."), "focus_override": pStr("Focus override or '' to reset."),
+		"content_warning_note": pStr("Content warning note."),
+		"translator":           pStr("Private book-level translator note (max 256 bytes, no control chars; omit to preserve)."),
+		"favorite":             pBool("Favorite flag."), "favorite_rank": pInt("Pinned favorite rank (0-5)."),
+		"profile_override_mask": pInt("4-bit per-axis ReadingProfile override mask (0..15: 1=demand, 2=pace, 4=continuity, 8=emotional_weight). Pass explicitly for full replacement; omit with object-form profile_override to merge only the specified axes."),
+		"profile_override":      pAny("ReadingProfile override byte (0..255) or object mapping axes to values (accessible/demanding, unhurried/propulsive, dip_in/cumulative, gentle/heavy, unknown)."),
+		"tone_overridden":       pBool("Whether personal tone override is active."),
+		"tone_override":         pAny("Personal tone override (array of at most 2 tone names, or 5-bit mask with <=2 bits)."),
+		"clear_tone_override":   pBool("Reset personal tone override to inherit catalog tones."),
 	}, "work_id"), model.ScopeWrite, (*Server).handleUpdateBook},
 	{def("remove_book", "Soft-delete a book from the user's library (optionally wiping user-authored text).", map[string]any{
 		"work_id":   pInt("Catalog work ID."),
-		"wipe_text": pBool("Also wipe reviews, private notes, reflections, DNF reasons, and reading notes."),
+		"wipe_text": pBool("Also wipe reviews, private notes, translator notes, reflections, DNF reasons, and reading notes."),
 	}, "work_id"), model.ScopeWrite, (*Server).handleRemoveBook},
 	{def("restore_book", "Restore a soft-deleted book to the user's library.", map[string]any{
 		"work_id": pInt("Catalog work ID."),
@@ -190,6 +220,7 @@ var tools = []toolSpec{
 		"dnf_percent":     pInt("DNF percent (0-100)."),
 		"dnf_pages":       pInt("DNF pages."),
 		"dnf_reason":      pStr("DNF reason."),
+		"translator":      pStr("Private per-read translator note (max 256 bytes, no control chars; omit to preserve)."),
 		"rating":          pAny("Per-read rating (0.25-5.00 or 'unrated')."),
 		"reflection":      pStr("Per-read reflection."),
 		"started_date":    pStr("Start date (YYYY-MM-DD or '' to clear)."),
@@ -209,15 +240,17 @@ var tools = []toolSpec{
 		"dnf_pages":   pInt("Pages read."), "dnf_reason": pStr("Reason for stopping."),
 		"read_rating": pAny("Per-read rating (0.25-5.00 or 'unrated')."), "reflection": pStr("Per-read reflection."),
 	}, "work_id"), model.ScopeWrite, (*Server).handleMarkDNF},
-	{def("rate_and_review", "Update rating, review, notes, character traits, and personal facet overrides.", map[string]any{
+	{def("rate_and_review", "Update rating, review, notes, translator note, and personal reading-profile/tone overrides.", map[string]any{
 		"work_id": pInt("Catalog work ID."), "rating": pAny("Rating (0.25-5.00 or 'unrated')."),
 		"review_text": pStr("Review text."), "review_has_spoilers": pBool("Spoiler flag."),
 		"private_notes": pStr("Private notes."), "content_warning_note": pStr("Content warning note."),
-		"char_traits": pCharTraits(),
-		"favorite":    pBool("Favorite flag."), "favorite_rank": pInt("Pinned favorite rank (0-5)."),
-		"mood_overrides": pArr("string", "Personal mood overrides."), "clear_moods": pBool("Override moods to empty."),
-		"reset_moods":   pBool("Clear personal mood override and inherit catalog moods."),
-		"pace_override": pStr("Pace override or '' to reset."), "focus_override": pStr("Focus override or '' to reset."),
+		"translator": pStr("Private book-level translator note (max 256 bytes, no control chars; omit to preserve)."),
+		"favorite":   pBool("Favorite flag."), "favorite_rank": pInt("Pinned favorite rank (0-5)."),
+		"profile_override_mask": pInt("4-bit per-axis ReadingProfile override mask (0..15)."),
+		"profile_override":      pAny("ReadingProfile override byte (0..255) or object mapping axes to values."),
+		"tone_overridden":       pBool("Whether personal tone override is active."),
+		"tone_override":         pAny("Personal tone override (array of at most 2 tone names, or 5-bit mask with <=2 bits)."),
+		"clear_tone_override":   pBool("Reset personal tone override to inherit catalog tones."),
 	}, "work_id"), model.ScopeWrite, (*Server).handleRateAndReview},
 	{def("manage_shelves", "Create, rename, or delete shelves, or set book shelf membership.", map[string]any{
 		"action": pEnum([]string{"create", "rename", "delete", "set_book_shelves"}),
@@ -225,23 +258,40 @@ var tools = []toolSpec{
 		"shelves_mask": pInt("Shelf bitmask."), "shelf_slots": pArr("integer", "Shelf slots (0-63)."),
 	}, "action"), model.ScopeWrite, (*Server).handleManageShelves},
 	{def("save_smart_shelf", "Create or update a saved smart shelf filter.", map[string]any{
-		"id": pInt("Smart shelf ID to update (0 or omit to create)."), "name": pStr("Smart shelf name (1-64 chars)."),
-		"status": pStr("Book status filter or '' for any."), "shelf_slot": pInt("Manual shelf slot (0-63, or -1 for any)."),
-		"format": pStr("Format filter or '' for any."), "year_finished": pInt("Year finished (1-9999, or 0 for any)."),
-		"mood": pStr("Mood filter."), "pace": pStr("Pace filter or '' for any."), "focus": pStr("Focus filter or '' for any."),
-		"genre_theme": pStr("Genre or theme filter."),
-		"min_rating":  pAny("Minimum rating (0.25-5.00 or 'unrated')."), "max_rating": pAny("Maximum rating."),
-		"owned_only":    pBool("Only books with an owned format."),
-		"favorite_only": pBool("Only favorited books."),
-		"min_pages":     pInt("Minimum page count."), "max_pages": pInt("Maximum page count."),
-		"min_pub_year": pInt("Minimum publication year."), "max_pub_year": pInt("Maximum publication year."),
-		"author": pStr("Author substring filter."), "series": pStr("Series name substring filter."),
-		"contributor": pStr("Edition contributor substring filter (max 128 bytes)."),
-		"dnf_kind":    pStr("DNF kind filter ('hard', 'soft', or '' for any)."),
-		"abridged":    pStr("Abridged filter ('unabridged', 'abridged', or '' for any)."),
-		"has_notes":   pBool("Only books with at least one reading note or quote."),
-		"has_quote":   pBool("Only books with at least one quote note."),
-		"query":       pStr("Search query filter."), "sort": pStr("Sort order (disallows 'deleted_desc')."),
+		"id":                  pInt("Smart shelf ID to update (0 or omit to create)."),
+		"name":                pStr("Smart shelf name (1-64 chars)."),
+		"status":              pStr("Book status filter or '' for any."),
+		"shelf_slot":          pInt("Manual shelf slot (0-63, or -1 for any)."),
+		"format":              pStr("Format filter or '' for any."),
+		"year_finished":       pInt("Year finished (1-9999, or 0 for any)."),
+		"genre_theme_include": pArr("string", "27-bit taxonomy names/slugs to include."),
+		"genre_theme_exclude": pArr("string", "27-bit taxonomy names/slugs to exclude (retains unknown)."),
+		"profile_include":     pAny("Reading profile filter poles (array of strings or 12-bit mask 0..0x0fff)."),
+		"profile_exclude":     pAny("Reading profile poles to exclude (array of pole strings or 12-bit mask; unknown bits 0x0249 are forbidden)."),
+		"tone_include":        pArr("string", "Tones to include (OR): atmospheric, hopeful, reflective, tense, witty."),
+		"tone_exclude":        pArr("string", "Tones to exclude (retains unknown)."),
+		"taxonomy_flags":      pAny("Taxonomy flags bitmask (0..15) or array of flags."),
+		"min_rating":          pAny("Minimum rating (0.25-5.00 or 'unrated')."),
+		"max_rating":          pAny("Maximum rating."),
+		"owned_only":          pBool("Only books with an owned format."),
+		"favorite_only":       pBool("Only favorited books."),
+		"min_pages":           pInt("Minimum page count."),
+		"max_pages":           pInt("Maximum page count."),
+		"min_pub_year":        pInt("Minimum original publication year (signed int16 BC/AD: -32768..9999; 0=unknown excluded when bounded). Era presets: ancient (-32768..499), 500-1799, 1800-1899, 1900-1959, 1960-1999, 2000-present."),
+		"max_pub_year":        pInt("Maximum original publication year (signed int16 BC/AD: -32768..9999; 0=unknown excluded when bounded). Era presets: ancient (-32768..499), 500-1799, 1800-1899, 1900-1959, 1960-1999, 2000-present."),
+		"era":                 pEnum(eraPresetNames[:]),
+		"author":              pStr("Author substring filter."),
+		"series":              pStr("Series name substring filter."),
+		"contributor":         pStr("Edition contributor substring filter (max 128 bytes)."),
+		"dnf_kind":            pStr("DNF kind filter ('hard', 'soft', or '' for any)."),
+		"abridged_filter":     pStr("Abridged filter ('any', 'unabridged', 'abridged', 'unknown', or '' for any)."),
+		"language":            pStr("Selected edition language code filter (max 32 bytes)."),
+		"min_audio_seconds":   pInt("Minimum selected-edition audio duration in seconds."),
+		"max_audio_seconds":   pInt("Maximum selected-edition audio duration in seconds."),
+		"has_notes":           pBool("Only books with at least one reading note or quote."),
+		"has_quote":           pBool("Only books with at least one quote note."),
+		"query":               pStr("Search query filter."),
+		"sort":                pStr("Sort order (same values as list_books including 'author_asc'/'author_desc', or '' for default; disallows 'deleted_desc')."),
 	}, "name"), model.ScopeWrite, (*Server).handleSaveSmartShelf},
 	{def("delete_smart_shelf", "Delete a saved smart shelf by ID.", map[string]any{
 		"id": pInt("Smart shelf ID."),
@@ -309,19 +359,6 @@ func pEnum(vals []string) map[string]any { return map[string]any{"type": "string
 func pArr(typ, desc string) map[string]any {
 	return map[string]any{"type": "array", "items": map[string]any{"type": typ}, "description": desc}
 }
-func pCharTraits() map[string]any {
-	return map[string]any{
-		"type":        "object",
-		"description": "Character trait evaluations (unset, yes, no, complicated).",
-		"properties": map[string]any{
-			"strong_dev": pEnum(triStateNames[:]),
-			"loveable":   pEnum(triStateNames[:]),
-			"diverse":    pEnum(triStateNames[:]),
-			"flawed":     pEnum(triStateNames[:]),
-		},
-	}
-}
-
 func invalidParams(msg string) error { return &rpcError{codeInvalidParams, msg} }
 func decodeArgs(raw json.RawMessage, d any) error {
 	if err := decodeSingleJSON(raw, d, true); err != nil {
@@ -330,176 +367,418 @@ func decodeArgs(raw json.RawMessage, d any) error {
 	return nil
 }
 
-type facetArgs struct {
-	Format     string
-	Mood       string
-	Pace       string
-	Focus      string
-	GenreTheme string
+type discoveryFilterArgs struct {
+	Format            string
+	GenreThemeInclude []string
+	GenreThemeExclude []string
+	ProfileInclude    json.RawMessage
+	ProfileExclude    json.RawMessage
+	ToneInclude       []string
+	ToneExclude       []string
+	TaxonomyFlags     json.RawMessage
 }
 
-type charTraitsArgs struct {
-	StrongDev *string `json:"strong_dev"`
-	Loveable  *string `json:"loveable"`
-	Diverse   *string `json:"diverse"`
-	Flawed    *string `json:"flawed"`
+type parsedDiscoveryFilters struct {
+	Format            model.Format
+	GenreThemeInclude model.GenreThemeMask
+	GenreThemeExclude model.GenreThemeMask
+	ProfileInclude    uint16
+	ProfileExclude    uint16
+	ToneInclude       model.ToneMask
+	ToneExclude       model.ToneMask
+	TaxonomyFlags     uint8
 }
 
-func parseCharTraits(a *charTraitsArgs) (*service.CharTraitPatch, error) {
-	if a == nil {
+func parseGenreThemesList(list []string, field string) (model.GenreThemeMask, error) {
+	var mask model.GenreThemeMask
+	for _, raw := range list {
+		bit, ok := model.ParseGenreTheme(raw)
+		if !ok {
+			return 0, invalidParams(fmt.Sprintf("invalid %s entry: %q", field, raw))
+		}
+		mask |= bit
+	}
+	return mask, nil
+}
+
+func parseToneFilterList(list []string, field string) (model.ToneMask, error) {
+	var mask model.ToneMask
+	for _, raw := range list {
+		bit, ok := model.ParseTone(raw)
+		if !ok {
+			return 0, invalidParams(fmt.Sprintf("invalid %s entry: %q", field, raw))
+		}
+		mask |= bit
+	}
+	return mask, nil
+}
+
+func parseProfileFilterArg(raw json.RawMessage, field string, allowUnknown bool) (uint16, error) {
+	if !hasValue(raw) {
+		return 0, nil
+	}
+	t := bytes.TrimSpace(raw)
+	if len(t) > 0 && t[0] == '[' {
+		var tokens []string
+		if err := json.Unmarshal(t, &tokens); err != nil {
+			return 0, invalidParams(fmt.Sprintf("invalid %s array", field))
+		}
+		var mask uint16
+		for _, tok := range tokens {
+			s := strings.ToLower(strings.TrimSpace(tok))
+			if s == "" {
+				return 0, invalidParams(fmt.Sprintf("invalid %s entry: %q", field, tok))
+			}
+			if axis, val, ok := model.ParseProfilePole(s); ok {
+				mask |= model.ProfileFilterBit(axis, val)
+				continue
+			}
+			if axisName, isUnk := strings.CutSuffix(s, ":unknown"); isUnk {
+				if axis, ok := model.ParseProfileAxis(axisName); ok {
+					if !allowUnknown {
+						return 0, invalidParams(fmt.Sprintf("%s cannot exclude unknown (%q)", field, tok))
+					}
+					mask |= model.ProfileFilterBit(axis, model.AxisUnknown)
+					continue
+				}
+			}
+			if axisName, isUnk := strings.CutPrefix(s, "unknown_"); isUnk {
+				if axis, ok := model.ParseProfileAxis(axisName); ok {
+					if !allowUnknown {
+						return 0, invalidParams(fmt.Sprintf("%s cannot exclude unknown (%q)", field, tok))
+					}
+					mask |= model.ProfileFilterBit(axis, model.AxisUnknown)
+					continue
+				}
+			}
+			return 0, invalidParams(fmt.Sprintf("invalid %s entry: %q", field, tok))
+		}
+		if allowUnknown && !model.ValidProfileInclude(mask) {
+			return 0, invalidParams(fmt.Sprintf("invalid %s mask", field))
+		}
+		if !allowUnknown && !model.ValidProfileExclude(mask) {
+			return 0, invalidParams(fmt.Sprintf("%s cannot set unknown bits (0x0249)", field))
+		}
+		return mask, nil
+	}
+	var mask uint16
+	if err := json.Unmarshal(t, &mask); err != nil {
+		return 0, invalidParams(fmt.Sprintf("invalid %s: expected string array or 12-bit integer", field))
+	}
+	if allowUnknown {
+		if !model.ValidProfileInclude(mask) {
+			return 0, invalidParams(fmt.Sprintf("invalid %s mask: must be 0..0x0fff", field))
+		}
+	} else {
+		if !model.ValidProfileExclude(mask) {
+			return 0, invalidParams(fmt.Sprintf("invalid %s mask: unknown bits (0x0249) are forbidden", field))
+		}
+	}
+	return mask, nil
+}
+
+func parseTaxonomyFlagsArg(raw json.RawMessage) (uint8, error) {
+	if !hasValue(raw) {
+		return 0, nil
+	}
+	t := bytes.TrimSpace(raw)
+	if len(t) > 0 && t[0] == '[' {
+		var names []string
+		if err := json.Unmarshal(t, &names); err != nil {
+			return 0, invalidParams("invalid taxonomy_flags array")
+		}
+		var flags uint8
+		for _, name := range names {
+			switch strings.ToLower(strings.TrimSpace(name)) {
+			case "unclassified_only", "unclassified":
+				flags |= model.TaxonomyFlagUnclassifiedOnly
+			case "unknown_tone":
+				flags |= model.TaxonomyFlagUnknownTone
+			case "unknown_genre":
+				flags |= model.TaxonomyFlagUnknownGenre
+			case "unknown_kind":
+				flags |= model.TaxonomyFlagUnknownKind
+			default:
+				return 0, invalidParams(fmt.Sprintf("invalid taxonomy_flags entry: %q", name))
+			}
+		}
+		return flags, nil
+	}
+	var flags uint8
+	if err := json.Unmarshal(t, &flags); err != nil {
+		return 0, invalidParams("invalid taxonomy_flags: expected integer (0..15) or flag name array")
+	}
+	if !model.ValidTaxonomyFlags(flags) {
+		return 0, invalidParams("taxonomy_flags must be between 0 and 15")
+	}
+	return flags, nil
+}
+
+func parseDiscoveryFilters(a discoveryFilterArgs) (parsedDiscoveryFilters, error) {
+	var out parsedDiscoveryFilters
+	var err error
+	if a.Format != "" {
+		idx, err := parseEnum(a.Format, formatNames[:], 1, "format")
+		if err != nil {
+			return out, err
+		}
+		out.Format = model.Format(idx)
+	}
+	if out.GenreThemeInclude, err = parseGenreThemesList(a.GenreThemeInclude, "genre_theme_include"); err != nil {
+		return out, err
+	}
+	if out.GenreThemeExclude, err = parseGenreThemesList(a.GenreThemeExclude, "genre_theme_exclude"); err != nil {
+		return out, err
+	}
+	if out.ProfileInclude, err = parseProfileFilterArg(a.ProfileInclude, "profile_include", true); err != nil {
+		return out, err
+	}
+	if out.ProfileExclude, err = parseProfileFilterArg(a.ProfileExclude, "profile_exclude", false); err != nil {
+		return out, err
+	}
+	if out.ToneInclude, err = parseToneFilterList(a.ToneInclude, "tone_include"); err != nil {
+		return out, err
+	}
+	if out.ToneExclude, err = parseToneFilterList(a.ToneExclude, "tone_exclude"); err != nil {
+		return out, err
+	}
+	if out.TaxonomyFlags, err = parseTaxonomyFlagsArg(a.TaxonomyFlags); err != nil {
+		return out, err
+	}
+	return out, nil
+}
+
+func parseEraAndYearRange(era string, minY, maxY int16) (int16, int16, error) {
+	if strings.TrimSpace(era) != "" {
+		if minY != 0 || maxY != 0 {
+			return 0, 0, invalidParams("cannot combine era with min_pub_year or max_pub_year")
+		}
+		ep, ok := model.FindEraPreset(era)
+		if !ok {
+			return 0, 0, invalidParams(fmt.Sprintf("invalid era preset: %q", era))
+		}
+		return ep.MinYear, ep.MaxYear, nil
+	}
+	if minY > 9999 || maxY > 9999 {
+		return 0, 0, invalidParams("publication year must be <= 9999")
+	}
+	if minY != 0 && maxY != 0 && minY > maxY {
+		return 0, 0, invalidParams("min_pub_year cannot exceed max_pub_year")
+	}
+	return minY, maxY, nil
+}
+
+func validateTranslatorArg(raw *string, field string) (*string, error) {
+	if raw == nil {
 		return nil, nil
 	}
-	var patch service.CharTraitPatch
-	for _, f := range []struct {
-		name string
-		val  *string
-		dst  **model.TriState
-	}{
-		{"strong_dev", a.StrongDev, &patch.StrongDev},
-		{"loveable", a.Loveable, &patch.Loveable},
-		{"diverse", a.Diverse, &patch.Diverse},
-		{"flawed", a.Flawed, &patch.Flawed},
-	} {
-		if f.val == nil {
-			continue
+	s := *raw
+	for i := range len(s) {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return nil, invalidParams(field + " must not contain control characters")
 		}
-		idx, err := parseEnum(*f.val, triStateNames[:], 0, f.name)
+	}
+	if len(strings.TrimSpace(s)) > model.MaxTranslatorBytes {
+		return nil, invalidParams(fmt.Sprintf("%s exceeds maximum length of %d bytes", field, model.MaxTranslatorBytes))
+	}
+	return raw, nil
+}
+
+func decodeProfileOverrideObject(t []byte) (uint8, model.ReadingProfile, error) {
+	dec := json.NewDecoder(bytes.NewReader(t))
+	tok, err := dec.Token()
+	if err != nil {
+		return 0, 0, invalidParams("invalid profile_override object")
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return 0, 0, invalidParams("invalid profile_override object")
+	}
+	var prof model.ReadingProfile
+	var inferredMask uint8
+	for dec.More() {
+		keyTok, err := dec.Token()
 		if err != nil {
-			return nil, err
+			return 0, 0, invalidParams("invalid profile_override object")
 		}
-		ts := model.TriState(idx)
-		*f.dst = &ts
+		k, ok := keyTok.(string)
+		if !ok {
+			return 0, 0, invalidParams("invalid profile_override object")
+		}
+		valTok, err := dec.Token()
+		if err != nil {
+			return 0, 0, invalidParams("invalid profile_override object")
+		}
+		v, ok := valTok.(string)
+		if !ok {
+			return 0, 0, invalidParams("invalid profile_override object: values must be strings")
+		}
+		axis, ok := model.ParseProfileAxis(k)
+		if !ok {
+			return 0, 0, invalidParams(fmt.Sprintf("invalid profile_override axis: %q", k))
+		}
+		axisBit := uint8(1) << axis
+		if inferredMask&axisBit != 0 {
+			return 0, 0, invalidParams(fmt.Sprintf("duplicate profile_override axis: %q", axis.String()))
+		}
+		val, ok := model.ParseAxisValue(axis, v)
+		if !ok || val == model.AxisNeither {
+			return 0, 0, invalidParams(fmt.Sprintf("invalid profile_override value %q for axis %q", v, k))
+		}
+		inferredMask |= axisBit
+		prof = prof.WithAxis(axis, val)
 	}
-	return &patch, nil
+	if tok, err := dec.Token(); err != nil {
+		return 0, 0, invalidParams("invalid profile_override object")
+	} else if delim, ok := tok.(json.Delim); !ok || delim != '}' {
+		return 0, 0, invalidParams("invalid profile_override object")
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return 0, 0, invalidParams("invalid profile_override object")
+	}
+	return inferredMask, prof, nil
 }
 
-func parseFacets(a facetArgs) (f model.Format, m model.MoodMask, p model.Pace, fc model.Focus, g model.GenreThemeMask, err error) {
-	var idx int
-	if a.Format != "" {
-		if idx, err = parseEnum(a.Format, formatNames[:], 1, "format"); err != nil {
-			return
-		}
-		f = model.Format(idx)
+func (s *Server) mergeProfileOverride(userID, workID uint32, mask *uint8, prof *model.ReadingProfile) (*uint8, *model.ReadingProfile, error) {
+	detail, err := s.svc.GetBookDetail(userID, workID)
+	if err != nil {
+		return nil, nil, err
 	}
-	if a.Mood != "" {
-		var ok bool
-		if m, ok = model.ParseMood(a.Mood); !ok {
-			err = invalidParams(fmt.Sprintf("invalid mood: %q", a.Mood))
-			return
-		}
-	}
-	if a.Pace != "" {
-		if idx, err = parseEnum(a.Pace, paceNames[:], 1, "pace"); err != nil {
-			return
-		}
-		p = model.Pace(idx)
-	}
-	if a.Focus != "" {
-		if idx, err = parseEnum(a.Focus, focusNames[:], 1, "focus"); err != nil {
-			return
-		}
-		fc = model.Focus(idx)
-	}
-	if a.GenreTheme != "" {
-		var ok bool
-		if g, ok = model.ParseGenreTheme(a.GenreTheme); !ok {
-			err = invalidParams(fmt.Sprintf("invalid genre_theme: %q", a.GenreTheme))
-			return
-		}
-	}
-	return
+	mergedMask := detail.UserBook.ProfileOverrideMask | *mask
+	mergedProf := detail.UserBook.ProfileOverride.ApplyOverride(*mask, *prof)
+	return &mergedMask, &mergedProf, nil
 }
 
-func parseOverrideArgs(
-	moodOverrides *[]string,
-	clearMoods bool,
-	resetMoods bool,
-	paceOverride *string,
-	focusOverride *string,
+func parseTaxonomyOverrideArgs(
+	maskPtr *uint8,
+	rawProfile json.RawMessage,
+	toneOverridden *bool,
+	rawTone json.RawMessage,
+	clearToneOverride *bool,
 ) (
-	moodsOverridden *bool, moods *model.MoodMask, clearMoodsOverride *bool,
-	paceOverridden *bool, pace *model.Pace,
-	focusOverridden *bool, focus *model.Focus,
+	outMask *uint8,
+	outProfile *model.ReadingProfile,
+	mergeProfile bool,
+	outToneOverridden *bool,
+	outTone *model.ToneMask,
+	outClearTone *bool,
 	err error,
 ) {
-	if resetMoods && (clearMoods || moodOverrides != nil) {
-		err = invalidParams("cannot combine reset_moods with clear_moods or mood_overrides")
-		return
-	}
-	if clearMoods && moodOverrides != nil && len(*moodOverrides) > 0 {
-		err = invalidParams("cannot specify both clear_moods and non-empty mood_overrides")
-		return
-	}
-	if resetMoods {
-		t := true
-		clearMoodsOverride = &t
-	} else if clearMoods {
-		ov, mask := true, model.MoodMask(0)
-		moodsOverridden, moods = &ov, &mask
-	} else if moodOverrides != nil {
-		var mask model.MoodMask
-		for _, name := range *moodOverrides {
-			m, ok := model.ParseMood(name)
-			if !ok {
-				err = invalidParams(fmt.Sprintf("invalid mood: %q", name))
-				return
-			}
-			mask |= m
+	if maskPtr != nil {
+		if *maskPtr&^model.ProfileOverrideAllMask != 0 {
+			return nil, nil, false, nil, nil, nil, invalidParams("profile_override_mask must be between 0 and 15")
 		}
-		ov := true
-		moodsOverridden, moods = &ov, &mask
+		m := *maskPtr
+		outMask = &m
 	}
-	if paceOverride != nil {
-		if *paceOverride == "" || strings.EqualFold(*paceOverride, "unknown") {
-			ov, p := false, model.PaceUnknown
-			paceOverridden, pace = &ov, &p
+	if hasValue(rawProfile) {
+		t := bytes.TrimSpace(rawProfile)
+		if len(t) > 0 && t[0] == '{' {
+			inferredMask, prof, err := decodeProfileOverrideObject(t)
+			if err != nil {
+				return nil, nil, false, nil, nil, nil, err
+			}
+			if outMask == nil {
+				outMask = &inferredMask
+				mergeProfile = true
+			} else if !model.ValidProfileOverride(*outMask, prof) {
+				return nil, nil, false, nil, nil, nil, invalidParams("profile_override sets axes outside profile_override_mask")
+			}
+			outProfile = &prof
 		} else {
-			idx, perr := parseEnum(*paceOverride, paceNames[:], 1, "pace")
-			if perr != nil {
-				err = perr
-				return
+			var b uint8
+			if err := json.Unmarshal(t, &b); err != nil {
+				return nil, nil, false, nil, nil, nil, invalidParams("invalid profile_override: expected object or uint8")
 			}
-			ov, p := true, model.Pace(idx)
-			paceOverridden, pace = &ov, &p
+			prof := model.ReadingProfile(b)
+			if outMask != nil && !model.ValidProfileOverride(*outMask, prof) {
+				return nil, nil, false, nil, nil, nil, invalidParams("profile_override sets bits outside profile_override_mask")
+			}
+			outProfile = &prof
 		}
 	}
-	if focusOverride != nil {
-		if *focusOverride == "" || strings.EqualFold(*focusOverride, "unknown") {
-			ov, fc := false, model.FocusUnknown
-			focusOverridden, focus = &ov, &fc
+	outToneOverridden = toneOverridden
+	outClearTone = clearToneOverride
+	if hasValue(rawTone) {
+		t := bytes.TrimSpace(rawTone)
+		var mask model.ToneMask
+		if len(t) > 0 && t[0] == '[' {
+			var names []string
+			if err := json.Unmarshal(t, &names); err != nil {
+				return nil, nil, false, nil, nil, nil, invalidParams("invalid tone_override array")
+			}
+			for _, name := range names {
+				bit, ok := model.ParseTone(name)
+				if !ok {
+					return nil, nil, false, nil, nil, nil, invalidParams(fmt.Sprintf("invalid tone: %q", name))
+				}
+				mask |= bit
+			}
 		} else {
-			idx, ferr := parseEnum(*focusOverride, focusNames[:], 1, "focus")
-			if ferr != nil {
-				err = ferr
-				return
+			var b uint8
+			if err := json.Unmarshal(t, &b); err != nil {
+				return nil, nil, false, nil, nil, nil, invalidParams("invalid tone_override: expected string array or uint8 mask")
 			}
-			ov, fc := true, model.Focus(idx)
-			focusOverridden, focus = &ov, &fc
+			mask = model.ToneMask(b)
+		}
+		if !mask.Valid() {
+			return nil, nil, false, nil, nil, nil, invalidParams("tone_override allows at most 2 tones")
+		}
+		outTone = &mask
+		if outToneOverridden == nil && (outClearTone == nil || !*outClearTone) {
+			tr := true
+			outToneOverridden = &tr
 		}
 	}
-	return
+	if outClearTone != nil && *outClearTone {
+		if (outToneOverridden != nil && *outToneOverridden) || (outTone != nil && *outTone != 0) {
+			return nil, nil, false, nil, nil, nil, invalidParams("cannot combine clear_tone_override with tone_overridden or tone_override")
+		}
+	}
+	return outMask, outProfile, mergeProfile, outToneOverridden, outTone, outClearTone, nil
 }
 
 // --- Read handlers ---
 
 func (s *Server) handleGetReadingProfile(_ context.Context, user model.User, raw json.RawMessage) (any, error) {
 	var args struct {
-		Year       *int   `json:"year"`
-		Format     string `json:"format"`
-		Mood       string `json:"mood"`
-		Pace       string `json:"pace"`
-		Focus      string `json:"focus"`
-		GenreTheme string `json:"genre_theme"`
-		ShelfSlot  *int   `json:"shelf_slot"`
+		Year              *int            `json:"year"`
+		Format            string          `json:"format"`
+		GenreThemeInclude []string        `json:"genre_theme_include"`
+		GenreThemeExclude []string        `json:"genre_theme_exclude"`
+		ProfileInclude    json.RawMessage `json:"profile_include"`
+		ProfileExclude    json.RawMessage `json:"profile_exclude"`
+		ToneInclude       []string        `json:"tone_include"`
+		ToneExclude       []string        `json:"tone_exclude"`
+		TaxonomyFlags     json.RawMessage `json:"taxonomy_flags"`
+		ShelfSlot         *int            `json:"shelf_slot"`
 	}
 	if err := decodeArgs(raw, &args); err != nil {
 		return nil, err
 	}
-	fmtV, mood, pace, focus, genre, err := parseFacets(facetArgs{args.Format, args.Mood, args.Pace, args.Focus, args.GenreTheme})
+	df, err := parseDiscoveryFilters(discoveryFilterArgs{
+		Format:            args.Format,
+		GenreThemeInclude: args.GenreThemeInclude,
+		GenreThemeExclude: args.GenreThemeExclude,
+		ProfileInclude:    args.ProfileInclude,
+		ProfileExclude:    args.ProfileExclude,
+		ToneInclude:       args.ToneInclude,
+		ToneExclude:       args.ToneExclude,
+		TaxonomyFlags:     args.TaxonomyFlags,
+	})
 	if err != nil {
 		return nil, err
 	}
-	filter := service.StatsFilter{Format: fmtV, Mood: mood, Pace: pace, Focus: focus, GenreTheme: genre, ShelfSlot: -1}
+	filter := service.StatsFilter{
+		Format:            df.Format,
+		GenreThemeInclude: df.GenreThemeInclude,
+		GenreThemeExclude: df.GenreThemeExclude,
+		ProfileInclude:    df.ProfileInclude,
+		ProfileExclude:    df.ProfileExclude,
+		ToneInclude:       df.ToneInclude,
+		ToneExclude:       df.ToneExclude,
+		TaxonomyFlags:     df.TaxonomyFlags,
+		ShelfSlot:         -1,
+	}
 	if args.Year != nil {
 		filter.Year = *args.Year
 	}
@@ -527,34 +806,42 @@ func (s *Server) handleGetReadingProfile(_ context.Context, user model.User, raw
 
 func (s *Server) handleListBooks(_ context.Context, user model.User, raw json.RawMessage) (any, error) {
 	var args struct {
-		Status       string          `json:"status"`
-		ShelfSlot    *int            `json:"shelf_slot"`
-		Format       string          `json:"format"`
-		YearFinished int             `json:"year_finished"`
-		Mood         string          `json:"mood"`
-		Pace         string          `json:"pace"`
-		Focus        string          `json:"focus"`
-		GenreTheme   string          `json:"genre_theme"`
-		MinRating    json.RawMessage `json:"min_rating"`
-		MaxRating    json.RawMessage `json:"max_rating"`
-		OwnedOnly    bool            `json:"owned_only"`
-		FavoriteOnly bool            `json:"favorite_only"`
-		RemovedOnly  bool            `json:"removed_only"`
-		MinPages     uint32          `json:"min_pages"`
-		MaxPages     uint32          `json:"max_pages"`
-		MinPubYear   int16           `json:"min_pub_year"`
-		MaxPubYear   int16           `json:"max_pub_year"`
-		Author       string          `json:"author"`
-		Series       string          `json:"series"`
-		Contributor  string          `json:"contributor"`
-		DNFKind      string          `json:"dnf_kind"`
-		Abridged     string          `json:"abridged"`
-		HasNotes     bool            `json:"has_notes"`
-		HasQuote     bool            `json:"has_quote"`
-		Query        string          `json:"query"`
-		Sort         string          `json:"sort"`
-		Limit        int             `json:"limit"`
-		Offset       int             `json:"offset"`
+		Status            string          `json:"status"`
+		ShelfSlot         *int            `json:"shelf_slot"`
+		Format            string          `json:"format"`
+		YearFinished      int             `json:"year_finished"`
+		GenreThemeInclude []string        `json:"genre_theme_include"`
+		GenreThemeExclude []string        `json:"genre_theme_exclude"`
+		ProfileInclude    json.RawMessage `json:"profile_include"`
+		ProfileExclude    json.RawMessage `json:"profile_exclude"`
+		ToneInclude       []string        `json:"tone_include"`
+		ToneExclude       []string        `json:"tone_exclude"`
+		TaxonomyFlags     json.RawMessage `json:"taxonomy_flags"`
+		MinRating         json.RawMessage `json:"min_rating"`
+		MaxRating         json.RawMessage `json:"max_rating"`
+		OwnedOnly         bool            `json:"owned_only"`
+		FavoriteOnly      bool            `json:"favorite_only"`
+		RemovedOnly       bool            `json:"removed_only"`
+		MinPages          uint32          `json:"min_pages"`
+		MaxPages          uint32          `json:"max_pages"`
+		MinPubYear        int16           `json:"min_pub_year"`
+		MaxPubYear        int16           `json:"max_pub_year"`
+		Era               string          `json:"era"`
+		Author            string          `json:"author"`
+		Series            string          `json:"series"`
+		Contributor       string          `json:"contributor"`
+		DNFKind           string          `json:"dnf_kind"`
+		AbridgedFilter    string          `json:"abridged_filter"`
+		Language          string          `json:"language"`
+		MinAudioSeconds   uint32          `json:"min_audio_seconds"`
+		MaxAudioSeconds   uint32          `json:"max_audio_seconds"`
+		HasNotes          bool            `json:"has_notes"`
+		HasQuote          bool            `json:"has_quote"`
+		PickThree         bool            `json:"pick_three"`
+		Query             string          `json:"query"`
+		Sort              string          `json:"sort"`
+		Limit             int             `json:"limit"`
+		Offset            int             `json:"offset"`
 	}
 	if err := decodeArgs(raw, &args); err != nil {
 		return nil, err
@@ -569,6 +856,7 @@ func (s *Server) handleListBooks(_ context.Context, user model.User, raw json.Ra
 		{"author", args.Author, maxShortText},
 		{"series", args.Series, maxShortText},
 		{"contributor", args.Contributor, maxContributorLen},
+		{"language", args.Language, 32},
 		{"query", args.Query, maxShortText},
 	} {
 		if err := checkTextLen(tf.name, tf.val, tf.limit); err != nil {
@@ -584,16 +872,35 @@ func (s *Server) handleListBooks(_ context.Context, user model.User, raw json.Ra
 	} else if limit > maxListLimit {
 		limit = maxListLimit
 	}
-	fmtV, mood, pace, focus, genre, err := parseFacets(facetArgs{args.Format, args.Mood, args.Pace, args.Focus, args.GenreTheme})
+	df, err := parseDiscoveryFilters(discoveryFilterArgs{
+		Format:            args.Format,
+		GenreThemeInclude: args.GenreThemeInclude,
+		GenreThemeExclude: args.GenreThemeExclude,
+		ProfileInclude:    args.ProfileInclude,
+		ProfileExclude:    args.ProfileExclude,
+		ToneInclude:       args.ToneInclude,
+		ToneExclude:       args.ToneExclude,
+		TaxonomyFlags:     args.TaxonomyFlags,
+	})
+	if err != nil {
+		return nil, err
+	}
+	minPubYear, maxPubYear, err := parseEraAndYearRange(args.Era, args.MinPubYear, args.MaxPubYear)
 	if err != nil {
 		return nil, err
 	}
 	f := service.BooksFilter{
-		ShelfSlot: -1, Format: fmtV, YearFinished: args.YearFinished, Mood: mood, Pace: pace, Focus: focus,
-		GenreTheme: genre, OwnedOnly: args.OwnedOnly, FavoriteOnly: args.FavoriteOnly, RemovedOnly: args.RemovedOnly,
+		ShelfSlot: -1, Format: df.Format, YearFinished: args.YearFinished,
+		GenreThemeInclude: df.GenreThemeInclude, GenreThemeExclude: df.GenreThemeExclude,
+		ProfileInclude: df.ProfileInclude, ProfileExclude: df.ProfileExclude,
+		ToneInclude: df.ToneInclude, ToneExclude: df.ToneExclude,
+		TaxonomyFlags: df.TaxonomyFlags,
+		OwnedOnly:     args.OwnedOnly, FavoriteOnly: args.FavoriteOnly, RemovedOnly: args.RemovedOnly,
 		MinPages: args.MinPages, MaxPages: args.MaxPages,
-		MinPubYear: args.MinPubYear, MaxPubYear: args.MaxPubYear, Author: args.Author, Series: args.Series,
-		Contributor: args.Contributor, HasNotes: args.HasNotes, HasQuote: args.HasQuote,
+		MinPubYear: minPubYear, MaxPubYear: maxPubYear, Author: args.Author, Series: args.Series,
+		Contributor: args.Contributor, Language: args.Language,
+		MinAudioSeconds: args.MinAudioSeconds, MaxAudioSeconds: args.MaxAudioSeconds,
+		HasNotes: args.HasNotes, HasQuote: args.HasQuote, PickThree: args.PickThree,
 		Query: args.Query, Sort: args.Sort, Limit: limit, Offset: args.Offset,
 	}
 	if args.ShelfSlot != nil {
@@ -614,12 +921,12 @@ func (s *Server) handleListBooks(_ context.Context, user model.User, raw json.Ra
 		}
 		f.DNFKind = model.DNFKind(idx)
 	}
-	if args.Abridged != "" {
-		idx, err := parseEnum(args.Abridged, abridgedNames[:], 1, "abridged")
-		if err != nil {
-			return nil, err
+	if args.AbridgedFilter != "" {
+		af, ok := model.ParseAbridgedFilter(args.AbridgedFilter)
+		if !ok {
+			return nil, invalidParams(fmt.Sprintf("invalid abridged_filter: %q", args.AbridgedFilter))
 		}
-		f.Abridged = model.AbridgedState(idx)
+		f.AbridgedFilter = af
 	}
 	if hasValue(args.MinRating) {
 		if f.MinRating, err = parseRating(args.MinRating); err != nil {
@@ -640,15 +947,18 @@ func (s *Server) handleListBooks(_ context.Context, user model.User, raw json.Ra
 		item := map[string]any{
 			"work_id": b.Work.ID, "work_key": b.Work.Key, "title": b.Work.Title, "authors": orEmpty(b.Work.Authors),
 			"year": b.Work.Year, "median_pages": b.Work.MedianPages, "edition_id": b.Edition.ID,
-			"edition_title": b.Edition.Title, "format": formatNames[b.Edition.Format], "page_count": b.Edition.PageCount,
-			"audio_seconds": b.Edition.AudioSeconds, "status": statusNames[b.UserBook.Status],
+			"edition_title": b.Edition.Title, "format": formatNames[b.Edition.Format],
+			"abridged": b.Edition.Abridged.String(), "language": b.Edition.Language,
+			"page_count": b.Edition.PageCount, "audio_seconds": b.Edition.AudioSeconds,
+			"status": statusNames[b.UserBook.Status],
 			"rating": b.UserBook.Rating.String(), "rating_value": b.UserBook.Rating,
 			"favorite": b.UserBook.Favorite, "favorite_rank": b.UserBook.FavoriteRank,
 			"shelves": b.UserBook.Shelves, "shelf_slots": maskSlots(b.UserBook.Shelves),
 			"owned_formats": ownedStrings(b.UserBook.OwnedFormats), "last_finished": b.LastFinished.String(),
-			"effective_moods": orEmpty(b.EffectiveMoods.Strings()), "effective_pace": paceNames[b.EffectivePace],
-			"effective_focus": focusNames[b.EffectiveFocus], "genre_themes": orEmpty(b.Work.GenreThemes.Strings()),
-			"added_at": b.UserBook.AddedAt, "updated_at": b.UserBook.UpdatedAt,
+			"effective_profile": readingProfileOut(b.EffectiveProfile),
+			"effective_tone":    orEmpty(b.EffectiveTone.Names()),
+			"genre_themes":      orEmpty(b.Work.GenreThemes.Names()),
+			"added_at":          b.UserBook.AddedAt, "updated_at": b.UserBook.UpdatedAt,
 		}
 		if b.UserBook.DeletedAt != 0 {
 			item["deleted_at"] = b.UserBook.DeletedAt
@@ -712,7 +1022,7 @@ func (s *Server) handleGetBook(_ context.Context, user model.User, raw json.RawM
 			logs = append(logs, progressOut(p))
 		}
 		m := readOut(r.ReadThrough)
-		m["edition"], m["dnf_reason"], m["progress_logs"] = editionOut(r.Edition), r.DNFReason, logs
+		m["edition"], m["dnf_reason"], m["translator"], m["progress_logs"] = editionOut(r.Edition), r.DNFReason, r.Translator, logs
 		if totalLogs > maxProgressLogsPerRead {
 			m["total_progress_logs"] = totalLogs
 		}
@@ -721,7 +1031,7 @@ func (s *Server) handleGetBook(_ context.Context, user model.User, raw json.RawM
 	var ub any
 	if d.HasUserBook {
 		m := userBookOut(d.UserBook)
-		m["review_text"], m["private_notes"], m["content_warning_note"] = d.UserBookText.ReviewText, d.UserBookText.PrivateNotes, d.UserBookText.ContentWarningNote
+		m["review_text"], m["private_notes"], m["content_warning_note"], m["translator"] = d.UserBookText.ReviewText, d.UserBookText.PrivateNotes, d.UserBookText.ContentWarningNote, d.UserBookText.Translator
 		ub = m
 	}
 	out := map[string]any{
@@ -730,15 +1040,18 @@ func (s *Server) handleGetBook(_ context.Context, user model.User, raw json.RawM
 			"id": d.Work.ID, "key": d.Work.Key, "title": d.Work.Title, "authors": orEmpty(d.Work.Authors),
 			"year": d.Work.Year, "median_pages": d.Work.MedianPages, "subtitle": d.WorkMeta.Subtitle,
 			"description": d.WorkMeta.Description, "series_name": d.WorkMeta.SeriesName, "series_position": d.WorkMeta.SeriesPosition,
-			"subjects": orEmpty(d.WorkMeta.Subjects), "moods": orEmpty(d.Work.Moods.Strings()),
-			"genre_themes": orEmpty(d.Work.GenreThemes.Strings()), "pace": paceNames[d.Work.Pace], "focus": focusNames[d.Work.Focus],
+			"subjects":        orEmpty(d.WorkMeta.Subjects),
+			"reading_profile": readingProfileOut(d.Work.ReadingProfile),
+			"tone_mask":       orEmpty(d.Work.ToneMask.Names()),
+			"genre_themes":    orEmpty(d.Work.GenreThemes.Names()),
 		},
 		"editions": editions, "current_edition": currentEdition,
 		"similar_works": similar, "overlapping_reads": overlaps,
 		"in_library": d.HasUserBook, "user_book": ub, "read_throughs": reads,
-		"effective_moods": orEmpty(d.EffectiveMoods.Strings()),
-		"effective_pace":  paceNames[d.EffectivePace], "effective_focus": focusNames[d.EffectiveFocus],
-		"shelves": shelvesOut(d.Shelves),
+		"translator":        d.Translator,
+		"effective_profile": readingProfileOut(d.EffectiveProfile),
+		"effective_tone":    orEmpty(d.EffectiveTone.Names()),
+		"shelves":           shelvesOut(d.Shelves),
 	}
 	if c := d.WorkMeta.Classification; c.Source != model.ClassificationNone {
 		out["classification"] = map[string]any{
@@ -815,8 +1128,8 @@ func (s *Server) handleGetJournal(_ context.Context, user model.User, raw json.R
 		"finished_books": finished, "dnf_count": jv.DNFCount,
 		"soft_dnf_count": jv.SoftDNFCount, "hard_dnf_count": jv.HardDNFCount,
 		"paused_count": jv.PausedCount, "favorite_count": jv.FavoriteCount,
-		"unclassified_mood_count": jv.UnclassifiedMoodCount,
-		"books_finished":          jv.BooksFinished, "pages": jv.Pages, "audio_minutes": jv.AudioMinutes,
+		"unclassified_count": jv.UnclassifiedCount,
+		"books_finished":     jv.BooksFinished, "pages": jv.Pages, "audio_minutes": jv.AudioMinutes,
 		"rating_histogram": ratingHistOut(jv.RatingHistogram),
 		"average_rating":   jv.AverageRating, "rated_count": jv.RatedCount,
 		"longest_book": longest, "highest_rated": highest,
@@ -865,9 +1178,11 @@ func (s *Server) handleSearchCatalog(ctx context.Context, user model.User, raw j
 		hits = append(hits, map[string]any{
 			"work_id": h.Work.ID, "work_key": h.Work.Key, "title": h.Work.Title, "authors": orEmpty(h.Work.Authors),
 			"year": h.Work.Year, "median_pages": h.Work.MedianPages,
-			"moods": orEmpty(h.Work.Moods.Strings()), "genre_themes": orEmpty(h.Work.GenreThemes.Strings()),
-			"pace": paceNames[h.Work.Pace], "focus": focusNames[h.Work.Focus],
-			"edition_id": h.Edition.ID, "edition_title": h.Edition.Title, "format": formatNames[h.Edition.Format],
+			"reading_profile": readingProfileOut(h.Work.ReadingProfile),
+			"tone_mask":       orEmpty(h.Work.ToneMask.Names()),
+			"genre_themes":    orEmpty(h.Work.GenreThemes.Names()),
+			"edition_id":      h.Edition.ID, "edition_title": h.Edition.Title, "format": formatNames[h.Edition.Format],
+			"abridged": h.Edition.Abridged.String(), "language": h.Edition.Language,
 			"isbn13": h.Edition.ISBN13, "isbn10": h.Edition.ISBN10, "openlibrary_key": h.Edition.OpenLibraryKey,
 			"page_count": h.Edition.PageCount, "audio_seconds": h.Edition.AudioSeconds,
 			"cover_sha256": coverHex(h.Edition.CoverSHA256), "openlibrary_cover_id": h.Edition.OpenLibraryCoverID,
@@ -898,21 +1213,26 @@ func (s *Server) handleListSmartShelves(_ context.Context, user model.User, raw 
 		item := map[string]any{
 			"id": sh.ID, "name": sh.Name, "status": status, "shelf_slot": sh.ShelfSlot,
 			"format": formatNames[sh.Format], "year_finished": sh.YearFinished,
-			"moods": orEmpty(sh.Mood.Strings()), "pace": paceNames[sh.Pace], "focus": focusNames[sh.Focus],
-			"genre_themes": orEmpty(sh.GenreTheme.Strings()),
-			"min_rating":   sh.MinRating.String(), "max_rating": sh.MaxRating.String(),
+			"genre_theme_include": orEmpty(model.GenreThemeMask(sh.GenreThemeInclude).Names()),
+			"genre_theme_exclude": orEmpty(model.GenreThemeMask(sh.GenreThemeExclude).Names()),
+			"profile_include":     profileFilterOut(sh.ProfileInclude),
+			"profile_exclude":     profileFilterOut(sh.ProfileExclude),
+			"tone_include":        orEmpty(sh.ToneInclude.Names()),
+			"tone_exclude":        orEmpty(sh.ToneExclude.Names()),
+			"taxonomy_flags":      sh.TaxonomyFlags,
+			"min_rating":          sh.MinRating.String(), "max_rating": sh.MaxRating.String(),
 			"owned_only": sh.OwnedOnly, "favorite_only": sh.FavoriteOnly,
 			"min_pages": sh.MinPages, "max_pages": sh.MaxPages,
 			"min_pub_year": sh.MinPubYear, "max_pub_year": sh.MaxPubYear,
 			"author": sh.Author, "series": sh.Series, "contributor": sh.Contributor,
+			"abridged_filter":   sh.AbridgedFilter.String(),
+			"language":          sh.Language,
+			"min_audio_seconds": sh.MinAudioSeconds, "max_audio_seconds": sh.MaxAudioSeconds,
 			"has_notes": sh.HasNotes, "has_quote": sh.HasQuote,
 			"query": sh.Query, "sort": sh.Sort,
 		}
 		if sh.DNFKind != model.DNFUnspecified {
 			item["dnf_kind"] = sh.DNFKind.String()
-		}
-		if sh.Abridged != model.AbridgedUnknown {
-			item["abridged"] = sh.Abridged.String()
 		}
 		out = append(out, item)
 	}
@@ -1030,6 +1350,13 @@ func (s *Server) handleAddBook(ctx context.Context, user model.User, raw json.Ra
 		return nil, err
 	}
 	if in.WorkID == 0 {
+		if args.WorkKey != "" && args.EditionKey == "" && args.ISBN == "" {
+			if resolvedID, ok := s.svc.ResolveWorkByKey(args.WorkKey); ok {
+				in.WorkID = resolvedID
+			}
+		}
+	}
+	if in.WorkID == 0 {
 		if s.cat == nil {
 			return nil, errors.New("remote catalog is unavailable")
 		}
@@ -1055,33 +1382,34 @@ func (s *Server) handleAddBook(ctx context.Context, user model.User, raw json.Ra
 
 func (s *Server) handleUpdateBook(_ context.Context, user model.User, raw json.RawMessage) (any, error) {
 	var args struct {
-		WorkID             uint32          `json:"work_id"`
-		Status             *string         `json:"status"`
-		EditionID          *uint32         `json:"edition_id"`
-		ShelvesMask        *uint64         `json:"shelves_mask"`
-		ShelfSlots         *[]int          `json:"shelf_slots"`
-		OwnedFormats       *[]string       `json:"owned_formats"`
-		StartedDate        *string         `json:"started_date"`
-		EndedDate          *string         `json:"ended_date"`
-		DNFKind            *string         `json:"dnf_kind"`
-		DNFPercent         *uint8          `json:"dnf_percent"`
-		DNFPages           *uint32         `json:"dnf_pages"`
-		DNFReason          *string         `json:"dnf_reason"`
-		ReadRating         json.RawMessage `json:"read_rating"`
-		Reflection         *string         `json:"reflection"`
-		Rating             json.RawMessage `json:"rating"`
-		ReviewText         *string         `json:"review_text"`
-		ReviewHasSpoilers  *bool           `json:"review_has_spoilers"`
-		PrivateNotes       *string         `json:"private_notes"`
-		ContentWarningNote *string         `json:"content_warning_note"`
-		CharTraits         *charTraitsArgs `json:"char_traits"`
-		Favorite           *bool           `json:"favorite"`
-		FavoriteRank       *uint8          `json:"favorite_rank"`
-		MoodOverrides      *[]string       `json:"mood_overrides"`
-		ClearMoods         bool            `json:"clear_moods"`
-		ResetMoods         bool            `json:"reset_moods"`
-		PaceOverride       *string         `json:"pace_override"`
-		FocusOverride      *string         `json:"focus_override"`
+		WorkID              uint32          `json:"work_id"`
+		Status              *string         `json:"status"`
+		EditionID           *uint32         `json:"edition_id"`
+		ShelvesMask         *uint64         `json:"shelves_mask"`
+		ShelfSlots          *[]int          `json:"shelf_slots"`
+		OwnedFormats        *[]string       `json:"owned_formats"`
+		StartedDate         *string         `json:"started_date"`
+		EndedDate           *string         `json:"ended_date"`
+		DNFKind             *string         `json:"dnf_kind"`
+		DNFPercent          *uint8          `json:"dnf_percent"`
+		DNFPages            *uint32         `json:"dnf_pages"`
+		DNFReason           *string         `json:"dnf_reason"`
+		ReadTranslator      *string         `json:"read_translator"`
+		ReadRating          json.RawMessage `json:"read_rating"`
+		Reflection          *string         `json:"reflection"`
+		Rating              json.RawMessage `json:"rating"`
+		ReviewText          *string         `json:"review_text"`
+		ReviewHasSpoilers   *bool           `json:"review_has_spoilers"`
+		PrivateNotes        *string         `json:"private_notes"`
+		ContentWarningNote  *string         `json:"content_warning_note"`
+		Translator          *string         `json:"translator"`
+		Favorite            *bool           `json:"favorite"`
+		FavoriteRank        *uint8          `json:"favorite_rank"`
+		ProfileOverrideMask *uint8          `json:"profile_override_mask"`
+		ProfileOverride     json.RawMessage `json:"profile_override"`
+		ToneOverridden      *bool           `json:"tone_overridden"`
+		ToneOverride        json.RawMessage `json:"tone_override"`
+		ClearToneOverride   *bool           `json:"clear_tone_override"`
 	}
 	if err := decodeArgs(raw, &args); err != nil {
 		return nil, err
@@ -1154,6 +1482,10 @@ func (s *Server) handleUpdateBook(_ context.Context, user model.User, raw json.R
 		}
 		in.DNFReason = args.DNFReason
 	}
+	var err error
+	if in.ReadTranslator, err = validateTranslatorArg(args.ReadTranslator, "read_translator"); err != nil {
+		return nil, err
+	}
 	if hasValue(args.ReadRating) {
 		rr, err := parseRating(args.ReadRating)
 		if err != nil {
@@ -1188,6 +1520,9 @@ func (s *Server) handleUpdateBook(_ context.Context, user model.User, raw json.R
 			}
 		}
 	}
+	if in.Translator, err = validateTranslatorArg(args.Translator, "translator"); err != nil {
+		return nil, err
+	}
 	if err := validateFavoriteArgs(args.Favorite, args.FavoriteRank); err != nil {
 		return nil, err
 	}
@@ -1197,14 +1532,17 @@ func (s *Server) handleUpdateBook(_ context.Context, user model.User, raw json.R
 	in.ReviewHasSpoilers = args.ReviewHasSpoilers
 	in.PrivateNotes = args.PrivateNotes
 	in.ContentWarningNote = args.ContentWarningNote
-	var err error
-	in.MoodsOverridden, in.MoodOverrides, in.ClearMoodsOverride, in.PaceOverridden, in.PaceOverride, in.FocusOverridden, in.FocusOverride, err =
-		parseOverrideArgs(args.MoodOverrides, args.ClearMoods, args.ResetMoods, args.PaceOverride, args.FocusOverride)
+	var mergeProfile bool
+	in.ProfileOverrideMask, in.ProfileOverride, mergeProfile, in.ToneOverridden, in.ToneOverride, in.ClearToneOverride, err =
+		parseTaxonomyOverrideArgs(args.ProfileOverrideMask, args.ProfileOverride, args.ToneOverridden, args.ToneOverride, args.ClearToneOverride)
 	if err != nil {
 		return nil, err
 	}
-	if in.CharTraitPatch, err = parseCharTraits(args.CharTraits); err != nil {
-		return nil, err
+	if mergeProfile {
+		in.ProfileOverrideMask, in.ProfileOverride, err = s.mergeProfileOverride(user.ID, args.WorkID, in.ProfileOverrideMask, in.ProfileOverride)
+		if err != nil {
+			return nil, err
+		}
 	}
 	b, err := s.svc.UpdateBook(user.ID, args.WorkID, in)
 	if err != nil {
@@ -1539,6 +1877,7 @@ func (s *Server) handleUpdateReadThrough(_ context.Context, user model.User, raw
 		DNFPercent    *uint8          `json:"dnf_percent"`
 		DNFPages      *uint32         `json:"dnf_pages"`
 		DNFReason     *string         `json:"dnf_reason"`
+		Translator    *string         `json:"translator"`
 		Rating        json.RawMessage `json:"rating"`
 		Reflection    *string         `json:"reflection"`
 		StartedDate   *string         `json:"started_date"`
@@ -1577,6 +1916,10 @@ func (s *Server) handleUpdateReadThrough(_ context.Context, user model.User, raw
 			return nil, err
 		}
 		in.DNFReason = args.DNFReason
+	}
+	var err error
+	if in.Translator, err = validateTranslatorArg(args.Translator, "translator"); err != nil {
+		return nil, err
 	}
 	if hasValue(args.Rating) {
 		r, err := parseRating(args.Rating)
@@ -1743,20 +2086,20 @@ func (s *Server) handleMarkDNF(_ context.Context, user model.User, raw json.RawM
 
 func (s *Server) handleRateAndReview(_ context.Context, user model.User, raw json.RawMessage) (any, error) {
 	var args struct {
-		WorkID             uint32          `json:"work_id"`
-		Rating             json.RawMessage `json:"rating"`
-		ReviewText         *string         `json:"review_text"`
-		ReviewHasSpoilers  *bool           `json:"review_has_spoilers"`
-		PrivateNotes       *string         `json:"private_notes"`
-		ContentWarningNote *string         `json:"content_warning_note"`
-		CharTraits         *charTraitsArgs `json:"char_traits"`
-		Favorite           *bool           `json:"favorite"`
-		FavoriteRank       *uint8          `json:"favorite_rank"`
-		MoodOverrides      *[]string       `json:"mood_overrides"`
-		ClearMoods         bool            `json:"clear_moods"`
-		ResetMoods         bool            `json:"reset_moods"`
-		PaceOverride       *string         `json:"pace_override"`
-		FocusOverride      *string         `json:"focus_override"`
+		WorkID              uint32          `json:"work_id"`
+		Rating              json.RawMessage `json:"rating"`
+		ReviewText          *string         `json:"review_text"`
+		ReviewHasSpoilers   *bool           `json:"review_has_spoilers"`
+		PrivateNotes        *string         `json:"private_notes"`
+		ContentWarningNote  *string         `json:"content_warning_note"`
+		Translator          *string         `json:"translator"`
+		Favorite            *bool           `json:"favorite"`
+		FavoriteRank        *uint8          `json:"favorite_rank"`
+		ProfileOverrideMask *uint8          `json:"profile_override_mask"`
+		ProfileOverride     json.RawMessage `json:"profile_override"`
+		ToneOverridden      *bool           `json:"tone_overridden"`
+		ToneOverride        json.RawMessage `json:"tone_override"`
+		ClearToneOverride   *bool           `json:"clear_tone_override"`
 	}
 	if err := decodeArgs(raw, &args); err != nil {
 		return nil, err
@@ -1786,6 +2129,10 @@ func (s *Server) handleRateAndReview(_ context.Context, user model.User, raw jso
 			}
 		}
 	}
+	var err error
+	if in.Translator, err = validateTranslatorArg(args.Translator, "translator"); err != nil {
+		return nil, err
+	}
 	if err := validateFavoriteArgs(args.Favorite, args.FavoriteRank); err != nil {
 		return nil, err
 	}
@@ -1795,14 +2142,17 @@ func (s *Server) handleRateAndReview(_ context.Context, user model.User, raw jso
 	in.ReviewHasSpoilers = args.ReviewHasSpoilers
 	in.PrivateNotes = args.PrivateNotes
 	in.ContentWarningNote = args.ContentWarningNote
-	var err error
-	in.MoodsOverridden, in.MoodOverrides, in.ClearMoodsOverride, in.PaceOverridden, in.PaceOverride, in.FocusOverridden, in.FocusOverride, err =
-		parseOverrideArgs(args.MoodOverrides, args.ClearMoods, args.ResetMoods, args.PaceOverride, args.FocusOverride)
+	var mergeProfile bool
+	in.ProfileOverrideMask, in.ProfileOverride, mergeProfile, in.ToneOverridden, in.ToneOverride, in.ClearToneOverride, err =
+		parseTaxonomyOverrideArgs(args.ProfileOverrideMask, args.ProfileOverride, args.ToneOverridden, args.ToneOverride, args.ClearToneOverride)
 	if err != nil {
 		return nil, err
 	}
-	if in.CharTraitPatch, err = parseCharTraits(args.CharTraits); err != nil {
-		return nil, err
+	if mergeProfile {
+		in.ProfileOverrideMask, in.ProfileOverride, err = s.mergeProfileOverride(user.ID, args.WorkID, in.ProfileOverrideMask, in.ProfileOverride)
+		if err != nil {
+			return nil, err
+		}
 	}
 	b, err := s.svc.PatchRateReviewAndOverrides(user.ID, args.WorkID, in)
 	if err != nil {
@@ -1879,33 +2229,40 @@ func (s *Server) handleManageShelves(_ context.Context, user model.User, raw jso
 
 func (s *Server) handleSaveSmartShelf(_ context.Context, user model.User, raw json.RawMessage) (any, error) {
 	var args struct {
-		ID           uint32          `json:"id"`
-		Name         string          `json:"name"`
-		Status       string          `json:"status"`
-		ShelfSlot    *int            `json:"shelf_slot"`
-		Format       string          `json:"format"`
-		YearFinished int             `json:"year_finished"`
-		Mood         string          `json:"mood"`
-		Pace         string          `json:"pace"`
-		Focus        string          `json:"focus"`
-		GenreTheme   string          `json:"genre_theme"`
-		MinRating    json.RawMessage `json:"min_rating"`
-		MaxRating    json.RawMessage `json:"max_rating"`
-		OwnedOnly    bool            `json:"owned_only"`
-		FavoriteOnly bool            `json:"favorite_only"`
-		MinPages     uint32          `json:"min_pages"`
-		MaxPages     uint32          `json:"max_pages"`
-		MinPubYear   int16           `json:"min_pub_year"`
-		MaxPubYear   int16           `json:"max_pub_year"`
-		Author       string          `json:"author"`
-		Series       string          `json:"series"`
-		Contributor  string          `json:"contributor"`
-		DNFKind      string          `json:"dnf_kind"`
-		Abridged     string          `json:"abridged"`
-		HasNotes     bool            `json:"has_notes"`
-		HasQuote     bool            `json:"has_quote"`
-		Query        string          `json:"query"`
-		Sort         string          `json:"sort"`
+		ID                uint32          `json:"id"`
+		Name              string          `json:"name"`
+		Status            string          `json:"status"`
+		ShelfSlot         *int            `json:"shelf_slot"`
+		Format            string          `json:"format"`
+		YearFinished      int             `json:"year_finished"`
+		GenreThemeInclude []string        `json:"genre_theme_include"`
+		GenreThemeExclude []string        `json:"genre_theme_exclude"`
+		ProfileInclude    json.RawMessage `json:"profile_include"`
+		ProfileExclude    json.RawMessage `json:"profile_exclude"`
+		ToneInclude       []string        `json:"tone_include"`
+		ToneExclude       []string        `json:"tone_exclude"`
+		TaxonomyFlags     json.RawMessage `json:"taxonomy_flags"`
+		MinRating         json.RawMessage `json:"min_rating"`
+		MaxRating         json.RawMessage `json:"max_rating"`
+		OwnedOnly         bool            `json:"owned_only"`
+		FavoriteOnly      bool            `json:"favorite_only"`
+		MinPages          uint32          `json:"min_pages"`
+		MaxPages          uint32          `json:"max_pages"`
+		MinPubYear        int16           `json:"min_pub_year"`
+		MaxPubYear        int16           `json:"max_pub_year"`
+		Era               string          `json:"era"`
+		Author            string          `json:"author"`
+		Series            string          `json:"series"`
+		Contributor       string          `json:"contributor"`
+		DNFKind           string          `json:"dnf_kind"`
+		AbridgedFilter    string          `json:"abridged_filter"`
+		Language          string          `json:"language"`
+		MinAudioSeconds   uint32          `json:"min_audio_seconds"`
+		MaxAudioSeconds   uint32          `json:"max_audio_seconds"`
+		HasNotes          bool            `json:"has_notes"`
+		HasQuote          bool            `json:"has_quote"`
+		Query             string          `json:"query"`
+		Sort              string          `json:"sort"`
 	}
 	if err := decodeArgs(raw, &args); err != nil {
 		return nil, err
@@ -1916,6 +2273,9 @@ func (s *Server) handleSaveSmartShelf(_ context.Context, user model.User, raw js
 	if err := checkTextLen("contributor", args.Contributor, maxContributorLen); err != nil {
 		return nil, err
 	}
+	if err := checkTextLen("language", args.Language, 32); err != nil {
+		return nil, err
+	}
 	slot := -1
 	if args.ShelfSlot != nil {
 		if *args.ShelfSlot < -1 || *args.ShelfSlot >= 64 {
@@ -1923,33 +2283,52 @@ func (s *Server) handleSaveSmartShelf(_ context.Context, user model.User, raw js
 		}
 		slot = *args.ShelfSlot
 	}
-	fmtV, mood, pace, focus, genre, err := parseFacets(facetArgs{args.Format, args.Mood, args.Pace, args.Focus, args.GenreTheme})
+	df, err := parseDiscoveryFilters(discoveryFilterArgs{
+		Format:            args.Format,
+		GenreThemeInclude: args.GenreThemeInclude,
+		GenreThemeExclude: args.GenreThemeExclude,
+		ProfileInclude:    args.ProfileInclude,
+		ProfileExclude:    args.ProfileExclude,
+		ToneInclude:       args.ToneInclude,
+		ToneExclude:       args.ToneExclude,
+		TaxonomyFlags:     args.TaxonomyFlags,
+	})
+	if err != nil {
+		return nil, err
+	}
+	minPubYear, maxPubYear, err := parseEraAndYearRange(args.Era, args.MinPubYear, args.MaxPubYear)
 	if err != nil {
 		return nil, err
 	}
 	shelf := model.SmartShelf{
-		ID:           args.ID,
-		Name:         args.Name,
-		ShelfSlot:    int8(slot),
-		Format:       fmtV,
-		YearFinished: uint16(args.YearFinished),
-		Mood:         mood,
-		Pace:         pace,
-		Focus:        focus,
-		GenreTheme:   genre,
-		OwnedOnly:    args.OwnedOnly,
-		FavoriteOnly: args.FavoriteOnly,
-		MinPages:     args.MinPages,
-		MaxPages:     args.MaxPages,
-		MinPubYear:   args.MinPubYear,
-		MaxPubYear:   args.MaxPubYear,
-		Author:       args.Author,
-		Series:       args.Series,
-		Contributor:  args.Contributor,
-		HasNotes:     args.HasNotes,
-		HasQuote:     args.HasQuote,
-		Query:        args.Query,
-		Sort:         args.Sort,
+		ID:                args.ID,
+		Name:              args.Name,
+		ShelfSlot:         int8(slot),
+		Format:            df.Format,
+		YearFinished:      uint16(args.YearFinished),
+		GenreThemeInclude: uint32(df.GenreThemeInclude),
+		GenreThemeExclude: uint32(df.GenreThemeExclude),
+		ProfileInclude:    df.ProfileInclude,
+		ProfileExclude:    df.ProfileExclude,
+		ToneInclude:       df.ToneInclude,
+		ToneExclude:       df.ToneExclude,
+		TaxonomyFlags:     df.TaxonomyFlags,
+		OwnedOnly:         args.OwnedOnly,
+		FavoriteOnly:      args.FavoriteOnly,
+		MinPages:          args.MinPages,
+		MaxPages:          args.MaxPages,
+		MinPubYear:        minPubYear,
+		MaxPubYear:        maxPubYear,
+		Author:            args.Author,
+		Series:            args.Series,
+		Contributor:       args.Contributor,
+		Language:          args.Language,
+		MinAudioSeconds:   args.MinAudioSeconds,
+		MaxAudioSeconds:   args.MaxAudioSeconds,
+		HasNotes:          args.HasNotes,
+		HasQuote:          args.HasQuote,
+		Query:             args.Query,
+		Sort:              args.Sort,
 	}
 	if args.Status != "" {
 		idx, err := parseEnum(args.Status, statusNames[:], 0, "status")
@@ -1966,12 +2345,12 @@ func (s *Server) handleSaveSmartShelf(_ context.Context, user model.User, raw js
 		}
 		shelf.DNFKind = model.DNFKind(idx)
 	}
-	if args.Abridged != "" {
-		idx, err := parseEnum(args.Abridged, abridgedNames[:], 1, "abridged")
-		if err != nil {
-			return nil, err
+	if args.AbridgedFilter != "" {
+		af, ok := model.ParseAbridgedFilter(args.AbridgedFilter)
+		if !ok {
+			return nil, invalidParams(fmt.Sprintf("invalid abridged_filter: %q", args.AbridgedFilter))
 		}
-		shelf.Abridged = model.AbridgedState(idx)
+		shelf.AbridgedFilter = af
 	}
 	if hasValue(args.MinRating) {
 		if shelf.MinRating, err = parseRating(args.MinRating); err != nil {
@@ -2346,24 +2725,41 @@ func editionOut(e model.Edition) map[string]any {
 	}
 }
 
-func charTraitsOut(t model.CharTraits) map[string]string {
+func readingProfileOut(p model.ReadingProfile) map[string]string {
 	return map[string]string{
-		"strong_dev": triStateNames[t.Get(model.TraitStrongDev)],
-		"loveable":   triStateNames[t.Get(model.TraitLoveable)],
-		"diverse":    triStateNames[t.Get(model.TraitDiverse)],
-		"flawed":     triStateNames[t.Get(model.TraitFlawed)],
+		"demand":           p.AxisString(model.AxisDemand),
+		"pace":             p.AxisString(model.AxisPace),
+		"continuity":       p.AxisString(model.AxisContinuity),
+		"emotional_weight": p.AxisString(model.AxisEmotionalWeight),
 	}
+}
+
+func profileFilterOut(mask uint16) []string {
+	out := make([]string, 0)
+	for a := range model.ProfileAxis(4) {
+		if mask&model.ProfileFilterBit(a, model.AxisUnknown) != 0 {
+			out = append(out, a.String()+":unknown")
+		}
+		if mask&model.ProfileFilterBit(a, model.AxisExtremeA) != 0 {
+			out = append(out, model.FormatAxisValue(a, model.AxisExtremeA))
+		}
+		if mask&model.ProfileFilterBit(a, model.AxisExtremeB) != 0 {
+			out = append(out, model.FormatAxisValue(a, model.AxisExtremeB))
+		}
+	}
+	return out
 }
 
 func userBookOut(b model.UserBook) map[string]any {
 	return map[string]any{
 		"id": b.ID, "work_id": b.WorkID, "edition_id": b.EditionID, "status": statusNames[b.Status],
 		"rating": b.Rating.String(), "rating_value": b.Rating, "shelves": b.Shelves, "shelf_slots": maskSlots(b.Shelves),
-		"owned_formats": ownedStrings(b.OwnedFormats), "moods_overridden": b.MoodsOverridden,
-		"mood_overrides": orEmpty(b.MoodOverrides.Strings()), "pace_overridden": b.PaceOverridden,
-		"pace_override": paceNames[b.PaceOverride], "focus_overridden": b.FocusOverridden,
-		"focus_override": focusNames[b.FocusOverride], "char_traits": charTraitsOut(b.CharTraits),
-		"review_has_spoilers": b.ReviewHasSpoilers, "favorite": b.Favorite, "favorite_rank": b.FavoriteRank,
+		"owned_formats":         ownedStrings(b.OwnedFormats),
+		"profile_override_mask": b.ProfileOverrideMask,
+		"profile_override":      readingProfileOut(b.ProfileOverride),
+		"tone_overridden":       b.ToneOverridden,
+		"tone_override":         orEmpty(b.ToneOverride.Names()),
+		"review_has_spoilers":   b.ReviewHasSpoilers, "favorite": b.Favorite, "favorite_rank": b.FavoriteRank,
 		"added_at": b.AddedAt, "updated_at": b.UpdatedAt,
 	}
 }
@@ -2433,32 +2829,37 @@ func statsOut(st service.StatsView) map[string]any {
 	for i, d := range st.Heatmap {
 		heatmap[i] = map[string]any{"date": d.Date.String(), "activity": d.Activity, "books_finished": d.BooksFinished, "pages": d.Pages, "audio_minutes": d.AudioMinutes}
 	}
-	moods, genres := map[string]uint32{}, map[string]uint32{}
-	for i, c := range st.MoodCounts {
-		if c != 0 {
-			if n := (model.MoodMask(1) << i).Strings(); len(n) == 1 {
-				moods[n[0]] = c
-			}
-		}
+	kinds := map[string]uint32{}
+	if st.KindCounts[0] != 0 {
+		kinds["fiction"] = st.KindCounts[0]
 	}
-	for i, c := range st.GenreCounts {
+	if st.KindCounts[1] != 0 {
+		kinds["nonfiction"] = st.KindCounts[1]
+	}
+	genres := map[string]uint32{}
+	for i, c := range st.GenreThemeCounts {
 		if c != 0 {
-			if n := (model.GenreThemeMask(1) << i).Strings(); len(n) == 1 {
+			if n := (model.GenreThemeMask(1) << i).Names(); len(n) == 1 {
 				genres[n[0]] = c
 			}
 		}
 	}
-	paces, focuses, formats := map[string]uint32{}, map[string]uint32{}, map[string]uint32{}
-	for i, c := range st.PaceCounts {
-		if c != 0 {
-			paces[paceNames[i]] = c
+	tones := map[string]uint32{}
+	for i, c := range st.ToneCounts {
+		if c != 0 && i < len(toneNames) {
+			tones[toneNames[i]] = c
 		}
 	}
-	for i, c := range st.FocusCounts {
-		if c != 0 {
-			focuses[focusNames[i]] = c
+	profiles := map[string]map[string]uint32{}
+	for a := range model.ProfileAxis(4) {
+		c := st.ProfileCounts[a]
+		profiles[a.String()] = map[string]uint32{
+			"unknown": c.Unknown,
+			model.FormatAxisValue(a, model.AxisExtremeA): c.ExtremeA,
+			model.FormatAxisValue(a, model.AxisExtremeB): c.ExtremeB,
 		}
 	}
+	formats := map[string]uint32{}
 	for i, c := range st.FormatCounts {
 		if c != 0 {
 			formats[formatNames[i]] = c
@@ -2473,11 +2874,12 @@ func statsOut(st service.StatsView) map[string]any {
 		"tbr_count": st.TBRCount, "reading_count": st.ReadingCount, "paused_count": st.PausedCount,
 		"dnf_count": st.DNFCount, "soft_dnf_count": st.SoftDNFCount, "hard_dnf_count": st.HardDNFCount,
 		"owned_count": st.OwnedCount, "favorite_count": st.FavoriteCount,
-		"unclassified_mood_count": st.UnclassifiedMoodCount,
-		"avg_days_to_finish":      st.AvgDaysToFinish,
-		"average_rating":          st.AverageRating, "rated_count": st.RatedCount,
+		"unclassified_count": st.UnclassifiedCount,
+		"avg_days_to_finish": st.AvgDaysToFinish,
+		"average_rating":     st.AverageRating, "rated_count": st.RatedCount,
 		"rating_histogram": ratingHistOut(st.RatingHistogram),
-		"mood_counts":      moods, "pace_counts": paces, "focus_counts": focuses, "genre_counts": genres,
+		"kind_counts":      kinds, "genre_theme_counts": genres,
+		"tone_counts": tones, "profile_counts": profiles,
 		"format_counts": formats, "monthly": monthly, "heatmap": heatmap,
 		"goal_progress": goalProgressOut(st.GoalProgress), "available_years": years,
 	}

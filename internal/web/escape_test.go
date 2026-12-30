@@ -250,15 +250,13 @@ func TestFastShelfRelativeURLsOnly(t *testing.T) {
 		SmartShelves: []model.SmartShelf{
 			{ID: 7, Name: `Smart <script> & "One"`},
 		},
-		ActiveSmartID:   7,
-		ActiveSmartName: `Smart <script> & "One"`,
-		Years:           []int{2026, 2025},
-		Moods:           []string{`dark & "moody"`, `<script>`},
-		Genres:          []string{`sci-fi & fantasy`},
-		Formats:         allFormatOptions,
-		Paces:           allPaceOptions,
-		Focuses:         allFocusOptions,
-		Sorts:           allSortOptions,
+		ActiveSmartID:    7,
+		ActiveSmartName:  `Smart <script> & "One"`,
+		Years:            []int{2026, 2025},
+		Formats:          allFormatOptions,
+		Sorts:            allSortOptions,
+		GenreIncludeMask: model.GenreSciFi,
+		ToneIncludeMask:  model.ToneTense,
 		Params: shelfQueryParams{
 			Q:          `javascript:alert(1) <script>"'&`,
 			Status:     "reading",
@@ -360,8 +358,6 @@ func TestFastShelfStopsOnSpillWriteError(t *testing.T) {
 		ShowAll:    true,
 		Tabs:       []statusTab{{Key: "", Label: "All", Count: len(cards), Active: true}},
 		Formats:    allFormatOptions,
-		Paces:      allPaceOptions,
-		Focuses:    allFocusOptions,
 		Sorts:      allSortOptions,
 	}
 

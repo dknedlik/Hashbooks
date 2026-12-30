@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"maps"
 	"slices"
+	"strings"
 
 	"hashbooks/internal/model"
 )
@@ -15,6 +16,11 @@ type bookTextRecord struct {
 }
 
 type dnfReasonRecord struct {
+	user, id uint32
+	text     string
+}
+
+type readTranslatorRecord struct {
 	user, id uint32
 	text     string
 }
@@ -48,6 +54,10 @@ func (s *Store) PutUserBookText(userID uint32, text model.UserBookText) error {
 
 func (s *Store) PutReadThroughReason(userID, readThroughID uint32, reason string) error {
 	return s.put(opReadThroughReason, &dnfReasonRecord{user: userID, id: readThroughID, text: reason})
+}
+
+func (s *Store) PutReadThroughTranslator(userID, readThroughID uint32, translator string) error {
+	return s.put(opReadThroughTranslator, &readTranslatorRecord{user: userID, id: readThroughID, text: translator})
 }
 
 func (s *Store) PutProgressNote(userID, progressLogID uint32, note string) error {
@@ -152,7 +162,7 @@ func saveSparse[K comparable, V any](table *map[K]V, key K, v V, keep bool) {
 }
 
 func hasBookText(v model.UserBookText) bool {
-	return v.ReviewText != "" || v.PrivateNotes != "" || v.ContentWarningNote != ""
+	return v.ReviewText != "" || v.PrivateNotes != "" || v.ContentWarningNote != "" || v.Translator != ""
 }
 
 func hasProgressNote(v model.ProgressNote) bool {
@@ -173,6 +183,9 @@ func (s *Store) putBookText(v *bookTextRecord, m mutation, stage *batchStage) er
 		}
 	} else if _, err := s.checkOwned(v.user, v.UserBookID, s.maxBookID, m, (*userLibrary).bookIndex); err != nil {
 		return err
+	}
+	if err := v.Validate(); err != nil {
+		return invalid(err)
 	}
 	if err := s.commit(opUserBookText, v, m); err != nil || m.mode == staging {
 		return err
@@ -213,6 +226,42 @@ func (s *Store) putDNFReason(v *dnfReasonRecord, m mutation, stage *batchStage) 
 		defer slot.mu.Unlock()
 	}
 	saveSparse(&slot.lib.reasons, v.id, v.text, v.text != "")
+	if !m.batchLocked {
+		s.appliedUser(slot, m, 0)
+	}
+	return nil
+}
+
+func (s *Store) putReadTranslator(v *readTranslatorRecord, m mutation, stage *batchStage) error {
+	if s.userErased(v.user) {
+		return erasedOwnerErr(m)
+	}
+	if len(v.text) > model.MaxTranslatorBytes {
+		return ErrInvalid
+	}
+	if m.mode != recovery && strings.TrimSpace(v.text) == "" {
+		v.text = ""
+	}
+	if m.mode == staging && stage != nil {
+		if sr, ok := stage.findRead(v.id); ok {
+			if sr.UserID != v.user {
+				return ErrForbidden
+			}
+		} else if _, err := s.checkOwned(v.user, v.id, s.maxReadID, m, (*userLibrary).readIndex); err != nil {
+			return err
+		}
+	} else if _, err := s.checkOwned(v.user, v.id, s.maxReadID, m, (*userLibrary).readIndex); err != nil {
+		return err
+	}
+	if err := s.commit(opReadThroughTranslator, v, m); err != nil || m.mode == staging {
+		return err
+	}
+	slot := s.slotFor(v.user, m)
+	if !m.batchLocked {
+		slot.mu.Lock()
+		defer slot.mu.Unlock()
+	}
+	saveSparse(&slot.lib.readTranslators, v.id, v.text, strings.TrimSpace(v.text) != "")
 	if !m.batchLocked {
 		s.appliedUser(slot, m, 0)
 	}

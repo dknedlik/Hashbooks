@@ -44,10 +44,9 @@ func TestPhase4CatalogRevisionAndBootID(t *testing.T) {
 		t.Fatalf("CatalogRevision after PutWorkMeta = %d, want 3", got)
 	}
 	check(t, s.PutClassification(w.ID, model.Classification{
-		Moods:  model.MoodAtmospheric,
-		Pace:   model.PaceMedium,
-		Focus:  model.FocusPlot,
-		Source: model.ClassificationCurated,
+		ReadingProfile: model.DemandAccessible | model.PaceUnhurried,
+		ToneMask:       model.ToneAtmospheric,
+		Source:         model.ClassificationCurated,
 	}))
 	if got := s.CatalogRevision(); got != 4 {
 		t.Fatalf("CatalogRevision after PutClassification = %d, want 4", got)

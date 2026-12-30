@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"strings"
 
 	"hashbooks/internal/model"
 )
@@ -119,8 +120,13 @@ func verifyHash(name string, h idHash, n, count int, optional bool, key func(uin
 
 func (s *Store) verifyCatalog() error {
 	if len(s.works) == 0 || len(s.authors) == 0 || len(s.editions) == 0 ||
-		len(s.workEdHead) != len(s.works) || len(s.edNext) != len(s.editions) {
-		return invariant("catalog slot or edition link dimensions")
+		len(s.workEdHead) != len(s.works) || len(s.edNext) != len(s.editions) ||
+		len(s.workAliasHead) != len(s.works) || len(s.mergedAliases) == 0 ||
+		len(s.mergedAliasNext) != len(s.mergedAliases) {
+		return invariant("catalog slot, edition link, or alias dimensions")
+	}
+	if s.mergedAliases[0] != (mergedAlias{}) || s.mergedAliasNext[0] != 0 {
+		return invariant("merged alias sentinel corrupted")
 	}
 	for i, a := range s.authors[1:] {
 		if !inSpan(a.off, a.len, len(s.authorText)) {
@@ -130,6 +136,15 @@ func (s *Store) verifyCatalog() error {
 	for i, w := range s.works[1:] {
 		if !inSpan(w.keyOff, w.keyLen, len(s.workText)) || !inSpan(w.titleOff, w.titleLen, len(s.workText)) {
 			return invariant("work %d text span", i+1)
+		}
+		if w.keyLen != 0 {
+			k := string(s.workKeyBytes(uint32(i + 1)))
+			if model.CanonicalWorkKey(k) != k {
+				return invariant("work %d has unnormalized OL key %q", i+1, k)
+			}
+			if (strings.HasPrefix(k, "loc:") || strings.HasPrefix(k, "se:")) && !model.IsValidNonOLWorkKey(k) {
+				return invariant("work %d has invalid non-OL key %q", i+1, k)
+			}
 		}
 		off, n := w.authOff, uint32(w.authLen)
 		if n == math.MaxUint16 {
@@ -155,6 +170,51 @@ func (s *Store) verifyCatalog() error {
 	}
 	if err := verifyHash("author", s.authorHash, len(s.authors), len(s.authors)-1, false, s.workAuthorBytes); err != nil {
 		return err
+	}
+	liveAliases := 0
+	for i, a := range s.mergedAliases[1:] {
+		aid := uint32(i + 1)
+		if a.targetWorkID == 0 {
+			if a.keyOff != 0 || a.keyLen != 0 || s.mergedAliasNext[aid] != 0 {
+				return invariant("tombstoned merged alias %d retains span or link", aid)
+			}
+			continue
+		}
+		if !exists(a.targetWorkID, len(s.works)) {
+			return invariant("merged alias %d references unknown work %d", aid, a.targetWorkID)
+		}
+		if a.keyLen == 0 || !inSpan(a.keyOff, a.keyLen, len(s.mergedAliasText)) {
+			return invariant("merged alias %d text span", aid)
+		}
+		k := string(s.mergedAliasKeyBytes(aid))
+		if !model.IsValidOLWorkKey(k) {
+			return invariant("merged alias %d has invalid OL key %q", aid, k)
+		}
+		if s.workKeyHash.find(k, s.workKeyBytes) != 0 {
+			return invariant("merged alias %d key %q collides with canonical work key", aid, k)
+		}
+		liveAliases++
+	}
+	if liveAliases != s.mergedAliasCount {
+		return invariant("merged alias live count %d, recorded %d", liveAliases, s.mergedAliasCount)
+	}
+	if err := verifyHash("merged alias", s.mergedAliasHash, len(s.mergedAliases), s.mergedAliasCount, true, s.mergedAliasKeyBytes); err != nil {
+		return err
+	}
+	seenAlias := make([]bool, len(s.mergedAliases))
+	visitedAliases := 0
+	for wid := 1; wid < len(s.works); wid++ {
+		for aid := s.workAliasHead[wid]; aid != 0; aid = s.mergedAliasNext[aid] {
+			if !exists(aid, len(s.mergedAliases)) || seenAlias[aid] ||
+				s.mergedAliases[aid].targetWorkID != uint32(wid) || s.mergedAliases[aid].keyLen == 0 {
+				return invariant("work %d alias reverse list has invalid, dead, or repeated node %d", wid, aid)
+			}
+			seenAlias[aid] = true
+			visitedAliases++
+		}
+	}
+	if visitedAliases != s.mergedAliasCount {
+		return invariant("merged alias reverse lists cover %d of %d live aliases", visitedAliases, s.mergedAliasCount)
 	}
 	for i, e := range s.editions[1:] {
 		if !exists(e.workID, len(s.works)) {
@@ -665,6 +725,14 @@ func (s *Store) verifyLibrary(user uint32, lib *userLibrary, expectedActiveImpor
 		return lib.logs[c].ReadThroughID == lib.reads[p].ID
 	}); err != nil {
 		return err
+	}
+	for readID, tr := range lib.readTranslators {
+		if _, found := lib.readIndex(readID); !found {
+			return invariant("user %d has orphan read translator for read %d", user, readID)
+		}
+		if strings.TrimSpace(tr) == "" || len(tr) > model.MaxTranslatorBytes {
+			return invariant("user %d has empty or oversized read translator for read %d", user, readID)
+		}
 	}
 	// Import rows are stored as job -> row index -> record.
 	for job, rows := range lib.rows {

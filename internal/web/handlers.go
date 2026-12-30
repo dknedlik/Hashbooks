@@ -36,16 +36,80 @@ type optionItem struct {
 }
 
 var (
-	allMoodNames = []string{
-		"adventurous", "atmospheric", "challenging", "dark", "emotional", "funny",
-		"hopeful", "informative", "inspiring", "lighthearted", "mysterious",
-		"reflective", "relaxing", "sad", "suspenseful", "tense",
+	allKindOptions = []optionItem{
+		{"fiction", "Fiction"},
+		{"nonfiction", "Nonfiction"},
 	}
-	allGenreNames = []string{
-		"fiction", "nonfiction", "classics", "fantasy", "sci-fi", "mystery",
-		"thriller", "horror", "historical", "romance", "biography", "history",
-		"philosophy", "religion", "science", "poetry", "drama", "essays",
-		"adventure", "literary", "dystopian", "crime", "humor", "war",
+	allGenreOptions = []optionItem{
+		{"fantasy", "Fantasy"},
+		{"sci-fi", "Sci-Fi"},
+		{"mystery", "Mystery"},
+		{"thriller", "Thriller"},
+		{"horror", "Horror"},
+		{"historical", "Historical"},
+		{"romance", "Romance"},
+		{"adventure", "Adventure"},
+		{"literary", "Literary"},
+		{"dystopian", "Dystopian"},
+		{"crime", "Crime"},
+	}
+	allSubjectOptions = []optionItem{
+		{"biography", "Biography"},
+		{"history", "History"},
+		{"philosophy", "Philosophy"},
+		{"religion", "Religion"},
+		{"science", "Science"},
+		{"war", "War"},
+		{"nature-travel", "Nature/Travel"},
+		{"arts-culture", "Arts/Culture"},
+		{"society-politics", "Society/Politics"},
+	}
+	allFormOptions = []optionItem{
+		{"poetry", "Poetry"},
+		{"drama", "Drama"},
+		{"essays", "Essays"},
+		{"memoir", "Memoir"},
+		{"short-stories", "Short Stories"},
+	}
+	allGenreThemeOptions = []optionItem{
+		// Kind (0..1)
+		{"fiction", "Fiction"},
+		{"nonfiction", "Nonfiction"},
+		// Genre (2..12)
+		{"fantasy", "Fantasy"},
+		{"sci-fi", "Sci-Fi"},
+		{"mystery", "Mystery"},
+		{"thriller", "Thriller"},
+		{"horror", "Horror"},
+		{"historical", "Historical"},
+		{"romance", "Romance"},
+		{"adventure", "Adventure"},
+		{"literary", "Literary"},
+		{"dystopian", "Dystopian"},
+		{"crime", "Crime"},
+		// Subject (13..21)
+		{"biography", "Biography"},
+		{"history", "History"},
+		{"philosophy", "Philosophy"},
+		{"religion", "Religion"},
+		{"science", "Science"},
+		{"war", "War"},
+		{"nature-travel", "Nature/Travel"},
+		{"arts-culture", "Arts/Culture"},
+		{"society-politics", "Society/Politics"},
+		// Form (22..26)
+		{"poetry", "Poetry"},
+		{"drama", "Drama"},
+		{"essays", "Essays"},
+		{"memoir", "Memoir"},
+		{"short-stories", "Short Stories"},
+	}
+	allToneOptions = []optionItem{
+		{"atmospheric", "Atmospheric"},
+		{"hopeful", "Hopeful"},
+		{"reflective", "Reflective"},
+		{"tense", "Tense"},
+		{"witty", "Witty"},
 	}
 	allFormatOptions = []optionItem{
 		{"print", "Print"},
@@ -61,16 +125,6 @@ var (
 		{"paused", "Paused"},
 		{"dnf", "DNF"},
 	}
-	allPaceOptions = []optionItem{
-		{"slow", "Slow"},
-		{"medium", "Medium"},
-		{"fast", "Fast"},
-	}
-	allFocusOptions = []optionItem{
-		{"character", "Character"},
-		{"plot", "Plot"},
-		{"balanced", "Balanced"},
-	}
 	allSortOptions = []optionItem{
 		{"added_desc", "Recently Added"},
 		{"updated_desc", "Recently Updated"},
@@ -79,6 +133,8 @@ var (
 		{"rating_asc", "Lowest Rated"},
 		{"title_asc", "Title A–Z"},
 		{"title_desc", "Title Z–A"},
+		{"author_asc", "Author A–Z"},
+		{"author_desc", "Author Z–A"},
 		{"pages_asc", "Shortest First"},
 		{"pages_desc", "Longest First"},
 		{"pub_year_asc", "Oldest First"},
@@ -94,6 +150,8 @@ var (
 		{"rating_asc", "Lowest Rated"},
 		{"title_asc", "Title A–Z"},
 		{"title_desc", "Title Z–A"},
+		{"author_asc", "Author A–Z"},
+		{"author_desc", "Author Z–A"},
 		{"pages_asc", "Shortest First"},
 		{"pages_desc", "Longest First"},
 		{"pub_year_asc", "Oldest First"},
@@ -237,56 +295,335 @@ func parseFormat(s string) (model.Format, bool) {
 	}
 }
 
-func paceLabel(p model.Pace) string {
-	switch p {
-	case model.PaceSlow:
-		return "Slow"
-	case model.PaceMedium:
-		return "Medium"
-	case model.PaceFast:
-		return "Fast"
-	default:
-		return "Unset"
-	}
+type profileAxisDef struct {
+	Axis        model.ProfileAxis
+	Key         string
+	Label       string
+	ExtAKey     string
+	ExtALabel   string
+	ExtBKey     string
+	ExtBLabel   string
+	OverrideBit uint8
 }
 
-func parsePace(s string) (model.Pace, bool) {
-	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "slow":
-		return model.PaceSlow, true
-	case "medium":
-		return model.PaceMedium, true
-	case "fast":
-		return model.PaceFast, true
-	default:
-		return model.PaceUnknown, false
-	}
+var allProfileAxes = [4]profileAxisDef{
+	{
+		Axis:        model.AxisDemand,
+		Key:         "demand",
+		Label:       "Demand",
+		ExtAKey:     "accessible",
+		ExtALabel:   "Accessible",
+		ExtBKey:     "demanding",
+		ExtBLabel:   "Demanding",
+		OverrideBit: model.ProfileOverrideDemand,
+	},
+	{
+		Axis:        model.AxisPace,
+		Key:         "pace",
+		Label:       "Pace",
+		ExtAKey:     "unhurried",
+		ExtALabel:   "Unhurried",
+		ExtBKey:     "propulsive",
+		ExtBLabel:   "Propulsive",
+		OverrideBit: model.ProfileOverridePace,
+	},
+	{
+		Axis:        model.AxisContinuity,
+		Key:         "continuity",
+		Label:       "Continuity",
+		ExtAKey:     "dip_in",
+		ExtALabel:   "Dip-in",
+		ExtBKey:     "cumulative",
+		ExtBLabel:   "Cumulative",
+		OverrideBit: model.ProfileOverrideContinuity,
+	},
+	{
+		Axis:        model.AxisEmotionalWeight,
+		Key:         "emotional_weight",
+		Label:       "Emotional weight",
+		ExtAKey:     "gentle",
+		ExtALabel:   "Gentle",
+		ExtBKey:     "heavy",
+		ExtBLabel:   "Heavy",
+		OverrideBit: model.ProfileOverrideEmotionalWeight,
+	},
 }
 
-func focusLabel(f model.Focus) string {
-	switch f {
-	case model.FocusCharacter:
-		return "Character"
-	case model.FocusPlot:
-		return "Plot"
-	case model.FocusBalanced:
-		return "Balanced"
-	default:
-		return "Unset"
+func genreDisplayLabel(key string) string {
+	for _, opt := range allGenreThemeOptions {
+		if opt.Value == key {
+			return opt.Label
+		}
 	}
+	return key
 }
 
-func parseFocus(s string) (model.Focus, bool) {
-	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "character":
-		return model.FocusCharacter, true
-	case "plot":
-		return model.FocusPlot, true
-	case "balanced":
-		return model.FocusBalanced, true
-	default:
-		return model.FocusUnknown, false
+func toneDisplayLabel(key string) string {
+	for _, opt := range allToneOptions {
+		if opt.Value == key {
+			return opt.Label
+		}
 	}
+	return key
+}
+
+type profileBadgeView struct {
+	Key    string
+	Label  string
+	Custom bool
+}
+
+// profileBadges returns only extreme (01/10) ReadingProfile badges for display.
+// Unknown (00) and internal-only Neither (11) are intentionally omitted.
+func profileBadges(eff model.ReadingProfile, overrideMask uint8) []profileBadgeView {
+	var out []profileBadgeView
+	for _, def := range allProfileAxes {
+		v := eff.Axis(def.Axis)
+		custom := overrideMask&def.OverrideBit != 0
+		switch v {
+		case model.AxisExtremeA:
+			out = append(out, profileBadgeView{Key: def.ExtAKey, Label: def.ExtALabel, Custom: custom})
+		case model.AxisExtremeB:
+			out = append(out, profileBadgeView{Key: def.ExtBKey, Label: def.ExtBLabel, Custom: custom})
+		}
+	}
+	return out
+}
+
+type profileAxisControl struct {
+	Axis      model.ProfileAxis
+	Key       string
+	Label     string
+	ExtAKey   string
+	ExtALabel string
+	ExtBKey   string
+	ExtBLabel string
+	Selected  string // "", "keep" (stored internal Neither), ExtAKey, ExtBKey, "unknown"
+}
+
+func buildProfileAxisControls(ub model.UserBook) [4]profileAxisControl {
+	var out [4]profileAxisControl
+	for i, def := range allProfileAxes {
+		sel := ""
+		if ub.ProfileOverrideMask&def.OverrideBit != 0 {
+			switch ub.ProfileOverride.Axis(def.Axis) {
+			case model.AxisExtremeA:
+				sel = def.ExtAKey
+			case model.AxisExtremeB:
+				sel = def.ExtBKey
+			case model.AxisNeither:
+				sel = "keep"
+			case model.AxisUnknown:
+				sel = "unknown"
+			}
+		}
+		out[i] = profileAxisControl{
+			Axis:      def.Axis,
+			Key:       def.Key,
+			Label:     def.Label,
+			ExtAKey:   def.ExtAKey,
+			ExtALabel: def.ExtALabel,
+			ExtBKey:   def.ExtBKey,
+			ExtBLabel: def.ExtBLabel,
+			Selected:  sel,
+		}
+	}
+	return out
+}
+
+func parseGenreThemeValues(vals []string) (model.GenreThemeMask, error) {
+	var mask model.GenreThemeMask
+	for _, raw := range vals {
+		for part := range strings.SplitSeq(raw, ",") {
+			tok := strings.TrimSpace(part)
+			if tok == "" {
+				continue
+			}
+			bit, ok := model.ParseGenreTheme(tok)
+			if !ok {
+				return 0, fmt.Errorf("invalid genre/theme %q", tok)
+			}
+			mask |= bit
+		}
+	}
+	return mask, nil
+}
+
+func parseToneValues(vals []string) (model.ToneMask, error) {
+	var mask model.ToneMask
+	for _, raw := range vals {
+		for part := range strings.SplitSeq(raw, ",") {
+			tok := strings.TrimSpace(part)
+			if tok == "" {
+				continue
+			}
+			bit, ok := model.ParseTone(tok)
+			if !ok {
+				return 0, fmt.Errorf("invalid tone %q", tok)
+			}
+			mask |= bit
+		}
+	}
+	return mask, nil
+}
+
+func parseProfileFilterValues(vals []string, allowUnknown bool) (uint16, error) {
+	var mask uint16
+	for _, raw := range vals {
+		for part := range strings.SplitSeq(raw, ",") {
+			tok := strings.ToLower(strings.TrimSpace(part))
+			if tok == "" {
+				continue
+			}
+			if axis, val, ok := model.ParseProfilePole(tok); ok {
+				mask |= model.ProfileFilterBit(axis, val)
+				continue
+			}
+			if axisName, isUnk := strings.CutSuffix(tok, ":unknown"); isUnk {
+				if axis, ok := model.ParseProfileAxis(axisName); ok {
+					if !allowUnknown {
+						return 0, fmt.Errorf("unknown cannot be excluded (%q)", tok)
+					}
+					mask |= model.ProfileFilterBit(axis, model.AxisUnknown)
+					continue
+				}
+			}
+			if axisName, isUnk := strings.CutPrefix(tok, "unknown_"); isUnk {
+				if axis, ok := model.ParseProfileAxis(axisName); ok {
+					if !allowUnknown {
+						return 0, fmt.Errorf("unknown cannot be excluded (%q)", tok)
+					}
+					mask |= model.ProfileFilterBit(axis, model.AxisUnknown)
+					continue
+				}
+			}
+			if n, err := strconv.ParseUint(tok, 0, 16); err == nil {
+				m := uint16(n)
+				if allowUnknown {
+					if !model.ValidProfileInclude(m) {
+						return 0, fmt.Errorf("invalid profile include mask 0x%x", m)
+					}
+				} else {
+					if !model.ValidProfileExclude(m) {
+						return 0, fmt.Errorf("invalid profile exclude mask 0x%x", m)
+					}
+				}
+				mask |= m
+				continue
+			}
+			return 0, fmt.Errorf("invalid profile filter token %q", tok)
+		}
+	}
+	if !allowUnknown && !model.ValidProfileExclude(mask) {
+		return 0, errors.New("profile exclude mask cannot contain unknown bits")
+	}
+	if allowUnknown && !model.ValidProfileInclude(mask) {
+		return 0, errors.New("profile include mask out of range")
+	}
+	return mask, nil
+}
+
+func formatProfileFilterParam(mask uint16) string {
+	if mask == 0 {
+		return ""
+	}
+	var parts []string
+	for _, def := range allProfileAxes {
+		if mask&model.ProfileFilterBit(def.Axis, model.AxisUnknown) != 0 {
+			parts = append(parts, def.Key+":unknown")
+		}
+		if mask&model.ProfileFilterBit(def.Axis, model.AxisExtremeA) != 0 {
+			parts = append(parts, def.ExtAKey)
+		}
+		if mask&model.ProfileFilterBit(def.Axis, model.AxisExtremeB) != 0 {
+			parts = append(parts, def.ExtBKey)
+		}
+	}
+	return strings.Join(parts, ",")
+}
+
+func profileFilterLabels(mask uint16) []string {
+	var parts []string
+	for _, def := range allProfileAxes {
+		if mask&model.ProfileFilterBit(def.Axis, model.AxisUnknown) != 0 {
+			parts = append(parts, def.Label+": Unknown")
+		}
+		if mask&model.ProfileFilterBit(def.Axis, model.AxisExtremeA) != 0 {
+			parts = append(parts, def.ExtALabel)
+		}
+		if mask&model.ProfileFilterBit(def.Axis, model.AxisExtremeB) != 0 {
+			parts = append(parts, def.ExtBLabel)
+		}
+	}
+	return parts
+}
+
+const maxAudioHoursParamLen = 16
+
+func parseAudioHoursParam(raw string) (uint32, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || len(raw) > maxAudioHoursParamLen {
+		return 0, false
+	}
+	h, err := strconv.ParseFloat(raw, 64)
+	if err != nil || math.IsNaN(h) || math.IsInf(h, 0) || h <= 0 {
+		return 0, false
+	}
+	secs := math.Round(h * 3600)
+	if math.IsNaN(secs) || math.IsInf(secs, 0) || secs <= 0 || secs > math.MaxUint32 {
+		return 0, false
+	}
+	return uint32(secs), true
+}
+
+func formatAudioHoursParam(secs uint32) string {
+	if secs == 0 {
+		return ""
+	}
+	if secs%3600 == 0 {
+		return strconv.FormatUint(uint64(secs/3600), 10)
+	}
+	s := strconv.FormatFloat(float64(secs)/3600.0, 'f', 4, 64)
+	s = strings.TrimRight(s, "0")
+	return strings.TrimRight(s, ".")
+}
+
+func findMatchingEraPreset(minY, maxY int16) (model.EraPreset, bool) {
+	for _, ep := range model.EraPresets {
+		if ep.MinYear == minY && ep.MaxYear == maxY {
+			return ep, true
+		}
+	}
+	return model.EraPreset{}, false
+}
+
+func skippedLegacyColNames(mask uint8) []string {
+	if mask == 0 {
+		return nil
+	}
+	var out []string
+	if mask&model.SkipColMoods != 0 {
+		out = append(out, "moods")
+	}
+	if mask&model.SkipColPace != 0 {
+		out = append(out, "pace")
+	}
+	if mask&model.SkipColFocus != 0 {
+		out = append(out, "character- or plot-driven?")
+	}
+	if mask&model.SkipColStrongDev != 0 {
+		out = append(out, "strong character development?")
+	}
+	if mask&model.SkipColLoveable != 0 {
+		out = append(out, "loveable characters?")
+	}
+	if mask&model.SkipColDiverse != 0 {
+		out = append(out, "diverse characters?")
+	}
+	if mask&model.SkipColFlawed != 0 {
+		out = append(out, "flaws of characters a main focus?")
+	}
+	return out
 }
 
 func outcomeLabel(o model.Outcome) string {
@@ -347,25 +684,16 @@ func abridgedLabel(a model.AbridgedState) string {
 	}
 }
 
-func abridgedKey(a model.AbridgedState) string {
-	switch a {
-	case model.AbridgedUnabridged:
+func abridgedFilterKey(f model.AbridgedFilter) string {
+	switch f {
+	case model.AbridgedFilterUnabridged:
 		return "unabridged"
-	case model.AbridgedYes:
+	case model.AbridgedFilterAbridged:
 		return "abridged"
+	case model.AbridgedFilterUnknown:
+		return "unknown"
 	default:
 		return ""
-	}
-}
-
-func parseAbridged(s string) (model.AbridgedState, bool) {
-	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "unabridged":
-		return model.AbridgedUnabridged, true
-	case "abridged":
-		return model.AbridgedYes, true
-	default:
-		return model.AbridgedUnknown, false
 	}
 }
 
@@ -468,40 +796,6 @@ func parseNoteKind(s string) (model.NoteKind, bool) {
 	}
 }
 
-func triStateKey(t model.TriState) string {
-	switch t {
-	case model.TriYes:
-		return "yes"
-	case model.TriNo:
-		return "no"
-	case model.TriComplicated:
-		return "complicated"
-	default:
-		return "unset"
-	}
-}
-
-func parseTriState(s string) (model.TriState, bool) {
-	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "", "unset":
-		return model.TriUnset, true
-	case "yes":
-		return model.TriYes, true
-	case "no":
-		return model.TriNo, true
-	case "complicated":
-		return model.TriComplicated, true
-	default:
-		return model.TriUnset, false
-	}
-}
-
-type charTraitField struct {
-	Name  string
-	Label string
-	Value string
-}
-
 // formatYear formats a signed int16 publication year safely for all values
 // including -32768 (widens to int before negation). Zero returns "".
 func formatYear(y int16) string {
@@ -510,7 +804,7 @@ func formatYear(y int16) string {
 	}
 	n := int(y)
 	if n < 0 {
-		return strconv.Itoa(-n) + " BCE"
+		return strconv.Itoa(-n) + " BC"
 	}
 	return strconv.Itoa(n)
 }
@@ -682,6 +976,18 @@ func (s *Server) serveCoverJPEGNoCache(w http.ResponseWriter, r *http.Request, d
 	return true
 }
 
+func (s *Server) serveCoverJPEGNoStore(w http.ResponseWriter, r *http.Request, digest string) bool {
+	f, _, found := s.cat.OpenCoverFile(digest)
+	if !found {
+		return false
+	}
+	defer func() { _ = f.Close() }()
+	w.Header().Set("Content-Type", "image/jpeg")
+	w.Header().Set("Cache-Control", "no-store")
+	http.ServeContent(w, r, digest+".jpg", time.Time{}, f)
+	return true
+}
+
 func (s *Server) handleEditionCover(w http.ResponseWriter, r *http.Request) {
 	editionID, ok := parseUint32Path(r, "id")
 	if !ok {
@@ -720,7 +1026,7 @@ func (s *Server) handleWorkCover(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) fallbackCoverTitle(work model.Work, ed model.Edition) string {
 	title := service.DisplayTitle(work.Title, ed)
-	if title == work.Title {
+	if title == work.Title || title == service.StripEditionNoise(work.Title) {
 		return service.DisplayTitleForWork(work.Title, ed, s.st.ListEditions(work.ID))
 	}
 	return title
@@ -737,6 +1043,17 @@ func (s *Server) serveEditionCover(w http.ResponseWriter, r *http.Request, editi
 			h := hex.EncodeToString(ed.CoverSHA256[:])
 			if s.serveCoverJPEGNoCache(w, r, h) {
 				return
+			}
+		}
+		if ed.WorkID != 0 {
+			for _, sib := range s.st.ListEditions(ed.WorkID) {
+				if sib.ID == ed.ID || sib.CoverSHA256 == [32]byte{} || sib.CoverSHA256 == ed.CoverSHA256 {
+					continue
+				}
+				h := hex.EncodeToString(sib.CoverSHA256[:])
+				if s.serveCoverJPEGNoStore(w, r, h) {
+					return
+				}
 			}
 		}
 		work, _ := s.st.GetWork(ed.WorkID)
@@ -1132,15 +1449,21 @@ func (s *Server) handleShelf(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var filter service.BooksFilter
-	var activeStatus, shelfParam, formatParam, yearParam, moodParam, paceParam, focusParam, genreParam string
+	var activeStatus, shelfParam, formatParam, yearParam string
+	var genreParam, genreExcludeParam, profileParam, profileExcludeParam, toneParam, toneExcludeParam string
+	var unclassifiedParam, unknownToneParam, unknownGenreParam, unknownKindParam string
 	var minRatingParam, maxRatingParam, ownedParam, minPagesParam, maxPagesParam, minPubYearParam, maxPubYearParam string
-	var authorParam, seriesParam string
+	var authorParam, seriesParam, languageParam, minAudioHoursParam, maxAudioHoursParam, pickThreeParam string
 	var favoriteOnlyParam, contributorParam, dnfKindParam, abridgedParam, hasNotesParam, hasQuoteParam string
 
 	if activeSmart.ID != 0 {
 		filter = service.SmartShelfFilter(activeSmart)
 		if overrideSort := strings.TrimSpace(q.Get("sort")); overrideSort != "" {
 			filter.Sort = overrideSort
+		}
+		if pt := strings.TrimSpace(q.Get("pick_three")); pt == "1" || strings.EqualFold(pt, "true") {
+			filter.PickThree = true
+			pickThreeParam = "1"
 		}
 		if activeSmart.HasStatus {
 			activeStatus = statusKey(activeSmart.Status)
@@ -1154,17 +1477,35 @@ func (s *Server) handleShelf(w http.ResponseWriter, r *http.Request) {
 		if activeSmart.YearFinished > 0 {
 			yearParam = strconv.Itoa(int(activeSmart.YearFinished))
 		}
-		if names := activeSmart.Mood.Strings(); len(names) > 0 {
-			moodParam = names[0]
+		if names := model.GenreThemeMask(activeSmart.GenreThemeInclude).Names(); len(names) > 0 {
+			genreParam = strings.Join(names, ",")
 		}
-		if activeSmart.Pace != 0 {
-			paceParam = strings.ToLower(paceLabel(activeSmart.Pace))
+		if names := model.GenreThemeMask(activeSmart.GenreThemeExclude).Names(); len(names) > 0 {
+			genreExcludeParam = strings.Join(names, ",")
 		}
-		if activeSmart.Focus != 0 {
-			focusParam = strings.ToLower(focusLabel(activeSmart.Focus))
+		if activeSmart.ProfileInclude != 0 {
+			profileParam = formatProfileFilterParam(activeSmart.ProfileInclude)
 		}
-		if names := activeSmart.GenreTheme.Strings(); len(names) > 0 {
-			genreParam = names[0]
+		if activeSmart.ProfileExclude != 0 {
+			profileExcludeParam = formatProfileFilterParam(activeSmart.ProfileExclude)
+		}
+		if names := activeSmart.ToneInclude.Names(); len(names) > 0 {
+			toneParam = strings.Join(names, ",")
+		}
+		if names := activeSmart.ToneExclude.Names(); len(names) > 0 {
+			toneExcludeParam = strings.Join(names, ",")
+		}
+		if activeSmart.TaxonomyFlags&model.TaxonomyFlagUnclassifiedOnly != 0 {
+			unclassifiedParam = "1"
+		}
+		if activeSmart.TaxonomyFlags&model.TaxonomyFlagUnknownTone != 0 {
+			unknownToneParam = "1"
+		}
+		if activeSmart.TaxonomyFlags&model.TaxonomyFlagUnknownGenre != 0 {
+			unknownGenreParam = "1"
+		}
+		if activeSmart.TaxonomyFlags&model.TaxonomyFlagUnknownKind != 0 {
+			unknownKindParam = "1"
 		}
 		if activeSmart.MinRating > 0 {
 			minRatingParam = strconv.Itoa(int(activeSmart.MinRating))
@@ -1193,11 +1534,18 @@ func (s *Server) handleShelf(w http.ResponseWriter, r *http.Request) {
 		authorParam = activeSmart.Author
 		seriesParam = activeSmart.Series
 		contributorParam = activeSmart.Contributor
+		languageParam = activeSmart.Language
+		if activeSmart.MinAudioSeconds > 0 {
+			minAudioHoursParam = formatAudioHoursParam(activeSmart.MinAudioSeconds)
+		}
+		if activeSmart.MaxAudioSeconds > 0 {
+			maxAudioHoursParam = formatAudioHoursParam(activeSmart.MaxAudioSeconds)
+		}
 		if activeSmart.DNFKind != model.DNFUnspecified {
 			dnfKindParam = dnfKindKey(activeSmart.DNFKind)
 		}
-		if activeSmart.Abridged != model.AbridgedUnknown {
-			abridgedParam = abridgedKey(activeSmart.Abridged)
+		if activeSmart.AbridgedFilter != model.AbridgedFilterAny {
+			abridgedParam = abridgedFilterKey(activeSmart.AbridgedFilter)
 		}
 		if activeSmart.HasNotes {
 			hasNotesParam = "1"
@@ -1237,31 +1585,111 @@ func (s *Server) handleShelf(w http.ResponseWriter, r *http.Request) {
 		} else {
 			yearParam = ""
 		}
-		moodParam = strings.TrimSpace(q.Get("mood"))
-		if m, valid := model.ParseMood(moodParam); valid {
-			filter.Mood = m
-		} else {
-			moodParam = ""
-		}
-		paceParam = strings.TrimSpace(q.Get("pace"))
-		if p, valid := parsePace(paceParam); valid {
-			filter.Pace = p
-		} else {
-			paceParam = ""
-		}
-		focusParam = strings.TrimSpace(q.Get("focus"))
-		if f, valid := parseFocus(focusParam); valid {
-			filter.Focus = f
-		} else {
-			focusParam = ""
-		}
-		genreParam = strings.TrimSpace(q.Get("genre"))
-		if genreParam != "" {
-			if g, valid := model.ParseGenreTheme(genreParam); valid {
-				filter.GenreTheme = g
-			} else {
-				genreParam = ""
+		var genreIncVals []string
+		genreIncVals = append(genreIncVals, q["genre"]...)
+		genreIncVals = append(genreIncVals, q["genre_include"]...)
+		genreIncVals = append(genreIncVals, q["kind"]...)
+		genreIncVals = append(genreIncVals, q["subject"]...)
+		genreIncVals = append(genreIncVals, q["form"]...)
+		if len(genreIncVals) > 0 {
+			gInc, gErr := parseGenreThemeValues(genreIncVals)
+			if gErr != nil {
+				s.renderError(w, r, http.StatusBadRequest, "Invalid shelf filter.")
+				return
 			}
+			filter.GenreThemeInclude = gInc
+			if names := gInc.Names(); len(names) > 0 {
+				genreParam = strings.Join(names, ",")
+			}
+		}
+		if len(q["genre_exclude"]) > 0 {
+			gExc, gErr := parseGenreThemeValues(q["genre_exclude"])
+			if gErr != nil {
+				s.renderError(w, r, http.StatusBadRequest, "Invalid shelf filter.")
+				return
+			}
+			filter.GenreThemeExclude = gExc
+			if names := gExc.Names(); len(names) > 0 {
+				genreExcludeParam = strings.Join(names, ",")
+			}
+		}
+		var profIncVals []string
+		profIncVals = append(profIncVals, q["profile"]...)
+		profIncVals = append(profIncVals, q["profile_include"]...)
+		if len(profIncVals) > 0 {
+			pInc, pErr := parseProfileFilterValues(profIncVals, true)
+			if pErr != nil {
+				s.renderError(w, r, http.StatusBadRequest, "Invalid shelf filter.")
+				return
+			}
+			filter.ProfileInclude = pInc
+			profileParam = formatProfileFilterParam(pInc)
+		}
+		if len(q["profile_exclude"]) > 0 {
+			pExc, pErr := parseProfileFilterValues(q["profile_exclude"], false)
+			if pErr != nil {
+				s.renderError(w, r, http.StatusBadRequest, "Invalid shelf filter.")
+				return
+			}
+			filter.ProfileExclude = pExc
+			profileExcludeParam = formatProfileFilterParam(pExc)
+		}
+		var toneIncVals []string
+		toneIncVals = append(toneIncVals, q["tone"]...)
+		toneIncVals = append(toneIncVals, q["tone_include"]...)
+		if len(toneIncVals) > 0 {
+			tInc, tErr := parseToneValues(toneIncVals)
+			if tErr != nil {
+				s.renderError(w, r, http.StatusBadRequest, "Invalid shelf filter.")
+				return
+			}
+			filter.ToneInclude = tInc
+			if names := tInc.Names(); len(names) > 0 {
+				toneParam = strings.Join(names, ",")
+			}
+		}
+		if len(q["tone_exclude"]) > 0 {
+			tExc, tErr := parseToneValues(q["tone_exclude"])
+			if tErr != nil {
+				s.renderError(w, r, http.StatusBadRequest, "Invalid shelf filter.")
+				return
+			}
+			filter.ToneExclude = tExc
+			if names := tExc.Names(); len(names) > 0 {
+				toneExcludeParam = strings.Join(names, ",")
+			}
+		}
+		if rawFlags := strings.TrimSpace(q.Get("taxonomy_flags")); rawFlags != "" {
+			fv, fErr := strconv.ParseUint(rawFlags, 0, 8)
+			if fErr != nil || !model.ValidTaxonomyFlags(uint8(fv)) {
+				s.renderError(w, r, http.StatusBadRequest, "Invalid shelf filter.")
+				return
+			}
+			filter.TaxonomyFlags |= uint8(fv)
+		}
+		if v := strings.TrimSpace(q.Get("unclassified")); v == "1" || strings.EqualFold(v, "true") || v == "on" {
+			filter.TaxonomyFlags |= model.TaxonomyFlagUnclassifiedOnly
+		}
+		if v := strings.TrimSpace(q.Get("unknown_tone")); v == "1" || strings.EqualFold(v, "true") || v == "on" {
+			filter.TaxonomyFlags |= model.TaxonomyFlagUnknownTone
+		}
+		if v := strings.TrimSpace(q.Get("unknown_genre")); v == "1" || strings.EqualFold(v, "true") || v == "on" {
+			filter.TaxonomyFlags |= model.TaxonomyFlagUnknownGenre
+		}
+		if v := strings.TrimSpace(q.Get("unknown_kind")); v == "1" || strings.EqualFold(v, "true") || v == "on" {
+			filter.TaxonomyFlags |= model.TaxonomyFlagUnknownKind
+		}
+		if filter.TaxonomyFlags&model.TaxonomyFlagUnclassifiedOnly != 0 {
+			unclassifiedParam = "1"
+		}
+		if filter.TaxonomyFlags&model.TaxonomyFlagUnknownTone != 0 {
+			unknownToneParam = "1"
+		}
+		if filter.TaxonomyFlags&model.TaxonomyFlagUnknownGenre != 0 {
+			unknownGenreParam = "1"
+		}
+		if filter.TaxonomyFlags&model.TaxonomyFlagUnknownKind != 0 {
+			unknownKindParam = "1"
 		}
 		minRatingParam = strings.TrimSpace(q.Get("min_rating"))
 		if minRatingParam != "" {
@@ -1300,19 +1728,30 @@ func (s *Server) handleShelf(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		minPubYearParam = strings.TrimSpace(q.Get("min_pub_year"))
-		if minPubYearParam != "" {
-			if v, err := strconv.Atoi(minPubYearParam); err == nil && v >= -3000 && v <= 9999 && v != 0 {
-				filter.MinPubYear = int16(v)
-			} else {
-				minPubYearParam = ""
-			}
-		}
 		maxPubYearParam = strings.TrimSpace(q.Get("max_pub_year"))
-		if maxPubYearParam != "" {
-			if v, err := strconv.Atoi(maxPubYearParam); err == nil && v >= -3000 && v <= 9999 && v != 0 {
-				filter.MaxPubYear = int16(v)
-			} else {
-				maxPubYearParam = ""
+		if minPubYearParam == "" && maxPubYearParam == "" {
+			if eraRaw := strings.TrimSpace(q.Get("era")); eraRaw != "" {
+				if ep, ok := model.FindEraPreset(eraRaw); ok {
+					filter.MinPubYear = ep.MinYear
+					filter.MaxPubYear = ep.MaxYear
+					minPubYearParam = strconv.Itoa(int(ep.MinYear))
+					maxPubYearParam = strconv.Itoa(int(ep.MaxYear))
+				}
+			}
+		} else {
+			if minPubYearParam != "" {
+				if v, err := strconv.Atoi(minPubYearParam); err == nil && v >= -32768 && v <= 9999 && v != 0 {
+					filter.MinPubYear = int16(v)
+				} else {
+					minPubYearParam = ""
+				}
+			}
+			if maxPubYearParam != "" {
+				if v, err := strconv.Atoi(maxPubYearParam); err == nil && v >= -32768 && v <= 9999 && v != 0 {
+					filter.MaxPubYear = int16(v)
+				} else {
+					maxPubYearParam = ""
+				}
 			}
 		}
 		authorParam = strings.TrimSpace(q.Get("author"))
@@ -1329,13 +1768,51 @@ func (s *Server) handleShelf(w http.ResponseWriter, r *http.Request) {
 		}
 		contributorParam = strings.TrimSpace(q.Get("contributor"))
 		filter.Contributor = contributorParam
+		languageParam = strings.TrimSpace(q.Get("language"))
+		filter.Language = languageParam
+		if raw := strings.TrimSpace(q.Get("min_audio_hours")); raw != "" {
+			secs, ok := parseAudioHoursParam(raw)
+			if !ok {
+				s.renderError(w, r, http.StatusBadRequest, "Invalid audio hours filter.")
+				return
+			}
+			filter.MinAudioSeconds = secs
+			minAudioHoursParam = formatAudioHoursParam(secs)
+		} else if rawSecs := strings.TrimSpace(q.Get("min_audio_seconds")); rawSecs != "" {
+			v, err := strconv.ParseUint(rawSecs, 10, 32)
+			if err != nil || v == 0 {
+				s.renderError(w, r, http.StatusBadRequest, "Invalid audio seconds filter.")
+				return
+			}
+			filter.MinAudioSeconds = uint32(v)
+			minAudioHoursParam = formatAudioHoursParam(uint32(v))
+		}
+		if raw := strings.TrimSpace(q.Get("max_audio_hours")); raw != "" {
+			secs, ok := parseAudioHoursParam(raw)
+			if !ok {
+				s.renderError(w, r, http.StatusBadRequest, "Invalid audio hours filter.")
+				return
+			}
+			filter.MaxAudioSeconds = secs
+			maxAudioHoursParam = formatAudioHoursParam(secs)
+		} else if rawSecs := strings.TrimSpace(q.Get("max_audio_seconds")); rawSecs != "" {
+			v, err := strconv.ParseUint(rawSecs, 10, 32)
+			if err != nil || v == 0 {
+				s.renderError(w, r, http.StatusBadRequest, "Invalid audio seconds filter.")
+				return
+			}
+			filter.MaxAudioSeconds = uint32(v)
+			maxAudioHoursParam = formatAudioHoursParam(uint32(v))
+		}
 		if dk, valid := parseDNFKind(q.Get("dnf_kind")); valid && dk != model.DNFUnspecified {
 			filter.DNFKind = dk
 			dnfKindParam = dnfKindKey(dk)
 		}
-		if ab, valid := parseAbridged(q.Get("abridged")); valid {
-			filter.Abridged = ab
-			abridgedParam = abridgedKey(ab)
+		if rawAb := strings.TrimSpace(q.Get("abridged")); rawAb != "" {
+			if af, valid := model.ParseAbridgedFilter(rawAb); valid && af != model.AbridgedFilterAny {
+				filter.AbridgedFilter = af
+				abridgedParam = abridgedFilterKey(af)
+			}
 		}
 		if hn := strings.TrimSpace(q.Get("has_notes")); hn == "1" || strings.EqualFold(hn, "true") {
 			filter.HasNotes = true
@@ -1344,6 +1821,10 @@ func (s *Server) handleShelf(w http.ResponseWriter, r *http.Request) {
 		if hq := strings.TrimSpace(q.Get("has_quote")); hq == "1" || strings.EqualFold(hq, "true") {
 			filter.HasQuote = true
 			hasQuoteParam = "1"
+		}
+		if pt := strings.TrimSpace(q.Get("pick_three")); pt == "1" || strings.EqualFold(pt, "true") {
+			filter.PickThree = true
+			pickThreeParam = "1"
 		}
 	}
 
@@ -1591,12 +2072,15 @@ func (s *Server) handleShelf(w http.ResponseWriter, r *http.Request) {
 		msg, errMsg = s.popFlash(w, r)
 	}
 	hasFilters := filter.Query != "" || filter.ShelfSlot != -1 || filter.Format != 0 || filter.YearFinished != 0 ||
-		filter.Mood != 0 || filter.Pace != 0 || filter.Focus != 0 || filter.GenreTheme != 0 ||
+		filter.GenreThemeInclude != 0 || filter.GenreThemeExclude != 0 ||
+		filter.ProfileInclude != 0 || filter.ProfileExclude != 0 ||
+		filter.ToneInclude != 0 || filter.ToneExclude != 0 || filter.TaxonomyFlags != 0 ||
 		filter.MinRating != 0 || filter.MaxRating != 0 || filter.OwnedOnly || filter.FavoriteOnly ||
 		filter.MinPages > 0 || filter.MaxPages > 0 || filter.MinPubYear != 0 || filter.MaxPubYear != 0 ||
 		filter.Author != "" || filter.Series != "" || filter.Contributor != "" ||
-		filter.DNFKind != model.DNFUnspecified || filter.Abridged != model.AbridgedUnknown ||
-		filter.HasNotes || filter.HasQuote
+		filter.DNFKind != model.DNFUnspecified || filter.AbridgedFilter != model.AbridgedFilterAny ||
+		filter.Language != "" || filter.MinAudioSeconds > 0 || filter.MaxAudioSeconds > 0 ||
+		filter.HasNotes || filter.HasQuote || filter.PickThree
 	var smartIDStr string
 	if activeSmart.ID != 0 {
 		smartIDStr = strconv.FormatUint(uint64(activeSmart.ID), 10)
@@ -1606,62 +2090,77 @@ func (s *Server) handleShelf(w http.ResponseWriter, r *http.Request) {
 		sortOptions = trashSortOptions
 	}
 	data := shelfPageData{
-		User:            user,
-		LogoutCSRF:      service.SignCSRF(sess.CSRFSecret, "logout"),
-		SmartCreateCSRF: service.SignCSRF(sess.CSRFSecret, "shelf:smart"),
-		SmartDeleteCSRF: service.SignCSRF(sess.CSRFSecret, "shelf:smart:delete"),
-		BulkCSRF:        service.SignCSRF(sess.CSRFSecret, "shelf:bulk"),
-		FlashMsg:        msg,
-		FlashErr:        errMsg,
-		Cards:           cards,
-		Total:           page.Total,
-		ShownCount:      len(cards),
-		Page:            curPage,
-		TotalPages:      totalPages,
-		PageSize:        pageSize,
-		ShowAll:         showAll,
-		ShowAllCapped:   showAllCapped,
-		IsTrash:         isTrash,
-		Tabs:            tabs,
-		Shelves:         shelves,
-		SmartShelves:    smartShelves,
-		ActiveSmartID:   activeSmart.ID,
-		ActiveSmartName: activeSmart.Name,
-		Years:           years,
-		Moods:           allMoodNames,
-		Genres:          allGenreNames,
-		Formats:         allFormatOptions,
-		Paces:           allPaceOptions,
-		Focuses:         allFocusOptions,
-		Sorts:           sortOptions,
+		User:             user,
+		LogoutCSRF:       service.SignCSRF(sess.CSRFSecret, "logout"),
+		SmartCreateCSRF:  service.SignCSRF(sess.CSRFSecret, "shelf:smart"),
+		SmartDeleteCSRF:  service.SignCSRF(sess.CSRFSecret, "shelf:smart:delete"),
+		BulkCSRF:         service.SignCSRF(sess.CSRFSecret, "shelf:bulk"),
+		FlashMsg:         msg,
+		FlashErr:         errMsg,
+		Cards:            cards,
+		Total:            page.Total,
+		ShownCount:       len(cards),
+		Page:             curPage,
+		TotalPages:       totalPages,
+		PageSize:         pageSize,
+		ShowAll:          showAll,
+		ShowAllCapped:    showAllCapped,
+		IsTrash:          isTrash,
+		Tabs:             tabs,
+		Shelves:          shelves,
+		SmartShelves:     smartShelves,
+		ActiveSmartID:    activeSmart.ID,
+		ActiveSmartName:  activeSmart.Name,
+		Years:            years,
+		Formats:          allFormatOptions,
+		Sorts:            sortOptions,
+		GenreIncludeMask: filter.GenreThemeInclude,
+		GenreExcludeMask: filter.GenreThemeExclude,
+		ProfileInclude:   filter.ProfileInclude,
+		ProfileExclude:   filter.ProfileExclude,
+		ToneIncludeMask:  filter.ToneInclude,
+		ToneExcludeMask:  filter.ToneExclude,
+		TaxonomyFlags:    filter.TaxonomyFlags,
+		MinPubYear:       filter.MinPubYear,
+		MaxPubYear:       filter.MaxPubYear,
 		Params: shelfQueryParams{
-			Smart:        smartIDStr,
-			Q:            filter.Query,
-			Status:       activeStatus,
-			Shelf:        shelfParam,
-			Format:       formatParam,
-			Year:         yearParam,
-			Mood:         moodParam,
-			Pace:         paceParam,
-			Focus:        focusParam,
-			Genre:        genreParam,
-			MinRating:    minRatingParam,
-			MaxRating:    maxRatingParam,
-			Owned:        ownedParam,
-			MinPages:     minPagesParam,
-			MaxPages:     maxPagesParam,
-			MinPubYear:   minPubYearParam,
-			MaxPubYear:   maxPubYearParam,
-			Author:       authorParam,
-			Series:       seriesParam,
-			FavoriteOnly: favoriteOnlyParam,
-			Contributor:  contributorParam,
-			DNFKind:      dnfKindParam,
-			Abridged:     abridgedParam,
-			HasNotes:     hasNotesParam,
-			HasQuote:     hasQuoteParam,
-			Sort:         filter.Sort,
-			Show:         showParam,
+			Smart:          smartIDStr,
+			Q:              filter.Query,
+			Status:         activeStatus,
+			Shelf:          shelfParam,
+			Format:         formatParam,
+			Year:           yearParam,
+			Genre:          genreParam,
+			GenreExclude:   genreExcludeParam,
+			Profile:        profileParam,
+			ProfileExclude: profileExcludeParam,
+			Tone:           toneParam,
+			ToneExclude:    toneExcludeParam,
+			Unclassified:   unclassifiedParam,
+			UnknownTone:    unknownToneParam,
+			UnknownGenre:   unknownGenreParam,
+			UnknownKind:    unknownKindParam,
+			MinRating:      minRatingParam,
+			MaxRating:      maxRatingParam,
+			Owned:          ownedParam,
+			MinPages:       minPagesParam,
+			MaxPages:       maxPagesParam,
+			MinPubYear:     minPubYearParam,
+			MaxPubYear:     maxPubYearParam,
+			Author:         authorParam,
+			Series:         seriesParam,
+			FavoriteOnly:   favoriteOnlyParam,
+			Contributor:    contributorParam,
+			Language:       languageParam,
+			MinAudioHours:  minAudioHoursParam,
+			MaxAudioHours:  maxAudioHoursParam,
+			DNFKind:        dnfKindParam,
+			Abridged:       abridgedParam,
+			HasNotes:       hasNotesParam,
+			HasQuote:       hasQuoteParam,
+			PickThree:      pickThreeParam,
+			Sort:           filter.Sort,
+			Show:           showParam,
 		},
 		HasAnyFilters: hasFilters,
 		StrictZeroJS:  s.isStrictZeroJS(r),
@@ -1842,6 +2341,7 @@ func (s *Server) handleSmartShelfCreate(w http.ResponseWriter, r *http.Request) 
 		Author:      strings.TrimSpace(r.FormValue("author")),
 		Series:      strings.TrimSpace(r.FormValue("series")),
 		Contributor: strings.TrimSpace(r.FormValue("contributor")),
+		Language:    strings.TrimSpace(r.FormValue("language")),
 		Sort:        strings.TrimSpace(r.FormValue("sort")),
 	}
 	if !model.ValidSmartShelfSort(sh.Sort) {
@@ -1866,17 +2366,92 @@ func (s *Server) handleSmartShelfCreate(w http.ResponseWriter, r *http.Request) 
 			sh.YearFinished = uint16(y)
 		}
 	}
-	if m, valid := model.ParseMood(r.FormValue("mood")); valid {
-		sh.Mood = m
+	var genreIncVals []string
+	genreIncVals = append(genreIncVals, r.Form["genre"]...)
+	genreIncVals = append(genreIncVals, r.Form["genre_include"]...)
+	genreIncVals = append(genreIncVals, r.Form["kind"]...)
+	genreIncVals = append(genreIncVals, r.Form["subject"]...)
+	genreIncVals = append(genreIncVals, r.Form["form"]...)
+	if len(genreIncVals) > 0 {
+		gInc, err := parseGenreThemeValues(genreIncVals)
+		if err != nil {
+			s.setFlash(w, "err", "Could not save smart shelf. Check name and filter values.")
+			http.Redirect(w, r, "/shelf", http.StatusSeeOther)
+			return
+		}
+		sh.GenreThemeInclude = uint32(gInc)
 	}
-	if p, valid := parsePace(r.FormValue("pace")); valid {
-		sh.Pace = p
+	if len(r.Form["genre_exclude"]) > 0 {
+		gExc, err := parseGenreThemeValues(r.Form["genre_exclude"])
+		if err != nil {
+			s.setFlash(w, "err", "Could not save smart shelf. Check name and filter values.")
+			http.Redirect(w, r, "/shelf", http.StatusSeeOther)
+			return
+		}
+		sh.GenreThemeExclude = uint32(gExc)
 	}
-	if f, valid := parseFocus(r.FormValue("focus")); valid {
-		sh.Focus = f
+	var profIncVals []string
+	profIncVals = append(profIncVals, r.Form["profile"]...)
+	profIncVals = append(profIncVals, r.Form["profile_include"]...)
+	if len(profIncVals) > 0 {
+		pInc, err := parseProfileFilterValues(profIncVals, true)
+		if err != nil {
+			s.setFlash(w, "err", "Could not save smart shelf. Check name and filter values.")
+			http.Redirect(w, r, "/shelf", http.StatusSeeOther)
+			return
+		}
+		sh.ProfileInclude = pInc
 	}
-	if g, valid := model.ParseGenreTheme(r.FormValue("genre")); valid {
-		sh.GenreTheme = g
+	if len(r.Form["profile_exclude"]) > 0 {
+		pExc, err := parseProfileFilterValues(r.Form["profile_exclude"], false)
+		if err != nil {
+			s.setFlash(w, "err", "Could not save smart shelf. Check name and filter values.")
+			http.Redirect(w, r, "/shelf", http.StatusSeeOther)
+			return
+		}
+		sh.ProfileExclude = pExc
+	}
+	var toneIncVals []string
+	toneIncVals = append(toneIncVals, r.Form["tone"]...)
+	toneIncVals = append(toneIncVals, r.Form["tone_include"]...)
+	if len(toneIncVals) > 0 {
+		tInc, err := parseToneValues(toneIncVals)
+		if err != nil {
+			s.setFlash(w, "err", "Could not save smart shelf. Check name and filter values.")
+			http.Redirect(w, r, "/shelf", http.StatusSeeOther)
+			return
+		}
+		sh.ToneInclude = tInc
+	}
+	if len(r.Form["tone_exclude"]) > 0 {
+		tExc, err := parseToneValues(r.Form["tone_exclude"])
+		if err != nil {
+			s.setFlash(w, "err", "Could not save smart shelf. Check name and filter values.")
+			http.Redirect(w, r, "/shelf", http.StatusSeeOther)
+			return
+		}
+		sh.ToneExclude = tExc
+	}
+	if rawFlags := strings.TrimSpace(r.FormValue("taxonomy_flags")); rawFlags != "" {
+		fv, err := strconv.ParseUint(rawFlags, 0, 8)
+		if err != nil || !model.ValidTaxonomyFlags(uint8(fv)) {
+			s.setFlash(w, "err", "Could not save smart shelf. Check name and filter values.")
+			http.Redirect(w, r, "/shelf", http.StatusSeeOther)
+			return
+		}
+		sh.TaxonomyFlags |= uint8(fv)
+	}
+	if v := strings.TrimSpace(r.FormValue("unclassified")); v == "1" || strings.EqualFold(v, "true") || v == "on" {
+		sh.TaxonomyFlags |= model.TaxonomyFlagUnclassifiedOnly
+	}
+	if v := strings.TrimSpace(r.FormValue("unknown_tone")); v == "1" || strings.EqualFold(v, "true") || v == "on" {
+		sh.TaxonomyFlags |= model.TaxonomyFlagUnknownTone
+	}
+	if v := strings.TrimSpace(r.FormValue("unknown_genre")); v == "1" || strings.EqualFold(v, "true") || v == "on" {
+		sh.TaxonomyFlags |= model.TaxonomyFlagUnknownGenre
+	}
+	if v := strings.TrimSpace(r.FormValue("unknown_kind")); v == "1" || strings.EqualFold(v, "true") || v == "on" {
+		sh.TaxonomyFlags |= model.TaxonomyFlagUnknownKind
 	}
 	if raw := strings.TrimSpace(r.FormValue("min_rating")); raw != "" {
 		if rv, err := parseRatingInput(raw); err == nil {
@@ -1901,8 +2476,10 @@ func (s *Server) handleSmartShelfCreate(w http.ResponseWriter, r *http.Request) 
 	if dk, valid := parseDNFKind(r.FormValue("dnf_kind")); valid && dk != model.DNFUnspecified {
 		sh.DNFKind = dk
 	}
-	if ab, valid := parseAbridged(r.FormValue("abridged")); valid {
-		sh.Abridged = ab
+	if rawAb := strings.TrimSpace(r.FormValue("abridged")); rawAb != "" {
+		if af, valid := model.ParseAbridgedFilter(rawAb); valid {
+			sh.AbridgedFilter = af
+		}
 	}
 	if hn := strings.TrimSpace(r.FormValue("has_notes")); hn == "1" || strings.EqualFold(hn, "true") {
 		sh.HasNotes = true
@@ -1920,14 +2497,59 @@ func (s *Server) handleSmartShelfCreate(w http.ResponseWriter, r *http.Request) 
 			sh.MaxPages = uint32(v)
 		}
 	}
-	if raw := strings.TrimSpace(r.FormValue("min_pub_year")); raw != "" {
-		if v, err := strconv.Atoi(raw); err == nil && v >= -3000 && v <= 9999 {
-			sh.MinPubYear = int16(v)
+	if raw := strings.TrimSpace(r.FormValue("min_audio_hours")); raw != "" {
+		secs, ok := parseAudioHoursParam(raw)
+		if !ok {
+			s.setFlash(w, "err", "Could not save smart shelf. Check name and filter values.")
+			http.Redirect(w, r, "/shelf", http.StatusSeeOther)
+			return
 		}
+		sh.MinAudioSeconds = secs
+	} else if raw := strings.TrimSpace(r.FormValue("min_audio_seconds")); raw != "" {
+		v, err := strconv.ParseUint(raw, 10, 32)
+		if err != nil {
+			s.setFlash(w, "err", "Could not save smart shelf. Check name and filter values.")
+			http.Redirect(w, r, "/shelf", http.StatusSeeOther)
+			return
+		}
+		sh.MinAudioSeconds = uint32(v)
 	}
-	if raw := strings.TrimSpace(r.FormValue("max_pub_year")); raw != "" {
-		if v, err := strconv.Atoi(raw); err == nil && v >= -3000 && v <= 9999 {
-			sh.MaxPubYear = int16(v)
+	if raw := strings.TrimSpace(r.FormValue("max_audio_hours")); raw != "" {
+		secs, ok := parseAudioHoursParam(raw)
+		if !ok {
+			s.setFlash(w, "err", "Could not save smart shelf. Check name and filter values.")
+			http.Redirect(w, r, "/shelf", http.StatusSeeOther)
+			return
+		}
+		sh.MaxAudioSeconds = secs
+	} else if raw := strings.TrimSpace(r.FormValue("max_audio_seconds")); raw != "" {
+		v, err := strconv.ParseUint(raw, 10, 32)
+		if err != nil {
+			s.setFlash(w, "err", "Could not save smart shelf. Check name and filter values.")
+			http.Redirect(w, r, "/shelf", http.StatusSeeOther)
+			return
+		}
+		sh.MaxAudioSeconds = uint32(v)
+	}
+	minPubRaw := strings.TrimSpace(r.FormValue("min_pub_year"))
+	maxPubRaw := strings.TrimSpace(r.FormValue("max_pub_year"))
+	if minPubRaw == "" && maxPubRaw == "" {
+		if eraRaw := strings.TrimSpace(r.FormValue("era")); eraRaw != "" {
+			if ep, ok := model.FindEraPreset(eraRaw); ok {
+				sh.MinPubYear = ep.MinYear
+				sh.MaxPubYear = ep.MaxYear
+			}
+		}
+	} else {
+		if minPubRaw != "" {
+			if v, err := strconv.Atoi(minPubRaw); err == nil && v >= -32768 && v <= 9999 {
+				sh.MinPubYear = int16(v)
+			}
+		}
+		if maxPubRaw != "" {
+			if v, err := strconv.Atoi(maxPubRaw); err == nil && v >= -32768 && v <= 9999 {
+				sh.MaxPubYear = int16(v)
+			}
 		}
 	}
 	saved, err := s.svc.SaveSmartShelf(user.ID, sh)
@@ -2097,6 +2719,18 @@ func isOLKey(key, prefix string, suffix byte) bool {
 func isOLWorkKey(key string) bool    { return isOLKey(key, "/works/", 'W') }
 func isOLEditionKey(key string) bool { return isOLKey(key, "/books/", 'M') }
 
+func primaryOLWorkKeyForWork(work model.Work) string {
+	if isOLWorkKey(work.Key) {
+		return work.Key
+	}
+	for _, alias := range work.MergedOLKeys {
+		if isOLWorkKey(alias) {
+			return alias
+		}
+	}
+	return ""
+}
+
 func (s *Server) handleBookGet(w http.ResponseWriter, r *http.Request) {
 	sess, user, ok := s.requireSession(w, r)
 	if !ok {
@@ -2128,7 +2762,7 @@ func (s *Server) handleBookGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	isOLWork := isOLWorkKey(detail.Work.Key)
+	isOLWork := primaryOLWorkKeyForWork(detail.Work) != ""
 	showRemoteEditions := isOLWork && detail.HasUserBook && r.URL.Query().Get("editions") == "1"
 	var remoteEditions []catalog.RemoteEdition
 	var remoteEditionsErr string
@@ -2182,22 +2816,24 @@ func (s *Server) handleBookGet(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var (
-		isRemoved     bool
-		csrfAdd       string
-		csrfStatus    string
-		csrfProgress  string
-		csrfReread    string
-		csrfFinish    string
-		csrfDNF       string
-		csrfReview    string
-		csrfOverrides string
-		csrfShelves   string
-		csrfEdition   string
-		csrfFavorite  string
-		csrfRemove    string
-		csrfRestore   string
-		csrfNote      string
-		readCSRFs     map[uint32]string
+		isRemoved        bool
+		csrfAdd          string
+		csrfStatus       string
+		csrfProgress     string
+		csrfReread       string
+		csrfFinish       string
+		csrfDNF          string
+		csrfReview       string
+		csrfOverrides    string
+		csrfTranslator   string
+		csrfShelves      string
+		csrfEdition      string
+		csrfCoverRefetch string
+		csrfFavorite     string
+		csrfRemove       string
+		csrfRestore      string
+		csrfNote         string
+		readCSRFs        map[uint32]string
 	)
 	if detail.HasUserBook {
 		prefix := "book:" + strconv.FormatUint(uint64(workID), 10) + ":"
@@ -2211,7 +2847,11 @@ func (s *Server) handleBookGet(w http.ResponseWriter, r *http.Request) {
 		csrfDNF = service.SignCSRF(sess.CSRFSecret, prefix+"dnf")
 		csrfReview = service.SignCSRF(sess.CSRFSecret, prefix+"review")
 		csrfOverrides = service.SignCSRF(sess.CSRFSecret, prefix+"overrides")
+		csrfTranslator = service.SignCSRF(sess.CSRFSecret, prefix+"translator")
 		csrfShelves = service.SignCSRF(sess.CSRFSecret, prefix+"shelves")
+		if !s.remoteCatalogDisabled() {
+			csrfCoverRefetch = service.SignCSRF(sess.CSRFSecret, prefix+"cover:refetch")
+		}
 		csrfFavorite = service.SignCSRF(sess.CSRFSecret, prefix+"favorite")
 		csrfRemove = service.SignCSRF(sess.CSRFSecret, prefix+"remove")
 		if len(detail.ReadThroughs) > 0 {
@@ -2238,13 +2878,6 @@ func (s *Server) handleBookGet(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	charTraitFields := [4]charTraitField{
-		{Name: "trait_strong_dev", Label: "Strong character development", Value: triStateKey(detail.UserBook.CharTraits.Get(model.TraitStrongDev))},
-		{Name: "trait_loveable", Label: "Loveable characters", Value: triStateKey(detail.UserBook.CharTraits.Get(model.TraitLoveable))},
-		{Name: "trait_diverse", Label: "Diverse cast of characters", Value: triStateKey(detail.UserBook.CharTraits.Get(model.TraitDiverse))},
-		{Name: "trait_flawed", Label: "Flawed characters", Value: triStateKey(detail.UserBook.CharTraits.Get(model.TraitFlawed))},
-	}
-
 	type overlappingReadView struct {
 		WorkID       uint32
 		Title        string
@@ -2269,74 +2902,70 @@ func (s *Server) handleBookGet(w http.ResponseWriter, r *http.Request) {
 
 	data := struct {
 		pageBase
-		Detail             service.BookDetail
-		DisplayTitle       string
-		CurrentEdition     model.Edition
-		CoverURL           string
-		StatusKey          string
-		HasActiveRead      bool
-		HasReadThroughs    bool
-		IsRemoved          bool
-		AllShelves         []model.UserShelf
-		Statuses           []optionItem
-		Moods              []string
-		MoodCheckboxMask   model.MoodMask
-		Paces              []optionItem
-		Focuses            []optionItem
-		CharTraitFields    [4]charTraitField
-		RatingSteps        []ratingStep
-		Today              string
-		Similar            []similarCard
-		Overlapping        []overlappingReadView
-		EffectivePaceK     string
-		EffectiveFocusK    string
-		IsOLWork           bool
-		ShowRemoteEditions bool
-		RemoteEditions     []catalog.RemoteEdition
-		RemoteEditionsErr  string
-		OwnedOptions       [5]ownedOptionView
-		CSRFAdd            string
-		CSRFStatus         string
-		CSRFProgress       string
-		CSRFReread         string
-		CSRFFinish         string
-		CSRFDNF            string
-		CSRFReview         string
-		CSRFOverrides      string
-		CSRFShelves        string
-		CSRFEdition        string
-		CSRFFavorite       string
-		CSRFRemove         string
-		CSRFRestore        string
-		CSRFNote           string
-		ReadCSRFs          map[uint32]string
+		Detail              service.BookDetail
+		DisplayTitle        string
+		CurrentEdition      model.Edition
+		CoverURL            string
+		StatusKey           string
+		HasActiveRead       bool
+		HasReadThroughs     bool
+		IsRemoved           bool
+		AllShelves          []model.UserShelf
+		Statuses            []optionItem
+		ProfileBadges       []profileBadgeView
+		ProfileAxisControls [4]profileAxisControl
+		Tones               []optionItem
+		ToneCheckboxMask    model.ToneMask
+		RatingSteps         []ratingStep
+		Today               string
+		Similar             []similarCard
+		Overlapping         []overlappingReadView
+		IsOLWork            bool
+		ShowRemoteEditions  bool
+		RemoteEditions      []catalog.RemoteEdition
+		RemoteEditionsErr   string
+		OwnedOptions        [5]ownedOptionView
+		CSRFAdd             string
+		CSRFStatus          string
+		CSRFProgress        string
+		CSRFReread          string
+		CSRFFinish          string
+		CSRFDNF             string
+		CSRFReview          string
+		CSRFOverrides       string
+		CSRFTranslator      string
+		CSRFShelves         string
+		CSRFEdition         string
+		CSRFCoverRefetch    string
+		CSRFFavorite        string
+		CSRFRemove          string
+		CSRFRestore         string
+		CSRFNote            string
+		ReadCSRFs           map[uint32]string
 	}{
-		pageBase:           s.baseData(w, r, bookDisplayTitle+" — HashBooks", "shelf", &user, &sess, "logout"),
-		Detail:             detail,
-		DisplayTitle:       bookDisplayTitle,
-		CurrentEdition:     currentEd,
-		CoverURL:           s.coverURLForWorkOrEdition(detail.Work.ID, currentEd.ID, currentEd.CoverSHA256),
-		StatusKey:          statusKey(detail.UserBook.Status),
-		HasActiveRead:      hasActiveRead,
-		HasReadThroughs:    len(detail.ReadThroughs) > 0,
-		IsRemoved:          isRemoved,
-		AllShelves:         allShelves,
-		Statuses:           allStatusOptions,
-		Moods:              allMoodNames,
-		MoodCheckboxMask:   detail.EffectiveMoods,
-		Paces:              allPaceOptions,
-		Focuses:            allFocusOptions,
-		CharTraitFields:    charTraitFields,
-		RatingSteps:        ratingStepsFor(detail.UserBook.Rating),
-		Today:              s.now().Format("2006-01-02"),
-		Similar:            simCards,
-		Overlapping:        overlappingViews,
-		EffectivePaceK:     strings.ToLower(paceLabel(detail.EffectivePace)),
-		EffectiveFocusK:    strings.ToLower(focusLabel(detail.EffectiveFocus)),
-		IsOLWork:           isOLWork,
-		ShowRemoteEditions: showRemoteEditions,
-		RemoteEditions:     remoteEditions,
-		RemoteEditionsErr:  remoteEditionsErr,
+		pageBase:            s.baseData(w, r, bookDisplayTitle+" — HashBooks", "shelf", &user, &sess, "logout"),
+		Detail:              detail,
+		DisplayTitle:        bookDisplayTitle,
+		CurrentEdition:      currentEd,
+		CoverURL:            s.coverURLForWorkOrEdition(detail.Work.ID, currentEd.ID, currentEd.CoverSHA256),
+		StatusKey:           statusKey(detail.UserBook.Status),
+		HasActiveRead:       hasActiveRead,
+		HasReadThroughs:     len(detail.ReadThroughs) > 0,
+		IsRemoved:           isRemoved,
+		AllShelves:          allShelves,
+		Statuses:            allStatusOptions,
+		ProfileBadges:       profileBadges(detail.EffectiveProfile, detail.UserBook.ProfileOverrideMask),
+		ProfileAxisControls: buildProfileAxisControls(detail.UserBook),
+		Tones:               allToneOptions,
+		ToneCheckboxMask:    detail.EffectiveTone,
+		RatingSteps:         ratingStepsFor(detail.UserBook.Rating),
+		Today:               s.now().Format("2006-01-02"),
+		Similar:             simCards,
+		Overlapping:         overlappingViews,
+		IsOLWork:            isOLWork,
+		ShowRemoteEditions:  showRemoteEditions,
+		RemoteEditions:      remoteEditions,
+		RemoteEditionsErr:   remoteEditionsErr,
 		OwnedOptions: [5]ownedOptionView{
 			{Name: "print", Label: "Print", Checked: detail.UserBook.OwnedFormats&model.OwnPrint != 0},
 			{Name: "hardcover", Label: "Hardcover", Checked: detail.UserBook.OwnedFormats&model.OwnHardcover != 0},
@@ -2344,21 +2973,23 @@ func (s *Server) handleBookGet(w http.ResponseWriter, r *http.Request) {
 			{Name: "ebook", Label: "Ebook", Checked: detail.UserBook.OwnedFormats&model.OwnEbook != 0},
 			{Name: "audiobook", Label: "Audiobook", Checked: detail.UserBook.OwnedFormats&model.OwnAudiobook != 0},
 		},
-		CSRFAdd:       csrfAdd,
-		CSRFStatus:    csrfStatus,
-		CSRFProgress:  csrfProgress,
-		CSRFReread:    csrfReread,
-		CSRFFinish:    csrfFinish,
-		CSRFDNF:       csrfDNF,
-		CSRFReview:    csrfReview,
-		CSRFOverrides: csrfOverrides,
-		CSRFShelves:   csrfShelves,
-		CSRFEdition:   csrfEdition,
-		CSRFFavorite:  csrfFavorite,
-		CSRFRemove:    csrfRemove,
-		CSRFRestore:   csrfRestore,
-		CSRFNote:      csrfNote,
-		ReadCSRFs:     readCSRFs,
+		CSRFAdd:          csrfAdd,
+		CSRFStatus:       csrfStatus,
+		CSRFProgress:     csrfProgress,
+		CSRFReread:       csrfReread,
+		CSRFFinish:       csrfFinish,
+		CSRFDNF:          csrfDNF,
+		CSRFReview:       csrfReview,
+		CSRFOverrides:    csrfOverrides,
+		CSRFTranslator:   csrfTranslator,
+		CSRFShelves:      csrfShelves,
+		CSRFEdition:      csrfEdition,
+		CSRFCoverRefetch: csrfCoverRefetch,
+		CSRFFavorite:     csrfFavorite,
+		CSRFRemove:       csrfRemove,
+		CSRFRestore:      csrfRestore,
+		CSRFNote:         csrfNote,
+		ReadCSRFs:        readCSRFs,
 	}
 	s.render(w, "book.html", http.StatusOK, data)
 }
@@ -2641,34 +3272,17 @@ func (s *Server) handleBookReview(w http.ResponseWriter, r *http.Request) {
 		PrivateNotes:       &privateNotes,
 		ContentWarningNote: &cwNote,
 	}
-	var traitPatch service.CharTraitPatch
-	hasTrait := false
-	parseTrait := func(field string, dst **model.TriState) bool {
-		if !r.Form.Has(field) {
-			return true
-		}
-		v, valid := parseTriState(r.FormValue(field))
-		if !valid {
-			return false
-		}
-		*dst = &v
-		hasTrait = true
-		return true
-	}
-	if !parseTrait("trait_strong_dev", &traitPatch.StrongDev) ||
-		!parseTrait("trait_loveable", &traitPatch.Loveable) ||
-		!parseTrait("trait_diverse", &traitPatch.Diverse) ||
-		!parseTrait("trait_flawed", &traitPatch.Flawed) {
-		s.setFlash(w, "err", "Invalid character trait value.")
-		http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
-		return
-	}
-	if hasTrait {
-		patch.CharTraitPatch = &traitPatch
+	if r.Form.Has("translator") {
+		tr := r.FormValue("translator")
+		patch.Translator = &tr
 	}
 
 	if _, err := s.svc.PatchRateReviewAndOverrides(user.ID, workID, patch); err != nil {
-		s.setFlash(w, "err", "Could not save review.")
+		if errors.Is(err, service.ErrInvalid) {
+			s.setFlash(w, "err", "Could not save review. Check that any translator note is under 256 bytes with no control characters.")
+		} else {
+			s.setFlash(w, "err", "Could not save review.")
+		}
 		http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
 		return
 	}
@@ -2689,42 +3303,73 @@ func (s *Server) handleBookOverrides(w http.ResponseWriter, r *http.Request) {
 	if !s.requireCSRF(w, r, sess, fmt.Sprintf("book:%d:overrides", workID)) {
 		return
 	}
-	clearMoodsOverride := r.FormValue("clear_moods_override") == "1" || r.FormValue("clear_moods_override") == "on"
-	var moodMask model.MoodMask
-	moodsOverridden := r.FormValue("moods_overridden") == "1" || r.FormValue("moods_overridden") == "on"
-	if clearMoodsOverride {
-		moodsOverridden = false
-		moodMask = 0
-	} else {
-		for _, mName := range r.Form["moods"] {
-			if m, valid := model.ParseMood(mName); valid {
-				moodMask |= m
+	var profileMask uint8
+	var profileOverride model.ReadingProfile
+	var existingDetail *service.BookDetail
+	for _, def := range allProfileAxes {
+		raw := strings.TrimSpace(r.FormValue(def.Key))
+		if raw == "" {
+			continue
+		}
+		if raw == "keep" {
+			if existingDetail == nil {
+				d, err := s.svc.GetBookDetail(user.ID, workID)
+				if err != nil {
+					s.setFlash(w, "err", "Could not save personal facet overrides.")
+					http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+					return
+				}
+				existingDetail = &d
 			}
+			if existingDetail.UserBook.ProfileOverrideMask&def.OverrideBit == 0 ||
+				existingDetail.UserBook.ProfileOverride.Axis(def.Axis) != model.AxisNeither {
+				s.setFlash(w, "err", "Invalid reading profile value for "+def.Label+".")
+				http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+				return
+			}
+			profileMask |= def.OverrideBit
+			profileOverride = profileOverride.WithAxis(def.Axis, model.AxisNeither)
+			continue
+		}
+		val, valid := model.ParseAxisValue(def.Axis, raw)
+		if !valid || val == model.AxisNeither {
+			s.setFlash(w, "err", "Invalid reading profile value for "+def.Label+".")
+			http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+			return
+		}
+		profileMask |= def.OverrideBit
+		profileOverride = profileOverride.WithAxis(def.Axis, val)
+	}
+
+	clearToneOverride := r.FormValue("clear_tone_override") == "1" || r.FormValue("clear_tone_override") == "on"
+	toneOverridden := r.FormValue("tone_overridden") == "1" || r.FormValue("tone_overridden") == "on"
+	var toneMask model.ToneMask
+	if clearToneOverride {
+		toneOverridden = false
+		toneMask = 0
+	} else if toneOverridden {
+		for _, tName := range r.Form["tones"] {
+			t, valid := model.ParseTone(tName)
+			if !valid {
+				s.setFlash(w, "err", "Invalid tone selection.")
+				http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+				return
+			}
+			toneMask |= t
+		}
+		if !toneMask.Valid() {
+			s.setFlash(w, "err", "Select at most 2 tones.")
+			http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+			return
 		}
 	}
 
-	var paceOverride model.Pace
-	paceOverridden := false
-	if p, valid := parsePace(r.FormValue("pace")); valid {
-		paceOverride = p
-		paceOverridden = true
-	}
-
-	var focusOverride model.Focus
-	focusOverridden := false
-	if f, valid := parseFocus(r.FormValue("focus")); valid {
-		focusOverride = f
-		focusOverridden = true
-	}
-
 	patch := service.PatchBookInput{
-		MoodsOverridden:    &moodsOverridden,
-		MoodOverrides:      &moodMask,
-		ClearMoodsOverride: &clearMoodsOverride,
-		PaceOverridden:     &paceOverridden,
-		PaceOverride:       &paceOverride,
-		FocusOverridden:    &focusOverridden,
-		FocusOverride:      &focusOverride,
+		ProfileOverrideMask: &profileMask,
+		ProfileOverride:     &profileOverride,
+		ToneOverridden:      &toneOverridden,
+		ToneOverride:        &toneMask,
+		ClearToneOverride:   &clearToneOverride,
 	}
 	if _, err := s.svc.PatchRateReviewAndOverrides(user.ID, workID, patch); err != nil {
 		s.setFlash(w, "err", "Could not save personal facet overrides.")
@@ -2732,6 +3377,37 @@ func (s *Server) handleBookOverrides(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.setFlash(w, "msg", "Personal facets updated.")
+	http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+}
+
+func (s *Server) handleBookTranslator(w http.ResponseWriter, r *http.Request) {
+	sess, user, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	workID, ok := parseUint32Path(r, "id")
+	if !ok {
+		s.renderError(w, r, http.StatusNotFound, "Book not found.")
+		return
+	}
+	if !s.requireCSRF(w, r, sess, fmt.Sprintf("book:%d:translator", workID)) {
+		return
+	}
+	rawTranslator := r.FormValue("translator")
+	if err := s.svc.SetUserBookTranslator(user.ID, workID, rawTranslator); err != nil {
+		if errors.Is(err, service.ErrInvalid) {
+			s.setFlash(w, "err", "Translator must be at most 256 bytes and contain no control characters.")
+		} else {
+			s.setFlash(w, "err", "Could not save translation note.")
+		}
+		http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+		return
+	}
+	if strings.TrimSpace(rawTranslator) == "" {
+		s.setFlash(w, "msg", "Translation note cleared.")
+	} else {
+		s.setFlash(w, "msg", "Translation note saved.")
+	}
 	http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
 }
 
@@ -2919,8 +3595,16 @@ func (s *Server) handleBookReadUpdate(w http.ResponseWriter, r *http.Request) {
 		reason := strings.TrimSpace(r.FormValue("dnf_reason"))
 		patch.DNFReason = &reason
 	}
+	if r.Form.Has("translator") {
+		tr := r.FormValue("translator")
+		patch.Translator = &tr
+	}
 	if _, err := s.svc.UpdateReadThrough(user.ID, workID, readID, patch); err != nil {
-		s.setFlash(w, "err", "Could not update read-through.")
+		if errors.Is(err, service.ErrInvalid) {
+			s.setFlash(w, "err", "Invalid read-through values. Translator must be at most 256 bytes with no control characters.")
+		} else {
+			s.setFlash(w, "err", "Could not update read-through.")
+		}
 		http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
 		return
 	}
@@ -3019,12 +3703,13 @@ func (s *Server) handleBookEdition(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if editionKey := strings.TrimSpace(r.FormValue("edition_key")); editionKey != "" {
-		if !isOLEditionKey(editionKey) || !isOLWorkKey(detail.Work.Key) {
+		olWorkKey := primaryOLWorkKeyForWork(detail.Work)
+		if !isOLEditionKey(editionKey) || olWorkKey == "" {
 			s.setFlash(w, "err", "Invalid Open Library edition key.")
 			http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
 			return
 		}
-		_, ed, err := s.cat.MaterializeOpenLibrary(r.Context(), detail.Work.Key, editionKey, "")
+		_, ed, err := s.cat.MaterializeOpenLibrary(r.Context(), olWorkKey, editionKey, "")
 		if err != nil || ed.ID == 0 || ed.WorkID != workID {
 			s.setFlash(w, "err", "Could not switch to that Open Library edition.")
 			http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
@@ -3060,6 +3745,129 @@ func (s *Server) handleBookEdition(w http.ResponseWriter, r *http.Request) {
 	}
 	s.setFlash(w, "msg", "Edition updated.")
 	http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+}
+
+func (s *Server) remoteCatalogDisabled() bool {
+	if s.cat == nil {
+		return true
+	}
+	// Optional interface check until catalog.Catalog exports DisableRemote() bool.
+	type remoteDisabler interface {
+		DisableRemote() bool
+	}
+	if d, ok := any(s.cat).(remoteDisabler); ok {
+		return d.DisableRemote()
+	}
+	return false
+}
+
+func isTransientCoverRefetchError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, catalog.ErrCoverTransient) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "temporarily unavailable") ||
+		strings.Contains(msg, "cooldown") ||
+		strings.Contains(msg, "transient") ||
+		strings.Contains(msg, "429") ||
+		strings.Contains(msg, "timeout")
+}
+
+func (s *Server) claimCoverRefetchCooldown(userID, editionID uint32) bool {
+	now := s.now()
+	key := coverRefetchKey{userID: userID, editionID: editionID}
+	s.coverRefetchMu.Lock()
+	defer s.coverRefetchMu.Unlock()
+	if s.coverRefetchCooldown == nil {
+		s.coverRefetchCooldown = make(map[coverRefetchKey]time.Time)
+	}
+	if exp, ok := s.coverRefetchCooldown[key]; ok && now.Before(exp) {
+		return false
+	}
+	if len(s.coverRefetchCooldown) >= maxCoverRefetchCooldowns {
+		for k, exp := range s.coverRefetchCooldown {
+			if !now.Before(exp) {
+				delete(s.coverRefetchCooldown, k)
+			}
+		}
+		if len(s.coverRefetchCooldown) >= maxCoverRefetchCooldowns {
+			return false
+		}
+	}
+	s.coverRefetchCooldown[key] = now.Add(coverRefetchCooldown)
+	return true
+}
+
+func (s *Server) handleBookCoverRefetch(w http.ResponseWriter, r *http.Request) {
+	sess, user, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	workID, ok := parseUint32Path(r, "id")
+	if !ok {
+		s.renderError(w, r, http.StatusNotFound, "Book not found.")
+		return
+	}
+	if !s.requireCSRF(w, r, sess, fmt.Sprintf("book:%d:cover:refetch", workID)) {
+		return
+	}
+	detail, err := s.svc.GetBookDetail(user.ID, workID)
+	if err != nil || !detail.HasUserBook {
+		s.renderError(w, r, http.StatusNotFound, "Book not found.")
+		return
+	}
+	redirectURL := fmt.Sprintf("/book/%d", workID)
+	if s.remoteCatalogDisabled() {
+		s.setFlash(w, "err", "Cover refresh is unavailable while remote lookups are disabled.")
+		http.Redirect(w, r, redirectURL, http.StatusSeeOther)
+		return
+	}
+	var targetEd model.Edition
+	if detail.UserBook.EditionID != 0 {
+		if detail.CurrentEdition.ID == detail.UserBook.EditionID && detail.CurrentEdition.WorkID == workID {
+			targetEd = detail.CurrentEdition
+		} else if ed, found := s.st.GetEdition(detail.UserBook.EditionID); found && ed.WorkID == workID {
+			targetEd = ed
+		}
+	}
+	if targetEd.ID == 0 {
+		targetEd, _ = s.bestWorkCoverEdition(workID)
+	}
+	if targetEd.ID == 0 {
+		s.setFlash(w, "err", "This book has no edition metadata to refresh a cover for.")
+		http.Redirect(w, r, redirectURL, http.StatusSeeOther)
+		return
+	}
+	if !s.claimCoverRefetchCooldown(user.ID, targetEd.ID) {
+		s.setFlash(w, "err", "Please wait a moment before refreshing this cover again.")
+		http.Redirect(w, r, redirectURL, http.StatusSeeOther)
+		return
+	}
+	digest, err := s.cat.RefetchCover(r.Context(), targetEd)
+	if err != nil {
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			s.setFlash(w, "err", "No replacement cover was found. Your existing cover was kept.")
+		case err.Error() == "remote catalog is disabled":
+			s.setFlash(w, "err", "Cover refresh is unavailable while remote lookups are disabled.")
+		case isTransientCoverRefetchError(err):
+			s.setFlash(w, "err", "Cover provider is temporarily unavailable — please try again shortly. Your existing cover was kept.")
+		default:
+			s.setFlash(w, "err", "Could not refresh cover right now. Your existing cover was kept.")
+		}
+		http.Redirect(w, r, redirectURL, http.StatusSeeOther)
+		return
+	}
+	if digest == "" {
+		s.setFlash(w, "err", "No replacement cover was found. Your existing cover was kept.")
+		http.Redirect(w, r, redirectURL, http.StatusSeeOther)
+		return
+	}
+	s.setFlash(w, "msg", "Cover refreshed.")
+	http.Redirect(w, r, redirectURL, http.StatusSeeOther)
 }
 
 // ---------- Add / Search ----------
@@ -3389,6 +4197,19 @@ func (s *Server) handleAddPost(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		editionID = ed.ID
+	} else if workID == 0 && workKey != "" && editionKey == "" && isbn == "" {
+		if resolvedID, found := s.svc.ResolveWorkByKey(workKey); found {
+			workID = resolvedID
+		} else {
+			work, ed, err := s.cat.MaterializeOpenLibrary(r.Context(), workKey, editionKey, isbn)
+			if err != nil {
+				s.setFlash(w, "err", "Could not fetch book details from Open Library.")
+				http.Redirect(w, r, "/add", http.StatusSeeOther)
+				return
+			}
+			workID = work.ID
+			editionID = ed.ID
+		}
 	} else if workID == 0 && (workKey != "" || editionKey != "" || isbn != "") {
 		work, ed, err := s.cat.MaterializeOpenLibrary(r.Context(), workKey, editionKey, isbn)
 		if err != nil {
@@ -4011,14 +4832,15 @@ func (s *Server) handleImportDetail(w http.ResponseWriter, r *http.Request) {
 	}
 	data := struct {
 		pageBase
-		Job         importJobView
-		ReviewRows  []importRowView
-		ResolveCSRF string
-		RematchCSRF string
-		IsPending   bool
-		IsRunning   bool
-		QueuePos    int
-		Live        importLiveState
+		Job               importJobView
+		SkippedLegacyCols []string
+		ReviewRows        []importRowView
+		ResolveCSRF       string
+		RematchCSRF       string
+		IsPending         bool
+		IsRunning         bool
+		QueuePos          int
+		Live              importLiveState
 	}{
 		pageBase: pb,
 		Job: importJobView{
@@ -4026,11 +4848,12 @@ func (s *Server) handleImportDetail(w http.ResponseWriter, r *http.Request) {
 			SourceLabel: importSourceLabel(job.Source),
 			StatusLabel: importJobStatusLabel(job.Status),
 		},
-		ReviewRows: reviewRows,
-		IsPending:  isPending,
-		IsRunning:  isRunning,
-		QueuePos:   queuePos,
-		Live:       live,
+		SkippedLegacyCols: skippedLegacyColNames(job.SkippedLegacyCols),
+		ReviewRows:        reviewRows,
+		IsPending:         isPending,
+		IsRunning:         isRunning,
+		QueuePos:          queuePos,
+		Live:              live,
 	}
 	data.ResolveCSRF = data.CSRF[resolveAction]
 	data.RematchCSRF = data.CSRF[rematchAction]
@@ -4238,43 +5061,54 @@ func appendStatsQueryParam(b *strings.Builder, sep byte, key, val string) byte {
 	return '&'
 }
 
-func buildStatsHref(year, format, mood, pace, focus, genre, shelf string) string {
-	if focus == "" && format == "" && genre == "" && mood == "" && pace == "" && shelf == "" && year == "" {
+type profileAxisRow struct {
+	Label     string
+	ExtAKey   string
+	ExtALabel string
+	ExtACount uint32
+	ExtBKey   string
+	ExtBLabel string
+	ExtBCount uint32
+	Unknown   uint32
+}
+
+type statsQueryParams struct {
+	Year           string
+	Format         string
+	Genre          string
+	GenreExclude   string
+	Tone           string
+	ToneExclude    string
+	Profile        string
+	ProfileExclude string
+	Shelf          string
+	Unclassified   string
+	UnknownTone    string
+	UnknownGenre   string
+	UnknownKind    string
+}
+
+func buildStatsHref(p statsQueryParams) string {
+	if p == (statsQueryParams{}) {
 		return "/stats"
 	}
-	n := len("/stats")
-	if focus != "" {
-		n += 1 + len("focus=") + len(focus)
-	}
-	if format != "" {
-		n += 1 + len("format=") + len(format)
-	}
-	if genre != "" {
-		n += 1 + len("genre=") + len(genre)
-	}
-	if mood != "" {
-		n += 1 + len("mood=") + len(mood)
-	}
-	if pace != "" {
-		n += 1 + len("pace=") + len(pace)
-	}
-	if shelf != "" {
-		n += 1 + len("shelf=") + len(shelf)
-	}
-	if year != "" {
-		n += 1 + len("year=") + len(year)
-	}
 	var b strings.Builder
-	b.Grow(n)
+	b.Grow(96)
 	b.WriteString("/stats")
 	sep := byte('?')
-	sep = appendStatsQueryParam(&b, sep, "focus", focus)
-	sep = appendStatsQueryParam(&b, sep, "format", format)
-	sep = appendStatsQueryParam(&b, sep, "genre", genre)
-	sep = appendStatsQueryParam(&b, sep, "mood", mood)
-	sep = appendStatsQueryParam(&b, sep, "pace", pace)
-	sep = appendStatsQueryParam(&b, sep, "shelf", shelf)
-	_ = appendStatsQueryParam(&b, sep, "year", year)
+	sep = appendStatsQueryParam(&b, sep, "format", p.Format)
+	sep = appendStatsQueryParam(&b, sep, "genre", p.Genre)
+	sep = appendStatsQueryParam(&b, sep, "genre_exclude", p.GenreExclude)
+	sep = appendStatsQueryParam(&b, sep, "profile", p.Profile)
+	sep = appendStatsQueryParam(&b, sep, "profile_exclude", p.ProfileExclude)
+	sep = appendStatsQueryParam(&b, sep, "shelf", p.Shelf)
+	sep = appendStatsQueryParam(&b, sep, "tone", p.Tone)
+	sep = appendStatsQueryParam(&b, sep, "tone_exclude", p.ToneExclude)
+	sep = appendStatsQueryParam(&b, sep, "unclassified", p.Unclassified)
+	sep = appendStatsQueryParam(&b, sep, "unknown_genre", p.UnknownGenre)
+	sep = appendStatsQueryParam(&b, sep, "unknown_kind", p.UnknownKind)
+	sep = appendStatsQueryParam(&b, sep, "unknown_tone", p.UnknownTone)
+	_ = appendStatsQueryParam(&b, sep, "year", p.Year)
 	return b.String()
 }
 
@@ -4285,36 +5119,130 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	}
 	q := r.URL.Query()
 	filter := service.StatsFilter{ShelfSlot: -1}
+	var statsParams statsQueryParams
 	yearParam := strings.TrimSpace(q.Get("year"))
 	if y, err := strconv.Atoi(yearParam); err == nil && y > 0 && y <= 9999 {
 		filter.Year = y
+	} else {
+		yearParam = ""
 	}
+	statsParams.Year = yearParam
 	formatParam := strings.TrimSpace(q.Get("format"))
 	if f, valid := parseFormat(formatParam); valid {
 		filter.Format = f
-	}
-	moodParam := strings.TrimSpace(q.Get("mood"))
-	if m, valid := model.ParseMood(moodParam); valid {
-		filter.Mood = m
-	}
-	paceParam := strings.TrimSpace(q.Get("pace"))
-	if p, valid := parsePace(paceParam); valid {
-		filter.Pace = p
-	}
-	focusParam := strings.TrimSpace(q.Get("focus"))
-	if f, valid := parseFocus(focusParam); valid {
-		filter.Focus = f
-	}
-	genreParam := strings.TrimSpace(q.Get("genre"))
-	if g, valid := model.ParseGenreTheme(genreParam); valid {
-		filter.GenreTheme = g
 	} else {
-		genreParam = ""
+		formatParam = ""
+	}
+	statsParams.Format = formatParam
+	var genreParam string
+	var genreIncVals []string
+	genreIncVals = append(genreIncVals, q["genre"]...)
+	genreIncVals = append(genreIncVals, q["genre_include"]...)
+	genreIncVals = append(genreIncVals, q["kind"]...)
+	if len(genreIncVals) > 0 {
+		gInc, err := parseGenreThemeValues(genreIncVals)
+		if err != nil {
+			s.renderError(w, r, http.StatusBadRequest, "Invalid stats filter.")
+			return
+		}
+		filter.GenreThemeInclude = gInc
+		genreParam = strings.Join(gInc.Names(), ",")
+	}
+	statsParams.Genre = genreParam
+	if len(q["genre_exclude"]) > 0 {
+		gExc, err := parseGenreThemeValues(q["genre_exclude"])
+		if err != nil {
+			s.renderError(w, r, http.StatusBadRequest, "Invalid stats filter.")
+			return
+		}
+		filter.GenreThemeExclude = gExc
+		statsParams.GenreExclude = strings.Join(gExc.Names(), ",")
+	}
+	var toneParam string
+	var toneIncVals []string
+	toneIncVals = append(toneIncVals, q["tone"]...)
+	toneIncVals = append(toneIncVals, q["tone_include"]...)
+	if len(toneIncVals) > 0 {
+		tInc, err := parseToneValues(toneIncVals)
+		if err != nil {
+			s.renderError(w, r, http.StatusBadRequest, "Invalid stats filter.")
+			return
+		}
+		filter.ToneInclude = tInc
+		toneParam = strings.Join(tInc.Names(), ",")
+	}
+	statsParams.Tone = toneParam
+	if len(q["tone_exclude"]) > 0 {
+		tExc, err := parseToneValues(q["tone_exclude"])
+		if err != nil {
+			s.renderError(w, r, http.StatusBadRequest, "Invalid stats filter.")
+			return
+		}
+		filter.ToneExclude = tExc
+		statsParams.ToneExclude = strings.Join(tExc.Names(), ",")
+	}
+	var profileParam string
+	var profIncVals []string
+	profIncVals = append(profIncVals, q["profile"]...)
+	profIncVals = append(profIncVals, q["profile_include"]...)
+	if len(profIncVals) > 0 {
+		pInc, err := parseProfileFilterValues(profIncVals, true)
+		if err != nil {
+			s.renderError(w, r, http.StatusBadRequest, "Invalid stats filter.")
+			return
+		}
+		filter.ProfileInclude = pInc
+		profileParam = formatProfileFilterParam(pInc)
+	}
+	statsParams.Profile = profileParam
+	if len(q["profile_exclude"]) > 0 {
+		pExc, err := parseProfileFilterValues(q["profile_exclude"], false)
+		if err != nil {
+			s.renderError(w, r, http.StatusBadRequest, "Invalid stats filter.")
+			return
+		}
+		filter.ProfileExclude = pExc
+		statsParams.ProfileExclude = formatProfileFilterParam(pExc)
+	}
+	if rawFlags := strings.TrimSpace(q.Get("taxonomy_flags")); rawFlags != "" {
+		fv, err := strconv.ParseUint(rawFlags, 0, 8)
+		if err != nil || !model.ValidTaxonomyFlags(uint8(fv)) {
+			s.renderError(w, r, http.StatusBadRequest, "Invalid stats filter.")
+			return
+		}
+		filter.TaxonomyFlags |= uint8(fv)
+	}
+	if v := strings.TrimSpace(q.Get("unclassified")); v == "1" || strings.EqualFold(v, "true") || v == "on" {
+		filter.TaxonomyFlags |= model.TaxonomyFlagUnclassifiedOnly
+	}
+	if v := strings.TrimSpace(q.Get("unknown_tone")); v == "1" || strings.EqualFold(v, "true") || v == "on" {
+		filter.TaxonomyFlags |= model.TaxonomyFlagUnknownTone
+	}
+	if v := strings.TrimSpace(q.Get("unknown_genre")); v == "1" || strings.EqualFold(v, "true") || v == "on" {
+		filter.TaxonomyFlags |= model.TaxonomyFlagUnknownGenre
+	}
+	if v := strings.TrimSpace(q.Get("unknown_kind")); v == "1" || strings.EqualFold(v, "true") || v == "on" {
+		filter.TaxonomyFlags |= model.TaxonomyFlagUnknownKind
+	}
+	if filter.TaxonomyFlags&model.TaxonomyFlagUnclassifiedOnly != 0 {
+		statsParams.Unclassified = "1"
+	}
+	if filter.TaxonomyFlags&model.TaxonomyFlagUnknownTone != 0 {
+		statsParams.UnknownTone = "1"
+	}
+	if filter.TaxonomyFlags&model.TaxonomyFlagUnknownGenre != 0 {
+		statsParams.UnknownGenre = "1"
+	}
+	if filter.TaxonomyFlags&model.TaxonomyFlagUnknownKind != 0 {
+		statsParams.UnknownKind = "1"
 	}
 	shelfParam := strings.TrimSpace(q.Get("shelf"))
 	if slot, err := strconv.Atoi(shelfParam); err == nil && slot >= 0 && slot < 64 {
 		filter.ShelfSlot = slot
+	} else {
+		shelfParam = ""
 	}
+	statsParams.Shelf = shelfParam
 
 	stats, err := s.svc.GetStats(user.ID, filter)
 	if err != nil {
@@ -4349,36 +5277,50 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	var moodRows []facetCount
-	var moodBars []FacetBar
-	for i, name := range allMoodNames {
-		if stats.MoodCounts[i] > 0 {
-			moodRows = append(moodRows, facetCount{Key: name, Label: name, Count: stats.MoodCounts[i]})
-			moodBars = append(moodBars, FacetBar{Key: name, Label: name, Count: stats.MoodCounts[i]})
-		}
-	}
-	var paceRows []facetCount
-	var paceBars []FacetBar
-	for _, opt := range allPaceOptions {
-		if p, valid := parsePace(opt.Value); valid && stats.PaceCounts[p] > 0 {
-			paceRows = append(paceRows, facetCount{Key: opt.Value, Label: opt.Label, Count: stats.PaceCounts[p]})
-			paceBars = append(paceBars, FacetBar{Key: opt.Value, Label: opt.Label, Count: stats.PaceCounts[p]})
-		}
-	}
-	var focusRows []facetCount
-	var focusBars []FacetBar
-	for _, opt := range allFocusOptions {
-		if f, valid := parseFocus(opt.Value); valid && stats.FocusCounts[f] > 0 {
-			focusRows = append(focusRows, facetCount{Key: opt.Value, Label: opt.Label, Count: stats.FocusCounts[f]})
-			focusBars = append(focusBars, FacetBar{Key: opt.Value, Label: opt.Label, Count: stats.FocusCounts[f]})
+	var kindRows []facetCount
+	var kindBars []FacetBar
+	for i, opt := range allKindOptions {
+		if stats.KindCounts[i] > 0 {
+			kindRows = append(kindRows, facetCount{Key: opt.Value, Label: opt.Label, Count: stats.KindCounts[i]})
+			kindBars = append(kindBars, FacetBar{Key: opt.Value, Label: opt.Label, Count: stats.KindCounts[i]})
 		}
 	}
 	var genreRows []facetCount
 	var genreBars []FacetBar
-	for i, name := range allGenreNames {
-		if stats.GenreCounts[i] > 0 {
-			genreRows = append(genreRows, facetCount{Key: name, Label: name, Count: stats.GenreCounts[i]})
-			genreBars = append(genreBars, FacetBar{Key: name, Label: name, Count: stats.GenreCounts[i]})
+	for i := 2; i < len(allGenreThemeOptions); i++ {
+		opt := allGenreThemeOptions[i]
+		if stats.GenreThemeCounts[i] > 0 {
+			genreRows = append(genreRows, facetCount{Key: opt.Value, Label: opt.Label, Count: stats.GenreThemeCounts[i]})
+			genreBars = append(genreBars, FacetBar{Key: opt.Value, Label: opt.Label, Count: stats.GenreThemeCounts[i]})
+		}
+	}
+	var toneRows []facetCount
+	var toneBars []FacetBar
+	for i, opt := range allToneOptions {
+		if stats.ToneCounts[i] > 0 {
+			toneRows = append(toneRows, facetCount{Key: opt.Value, Label: opt.Label, Count: stats.ToneCounts[i]})
+			toneBars = append(toneBars, FacetBar{Key: opt.Value, Label: opt.Label, Count: stats.ToneCounts[i]})
+		}
+	}
+	var profileRows []profileAxisRow
+	var profileBars []FacetBar
+	for i, def := range allProfileAxes {
+		c := stats.ProfileCounts[i]
+		profileRows = append(profileRows, profileAxisRow{
+			Label:     def.Label,
+			ExtAKey:   def.ExtAKey,
+			ExtALabel: def.ExtALabel,
+			ExtACount: c.ExtremeA,
+			ExtBKey:   def.ExtBKey,
+			ExtBLabel: def.ExtBLabel,
+			ExtBCount: c.ExtremeB,
+			Unknown:   c.Unknown,
+		})
+		if c.ExtremeA > 0 {
+			profileBars = append(profileBars, FacetBar{Key: def.ExtAKey, Label: def.ExtALabel, Count: c.ExtremeA})
+		}
+		if c.ExtremeB > 0 {
+			profileBars = append(profileBars, FacetBar{Key: def.ExtBKey, Label: def.ExtBLabel, Count: c.ExtremeB})
 		}
 	}
 	var formatRows []facetCount
@@ -4389,16 +5331,22 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	}
 
 	yearLinks := make([]statsFilterLink, 0, len(stats.AvailableYears)+1)
-	yearLinks = append(yearLinks, statsFilterLink{
-		Label:  "All time",
-		Href:   buildStatsHref("", formatParam, moodParam, paceParam, focusParam, genreParam, shelfParam),
-		Active: yearParam == "",
-	})
+	{
+		yp := statsParams
+		yp.Year = ""
+		yearLinks = append(yearLinks, statsFilterLink{
+			Label:  "All time",
+			Href:   buildStatsHref(yp),
+			Active: yearParam == "",
+		})
+	}
 	for _, y := range stats.AvailableYears {
 		ys := strconv.Itoa(y)
+		yp := statsParams
+		yp.Year = ys
 		yearLinks = append(yearLinks, statsFilterLink{
 			Label:  ys,
-			Href:   buildStatsHref(ys, formatParam, moodParam, paceParam, focusParam, genreParam, shelfParam),
+			Href:   buildStatsHref(yp),
 			Active: yearParam == ys,
 		})
 	}
@@ -4417,13 +5365,12 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		return statsFilterMenu{Label: label, ActiveLabel: activeLabel, Active: activeVal != "", Links: links}
 	}
 
-	moodOpts := make([]optionItem, len(allMoodNames))
-	for i, m := range allMoodNames {
-		moodOpts[i] = optionItem{Value: m, Label: m}
-	}
-	genreOpts := make([]optionItem, len(allGenreNames))
-	for i, g := range allGenreNames {
-		genreOpts[i] = optionItem{Value: g, Label: g}
+	profileOpts := make([]optionItem, 0, 8)
+	for _, def := range allProfileAxes {
+		profileOpts = append(profileOpts,
+			optionItem{Value: def.ExtAKey, Label: def.ExtALabel},
+			optionItem{Value: def.ExtBKey, Label: def.ExtBLabel},
+		)
 	}
 	shelfOpts := make([]optionItem, len(shelves))
 	for i, sh := range shelves {
@@ -4431,28 +5378,35 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	}
 	filterMenus := []statsFilterMenu{
 		makeStatsMenu("Format", formatParam, "All formats", allFormatOptions, func(v string) string {
-			return buildStatsHref(yearParam, v, moodParam, paceParam, focusParam, genreParam, shelfParam)
+			np := statsParams
+			np.Format = v
+			return buildStatsHref(np)
 		}),
-		makeStatsMenu("Mood", moodParam, "All moods", moodOpts, func(v string) string {
-			return buildStatsHref(yearParam, formatParam, v, paceParam, focusParam, genreParam, shelfParam)
+		makeStatsMenu("Genre & Subject", genreParam, "All genres", allGenreThemeOptions, func(v string) string {
+			np := statsParams
+			np.Genre = v
+			return buildStatsHref(np)
 		}),
-		makeStatsMenu("Pace", paceParam, "All paces", allPaceOptions, func(v string) string {
-			return buildStatsHref(yearParam, formatParam, moodParam, v, focusParam, genreParam, shelfParam)
+		makeStatsMenu("Tone", toneParam, "All tones", allToneOptions, func(v string) string {
+			np := statsParams
+			np.Tone = v
+			return buildStatsHref(np)
 		}),
-		makeStatsMenu("Focus", focusParam, "All focus", allFocusOptions, func(v string) string {
-			return buildStatsHref(yearParam, formatParam, moodParam, paceParam, v, genreParam, shelfParam)
-		}),
-		makeStatsMenu("Genre", genreParam, "All genres", genreOpts, func(v string) string {
-			return buildStatsHref(yearParam, formatParam, moodParam, paceParam, focusParam, v, shelfParam)
+		makeStatsMenu("Profile", profileParam, "All profiles", profileOpts, func(v string) string {
+			np := statsParams
+			np.Profile = v
+			return buildStatsHref(np)
 		}),
 	}
 	if len(shelfOpts) > 0 {
 		filterMenus = append(filterMenus, makeStatsMenu("Shelf", shelfParam, "All shelves", shelfOpts, func(v string) string {
-			return buildStatsHref(yearParam, formatParam, moodParam, paceParam, focusParam, genreParam, v)
+			np := statsParams
+			np.Shelf = v
+			return buildStatsHref(np)
 		}))
 	}
 
-	hasFilters := yearParam != "" || formatParam != "" || moodParam != "" || paceParam != "" || focusParam != "" || genreParam != "" || shelfParam != ""
+	hasFilters := statsParams != (statsQueryParams{})
 
 	data := struct {
 		pageBase
@@ -4461,19 +5415,19 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		FilterMenus []statsFilterMenu
 		HasFilters  bool
 		Ratings     []ratingBucket
-		MoodRows    []facetCount
-		PaceRows    []facetCount
-		FocusRows   []facetCount
+		KindRows    []facetCount
 		GenreRows   []facetCount
+		ToneRows    []facetCount
+		ProfileRows []profileAxisRow
 		FormatRows  []facetCount
 		GoalSVG     template.HTML
 		MonthlySVG  template.HTML
 		HeatmapSVG  template.HTML
 		RatingSVG   template.HTML
-		MoodSVG     template.HTML
-		PaceSVG     template.HTML
-		FocusSVG    template.HTML
+		KindSVG     template.HTML
 		GenreSVG    template.HTML
+		ToneSVG     template.HTML
+		ProfileSVG  template.HTML
 		FormatSVG   template.HTML
 	}{
 		pageBase:    s.baseData(w, r, "Stats — HashBooks", "stats", &user, &sess, "logout"),
@@ -4482,19 +5436,19 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		FilterMenus: filterMenus,
 		HasFilters:  hasFilters,
 		Ratings:     ratings,
-		MoodRows:    moodRows,
-		PaceRows:    paceRows,
-		FocusRows:   focusRows,
+		KindRows:    kindRows,
 		GenreRows:   genreRows,
+		ToneRows:    toneRows,
+		ProfileRows: profileRows,
 		FormatRows:  formatRows,
 		GoalSVG:     RenderGoalSVG(stats.GoalProgress),
 		MonthlySVG:  RenderMonthlySVG(stats.Monthly, filter.Year),
 		HeatmapSVG:  RenderHeatmapSVG(stats.Heatmap),
 		RatingSVG:   RenderRatingHistogramSVG(stats.RatingHistogram, stats.AverageRating, stats.RatedCount),
-		MoodSVG:     RenderFacetBarsSVG("Mood Breakdown", "mood", moodBars),
-		PaceSVG:     RenderFacetBarsSVG("Pace Breakdown", "pace", paceBars),
-		FocusSVG:    RenderFacetBarsSVG("Focus Breakdown", "focus", focusBars),
-		GenreSVG:    RenderFacetBarsSVG("Genre and Theme Breakdown", "genre", genreBars),
+		KindSVG:     RenderFacetBarsSVG("Kind Breakdown", "genre", kindBars),
+		GenreSVG:    RenderFacetBarsSVG("Genre, Subject and Form Breakdown", "genre", genreBars),
+		ToneSVG:     RenderFacetBarsSVG("Tone Breakdown", "tone", toneBars),
+		ProfileSVG:  RenderFacetBarsSVG("Reading Profile Breakdown", "profile", profileBars),
 		FormatSVG:   RenderFormatSVG(stats.FormatCounts),
 	}
 	s.render(w, "stats.html", http.StatusOK, data)

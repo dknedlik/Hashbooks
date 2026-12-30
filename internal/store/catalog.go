@@ -1,6 +1,7 @@
 package store
 
 import (
+	"fmt"
 	"math"
 	"slices"
 	"unsafe"
@@ -9,15 +10,11 @@ import (
 )
 
 const (
-	workFlagPaceMask   uint8 = 0b0000_0011
-	workFlagFocusShift       = 2
-	workFlagFocusMask  uint8 = 0b0000_1100
-	workFlagHasAuthors uint8 = 1 << 4
-	workFlagClassified uint8 = 1 << 5
+	workFlagHasAuthors uint8 = 1 << 0
+	workFlagClassified uint8 = 1 << 1
 )
 
 type workSlot struct {
-	moods                model.MoodMask
 	genreThemes          model.GenreThemeMask
 	keyOff, keyLen       uint32
 	titleOff, titleLen   uint32
@@ -25,25 +22,24 @@ type workSlot struct {
 	authLen              uint16
 	popularity           uint16
 	year                 int16
+	readingProfile       model.ReadingProfile
+	toneMask             model.ToneMask
 	flags                uint8
 }
 
-var _ [48]byte = [unsafe.Sizeof(workSlot{})]byte{}
+var _ [40]byte = [unsafe.Sizeof(workSlot{})]byte{}
+var _ [4]byte = [unsafe.Alignof(workSlot{})]byte{}
 
-func (w workSlot) pace() model.Pace { return model.Pace(w.flags & workFlagPaceMask) }
-func (w workSlot) focus() model.Focus {
-	return model.Focus((w.flags & workFlagFocusMask) >> workFlagFocusShift)
+type mergedAlias struct {
+	keyOff       uint32
+	keyLen       uint32
+	targetWorkID uint32
 }
+
+var _ [12]byte = [unsafe.Sizeof(mergedAlias{})]byte{}
+
 func (w workSlot) hasAuthors() bool { return w.flags&workFlagHasAuthors != 0 }
 func (w workSlot) classified() bool { return w.flags&workFlagClassified != 0 }
-
-func (w *workSlot) setPace(p model.Pace) {
-	w.flags = w.flags&^workFlagPaceMask | uint8(p)&workFlagPaceMask
-}
-
-func (w *workSlot) setFocus(f model.Focus) {
-	w.flags = w.flags&^workFlagFocusMask | (uint8(f)<<workFlagFocusShift)&workFlagFocusMask
-}
 
 func (w *workSlot) setHasAuthors(v bool) {
 	if v {
@@ -63,7 +59,7 @@ func (w *workSlot) setClassified(v bool) {
 
 type textSpan struct{ off, len uint32 }
 
-func (t textSpan) bytes(arena []byte) []byte { return arena[t.off : t.off+t.len] }
+func (t textSpan) bytes(arena []byte) []byte { return arena[t.off : t.off+t.len : t.off+t.len] }
 
 const fnvOffset = 14695981039346656037
 const fnvPrime = 1099511628211
@@ -127,7 +123,9 @@ func (h idHash) remove(key string, bytesFor func(uint32) []byte) {
 }
 
 func (s *Store) PutWork(w model.Work) (model.Work, error) {
+	w.Key = model.CanonicalWorkKey(w.Key)
 	w.Authors = slices.Clone(w.Authors)
+	w.MergedOLKeys = slices.Clone(w.MergedOLKeys)
 	if err := s.put(opWork, &w); err != nil {
 		return model.Work{}, err
 	}
@@ -138,19 +136,41 @@ func (s *Store) putWork(op byte, w *model.Work, m mutation) error {
 	if err := m.assignID(&w.ID, len(s.works)); err != nil {
 		return err
 	}
+	w.Key = model.CanonicalWorkKey(w.Key)
 	var old workSlot
-	if exists(w.ID, len(s.works)) {
+	updating := exists(w.ID, len(s.works))
+	if updating {
 		old = s.works[w.ID]
-		if old.classified() {
-			w.Moods, w.GenreThemes, w.Pace, w.Focus = old.moods, old.genreThemes, old.pace(), old.focus()
-		}
+		// Updating an existing work via PutWork preserves existing taxonomy fields;
+		// taxonomy mutations on existing works go strictly through PutClassification.
+		w.ReadingProfile, w.ToneMask, w.GenreThemes = old.readingProfile, old.toneMask, old.genreThemes
 	}
 	if err := w.Validate(); err != nil {
 		return invalid(err)
 	}
-	if id := s.workKeyHash.find(w.Key, s.workKeyBytes); id != 0 && id != w.ID {
-		return ErrConflict
+	// Unified uniqueness namespace: canonical Work.Key + all merged aliases.
+	if w.Key != "" {
+		if id := s.workKeyHash.find(w.Key, s.workKeyBytes); id != 0 && id != w.ID {
+			return ErrConflict
+		}
+		if aid := s.mergedAliasHash.find(w.Key, s.mergedAliasKeyBytes); aid != 0 {
+			owner := s.mergedAliases[aid].targetWorkID
+			if owner != w.ID || w.MergedOLKeys == nil {
+				return ErrConflict
+			}
+		}
 	}
+	if w.MergedOLKeys != nil {
+		for _, alias := range w.MergedOLKeys {
+			if id := s.workKeyHash.find(alias, s.workKeyBytes); id != 0 && id != w.ID {
+				return ErrConflict
+			}
+			if aid := s.mergedAliasHash.find(alias, s.mergedAliasKeyBytes); aid != 0 && s.mergedAliases[aid].targetWorkID != w.ID {
+				return ErrConflict
+			}
+		}
+	}
+
 	keyChanged := w.Key != string(old.keySpan().bytes(s.workText))
 	titleChanged := w.Title != string(old.titleSpan().bytes(s.workText))
 	textLen := uint64(len(s.workText))
@@ -170,8 +190,30 @@ func (s *Store) putWork(op byte, w *model.Work, m mutation) error {
 			}
 		}
 	}
+
+	aliasesChanged := false
+	if w.MergedOLKeys != nil {
+		if !updating {
+			aliasesChanged = len(w.MergedOLKeys) > 0
+		} else {
+			aliasesChanged = !s.workAliasesEqual(w.ID, w.MergedOLKeys)
+		}
+	}
+
 	if textLen > math.MaxUint32 {
 		return ErrInvalid
+	}
+	if aliasesChanged {
+		if uint64(len(s.mergedAliases))+uint64(len(w.MergedOLKeys)) > math.MaxUint32 {
+			return ErrInvalid
+		}
+		aliasTextLen := uint64(len(s.mergedAliasText))
+		for _, alias := range w.MergedOLKeys {
+			aliasTextLen += uint64(len(alias))
+		}
+		if aliasTextLen > math.MaxUint32 {
+			return ErrInvalid
+		}
 	}
 	if authorsChanged {
 		if uint64(len(s.workAuthors))+uint64(authorSpanSize(len(w.Authors))) > math.MaxUint32 {
@@ -197,18 +239,26 @@ func (s *Store) putWork(op byte, w *model.Work, m mutation) error {
 			}
 		}
 	}
-	if m.mode != recovery && m.mode != publishing && (titleChanged || authorsChanged) {
-		var extra uint64
-		if titleChanged {
-			extra += uint64(len(w.Title))
+	if m.mode != recovery && m.mode != publishing {
+		// Validate the resulting complete materialized work (including preserved aliases
+		// when MergedOLKeys == nil) against maxPayload BEFORE WAL admission so a committed
+		// WAL record can never make subsequent snapshot compaction fail.
+		if s.encodedMaterializedWorkSize(w, updating) > maxPayload {
+			return fmt.Errorf("%w: record exceeds %d bytes", ErrInvalid, maxPayload)
 		}
-		if authorsChanged {
-			for _, name := range w.Authors {
-				extra += uint64(len(name))
+		if titleChanged || authorsChanged {
+			var extra uint64
+			if titleChanged {
+				extra += uint64(len(w.Title))
 			}
-		}
-		if err := s.checkSearchAdmission(extra); err != nil {
-			return err
+			if authorsChanged {
+				for _, name := range w.Authors {
+					extra += uint64(len(name))
+				}
+			}
+			if err := s.checkSearchAdmission(extra); err != nil {
+				return err
+			}
 		}
 	}
 	if err := s.commit(op, w, m); err != nil || m.mode == staging {
@@ -225,9 +275,7 @@ func (s *Store) putWork(op byte, w *model.Work, m mutation) error {
 	s.catalogMu.Lock()
 	slot := old
 	slot.year, slot.medianPages, slot.popularity = w.Year, w.MedianPages, w.SeedPopularity
-	slot.moods, slot.genreThemes = w.Moods, w.GenreThemes
-	slot.setPace(w.Pace)
-	slot.setFocus(w.Focus)
+	slot.readingProfile, slot.toneMask, slot.genreThemes = w.ReadingProfile, w.ToneMask, w.GenreThemes
 	slot.setHasAuthors(w.Authors != nil)
 	if keyChanged {
 		if old.keyLen != 0 {
@@ -260,14 +308,49 @@ func (s *Store) putWork(op byte, w *model.Work, m mutation) error {
 			s.workAuthors = append(s.workAuthors, id)
 		}
 	}
-	if !exists(w.ID, len(s.works)) {
+	if !updating {
 		s.workEdHead = append(s.workEdHead, 0)
+		s.workAliasHead = append(s.workAliasHead, 0)
 	}
 	saveValue(&s.works, w.ID, slot)
 	s.worksCount.Store(int64(len(s.works) - 1))
 	if keyChanged && w.Key != "" {
 		s.workKeyCount++
 		s.workKeyHash = s.workKeyHash.insert(w.ID, w.Key, s.workKeyCount, s.workKeyBytes)
+	}
+	if aliasesChanged {
+		// Backward-shift remove from mergedAliasHash and unlink before invalidating alias slots/arena.
+		for aid := s.workAliasHead[w.ID]; aid != 0; {
+			next := s.mergedAliasNext[aid]
+			oldAlias := s.mergedAliases[aid]
+			if oldAlias.keyLen != 0 {
+				s.mergedAliasHash.remove(string(s.mergedAliasKeyBytes(aid)), s.mergedAliasKeyBytes)
+				s.mergedAliasCount--
+				s.deadMergedAliasText += int(oldAlias.keyLen)
+			}
+			s.mergedAliases[aid] = mergedAlias{}
+			s.mergedAliasNext[aid] = 0
+			s.deadMergedAliases++
+			aid = next
+		}
+		s.workAliasHead[w.ID] = 0
+		for i := len(w.MergedOLKeys) - 1; i >= 0; i-- {
+			alias := w.MergedOLKeys[i]
+			aid := uint32(len(s.mergedAliases))
+			off := uint32(len(s.mergedAliasText))
+			s.mergedAliasText = append(s.mergedAliasText, alias...)
+			s.mergedAliases = append(s.mergedAliases, mergedAlias{
+				keyOff:       off,
+				keyLen:       uint32(len(alias)),
+				targetWorkID: w.ID,
+			})
+			s.mergedAliasNext = append(s.mergedAliasNext, s.workAliasHead[w.ID])
+			s.workAliasHead[w.ID] = aid
+			s.mergedAliasCount++
+			s.mergedAliasHash = s.mergedAliasHash.insert(aid, alias, s.mergedAliasCount, s.mergedAliasKeyBytes)
+		}
+	} else if m.mode != recovery && w.MergedOLKeys == nil && s.workAliasHead[w.ID] != 0 {
+		w.MergedOLKeys = s.workAliasStrings(w.ID)
 	}
 	s.catalogRev.Add(1)
 	s.applied(m)
@@ -297,6 +380,38 @@ func (s *Store) workTitleBytes(id uint32) []byte {
 
 func (s *Store) workAuthorBytes(id uint32) []byte { return s.authors[id].bytes(s.authorText) }
 
+func (s *Store) mergedAliasKeyBytes(aid uint32) []byte {
+	a := s.mergedAliases[aid]
+	return s.mergedAliasText[a.keyOff : a.keyOff+a.keyLen]
+}
+
+func (s *Store) workAliasesEqual(workID uint32, want []string) bool {
+	idx := 0
+	for aid := s.workAliasHead[workID]; aid != 0; aid = s.mergedAliasNext[aid] {
+		if idx >= len(want) || string(s.mergedAliasKeyBytes(aid)) != want[idx] {
+			return false
+		}
+		idx++
+	}
+	return idx == len(want)
+}
+
+func (s *Store) workAliasStrings(workID uint32) []string {
+	head := s.workAliasHead[workID]
+	if head == 0 {
+		return nil
+	}
+	n := 0
+	for aid := head; aid != 0; aid = s.mergedAliasNext[aid] {
+		n++
+	}
+	out := make([]string, 0, n)
+	for aid := head; aid != 0; aid = s.mergedAliasNext[aid] {
+		out = append(out, string(s.mergedAliasKeyBytes(aid)))
+	}
+	return out
+}
+
 func authorSpanSize(count int) int {
 	if count >= math.MaxUint16 {
 		return count + 1
@@ -320,9 +435,26 @@ func (s *Store) GetWork(id uint32) (model.Work, bool) {
 }
 
 func (s *Store) FindWorkByKey(key string) (model.Work, bool) {
+	key = model.CanonicalWorkKey(key)
 	s.catalogMu.RLock()
 	defer s.catalogMu.RUnlock()
 	return s.getWork(s.workKeyHash.find(key, s.workKeyBytes))
+}
+
+func (s *Store) FindWorkByKeyOrAlias(key string) (model.Work, bool) {
+	if key == "" {
+		return model.Work{}, false
+	}
+	key = model.CanonicalWorkKey(key)
+	s.catalogMu.RLock()
+	defer s.catalogMu.RUnlock()
+	if id := s.workKeyHash.find(key, s.workKeyBytes); id != 0 {
+		return s.getWork(id)
+	}
+	if aid := s.mergedAliasHash.find(key, s.mergedAliasKeyBytes); aid != 0 {
+		return s.getWork(s.mergedAliases[aid].targetWorkID)
+	}
+	return model.Work{}, false
 }
 
 func (s *Store) getWork(id uint32) (model.Work, bool) {
@@ -330,9 +462,18 @@ func (s *Store) getWork(id uint32) (model.Work, bool) {
 		return model.Work{}, false
 	}
 	slot := s.works[id]
-	w := model.Work{ID: id, Key: string(s.workKeyBytes(id)), Title: string(s.workTitleBytes(id)),
-		Year: slot.year, Moods: slot.moods, GenreThemes: slot.genreThemes, Pace: slot.pace(), Focus: slot.focus(),
-		MedianPages: slot.medianPages, SeedPopularity: slot.popularity}
+	w := model.Work{
+		ID:             id,
+		Key:            string(s.workKeyBytes(id)),
+		Title:          string(s.workTitleBytes(id)),
+		Year:           slot.year,
+		ReadingProfile: slot.readingProfile,
+		ToneMask:       slot.toneMask,
+		GenreThemes:    slot.genreThemes,
+		MedianPages:    slot.medianPages,
+		SeedPopularity: slot.popularity,
+		MergedOLKeys:   s.workAliasStrings(id),
+	}
 	if slot.hasAuthors() {
 		ids := s.authorIDs(slot)
 		w.Authors = make([]string, len(ids))
@@ -362,4 +503,66 @@ func (s *Store) repackWorkArenas() {
 	}
 	s.workText, s.workAuthors = text, authors
 	s.deadWorkText, s.deadWorkAuthors = 0, 0
+}
+
+// walMu excludes writers. catalogMu protects readers while merged alias arenas repack.
+func (s *Store) repackMergedAliases() {
+	s.catalogMu.Lock()
+	defer s.catalogMu.Unlock()
+	live := s.mergedAliasCount
+	if live == 0 {
+		s.mergedAliasText = nil
+		s.mergedAliases = make([]mergedAlias, 1)
+		s.mergedAliasNext = make([]uint32, 1)
+		s.mergedAliasHash = nil
+		for i := range s.workAliasHead {
+			s.workAliasHead[i] = 0
+		}
+		s.deadMergedAliasText = 0
+		s.deadMergedAliases = 0
+		return
+	}
+	text := make([]byte, 0, len(s.mergedAliasText)-s.deadMergedAliasText)
+	aliases := make([]mergedAlias, 1, live+1)
+	next := make([]uint32, 1, live+1)
+	newHead := make([]uint32, len(s.workAliasHead))
+	for wid := 1; wid < len(s.works); wid++ {
+		var first, last uint32
+		for aid := s.workAliasHead[wid]; aid != 0; aid = s.mergedAliasNext[aid] {
+			old := s.mergedAliases[aid]
+			kb := s.mergedAliasText[old.keyOff : old.keyOff+old.keyLen]
+			newID := uint32(len(aliases))
+			off := uint32(len(text))
+			text = append(text, kb...)
+			aliases = append(aliases, mergedAlias{
+				keyOff:       off,
+				keyLen:       old.keyLen,
+				targetWorkID: uint32(wid),
+			})
+			next = append(next, 0)
+			if first == 0 {
+				first = newID
+			} else {
+				next[last] = newID
+			}
+			last = newID
+		}
+		newHead[wid] = first
+	}
+	s.mergedAliasText = text
+	s.mergedAliases = aliases
+	s.mergedAliasNext = next
+	s.workAliasHead = newHead
+	s.mergedAliasCount = len(aliases) - 1
+	s.deadMergedAliasText = 0
+	s.deadMergedAliases = 0
+	capHash := 16
+	for capHash < 2*s.mergedAliasCount {
+		capHash *= 2
+	}
+	newHash := make(idHash, capHash)
+	for aid := 1; aid < len(aliases); aid++ {
+		newHash = newHash.insert(uint32(aid), string(s.mergedAliasKeyBytes(uint32(aid))), aid, s.mergedAliasKeyBytes)
+	}
+	s.mergedAliasHash = newHash
 }

@@ -69,12 +69,16 @@ func newFixture(t *testing.T) fixture {
 	bob := check(s.RegisterLocal(service.RegisterInput{Handle: "bob", Email: "bob@example.com", Password: password}))(t)
 	work := check(st.PutWork(model.Work{
 		Key: "night", Title: "The Long Night", Authors: []string{"R. K. Starr"},
-		MedianPages: 200, Moods: model.MoodDark | model.MoodTense, GenreThemes: model.GenreMystery,
-		Pace: model.PaceMedium, Focus: model.FocusPlot,
+		MedianPages:    200,
+		ReadingProfile: model.DemandDemanding | model.PacePropulsive | model.ContinuityCumulative,
+		ToneMask:       model.ToneAtmospheric | model.ToneTense,
+		GenreThemes:    model.GenreFiction | model.GenreMystery,
 	}))(t)
 	sibling := check(st.PutWork(model.Work{
 		Key: "stars", Title: "Distant Stars", Authors: work.Authors,
-		Moods: model.MoodDark, GenreThemes: model.GenreMystery, Pace: work.Pace, Focus: work.Focus,
+		ReadingProfile: work.ReadingProfile,
+		ToneMask:       model.ToneAtmospheric,
+		GenreThemes:    model.GenreFiction | model.GenreMystery,
 	}))(t)
 	print := check(st.PutEdition(model.Edition{
 		WorkID: work.ID, Title: "Night Illustrated", Format: model.FormatHardcover,
@@ -305,7 +309,7 @@ func TestReadingWorkflowAndDetail(t *testing.T) {
 	uid, wid := f.alice.ID, f.work.ID
 	detail := check(f.s.GetBookDetail(uid, wid))(t)
 	if detail.HasUserBook || detail.Work.ID != wid || len(detail.Editions) != 2 ||
-		len(detail.SimilarWorks) == 0 || detail.SimilarWorks[0].Work.ID != f.sibling.ID || detail.SimilarWorks[0].Score != 13 {
+		len(detail.SimilarWorks) == 0 || detail.SimilarWorks[0].Work.ID != f.sibling.ID || detail.SimilarWorks[0].Score != 18 {
 		t.Fatalf("catalog detail = %+v", detail)
 	}
 	book := check(f.s.AddBook(uid, service.AddBookInput{WorkID: wid, EditionID: f.print.ID, Status: model.StatusReading}))(t)
@@ -387,8 +391,11 @@ func TestShelvesOverridesAndListBooks(t *testing.T) {
 	_ = check(f.s.SetOwnedFormats(uid, wid, model.OwnHardcover|model.OwnAudiobook))(t)
 	_ = check(f.s.RateAndReview(uid, wid, service.RateReviewInput{Rating: 18, ReviewText: "text", PrivateNotes: "secret notes"}))(t)
 	filter := service.BooksFilter{
-		ShelfSlot: int(shelf.Slot), Format: f.print.Format, YearFinished: 2025, GenreTheme: model.GenreMystery,
-		Mood: model.MoodDark, Focus: model.FocusPlot, Pace: model.PaceMedium, MinRating: 16, MaxRating: 20,
+		ShelfSlot: int(shelf.Slot), Format: f.print.Format, YearFinished: 2025,
+		GenreThemeInclude: model.GenreMystery,
+		ProfileInclude:    model.ProfileFilterDemandDemanding | model.ProfileFilterPacePropulsive,
+		ToneInclude:       model.ToneAtmospheric,
+		MinRating:         16, MaxRating: 20,
 		Query: "iLLUs starr night", Sort: "finished_desc", Limit: 1,
 	}
 	page := check(f.s.ListBooks(uid, filter))(t)
@@ -396,8 +403,10 @@ func TestShelvesOverridesAndListBooks(t *testing.T) {
 		t.Fatalf("filtered page = %+v", page)
 	}
 	_ = check(f.s.SetOverrides(uid, wid, service.OverridesInput{
-		MoodsOverridden: true, PaceOverridden: true, PaceOverride: model.PaceSlow,
-		FocusOverridden: true, FocusOverride: model.FocusCharacter,
+		ProfileOverrideMask: model.ProfileOverrideDemand | model.ProfileOverridePace,
+		ProfileOverride:     model.DemandAccessible | model.PaceUnhurried,
+		ToneOverridden:      true,
+		ToneOverride:        model.ToneWitty,
 	}))(t)
 	if check(f.s.ListBooks(uid, filter))(t).Total != 0 {
 		t.Fatal("list ignored overrides")
@@ -475,7 +484,10 @@ func TestAnalyticsAcrossYearsAndRereads(t *testing.T) {
 	wantErr(t, err, nil)
 	_ = check(f.s.RateAndReview(uid, wid, service.RateReviewInput{Rating: 17}))(t)
 	_ = check(f.s.SetOverrides(uid, wid, service.OverridesInput{
-		MoodsOverridden: true, PaceOverridden: true, PaceOverride: model.PaceSlow,
+		ProfileOverrideMask: model.ProfileOverridePace,
+		ProfileOverride:     model.PaceUnhurried,
+		ToneOverridden:      true,
+		ToneOverride:        0,
 	}))(t)
 	// Imported, undated finish contributes to all-time books only.
 	b := check(f.s.AddBook(uid, service.AddBookInput{WorkID: f.sibling.ID, Status: model.StatusFinished}))(t)
@@ -486,10 +498,11 @@ func TestAnalyticsAcrossYearsAndRereads(t *testing.T) {
 		stats.Monthly[2].BooksFinished != 2 || stats.GoalProgress == nil || stats.GoalProgress.Target.Books != 4 ||
 		stats.GoalProgress.Pages != 315 || stats.RatedCount != 1 || stats.RatingHistogram[17] != 1 || stats.AverageRating != 4.25 ||
 		stats.FormatCounts[model.FormatAudiobook] != 1 || stats.FormatCounts[model.FormatHardcover] != 1 ||
-		stats.MoodCounts[3] != 0 || stats.PaceCounts[model.PaceSlow] != 1 ||
+		stats.ToneCounts[0] != 0 || stats.ProfileCounts[model.AxisPace].ExtremeA != 1 ||
+		stats.KindCounts[0] != 1 ||
 		len(stats.Heatmap) != 365 ||
 		!slices.Equal(stats.AvailableYears, []int{2028, 2026, 2025}) {
-		t.Fatalf("stats = %+v, heatmap length = %d", stats.Monthly, len(stats.Heatmap))
+		t.Fatalf("stats = %+v, heatmap length = %d", stats, len(stats.Heatmap))
 	}
 	leap := check(f.s.GetStats(uid, service.StatsFilter{Year: 2028, ShelfSlot: -1}))(t)
 	if len(leap.Heatmap) != 366 || leap.Heatmap[59].Date != 20280229 || leap.BooksFinished != 0 {
@@ -519,8 +532,14 @@ func TestExports(t *testing.T) {
 	_, _, err := f.s.MarkDNF(uid, wid, service.MarkDNFInput{DNFReason: "=DNF reason"})
 	wantErr(t, err, nil)
 	review := "Café, \"quoted\"\r\nreview"
-	traits := model.CharTraits(0).Set(model.TraitStrongDev, model.TriYes).Set(model.TraitFlawed, model.TriComplicated)
-	_ = check(f.s.RateAndReview(uid, wid, service.RateReviewInput{ReviewText: review, PrivateNotes: "private notes", Rating: 19, CharTraits: traits}))(t)
+	translator := "Robin Buss"
+	_ = check(f.s.RateAndReview(uid, wid, service.RateReviewInput{ReviewText: review, PrivateNotes: "private notes", Rating: 19, Translator: &translator}))(t)
+	_ = check(f.s.SetOverrides(uid, wid, service.OverridesInput{
+		ProfileOverrideMask: model.ProfileOverrideDemand,
+		ProfileOverride:     model.DemandAccessible,
+		ToneOverridden:      true,
+		ToneOverride:        model.ToneWitty,
+	}))(t)
 	var output bytes.Buffer
 	wantErr(t, f.s.ExportJSON(uid, &output), nil)
 	var data struct {
@@ -528,6 +547,7 @@ func TestExports(t *testing.T) {
 		SmartShelves []model.SmartShelf `json:"smart_shelves"`
 		Books        []struct {
 			Work         model.Work
+			Text         model.UserBookText          `json:"text"`
 			ReadThroughs []service.ReadThroughDetail `json:"read_throughs"`
 		}
 	}
@@ -538,6 +558,7 @@ func TestExports(t *testing.T) {
 		string(data.User["totp_enabled"]) != "true" ||
 		len(data.SmartShelves) != 1 || data.SmartShelves[0].Name != "Owned Classics" ||
 		len(data.Books) != 1 || data.Books[0].Work.ID != wid ||
+		data.Books[0].Text.Translator != "Robin Buss" ||
 		strings.Contains(strings.ToLower(output.String()), "password_hash") ||
 		strings.Contains(strings.ToLower(output.String()), "totp_secret") ||
 		data.Books[0].ReadThroughs[0].ProgressLogs[0].Note != "log note" ||
@@ -547,13 +568,20 @@ func TestExports(t *testing.T) {
 	output.Reset()
 	wantErr(t, f.s.ExportCSV(uid, &output), nil)
 	rows := check(csv.NewReader(&output).ReadAll())(t)
-	if len(rows) != 2 || len(rows[0]) != 25 ||
-		rows[0][21] != "owned_formats" || rows[0][22] != "dnf_reason" || rows[0][23] != "char_traits" || rows[0][24] != "started_date" ||
+	if len(rows) != 2 || len(rows[0]) != 26 ||
+		rows[0][14] != "translator" || rows[0][16] != "reading_profile" || rows[0][17] != "tone" || rows[0][18] != "genre_themes" ||
+		rows[0][23] != "owned_formats" || rows[0][24] != "dnf_reason" || rows[0][25] != "started_date" ||
 		rows[1][2] != f.print.ISBN13 || rows[1][7] != "4.75" || rows[1][8] != "1" ||
 		rows[1][9] != "2026-03-02" || rows[1][10] != "Shelf One" ||
 		rows[1][11] != strings.ReplaceAll(review, "\r\n", "\n") || rows[1][12] != "private notes" ||
-		rows[1][21] != "hardcover; ebook" || rows[1][22] != "'=DNF reason" ||
-		rows[1][23] != "strong_dev=yes; flawed=complicated" || rows[1][24] != "2026-03-02" {
+		rows[1][14] != "Robin Buss" ||
+		rows[1][16] != "demand=accessible; pace=propulsive; continuity=cumulative" ||
+		rows[1][17] != "witty" ||
+		rows[1][18] != "fiction; mystery" ||
+		rows[1][19] != "demand" || rows[1][20] != "demand=accessible" ||
+		rows[1][21] != "true" || rows[1][22] != "witty" ||
+		rows[1][23] != "hardcover; ebook" || rows[1][24] != "'=DNF reason" ||
+		rows[1][25] != "2026-03-02" {
 		t.Fatalf("CSV export = %q", rows)
 	}
 	wantErr(t, f.s.ExportJSON(0, io.Discard), service.ErrNotFound)
@@ -672,11 +700,12 @@ func TestMergeImportedBookCrossImportHardening(t *testing.T) {
 	wantErr(t, f.s.MergeImportedBook(ctx, uid, service.ImportedBook{
 		Book: model.UserBook{
 			WorkID: wA.ID, EditionID: edA.ID, Status: model.StatusTBR, Rating: 17, AddedAt: 1600000000,
-			OwnedFormats: model.OwnEbook, MoodsOverridden: true, MoodOverrides: model.MoodDark,
-			PaceOverridden: true, PaceOverride: model.PaceFast, FocusOverridden: true, FocusOverride: model.FocusCharacter,
-			CharTraits: model.CharTraits(0).Set(model.TraitStrongDev, model.TriYes),
+			OwnedFormats:        model.OwnEbook,
+			ProfileOverrideMask: model.ProfileOverrideDemand | model.ProfileOverridePace,
+			ProfileOverride:     model.DemandAccessible | model.PacePropulsive,
+			ToneOverridden:      true, ToneOverride: model.ToneAtmospheric,
 		},
-		Text:    model.UserBookText{ReviewText: "SG review", ContentWarningNote: "spoilers"},
+		Text:    model.UserBookText{ReviewText: "SG review", ContentWarningNote: "spoilers", Translator: "Robin Buss"},
 		Reads:   []model.ReadThrough{{Outcome: model.OutcomeFinished, StartedDate: 20240501, EndedDate: 20240510}},
 		Shelves: []string{"audio-picks"},
 	}), nil)
@@ -686,12 +715,11 @@ func TestMergeImportedBookCrossImportHardening(t *testing.T) {
 	}
 	if dA.UserBook.Status != model.StatusFinished || dA.UserBook.Rating != 17 || dA.UserBook.AddedAt != 1600000000 ||
 		dA.UserBook.OwnedFormats != model.OwnPaperback|model.OwnEbook ||
-		!dA.UserBook.MoodsOverridden || dA.UserBook.MoodOverrides != model.MoodDark ||
-		!dA.UserBook.PaceOverridden || dA.UserBook.PaceOverride != model.PaceFast ||
-		!dA.UserBook.FocusOverridden || dA.UserBook.FocusOverride != model.FocusCharacter ||
-		dA.UserBook.CharTraits.Get(model.TraitStrongDev) != model.TriYes ||
+		dA.UserBook.ProfileOverrideMask != (model.ProfileOverrideDemand|model.ProfileOverridePace) ||
+		dA.UserBook.ProfileOverride != (model.DemandAccessible|model.PacePropulsive) ||
+		!dA.UserBook.ToneOverridden || dA.UserBook.ToneOverride != model.ToneAtmospheric ||
 		dA.UserBookText.PrivateNotes != "GR private note" || dA.UserBookText.ReviewText != "SG review" ||
-		dA.UserBookText.ContentWarningNote != "spoilers" || len(dA.Shelves) != 2 {
+		dA.UserBookText.ContentWarningNote != "spoilers" || dA.UserBookText.Translator != "Robin Buss" || len(dA.Shelves) != 2 {
 		t.Fatalf("Case A merge = %+v, text = %+v, shelves = %+v", dA.UserBook, dA.UserBookText, dA.Shelves)
 	}
 
@@ -953,22 +981,22 @@ func TestMergeAndProgressEdgeCases(t *testing.T) {
 func TestSimilarWorksIgnoresUnknownFacets(t *testing.T) {
 	f := newFixture(t)
 	uid := f.alice.ID
-	a := check(f.st.PutWork(model.Work{Key: "sim-a", Title: "Unknown Facets One", Authors: []string{"Shared Name"}, Pace: model.PaceUnknown, Focus: model.FocusUnknown}))(t)
-	b := check(f.st.PutWork(model.Work{Key: "sim-b", Title: "Unknown Facets Two", Authors: []string{"Shared Name"}, Pace: model.PaceUnknown, Focus: model.FocusUnknown}))(t)
-	c := check(f.st.PutWork(model.Work{Key: "sim-c", Title: "Known Facets Three", Authors: []string{"Shared Name"}, Pace: model.PaceSlow, Focus: model.FocusPlot}))(t)
-	d := check(f.st.PutWork(model.Work{Key: "sim-d", Title: "Known Facets Four", Authors: []string{"Shared Name"}, Pace: model.PaceSlow, Focus: model.FocusPlot}))(t)
+	a := check(f.st.PutWork(model.Work{Key: "sim-a", Title: "Unknown Facets One", Authors: []string{"Shared Name"}, ReadingProfile: 0}))(t)
+	b := check(f.st.PutWork(model.Work{Key: "sim-b", Title: "Unknown Facets Two", Authors: []string{"Shared Name"}, ReadingProfile: 0}))(t)
+	c := check(f.st.PutWork(model.Work{Key: "sim-c", Title: "Known Facets Three", Authors: []string{"Shared Name"}, ReadingProfile: model.PaceUnhurried | model.ContinuityCumulative}))(t)
+	d := check(f.st.PutWork(model.Work{Key: "sim-d", Title: "Known Facets Four", Authors: []string{"Shared Name"}, ReadingProfile: model.PaceUnhurried | model.ContinuityCumulative}))(t)
 	_ = uid
 
 	simUnknown := f.s.SimilarWorks(a.ID, 10)
 	for _, sw := range simUnknown {
 		if sw.Work.ID == b.ID && sw.Score != 2 {
-			t.Fatalf("PaceUnknown/FocusUnknown awarded points: score = %d, want 2 (author only)", sw.Score)
+			t.Fatalf("unknown profile awarded points: score = %d, want 2 (author only)", sw.Score)
 		}
 	}
 	simKnown := f.s.SimilarWorks(c.ID, 10)
 	for _, sw := range simKnown {
 		if sw.Work.ID == d.ID && sw.Score != 6 {
-			t.Fatalf("matching known facets score = %d, want 6 (2 pace + 2 focus + 2 author)", sw.Score)
+			t.Fatalf("matching known facets score = %d, want 6 (2 pace + 2 continuity + 2 author)", sw.Score)
 		}
 	}
 }

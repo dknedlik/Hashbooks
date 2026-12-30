@@ -159,23 +159,24 @@ func setTLV(tlvs []rawTLV, tag byte, val []byte) []rawTLV {
 // Independent expected-tag tables (intentionally decoupled from prod pzu1KnownTagLimit
 // so schema/codec drift is caught independently).
 var expectedPZU1MaxTags = map[byte]int{
-	opBook:              21,
-	opRead:              13,
-	opLog:               5, // tag 6 is WAL-only and forbidden in PZU1
-	opUserBookText:      5,
-	opReadThroughReason: 3,
-	opProgressNote:      6,
-	opUserShelf:         3,
-	opSmartShelf:        29,
-	opImportJob:         11,
-	opImportRow:         12,
+	opBook:                  25,
+	opRead:                  13,
+	opLog:                   5, // tag 6 is WAL-only and forbidden in PZU1
+	opUserBookText:          6,
+	opReadThroughReason:     3,
+	opReadThroughTranslator: 3,
+	opProgressNote:          6,
+	opUserShelf:             3,
+	opSmartShelf:            40,
+	opImportJob:             12,
+	opImportRow:             12,
 }
 
 var expectedSnapshotV2MaxTags = map[byte]int{
 	recCounts:        6,
 	recGlobalSeq:     10,
 	recUserGen:       10,
-	opWork:           11,
+	opWork:           15,
 	opEdition:        18,
 	opWorkMeta:       7,
 	opClassification: 2,
@@ -828,7 +829,7 @@ func TestCorruptionSweepV2Snapshot(t *testing.T) {
 				ci := findFirstRec(recs, opClassification)
 				tlvs := parseTLVs(t, recs[ci].payload)
 				clsTLVs := parseTLVs(t, tlvs[1].val)
-				clsTLVs = setTLV(clsTLVs, 3, encodeUvarintBytes(uint64(model.PaceFast)))
+				clsTLVs = setTLV(clsTLVs, 12, encodeUvarintBytes(uint64(model.DemandDemanding|model.PacePropulsive)))
 				tlvs[1].val = buildTLVs(clsTLVs)
 				recs[ci].payload = buildTLVs(tlvs)
 				writeSnap(t, dir, buildSnapshotV2Raw(baseHdr, recs))
@@ -1469,7 +1470,10 @@ func TestCorruptionSweepV2UserFile(t *testing.T) {
 			return setTLV(t, 26, encodeUvarintBytes(uint64(model.DNFSoft+1)))
 		}},
 		{"smartShelf_invalid_abridged", opSmartShelf, 0, func(_ *testing.T, t []rawTLV) []rawTLV {
-			return setTLV(t, 27, encodeUvarintBytes(uint64(model.AbridgedYes+1)))
+			return setTLV(t, 37, encodeUvarintBytes(uint64(model.AbridgedFilterUnknown+1)))
+		}},
+		{"smartShelf_invalid_profile_exclude_unknown", opSmartShelf, 0, func(_ *testing.T, t []rawTLV) []rawTLV {
+			return setTLV(t, 33, encodeUvarintBytes(uint64(model.ProfileFilterPaceUnknown)))
 		}},
 		{"smartShelf_invalid_has_notes", opSmartShelf, 0, func(_ *testing.T, t []rawTLV) []rawTLV { return setTLV(t, 28, []byte{2}) }},
 		{"smartShelf_invalid_has_quote", opSmartShelf, 0, func(_ *testing.T, t []rawTLV) []rawTLV { return setTLV(t, 29, []byte{2}) }},
@@ -1492,6 +1496,7 @@ func TestCorruptionSweepV2UserFile(t *testing.T) {
 			c.name == "smartShelf_contributor_too_long" ||
 			c.name == "smartShelf_invalid_dnf_kind" ||
 			c.name == "smartShelf_invalid_abridged" ||
+			c.name == "smartShelf_invalid_profile_exclude_unknown" ||
 			c.name == "smartShelf_invalid_has_notes" ||
 			c.name == "smartShelf_invalid_has_quote" ||
 			c.name == "importJob_invalid_status" ||

@@ -23,7 +23,6 @@ import (
 	"unicode"
 
 	"hashbooks/internal/model"
-	"hashbooks/internal/olarchive"
 	"hashbooks/internal/store"
 )
 
@@ -41,7 +40,8 @@ const (
 
 var (
 	coverResolveTimeout = 10 * time.Second
-	errCoverTransient   = errors.New("transient cover fetch failure")
+	coverRefetchTimeout = 12 * time.Second
+	ErrCoverTransient   = errors.New("transient cover fetch failure")
 )
 
 func (c *Catalog) isCoverNegative(path string) bool {
@@ -754,6 +754,18 @@ func (c *Catalog) ResolveCover(ctx context.Context, editionID uint32) (CoverResu
 	if result, ok := c.cachedCover(ed.CoverSHA256); ok {
 		return result, nil
 	}
+	// Check locally cached sibling covers on the same work before issuing any
+	// remote Apple Books, Google Books, or Open Library HTTP request.
+	if ed.WorkID != 0 {
+		for _, sibling := range c.st.ListEditions(ed.WorkID) {
+			if sibling.ID == ed.ID {
+				continue
+			}
+			if result, ok := c.cachedCover(sibling.CoverSHA256); ok {
+				return result, nil
+			}
+		}
+	}
 	work, _ := c.st.GetWork(ed.WorkID)
 	fallbackSVG := func(transient bool) CoverResult {
 		return CoverResult{
@@ -773,6 +785,13 @@ func (c *Catalog) ResolveCover(ctx context.Context, editionID uint32) (CoverResu
 		var cancel context.CancelFunc
 		resolveCtx, cancel = context.WithDeadline(ctx, resolveDeadline)
 		defer cancel()
+		if result, found, appleTransient, err := c.resolveAppleBooksCover(ctx, resolveCtx, resolveDeadline, ed, work); err != nil {
+			return CoverResult{}, err
+		} else if found {
+			return result, nil
+		} else if appleTransient {
+			transient = true
+		}
 	}
 
 	if !c.opts.DisableRemote && c.googleBooksEnabled() {
@@ -887,7 +906,7 @@ func (c *Catalog) ResolveCover(ctx context.Context, editionID uint32) (CoverResu
 					transient = true
 				}
 			}
-			if resolveCtx.Err() == nil && model.NormalizeOLWorkKey(work.Key) != "" {
+			if resolveCtx.Err() == nil && primaryOLWorkKey(work) != "" {
 				coverID, err := c.lazyWorkCoverID(resolveCtx, work)
 				if err != nil {
 					if ctx.Err() != nil || errors.Is(err, context.Canceled) {
@@ -942,22 +961,27 @@ func coverPaths(ed model.Edition) []string {
 }
 
 func (c *Catalog) lazyWorkCoverID(ctx context.Context, work model.Work) (uint32, error) {
-	workKey := model.NormalizeOLWorkKey(work.Key)
+	lookupWork := work
+	if len(lookupWork.MergedOLKeys) == 0 && lookupWork.ID != 0 {
+		if stored, ok := c.st.GetWork(lookupWork.ID); ok {
+			lookupWork = stored
+		}
+	}
+	workKey := primaryOLWorkKey(lookupWork)
 	if workKey == "" {
 		return 0, nil
 	}
 	return c.workCovers.do(ctx, workKey, func(flightCtx context.Context) (uint32, error) {
 		if c.opts.OLArchive != nil {
-			if workNum, ok := olarchive.ParseOLWorkNum(workKey); ok {
-				if rec, found, err := c.opts.OLArchive.LookupWork(workNum); err == nil && found {
-					if rec.CoverID != 0 {
-						return rec.CoverID, nil
-					}
-					for _, ed := range rec.Editions {
-						if ed.CoverID != 0 {
-							return ed.CoverID, nil
-						}
-					}
+			archWork := lookupWork
+			if len(archWork.MergedOLKeys) == 0 {
+				if stored, ok := c.lookupWorkByKeyOrAlias(workKey); ok {
+					archWork = stored
+				}
+			}
+			if rec, found, err := c.archiveLookupWorkMatch(archWork, archiveRecordHasCover); err == nil && found {
+				if coverID := archiveRecordCoverID(rec); coverID != 0 {
+					return coverID, nil
 				}
 			}
 		}
@@ -970,7 +994,17 @@ func (c *Catalog) lazyWorkCoverID(ctx context.Context, work model.Work) (uint32,
 		var ol olBook
 		err := c.getJSON(workCtx, workKey+".json", &ol)
 		if err != nil {
-			return 0, workCtx.Err()
+			if workCtx.Err() != nil {
+				return 0, workCtx.Err()
+			}
+			var rw rateWaitError
+			if errors.As(err, &rw) {
+				return 0, err
+			}
+			if ttl, record := coverErrorNegTTL(err); record && ttl == coverNegTTLTransient {
+				return 0, ErrCoverTransient
+			}
+			return 0, nil
 		}
 		return firstCover(ol.Covers), nil
 	})
@@ -1048,7 +1082,7 @@ func (c *Catalog) resolveRemoteCover(
 			if errors.Is(err, context.Canceled) {
 				return CoverResult{}, false, false, err
 			}
-			if errors.Is(err, errCoverTransient) {
+			if errors.Is(err, ErrCoverTransient) {
 				transient = true
 				continue
 			}
@@ -1143,14 +1177,6 @@ func (c *Catalog) saveCoverBytes(raw []byte) ([32]byte, bool, error) {
 	return digest, true, nil
 }
 
-func (c *Catalog) downloadCover(ctx context.Context, path string) ([32]byte, error) {
-	digest, err := c.downloadCoverChecked(ctx, path)
-	if errors.Is(err, errCoverTransient) {
-		return [32]byte{}, nil
-	}
-	return digest, err
-}
-
 func (c *Catalog) downloadCoverChecked(ctx context.Context, path string) ([32]byte, error) {
 	var zero [32]byte
 	// Wait on the dedicated cover semaphore and cover rate limiter with a
@@ -1177,7 +1203,7 @@ func (c *Catalog) downloadCoverChecked(ctx context.Context, path string) ([32]by
 			return zero, err
 		}
 		if record && ttl == coverNegTTLTransient {
-			return zero, errCoverTransient
+			return zero, ErrCoverTransient
 		}
 		return zero, nil
 	}

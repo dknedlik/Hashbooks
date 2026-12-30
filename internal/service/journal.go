@@ -50,8 +50,8 @@ type JournalAuthorStat struct {
 
 // JournalCenturyStat counts unique finished books in the period by original publication century.
 type JournalCenturyStat struct {
-	Century int    // Negative for BCE (e.g. -5 = 5th century BCE), positive for CE.
-	Label   string // e.g. "20th century", "5th century BCE"
+	Century int    // Negative for BC (e.g. -5 = 5th century BC), positive for AD.
+	Label   string // e.g. "20th century", "5th century BC"
 	Count   uint32
 }
 
@@ -61,30 +61,30 @@ type JournalCenturyStat struct {
 // PausedCount is always the user's current snapshot of books with Status == StatusPaused
 // because no historical pause/resume event log is persisted.
 type JournalView struct {
-	Year                  int
-	Month                 int
-	AvailableYears        []int
-	Years                 []JournalYearSummary // Populated when Year == 0.
-	FinishedBooks         []JournalBook        // Ordered by EndedDate ascending, ReadThroughID ascending.
-	DNFCount              uint32
-	SoftDNFCount          uint32
-	HardDNFCount          uint32
-	PausedCount           uint32 // Current snapshot; no historical pause/resume log exists.
-	FavoriteCount         uint32 // Current live-library snapshot of favorited books.
-	UnclassifiedMoodCount uint32 // Current live-library snapshot of books with EffectiveMoods == 0.
-	BooksFinished         uint32
-	Pages                 uint64
-	AudioMinutes          uint64
-	RatingHistogram       [21]uint32
-	AverageRating         float64
-	RatedCount            uint32
-	LongestBook           *JournalBook
-	HighestRated          *JournalBook
-	MostReadAuthors       []JournalAuthorStat
-	AvgDaysToFinish       float64
-	PubCenturies          []JournalCenturyStat
-	Days                  []DayStat
-	GoalProgress          *GoalProgress // Populated on annual wraps when a YearlyGoal exists for Year.
+	Year              int
+	Month             int
+	AvailableYears    []int
+	Years             []JournalYearSummary // Populated when Year == 0.
+	FinishedBooks     []JournalBook        // Ordered by EndedDate ascending, ReadThroughID ascending.
+	DNFCount          uint32
+	SoftDNFCount      uint32
+	HardDNFCount      uint32
+	PausedCount       uint32 // Current snapshot; no historical pause/resume log exists.
+	FavoriteCount     uint32 // Current live-library snapshot of favorited books.
+	UnclassifiedCount uint32 // Current live-library snapshot of works with zero ReadingProfile/ToneMask/GenreThemes.
+	BooksFinished     uint32
+	Pages             uint64
+	AudioMinutes      uint64
+	RatingHistogram   [21]uint32
+	AverageRating     float64
+	RatedCount        uint32
+	LongestBook       *JournalBook
+	HighestRated      *JournalBook
+	MostReadAuthors   []JournalAuthorStat
+	AvgDaysToFinish   float64
+	PubCenturies      []JournalCenturyStat
+	Days              []DayStat
+	GoalProgress      *GoalProgress // Populated on annual wraps when a YearlyGoal exists for Year.
 }
 
 type journalReadSnap struct {
@@ -204,12 +204,12 @@ func (s *Service) buildJournalIndex(books []journalBookSnap, availableYears []in
 		getAcc(y)
 	}
 
-	var unclassifiedMoodCount uint32
+	var unclassifiedCount uint32
 	s.st.ViewCatalog(func(cv store.CatalogView) {
 		for _, entry := range books {
 			work, _ := cv.GetWork(entry.book.WorkID)
-			if model.EffectiveMoods(work.Moods, entry.book) == 0 {
-				unclassifiedMoodCount++
+			if isWorkUnclassified(work.ReadingProfile, work.ToneMask, work.GenreThemes) {
+				unclassifiedCount++
 			}
 			defaultEd, _ := cv.GetEdition(entry.book.EditionID)
 			for i := range entry.reads {
@@ -289,13 +289,13 @@ func (s *Service) buildJournalIndex(books []journalBookSnap, availableYears []in
 		})
 	}
 	return JournalView{
-		AvailableYears:        availableYears,
-		Years:                 summaries,
-		SoftDNFCount:          totalSoftDNF,
-		HardDNFCount:          totalHardDNF,
-		PausedCount:           pausedCount,
-		FavoriteCount:         favoriteCount,
-		UnclassifiedMoodCount: unclassifiedMoodCount,
+		AvailableYears:    availableYears,
+		Years:             summaries,
+		SoftDNFCount:      totalSoftDNF,
+		HardDNFCount:      totalHardDNF,
+		PausedCount:       pausedCount,
+		FavoriteCount:     favoriteCount,
+		UnclassifiedCount: unclassifiedCount,
 	}
 }
 
@@ -338,8 +338,8 @@ func (s *Service) buildJournalPeriod(books []journalBookSnap, availableYears []i
 	s.st.ViewCatalog(func(cv store.CatalogView) {
 		for _, entry := range books {
 			work, _ := cv.GetWork(entry.book.WorkID)
-			if model.EffectiveMoods(work.Moods, entry.book) == 0 {
-				out.UnclassifiedMoodCount++
+			if isWorkUnclassified(work.ReadingProfile, work.ToneMask, work.GenreThemes) {
+				out.UnclassifiedCount++
 			}
 			defaultEd, _ := cv.GetEdition(entry.book.EditionID)
 			for i := range entry.reads {
@@ -542,16 +542,16 @@ func pubCentury(year int16) (int, string, bool) {
 	}
 	y := int(year)
 	var c int
-	var bce bool
+	var bc bool
 	if y < 0 {
-		bce = true
+		bc = true
 		c = ((-y)-1)/100 + 1
 	} else {
 		c = (y-1)/100 + 1
 	}
 	label := ordinal(c) + " century"
-	if bce {
-		label += " BCE"
+	if bc {
+		label += " BC"
 		c = -c
 	}
 	return c, label, true

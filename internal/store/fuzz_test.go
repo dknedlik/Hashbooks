@@ -112,12 +112,13 @@ func FuzzCodecRoundTrip(f *testing.F) {
 			want, got any
 		}{
 			{opWork, &model.Work{Title: raw, Authors: []string{"", raw}, Year: year,
-				Moods: model.MoodMask(mask), GenreThemes: model.GenreThemeMask(^mask)}, &model.Work{}},
+				ReadingProfile: model.ReadingProfile(mask), ToneMask: model.ToneMask(mask) & model.AllTonesMask,
+				GenreThemes: model.GenreThemeMask(^mask) & model.AllGenreThemesMask}, &model.Work{}},
 			{opEdition, &model.Edition{Title: raw, PublishYear: year,
 				Contributors: []model.Contributor{{Name: raw, Role: string(data)}, {}}}, &model.Edition{}},
 			{opUser, &model.User{Handle: raw, PasswordHash: data, TOTPSecretEnc: []byte{},
 				YearlyGoals: []model.YearlyGoal{{Year: uint16(year), Books: uint16(mask), Pages: uint32(mask >> 16)}, {}}}, &model.User{}},
-			{opBook, &model.UserBook{Shelves: mask, MoodsOverridden: true}, &model.UserBook{}},
+			{opBook, &model.UserBook{Shelves: mask, ToneOverridden: true, ToneOverride: model.ToneHopeful}, &model.UserBook{}},
 		}
 		s := newStore("")
 		for _, tc := range records {

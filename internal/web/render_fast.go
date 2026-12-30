@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 
 	"hashbooks/internal/model"
@@ -24,67 +25,82 @@ var shelfBufPool = sync.Pool{
 }
 
 type shelfQueryParams struct {
-	Smart        string
-	Q            string
-	Status       string
-	Shelf        string
-	Format       string
-	Year         string
-	Mood         string
-	Pace         string
-	Focus        string
-	Genre        string
-	MinRating    string
-	MaxRating    string
-	Owned        string
-	MinPages     string
-	MaxPages     string
-	MinPubYear   string
-	MaxPubYear   string
-	Author       string
-	Series       string
-	FavoriteOnly string
-	Contributor  string
-	DNFKind      string
-	Abridged     string
-	HasNotes     string
-	HasQuote     string
-	Sort         string
-	Show         string
+	Smart          string
+	Q              string
+	Status         string
+	Shelf          string
+	Format         string
+	Year           string
+	Genre          string
+	GenreExclude   string
+	Profile        string
+	ProfileExclude string
+	Tone           string
+	ToneExclude    string
+	Unclassified   string
+	UnknownTone    string
+	UnknownGenre   string
+	UnknownKind    string
+	MinRating      string
+	MaxRating      string
+	Owned          string
+	MinPages       string
+	MaxPages       string
+	MinPubYear     string
+	MaxPubYear     string
+	Author         string
+	Series         string
+	FavoriteOnly   string
+	Contributor    string
+	Language       string
+	MinAudioHours  string
+	MaxAudioHours  string
+	DNFKind        string
+	Abridged       string
+	HasNotes       string
+	HasQuote       string
+	PickThree      string
+	Sort           string
+	Show           string
 }
 
 type shelfPageData struct {
-	User            model.User
-	LogoutCSRF      string
-	SmartCreateCSRF string
-	SmartDeleteCSRF string
-	BulkCSRF        string
-	FlashMsg        string
-	FlashErr        string
-	Cards           []shelfCard
-	Total           int
-	ShownCount      int
-	Page            int
-	TotalPages      int
-	PageSize        int
-	ShowAll         bool
-	ShowAllCapped   bool
-	IsTrash         bool
-	Tabs            []statusTab
-	Shelves         []model.UserShelf
-	SmartShelves    []model.SmartShelf
-	ActiveSmartID   uint32
-	ActiveSmartName string
-	Years           []int
-	Moods           []string
-	Genres          []string
-	Formats         []optionItem
-	Paces           []optionItem
-	Focuses         []optionItem
-	Sorts           []optionItem
-	Params          shelfQueryParams
-	HasAnyFilters   bool
-	StrictZeroJS    bool
+	User             model.User
+	LogoutCSRF       string
+	SmartCreateCSRF  string
+	SmartDeleteCSRF  string
+	BulkCSRF         string
+	FlashMsg         string
+	FlashErr         string
+	Cards            []shelfCard
+	Total            int
+	ShownCount       int
+	Page             int
+	TotalPages       int
+	PageSize         int
+	ShowAll          bool
+	ShowAllCapped    bool
+	IsTrash          bool
+	Tabs             []statusTab
+	Shelves          []model.UserShelf
+	SmartShelves     []model.SmartShelf
+	ActiveSmartID    uint32
+	ActiveSmartName  string
+	Years            []int
+	Formats          []optionItem
+	Sorts            []optionItem
+	GenreIncludeMask model.GenreThemeMask
+	GenreExcludeMask model.GenreThemeMask
+	ProfileInclude   uint16
+	ProfileExclude   uint16
+	ToneIncludeMask  model.ToneMask
+	ToneExcludeMask  model.ToneMask
+	TaxonomyFlags    uint8
+	MinPubYear       int16
+	MaxPubYear       int16
+	Params           shelfQueryParams
+	HasAnyFilters    bool
+	StrictZeroJS     bool
 }
 
 var (
@@ -101,6 +117,7 @@ var (
 	allAbridgedFilterOptions = []optionItem{
 		{"unabridged", "Unabridged"},
 		{"abridged", "Abridged"},
+		{"unknown", "Unknown"},
 	}
 )
 
@@ -110,12 +127,20 @@ type lengthOption struct {
 	Label string
 }
 
-var allLengthFilterOptions = []lengthOption{
-	{"", "249", "Short (<250p)"},
-	{"250", "500", "Medium (250–500p)"},
-	{"500", "", "Long (500p+)"},
-	{"700", "", "Doorstoppers (700p+)"},
-}
+var (
+	allLengthFilterOptions = []lengthOption{
+		{"", "249", "Short (<250p)"},
+		{"250", "500", "Medium (250–500p)"},
+		{"500", "", "Long (500p+)"},
+		{"700", "", "Doorstoppers (700p+)"},
+	}
+	allAudioHoursFilterOptions = []lengthOption{
+		{"", "6", "Short (<6h)"},
+		{"6", "12", "6–12h"},
+		{"12", "", "12h+"},
+		{"20", "", "20h+"},
+	}
+)
 
 func appendQueryParam(buf *bytes.Buffer, first *bool, k, v string) {
 	if v == "" {
@@ -165,7 +190,7 @@ func writeShelfHrefBase(buf *bytes.Buffer, p shelfQueryParams, k1, v1, k2, v2 st
 		return cur
 	}
 	// Editing any filter leaves the saved smart-shelf view so the change takes effect.
-	if k1 != "" && k1 != "sort" && k1 != "show" && k1 != "smart" {
+	if k1 != "" && k1 != "sort" && k1 != "show" && k1 != "smart" && k1 != "pick_three" {
 		if k1 != "page" {
 			p.Smart = ""
 		}
@@ -181,15 +206,19 @@ func writeShelfHrefBase(buf *bytes.Buffer, p shelfQueryParams, k1, v1, k2, v2 st
 		if p.Show != "" {
 			appendQueryParam(buf, &first, "show", p.Show)
 		}
+		if p.PickThree != "" {
+			appendQueryParam(buf, &first, "pick_three", p.PickThree)
+		}
 		if page > 1 {
 			appendQueryParamInt(buf, &first, "page", int64(page))
 		}
 		return
 	}
-	if p.Smart != "" && (k1 == "sort" || k1 == "show") {
+	if p.Smart != "" && (k1 == "sort" || k1 == "show" || k1 == "pick_three") {
 		appendQueryParam(buf, &first, "smart", p.Smart)
 		appendQueryParam(buf, &first, "sort", pick("sort", p.Sort))
 		appendQueryParam(buf, &first, "show", pick("show", p.Show))
+		appendQueryParam(buf, &first, "pick_three", pick("pick_three", p.PickThree))
 		return
 	}
 	appendQueryParam(buf, &first, "status", pick("status", p.Status))
@@ -197,10 +226,16 @@ func writeShelfHrefBase(buf *bytes.Buffer, p shelfQueryParams, k1, v1, k2, v2 st
 	appendQueryParam(buf, &first, "shelf", pick("shelf", p.Shelf))
 	appendQueryParam(buf, &first, "format", pick("format", p.Format))
 	appendQueryParam(buf, &first, "year", pick("year", p.Year))
-	appendQueryParam(buf, &first, "mood", pick("mood", p.Mood))
-	appendQueryParam(buf, &first, "pace", pick("pace", p.Pace))
-	appendQueryParam(buf, &first, "focus", pick("focus", p.Focus))
 	appendQueryParam(buf, &first, "genre", pick("genre", p.Genre))
+	appendQueryParam(buf, &first, "genre_exclude", pick("genre_exclude", p.GenreExclude))
+	appendQueryParam(buf, &first, "profile", pick("profile", p.Profile))
+	appendQueryParam(buf, &first, "profile_exclude", pick("profile_exclude", p.ProfileExclude))
+	appendQueryParam(buf, &first, "tone", pick("tone", p.Tone))
+	appendQueryParam(buf, &first, "tone_exclude", pick("tone_exclude", p.ToneExclude))
+	appendQueryParam(buf, &first, "unclassified", pick("unclassified", p.Unclassified))
+	appendQueryParam(buf, &first, "unknown_tone", pick("unknown_tone", p.UnknownTone))
+	appendQueryParam(buf, &first, "unknown_genre", pick("unknown_genre", p.UnknownGenre))
+	appendQueryParam(buf, &first, "unknown_kind", pick("unknown_kind", p.UnknownKind))
 	appendQueryParam(buf, &first, "min_rating", pick("min_rating", p.MinRating))
 	appendQueryParam(buf, &first, "max_rating", pick("max_rating", p.MaxRating))
 	appendQueryParam(buf, &first, "owned", pick("owned", p.Owned))
@@ -212,10 +247,14 @@ func writeShelfHrefBase(buf *bytes.Buffer, p shelfQueryParams, k1, v1, k2, v2 st
 	appendQueryParam(buf, &first, "series", pick("series", p.Series))
 	appendQueryParam(buf, &first, "favorite_only", pick("favorite_only", p.FavoriteOnly))
 	appendQueryParam(buf, &first, "contributor", pick("contributor", p.Contributor))
+	appendQueryParam(buf, &first, "language", pick("language", p.Language))
+	appendQueryParam(buf, &first, "min_audio_hours", pick("min_audio_hours", p.MinAudioHours))
+	appendQueryParam(buf, &first, "max_audio_hours", pick("max_audio_hours", p.MaxAudioHours))
 	appendQueryParam(buf, &first, "dnf_kind", pick("dnf_kind", p.DNFKind))
 	appendQueryParam(buf, &first, "abridged", pick("abridged", p.Abridged))
 	appendQueryParam(buf, &first, "has_notes", pick("has_notes", p.HasNotes))
 	appendQueryParam(buf, &first, "has_quote", pick("has_quote", p.HasQuote))
+	appendQueryParam(buf, &first, "pick_three", pick("pick_three", p.PickThree))
 	appendQueryParam(buf, &first, "sort", pick("sort", p.Sort))
 	appendQueryParam(buf, &first, "show", pick("show", p.Show))
 	if page > 1 {
@@ -232,6 +271,55 @@ func writeHiddenInput(buf *bytes.Buffer, name, val string) {
 	buf.WriteString(`" value="`)
 	writeEscapedHTML(buf, val)
 	buf.WriteString(`">`)
+}
+
+func writeShelfFilterHiddenInputs(buf *bytes.Buffer, p shelfQueryParams, skip1, skip2 string, includeShow bool) {
+	emit := func(name, val string) {
+		if name == skip1 || name == skip2 {
+			return
+		}
+		writeHiddenInput(buf, name, val)
+	}
+	emit("status", p.Status)
+	emit("q", p.Q)
+	emit("shelf", p.Shelf)
+	emit("format", p.Format)
+	emit("year", p.Year)
+	emit("genre", p.Genre)
+	emit("genre_exclude", p.GenreExclude)
+	emit("profile", p.Profile)
+	emit("profile_exclude", p.ProfileExclude)
+	emit("tone", p.Tone)
+	emit("tone_exclude", p.ToneExclude)
+	emit("unclassified", p.Unclassified)
+	emit("unknown_tone", p.UnknownTone)
+	emit("unknown_genre", p.UnknownGenre)
+	emit("unknown_kind", p.UnknownKind)
+	emit("min_rating", p.MinRating)
+	emit("max_rating", p.MaxRating)
+	emit("owned", p.Owned)
+	emit("min_pages", p.MinPages)
+	emit("max_pages", p.MaxPages)
+	emit("min_pub_year", p.MinPubYear)
+	emit("max_pub_year", p.MaxPubYear)
+	emit("author", p.Author)
+	emit("series", p.Series)
+	emit("favorite_only", p.FavoriteOnly)
+	emit("contributor", p.Contributor)
+	emit("language", p.Language)
+	emit("min_audio_hours", p.MinAudioHours)
+	emit("max_audio_hours", p.MaxAudioHours)
+	emit("dnf_kind", p.DNFKind)
+	emit("abridged", p.Abridged)
+	emit("has_notes", p.HasNotes)
+	emit("has_quote", p.HasQuote)
+	emit("pick_three", p.PickThree)
+	emit("sort", p.Sort)
+	if includeShow {
+		emit("show", p.Show)
+	} else if p.Show != "removed" {
+		emit("show", p.Show)
+	}
 }
 
 func writeFilterMenu(buf *bytes.Buffer, label, activeLabel, paramKey, activeVal, anyLabel string, p shelfQueryParams, opts []optionItem) {
@@ -269,6 +357,293 @@ func writeFilterMenu(buf *bytes.Buffer, label, activeLabel, paramKey, activeVal,
 		buf.WriteString(`</a>`)
 	}
 	buf.WriteString(`</div></details>`)
+}
+
+func writeGenreGroupMenu(buf *bytes.Buffer, label string, groupMask model.GenreThemeMask, opts []optionItem, data *shelfPageData) {
+	p := data.Params
+	incInGroup := data.GenreIncludeMask & groupMask
+	excInGroup := data.GenreExcludeMask & groupMask
+	active := incInGroup != 0 || excInGroup != 0
+
+	var summaryParts []string
+	for _, opt := range opts {
+		bit, _ := model.ParseGenreTheme(opt.Value)
+		if incInGroup&bit != 0 {
+			summaryParts = append(summaryParts, opt.Label)
+		} else if excInGroup&bit != 0 {
+			summaryParts = append(summaryParts, "not "+opt.Label)
+		}
+	}
+
+	buf.WriteString(`<details class="filter-menu`)
+	if active {
+		buf.WriteString(` filter-menu-active`)
+	}
+	buf.WriteString(`"><summary>`)
+	writeEscapedHTML(buf, label)
+	if len(summaryParts) > 0 {
+		buf.WriteString(`: `)
+		if len(summaryParts) <= 2 {
+			writeEscapedHTML(buf, strings.Join(summaryParts, ", "))
+		} else {
+			writeEscapedHTML(buf, summaryParts[0])
+			buf.WriteString(` +`)
+			writeInt(buf, int64(len(summaryParts)-1))
+		}
+	}
+	buf.WriteString(`</summary><div class="filter-menu-panel" role="menu">`)
+	if active {
+		clearInc := strings.Join((data.GenreIncludeMask &^ groupMask).Names(), ",")
+		clearExc := strings.Join((data.GenreExcludeMask &^ groupMask).Names(), ",")
+		buf.WriteString(`<a class="filter-menu-item" href="`)
+		writeShelfHrefPair(buf, p, "genre", clearInc, "genre_exclude", clearExc)
+		buf.WriteString(`">Any `)
+		writeEscapedHTML(buf, strings.ToLower(label))
+		buf.WriteString(`</a>`)
+	}
+	for _, opt := range opts {
+		bit, _ := model.ParseGenreTheme(opt.Value)
+		isInc := data.GenreIncludeMask&bit != 0
+		isExc := data.GenreExcludeMask&bit != 0
+		nextIncMask := data.GenreIncludeMask ^ bit
+		nextExcForInc := data.GenreExcludeMask &^ bit
+		nextExcMask := data.GenreExcludeMask ^ bit
+		nextIncForExc := data.GenreIncludeMask &^ bit
+
+		buf.WriteString(`<div class="row-between">`)
+		buf.WriteString(`<a class="filter-menu-item`)
+		if isInc {
+			buf.WriteString(` is-active`)
+		}
+		buf.WriteString(`" href="`)
+		writeShelfHrefPair(buf, p, "genre", strings.Join(nextIncMask.Names(), ","), "genre_exclude", strings.Join(nextExcForInc.Names(), ","))
+		buf.WriteString(`">`)
+		writeEscapedHTML(buf, opt.Label)
+		buf.WriteString(`</a><a class="tiny muted filter-menu-item`)
+		if isExc {
+			buf.WriteString(` is-active`)
+		}
+		buf.WriteString(`" title="Exclude `)
+		writeEscapedHTML(buf, opt.Label)
+		buf.WriteString(`" href="`)
+		writeShelfHrefPair(buf, p, "genre", strings.Join(nextIncForExc.Names(), ","), "genre_exclude", strings.Join(nextExcMask.Names(), ","))
+		buf.WriteString(`">`)
+		if isExc {
+			buf.WriteString(`&minus; excluded`)
+		} else {
+			buf.WriteString(`&minus;`)
+		}
+		buf.WriteString(`</a></div>`)
+	}
+	buf.WriteString(`</div></details>`)
+}
+
+func writeProfileFilterMenu(buf *bytes.Buffer, data *shelfPageData) {
+	p := data.Params
+	active := data.ProfileInclude != 0 || data.ProfileExclude != 0
+	var summaryParts []string
+	summaryParts = append(summaryParts, profileFilterLabels(data.ProfileInclude)...)
+	for _, lbl := range profileFilterLabels(data.ProfileExclude) {
+		summaryParts = append(summaryParts, "not "+lbl)
+	}
+
+	buf.WriteString(`<details class="filter-menu`)
+	if active {
+		buf.WriteString(` filter-menu-active`)
+	}
+	buf.WriteString(`"><summary>Reading Profile`)
+	if len(summaryParts) > 0 {
+		buf.WriteString(`: `)
+		if len(summaryParts) <= 2 {
+			writeEscapedHTML(buf, strings.Join(summaryParts, ", "))
+		} else {
+			writeEscapedHTML(buf, summaryParts[0])
+			buf.WriteString(` +`)
+			writeInt(buf, int64(len(summaryParts)-1))
+		}
+	}
+	buf.WriteString(`</summary><div class="filter-menu-panel" role="menu">`)
+	if active {
+		buf.WriteString(`<a class="filter-menu-item" href="`)
+		writeShelfHrefPair(buf, p, "profile", "", "profile_exclude", "")
+		buf.WriteString(`">Any profile</a>`)
+	}
+	for _, def := range allProfileAxes {
+		buf.WriteString(`<div class="tiny muted filter-menu-heading">`)
+		writeEscapedHTML(buf, def.Label)
+		buf.WriteString(`</div>`)
+		poles := [2]struct {
+			val   model.AxisValue
+			label string
+		}{
+			{model.AxisExtremeA, def.ExtALabel},
+			{model.AxisExtremeB, def.ExtBLabel},
+		}
+		for _, pole := range poles {
+			bit := model.ProfileFilterBit(def.Axis, pole.val)
+			isInc := data.ProfileInclude&bit != 0
+			isExc := data.ProfileExclude&bit != 0
+			nextInc := data.ProfileInclude ^ bit
+			nextExcForInc := data.ProfileExclude &^ bit
+			nextExc := data.ProfileExclude ^ bit
+			nextIncForExc := data.ProfileInclude &^ bit
+
+			buf.WriteString(`<div class="row-between">`)
+			buf.WriteString(`<a class="filter-menu-item`)
+			if isInc {
+				buf.WriteString(` is-active`)
+			}
+			buf.WriteString(`" href="`)
+			writeShelfHrefPair(buf, p, "profile", formatProfileFilterParam(nextInc), "profile_exclude", formatProfileFilterParam(nextExcForInc))
+			buf.WriteString(`">`)
+			writeEscapedHTML(buf, pole.label)
+			buf.WriteString(`</a><a class="tiny muted filter-menu-item`)
+			if isExc {
+				buf.WriteString(` is-active`)
+			}
+			buf.WriteString(`" title="Exclude `)
+			writeEscapedHTML(buf, pole.label)
+			buf.WriteString(`" href="`)
+			writeShelfHrefPair(buf, p, "profile", formatProfileFilterParam(nextIncForExc), "profile_exclude", formatProfileFilterParam(nextExc))
+			buf.WriteString(`">`)
+			if isExc {
+				buf.WriteString(`&minus; excluded`)
+			} else {
+				buf.WriteString(`&minus;`)
+			}
+			buf.WriteString(`</a></div>`)
+		}
+	}
+	buf.WriteString(`</div></details>`)
+}
+
+func writeToneFilterMenu(buf *bytes.Buffer, data *shelfPageData) {
+	p := data.Params
+	active := data.ToneIncludeMask != 0 || data.ToneExcludeMask != 0
+	var summaryParts []string
+	for _, opt := range allToneOptions {
+		bit, _ := model.ParseTone(opt.Value)
+		if data.ToneIncludeMask&bit != 0 {
+			summaryParts = append(summaryParts, opt.Label)
+		} else if data.ToneExcludeMask&bit != 0 {
+			summaryParts = append(summaryParts, "not "+opt.Label)
+		}
+	}
+
+	buf.WriteString(`<details class="filter-menu`)
+	if active {
+		buf.WriteString(` filter-menu-active`)
+	}
+	buf.WriteString(`"><summary>Tone`)
+	if len(summaryParts) > 0 {
+		buf.WriteString(`: `)
+		if len(summaryParts) <= 2 {
+			writeEscapedHTML(buf, strings.Join(summaryParts, ", "))
+		} else {
+			writeEscapedHTML(buf, summaryParts[0])
+			buf.WriteString(` +`)
+			writeInt(buf, int64(len(summaryParts)-1))
+		}
+	}
+	buf.WriteString(`</summary><div class="filter-menu-panel" role="menu">`)
+	if active {
+		buf.WriteString(`<a class="filter-menu-item" href="`)
+		writeShelfHrefPair(buf, p, "tone", "", "tone_exclude", "")
+		buf.WriteString(`">Any tone</a>`)
+	}
+	for _, opt := range allToneOptions {
+		bit, _ := model.ParseTone(opt.Value)
+		isInc := data.ToneIncludeMask&bit != 0
+		isExc := data.ToneExcludeMask&bit != 0
+		nextInc := data.ToneIncludeMask ^ bit
+		nextExcForInc := data.ToneExcludeMask &^ bit
+		nextExc := data.ToneExcludeMask ^ bit
+		nextIncForExc := data.ToneIncludeMask &^ bit
+
+		buf.WriteString(`<div class="row-between">`)
+		buf.WriteString(`<a class="filter-menu-item`)
+		if isInc {
+			buf.WriteString(` is-active`)
+		}
+		buf.WriteString(`" href="`)
+		writeShelfHrefPair(buf, p, "tone", strings.Join(nextInc.Names(), ","), "tone_exclude", strings.Join(nextExcForInc.Names(), ","))
+		buf.WriteString(`">`)
+		writeEscapedHTML(buf, opt.Label)
+		buf.WriteString(`</a><a class="tiny muted filter-menu-item`)
+		if isExc {
+			buf.WriteString(` is-active`)
+		}
+		buf.WriteString(`" title="Exclude `)
+		writeEscapedHTML(buf, opt.Label)
+		buf.WriteString(`" href="`)
+		writeShelfHrefPair(buf, p, "tone", strings.Join(nextIncForExc.Names(), ","), "tone_exclude", strings.Join(nextExc.Names(), ","))
+		buf.WriteString(`">`)
+		if isExc {
+			buf.WriteString(`&minus; excluded`)
+		} else {
+			buf.WriteString(`&minus;`)
+		}
+		buf.WriteString(`</a></div>`)
+	}
+	buf.WriteString(`</div></details>`)
+}
+
+func writeUnknownTaxonomyMenu(buf *bytes.Buffer, data *shelfPageData) {
+	p := data.Params
+	unkProfile := data.ProfileInclude & model.ProfileExcludeUnknownBits
+	active := data.TaxonomyFlags != 0 || unkProfile != 0
+
+	buf.WriteString(`<details class="filter-menu`)
+	if active {
+		buf.WriteString(` filter-menu-active`)
+	}
+	buf.WriteString(`"><summary>Unknown / Unclassified`)
+	if active {
+		buf.WriteString(` (on)`)
+	}
+	buf.WriteString(`</summary><div class="filter-menu-panel smart-save-panel"><form method="get" action="/shelf" class="stack">`)
+	// Emit all non-unknown params; rebuild profile without unknown bits so checkboxes control them.
+	pCopy := p
+	pCopy.Unclassified = ""
+	pCopy.UnknownTone = ""
+	pCopy.UnknownGenre = ""
+	pCopy.UnknownKind = ""
+	pCopy.Profile = formatProfileFilterParam(data.ProfileInclude &^ model.ProfileExcludeUnknownBits)
+	writeShelfFilterHiddenInputs(buf, pCopy, "", "", false)
+
+	writeCheck := func(name, val, label string, checked bool) {
+		buf.WriteString(`<label class="check-row small"><input type="checkbox" name="`)
+		buf.WriteString(name)
+		buf.WriteString(`" value="`)
+		writeEscapedHTML(buf, val)
+		buf.WriteByte('"')
+		if checked {
+			buf.WriteString(` checked`)
+		}
+		buf.WriteString(`><span>`)
+		writeEscapedHTML(buf, label)
+		buf.WriteString(`</span></label>`)
+	}
+	writeCheck("unclassified", "1", "Unclassified works only", data.TaxonomyFlags&model.TaxonomyFlagUnclassifiedOnly != 0)
+	writeCheck("unknown_kind", "1", "Unknown kind", data.TaxonomyFlags&model.TaxonomyFlagUnknownKind != 0)
+	writeCheck("unknown_genre", "1", "Unknown genre/subject/form", data.TaxonomyFlags&model.TaxonomyFlagUnknownGenre != 0)
+	writeCheck("unknown_tone", "1", "Unknown tone", data.TaxonomyFlags&model.TaxonomyFlagUnknownTone != 0)
+	for _, def := range allProfileAxes {
+		bit := model.ProfileFilterBit(def.Axis, model.AxisUnknown)
+		writeCheck("profile", def.Key+":unknown", "Unknown "+strings.ToLower(def.Label), data.ProfileInclude&bit != 0)
+	}
+	buf.WriteString(`<button class="btn btn-primary btn-sm" type="submit">Apply</button></form></div></details>`)
+}
+
+func writeFilterGuideMenu(buf *bytes.Buffer) {
+	buf.WriteString(`<details class="filter-menu"><summary>Filter guide</summary><div class="filter-menu-panel smart-save-panel"><div class="stack small">`)
+	buf.WriteString(`<div><strong>Demand</strong>: Attention and effort asked of the reader &mdash; not page count or cast size.</div>`)
+	buf.WriteString(`<div><strong>Pace</strong>: Forward momentum and tempo &mdash; not reading difficulty.</div>`)
+	buf.WriteString(`<div><strong>Tense</strong>: Suspense, danger, or dread &mdash; not emotional anguish (use Heavy).</div>`)
+	buf.WriteString(`<div><strong>Heavy</strong>: Sustained grief, trauma, or emotional weight &mdash; not simply &ldquo;someone dies&rdquo;.</div>`)
+	buf.WriteString(`<div><strong>Gentle</strong>: Soft emotional landing and warmth &mdash; not simply a happy ending.</div>`)
+	buf.WriteString(`<div><strong>Dip-in</strong>: Readable in standalone pieces, chapters, or essays &mdash; not trivial or light.</div>`)
+	buf.WriteString(`</div></div></details>`)
 }
 
 func writeLengthFilterMenu(buf *bytes.Buffer, p shelfQueryParams) {
@@ -321,6 +696,56 @@ func writeLengthFilterMenu(buf *bytes.Buffer, p shelfQueryParams) {
 	buf.WriteString(`</div></details>`)
 }
 
+func writeAudioHoursFilterMenu(buf *bytes.Buffer, p shelfQueryParams) {
+	active := p.MinAudioHours != "" || p.MaxAudioHours != ""
+	activeLabel := ""
+	for _, opt := range allAudioHoursFilterOptions {
+		if p.MinAudioHours == opt.Min && p.MaxAudioHours == opt.Max {
+			activeLabel = opt.Label
+			break
+		}
+	}
+	if active && activeLabel == "" {
+		switch {
+		case p.MinAudioHours != "" && p.MaxAudioHours != "":
+			activeLabel = p.MinAudioHours + "–" + p.MaxAudioHours + "h"
+		case p.MinAudioHours != "":
+			activeLabel = p.MinAudioHours + "h+"
+		default:
+			activeLabel = "≤" + p.MaxAudioHours + "h"
+		}
+	}
+	buf.WriteString(`<details class="filter-menu`)
+	if active {
+		buf.WriteString(` filter-menu-active`)
+	}
+	buf.WriteString(`"><summary>Audio`)
+	if activeLabel != "" {
+		buf.WriteString(`: `)
+		writeEscapedHTML(buf, activeLabel)
+	}
+	buf.WriteString(`</summary><div class="filter-menu-panel" role="menu">`)
+	buf.WriteString(`<a class="filter-menu-item`)
+	if !active {
+		buf.WriteString(` is-active`)
+	}
+	buf.WriteString(`" href="`)
+	writeShelfHrefPair(buf, p, "min_audio_hours", "", "max_audio_hours", "")
+	buf.WriteString(`">Any duration</a>`)
+	for _, opt := range allAudioHoursFilterOptions {
+		buf.WriteString(`<a class="filter-menu-item`)
+		if p.MinAudioHours == opt.Min && p.MaxAudioHours == opt.Max {
+			buf.WriteString(` is-active`)
+		}
+		buf.WriteString(`" href="`)
+		writeShelfHrefPair(buf, p, "min_audio_hours", opt.Min, "max_audio_hours", opt.Max)
+		buf.WriteString(`">`)
+		writeEscapedHTML(buf, opt.Label)
+		buf.WriteString(`</a>`)
+	}
+	buf.WriteString(`</div></details>`)
+}
+
 func writeContributorFilterMenu(buf *bytes.Buffer, p shelfQueryParams) {
 	buf.WriteString(`<details class="filter-menu`)
 	if p.Contributor != "" {
@@ -332,33 +757,7 @@ func writeContributorFilterMenu(buf *bytes.Buffer, p shelfQueryParams) {
 		writeEscapedHTML(buf, p.Contributor)
 	}
 	buf.WriteString(`</summary><div class="filter-menu-panel smart-save-panel"><form method="get" action="/shelf" class="stack">`)
-	writeHiddenInput(buf, "status", p.Status)
-	writeHiddenInput(buf, "q", p.Q)
-	writeHiddenInput(buf, "shelf", p.Shelf)
-	writeHiddenInput(buf, "format", p.Format)
-	writeHiddenInput(buf, "year", p.Year)
-	writeHiddenInput(buf, "mood", p.Mood)
-	writeHiddenInput(buf, "pace", p.Pace)
-	writeHiddenInput(buf, "focus", p.Focus)
-	writeHiddenInput(buf, "genre", p.Genre)
-	writeHiddenInput(buf, "min_rating", p.MinRating)
-	writeHiddenInput(buf, "max_rating", p.MaxRating)
-	writeHiddenInput(buf, "owned", p.Owned)
-	writeHiddenInput(buf, "min_pages", p.MinPages)
-	writeHiddenInput(buf, "max_pages", p.MaxPages)
-	writeHiddenInput(buf, "min_pub_year", p.MinPubYear)
-	writeHiddenInput(buf, "max_pub_year", p.MaxPubYear)
-	writeHiddenInput(buf, "author", p.Author)
-	writeHiddenInput(buf, "series", p.Series)
-	writeHiddenInput(buf, "favorite_only", p.FavoriteOnly)
-	writeHiddenInput(buf, "dnf_kind", p.DNFKind)
-	writeHiddenInput(buf, "abridged", p.Abridged)
-	writeHiddenInput(buf, "has_notes", p.HasNotes)
-	writeHiddenInput(buf, "has_quote", p.HasQuote)
-	writeHiddenInput(buf, "sort", p.Sort)
-	if p.Show != "removed" {
-		writeHiddenInput(buf, "show", p.Show)
-	}
+	writeShelfFilterHiddenInputs(buf, p, "contributor", "", false)
 	buf.WriteString(`<label class="sr-only" for="f-contributor">Contributor</label><input id="f-contributor" name="contributor" type="search" maxlength="128" value="`)
 	writeEscapedHTML(buf, p.Contributor)
 	buf.WriteString(`" placeholder="Translator or narrator"><button class="btn btn-primary btn-sm" type="submit">Apply</button>`)
@@ -368,6 +767,55 @@ func writeContributorFilterMenu(buf *bytes.Buffer, p shelfQueryParams) {
 		buf.WriteString(`">Any contributor</a>`)
 	}
 	buf.WriteString(`</form></div></details>`)
+}
+
+func writeLanguageFilterMenu(buf *bytes.Buffer, p shelfQueryParams) {
+	buf.WriteString(`<details class="filter-menu`)
+	if p.Language != "" {
+		buf.WriteString(` filter-menu-active`)
+	}
+	buf.WriteString(`"><summary>Language`)
+	if p.Language != "" {
+		buf.WriteString(`: `)
+		writeEscapedHTML(buf, p.Language)
+	}
+	buf.WriteString(`</summary><div class="filter-menu-panel smart-save-panel"><form method="get" action="/shelf" class="stack">`)
+	writeShelfFilterHiddenInputs(buf, p, "language", "", false)
+	buf.WriteString(`<label class="sr-only" for="f-language">Language</label><input id="f-language" name="language" type="search" maxlength="32" value="`)
+	writeEscapedHTML(buf, p.Language)
+	buf.WriteString(`" placeholder="e.g. eng, fra, jpn"><button class="btn btn-primary btn-sm" type="submit">Apply</button>`)
+	if p.Language != "" {
+		buf.WriteString(`<a class="filter-menu-item" href="`)
+		writeShelfHref(buf, p, "language", "", 0)
+		buf.WriteString(`">Any language</a>`)
+	}
+	buf.WriteString(`</form></div></details>`)
+}
+
+func writeEraPresetChips(buf *bytes.Buffer, data *shelfPageData) {
+	p := data.Params
+	buf.WriteString(`<div class="filter-chips" aria-label="Publication eras">`)
+	for _, ep := range model.EraPresets {
+		minStr := strconv.Itoa(int(ep.MinYear))
+		maxStr := strconv.Itoa(int(ep.MaxYear))
+		isActive := data.MinPubYear == ep.MinYear && data.MaxPubYear == ep.MaxYear
+		buf.WriteString(`<a class="`)
+		if isActive {
+			buf.WriteString(`filter-chip`)
+		} else {
+			buf.WriteString(`smart-pill`)
+		}
+		buf.WriteString(`" href="`)
+		if isActive {
+			writeShelfHrefPair(buf, p, "min_pub_year", "", "max_pub_year", "")
+		} else {
+			writeShelfHrefPair(buf, p, "min_pub_year", minStr, "max_pub_year", maxStr)
+		}
+		buf.WriteString(`">`)
+		writeEscapedHTML(buf, ep.Label)
+		buf.WriteString(`</a>`)
+	}
+	buf.WriteString(`</div>`)
 }
 
 func activeOptionLabel(opts []optionItem, val string) string {
@@ -487,31 +935,7 @@ func renderShelfFast(w http.ResponseWriter, data *shelfPageData) {
 	buf.WriteString(`
 <section class="shelf-toolbar" aria-label="Search and filters">
   <form method="get" action="/shelf" class="shelf-search-form" data-live-search="#shelf-results,#shelf-tabs,#shelf-filters,#shelf-smart">`)
-	writeHiddenInput(buf, "status", p.Status)
-	writeHiddenInput(buf, "shelf", p.Shelf)
-	writeHiddenInput(buf, "format", p.Format)
-	writeHiddenInput(buf, "year", p.Year)
-	writeHiddenInput(buf, "mood", p.Mood)
-	writeHiddenInput(buf, "pace", p.Pace)
-	writeHiddenInput(buf, "focus", p.Focus)
-	writeHiddenInput(buf, "genre", p.Genre)
-	writeHiddenInput(buf, "min_rating", p.MinRating)
-	writeHiddenInput(buf, "max_rating", p.MaxRating)
-	writeHiddenInput(buf, "owned", p.Owned)
-	writeHiddenInput(buf, "min_pages", p.MinPages)
-	writeHiddenInput(buf, "max_pages", p.MaxPages)
-	writeHiddenInput(buf, "min_pub_year", p.MinPubYear)
-	writeHiddenInput(buf, "max_pub_year", p.MaxPubYear)
-	writeHiddenInput(buf, "author", p.Author)
-	writeHiddenInput(buf, "series", p.Series)
-	writeHiddenInput(buf, "favorite_only", p.FavoriteOnly)
-	writeHiddenInput(buf, "contributor", p.Contributor)
-	writeHiddenInput(buf, "dnf_kind", p.DNFKind)
-	writeHiddenInput(buf, "abridged", p.Abridged)
-	writeHiddenInput(buf, "has_notes", p.HasNotes)
-	writeHiddenInput(buf, "has_quote", p.HasQuote)
-	writeHiddenInput(buf, "sort", p.Sort)
-	writeHiddenInput(buf, "show", p.Show)
+	writeShelfFilterHiddenInputs(buf, p, "q", "", true)
 	buf.WriteString(`    <label class="sr-only" for="f-q">Search shelf</label>
     <input id="f-q" name="q" type="search" autocomplete="off" value="`)
 	writeEscapedHTML(buf, p.Q)
@@ -521,50 +945,6 @@ func renderShelfFast(w http.ResponseWriter, data *shelfPageData) {
 
   `)
 	writeShelfFilterBar(buf, data)
-
-	if p.Author != "" || p.Series != "" || p.Contributor != "" || p.MinPubYear != "" || p.MaxPubYear != "" ||
-		p.FavoriteOnly != "" || p.DNFKind != "" || p.Abridged != "" || p.HasNotes != "" || p.HasQuote != "" {
-		buf.WriteString(`<div class="filter-chips" aria-label="Active collection filters">`)
-		if p.Author != "" {
-			writeFilterChip(buf, p, "Author", p.Author, "author", "")
-		}
-		if p.Series != "" {
-			writeFilterChip(buf, p, "Series", p.Series, "series", "")
-		}
-		if p.Contributor != "" {
-			writeFilterChip(buf, p, "Contributor", p.Contributor, "contributor", "")
-		}
-		if p.MinPubYear != "" || p.MaxPubYear != "" {
-			minLabel := formatYearParam(p.MinPubYear)
-			maxLabel := formatYearParam(p.MaxPubYear)
-			pubLabel := ""
-			switch {
-			case p.MinPubYear != "" && p.MaxPubYear != "":
-				pubLabel = minLabel + "–" + maxLabel
-			case p.MinPubYear != "":
-				pubLabel = minLabel + "+"
-			default:
-				pubLabel = "Pre-" + maxLabel
-			}
-			writeFilterChip(buf, p, "Published", pubLabel, "min_pub_year", "max_pub_year")
-		}
-		if p.FavoriteOnly != "" {
-			writeFilterChip(buf, p, "Favorites", "", "favorite_only", "")
-		}
-		if p.DNFKind != "" {
-			writeFilterChip(buf, p, "DNF", activeOptionLabel(allDNFKindFilterOptions, p.DNFKind), "dnf_kind", "")
-		}
-		if p.Abridged != "" {
-			writeFilterChip(buf, p, "Edition", activeOptionLabel(allAbridgedFilterOptions, p.Abridged), "abridged", "")
-		}
-		if p.HasNotes != "" {
-			writeFilterChip(buf, p, "Has notes", "", "has_notes", "")
-		}
-		if p.HasQuote != "" {
-			writeFilterChip(buf, p, "Has quote", "", "has_quote", "")
-		}
-		buf.WriteString(`</div>`)
-	}
 
 	buf.WriteString(`
 </section>
@@ -667,32 +1047,8 @@ func writeShelfSmartBar(buf *bytes.Buffer, data *shelfPageData) {
 		if canSaveSmart {
 			buf.WriteString(`<details class="filter-menu smart-save-menu"><summary>+ Save as Smart Shelf</summary><div class="filter-menu-panel smart-save-panel"><form method="post" action="/shelf/smart" class="stack">`)
 			writeHiddenInput(buf, "csrf", data.SmartCreateCSRF)
-			writeHiddenInput(buf, "status", p.Status)
-			writeHiddenInput(buf, "shelf", p.Shelf)
-			writeHiddenInput(buf, "format", p.Format)
-			writeHiddenInput(buf, "year", p.Year)
-			writeHiddenInput(buf, "mood", p.Mood)
-			writeHiddenInput(buf, "pace", p.Pace)
-			writeHiddenInput(buf, "focus", p.Focus)
-			writeHiddenInput(buf, "genre", p.Genre)
-			writeHiddenInput(buf, "min_rating", p.MinRating)
-			writeHiddenInput(buf, "max_rating", p.MaxRating)
-			writeHiddenInput(buf, "owned", p.Owned)
-			writeHiddenInput(buf, "min_pages", p.MinPages)
-			writeHiddenInput(buf, "max_pages", p.MaxPages)
-			writeHiddenInput(buf, "min_pub_year", p.MinPubYear)
-			writeHiddenInput(buf, "max_pub_year", p.MaxPubYear)
-			writeHiddenInput(buf, "author", p.Author)
-			writeHiddenInput(buf, "series", p.Series)
-			writeHiddenInput(buf, "favorite_only", p.FavoriteOnly)
-			writeHiddenInput(buf, "contributor", p.Contributor)
-			writeHiddenInput(buf, "dnf_kind", p.DNFKind)
-			writeHiddenInput(buf, "abridged", p.Abridged)
-			writeHiddenInput(buf, "has_notes", p.HasNotes)
-			writeHiddenInput(buf, "has_quote", p.HasQuote)
-			writeHiddenInput(buf, "q", p.Q)
-			writeHiddenInput(buf, "sort", p.Sort)
-			buf.WriteString(`<label class="sr-only" for="smart-name">Smart shelf name</label><input id="smart-name" name="name" type="text" maxlength="64" required placeholder="e.g. Cozy Fantasy 4★+"><button class="btn btn-primary btn-sm" type="submit">Save</button></form></div></details>`)
+			writeShelfFilterHiddenInputs(buf, p, "pick_three", "show", false)
+			buf.WriteString(`<label class="sr-only" for="smart-name">Smart shelf name</label><input id="smart-name" name="name" type="text" maxlength="64" required placeholder="e.g. Dip-in Essays"><button class="btn btn-primary btn-sm" type="submit">Save</button></form></div></details>`)
 		}
 		buf.WriteString(`</div>`)
 	}
@@ -701,7 +1057,7 @@ func writeShelfSmartBar(buf *bytes.Buffer, data *shelfPageData) {
 
 func writeShelfFilterBar(buf *bytes.Buffer, data *shelfPageData) {
 	p := data.Params
-	buf.WriteString(`<div id="shelf-filters" class="filter-bar">`)
+	buf.WriteString(`<div id="shelf-filters" class="shelf-filters"><div class="filter-bar">`)
 
 	if len(data.Shelves) > 0 {
 		shelfOpts := make([]optionItem, len(data.Shelves))
@@ -711,7 +1067,45 @@ func writeShelfFilterBar(buf *bytes.Buffer, data *shelfPageData) {
 		writeFilterMenu(buf, "Shelf", activeOptionLabel(shelfOpts, p.Shelf), "shelf", p.Shelf, "All shelves", p, shelfOpts)
 	}
 
+	// Flagship Dip-in filter and quick Exclude Cumulative toggle.
+	dipInBit := model.ProfileFilterBit(model.AxisContinuity, model.AxisExtremeA)
+	cumBit := model.ProfileFilterBit(model.AxisContinuity, model.AxisExtremeB)
+	dipInActive := data.ProfileInclude&dipInBit != 0
+	buf.WriteString(`<a class="filter-toggle`)
+	if dipInActive {
+		buf.WriteString(` filter-toggle-active`)
+	}
+	buf.WriteString(`" href="`)
+	writeShelfHrefPair(buf, p,
+		"profile", formatProfileFilterParam(data.ProfileInclude^dipInBit),
+		"profile_exclude", formatProfileFilterParam(data.ProfileExclude&^dipInBit),
+	)
+	buf.WriteString(`">Dip-in</a>`)
+
+	excCumActive := data.ProfileExclude&cumBit != 0
+	buf.WriteString(`<a class="filter-toggle`)
+	if excCumActive {
+		buf.WriteString(` filter-toggle-active`)
+	}
+	buf.WriteString(`" href="`)
+	writeShelfHrefPair(buf, p,
+		"profile", formatProfileFilterParam(data.ProfileInclude&^cumBit),
+		"profile_exclude", formatProfileFilterParam(data.ProfileExclude^cumBit),
+	)
+	buf.WriteString(`">Exclude Cumulative</a>`)
+
+	writeProfileFilterMenu(buf, data)
+	writeToneFilterMenu(buf, data)
+	writeGenreGroupMenu(buf, "Kind", model.KindMask, allKindOptions, data)
+	writeGenreGroupMenu(buf, "Genre", model.GenreMask, allGenreOptions, data)
+	writeGenreGroupMenu(buf, "Subject", model.SubjectMask, allSubjectOptions, data)
+	writeGenreGroupMenu(buf, "Form", model.FormMask, allFormOptions, data)
+	writeUnknownTaxonomyMenu(buf, data)
+
 	writeFilterMenu(buf, "Format", activeOptionLabel(data.Formats, p.Format), "format", p.Format, "Any format", p, data.Formats)
+	writeFilterMenu(buf, "Abridged", activeOptionLabel(allAbridgedFilterOptions, p.Abridged), "abridged", p.Abridged, "Any edition", p, allAbridgedFilterOptions)
+	writeLanguageFilterMenu(buf, p)
+	writeAudioHoursFilterMenu(buf, p)
 
 	if len(data.Years) > 0 {
 		yearOpts := make([]optionItem, len(data.Years))
@@ -766,23 +1160,18 @@ func writeShelfFilterBar(buf *bytes.Buffer, data *shelfPageData) {
 	buf.WriteString(`">Has quote</a>`)
 
 	writeFilterMenu(buf, "DNF", activeOptionLabel(allDNFKindFilterOptions, p.DNFKind), "dnf_kind", p.DNFKind, "Any DNF", p, allDNFKindFilterOptions)
-	writeFilterMenu(buf, "Abridged", activeOptionLabel(allAbridgedFilterOptions, p.Abridged), "abridged", p.Abridged, "Any edition", p, allAbridgedFilterOptions)
-
-	moodOpts := make([]optionItem, len(data.Moods))
-	for i, m := range data.Moods {
-		moodOpts[i] = optionItem{Value: m, Label: m}
-	}
-	writeFilterMenu(buf, "Mood", p.Mood, "mood", p.Mood, "Any mood", p, moodOpts)
-
-	writeFilterMenu(buf, "Pace", activeOptionLabel(data.Paces, p.Pace), "pace", p.Pace, "Any pace", p, data.Paces)
-	writeFilterMenu(buf, "Focus", activeOptionLabel(data.Focuses, p.Focus), "focus", p.Focus, "Any focus", p, data.Focuses)
-
-	genreOpts := make([]optionItem, len(data.Genres))
-	for i, g := range data.Genres {
-		genreOpts[i] = optionItem{Value: g, Label: g}
-	}
-	writeFilterMenu(buf, "Genre", p.Genre, "genre", p.Genre, "Any genre", p, genreOpts)
 	writeContributorFilterMenu(buf, p)
+
+	// "Pick three" button: samples up to 3 matching TBR books without replacement pre-pagination.
+	buf.WriteString(`<a class="filter-toggle`)
+	nextPick := "1"
+	if p.PickThree == "1" {
+		buf.WriteString(` filter-toggle-active`)
+		nextPick = ""
+	}
+	buf.WriteString(`" href="`)
+	writeShelfHref(buf, p, "pick_three", nextPick, 0)
+	buf.WriteString(`">Pick three</a>`)
 
 	sortVal := p.Sort
 	if sortVal == "" && p.Series == "" {
@@ -797,6 +1186,7 @@ func writeShelfFilterBar(buf *bytes.Buffer, data *shelfPageData) {
 		sortLabel = "Series order"
 	}
 	writeFilterMenu(buf, "Sort", sortLabel, "sort", sortVal, "", p, data.Sorts)
+	writeFilterGuideMenu(buf)
 
 	if data.HasAnyFilters {
 		buf.WriteString(`<a class="btn btn-sm" href="/shelf">Clear</a>`)
@@ -805,6 +1195,103 @@ func writeShelfFilterBar(buf *bytes.Buffer, data *shelfPageData) {
 	writeShelfCount(buf, data)
 	buf.WriteString(`
   </div>`)
+	writeEraPresetChips(buf, data)
+	writeActiveFilterChips(buf, data)
+	buf.WriteString(`</div>`)
+}
+
+func writeActiveFilterChips(buf *bytes.Buffer, data *shelfPageData) {
+	p := data.Params
+	if p.Author == "" && p.Series == "" && p.Contributor == "" && p.Language == "" &&
+		p.MinPubYear == "" && p.MaxPubYear == "" && p.MinAudioHours == "" && p.MaxAudioHours == "" &&
+		p.FavoriteOnly == "" && p.DNFKind == "" && p.Abridged == "" && p.HasNotes == "" && p.HasQuote == "" &&
+		p.GenreExclude == "" && p.ProfileExclude == "" && p.ToneExclude == "" &&
+		p.Unclassified == "" && p.UnknownTone == "" && p.UnknownGenre == "" && p.UnknownKind == "" && p.PickThree == "" {
+		return
+	}
+	buf.WriteString(`<div class="filter-chips" aria-label="Active collection filters">`)
+	if p.Author != "" {
+		writeFilterChip(buf, p, "Author", p.Author, "author", "")
+	}
+	if p.Series != "" {
+		writeFilterChip(buf, p, "Series", p.Series, "series", "")
+	}
+	if p.Contributor != "" {
+		writeFilterChip(buf, p, "Contributor", p.Contributor, "contributor", "")
+	}
+	if p.Language != "" {
+		writeFilterChip(buf, p, "Language", p.Language, "language", "")
+	}
+	if p.MinPubYear != "" || p.MaxPubYear != "" {
+		pubLabel := ""
+		if ep, ok := findMatchingEraPreset(data.MinPubYear, data.MaxPubYear); ok {
+			pubLabel = ep.Label
+		} else {
+			minLabel := formatYearParam(p.MinPubYear)
+			maxLabel := formatYearParam(p.MaxPubYear)
+			switch {
+			case p.MinPubYear != "" && p.MaxPubYear != "":
+				pubLabel = minLabel + "–" + maxLabel
+			case p.MinPubYear != "":
+				pubLabel = minLabel + "+"
+			default:
+				pubLabel = "Pre-" + maxLabel
+			}
+		}
+		writeFilterChip(buf, p, "Published", pubLabel, "min_pub_year", "max_pub_year")
+	}
+	if p.MinAudioHours != "" || p.MaxAudioHours != "" {
+		audioLabel := ""
+		switch {
+		case p.MinAudioHours != "" && p.MaxAudioHours != "":
+			audioLabel = p.MinAudioHours + "–" + p.MaxAudioHours + "h"
+		case p.MinAudioHours != "":
+			audioLabel = p.MinAudioHours + "h+"
+		default:
+			audioLabel = "≤" + p.MaxAudioHours + "h"
+		}
+		writeFilterChip(buf, p, "Audio", audioLabel, "min_audio_hours", "max_audio_hours")
+	}
+	if p.GenreExclude != "" {
+		writeFilterChip(buf, p, "Exclude genre", p.GenreExclude, "genre_exclude", "")
+	}
+	if p.ProfileExclude != "" {
+		writeFilterChip(buf, p, "Exclude profile", strings.Join(profileFilterLabels(data.ProfileExclude), ", "), "profile_exclude", "")
+	}
+	if p.ToneExclude != "" {
+		writeFilterChip(buf, p, "Exclude tone", p.ToneExclude, "tone_exclude", "")
+	}
+	if p.Unclassified != "" {
+		writeFilterChip(buf, p, "Unclassified only", "", "unclassified", "")
+	}
+	if p.UnknownKind != "" {
+		writeFilterChip(buf, p, "Unknown kind", "", "unknown_kind", "")
+	}
+	if p.UnknownGenre != "" {
+		writeFilterChip(buf, p, "Unknown genre", "", "unknown_genre", "")
+	}
+	if p.UnknownTone != "" {
+		writeFilterChip(buf, p, "Unknown tone", "", "unknown_tone", "")
+	}
+	if p.PickThree != "" {
+		writeFilterChip(buf, p, "Pick three (TBR)", "", "pick_three", "")
+	}
+	if p.FavoriteOnly != "" {
+		writeFilterChip(buf, p, "Favorites", "", "favorite_only", "")
+	}
+	if p.DNFKind != "" {
+		writeFilterChip(buf, p, "DNF", activeOptionLabel(allDNFKindFilterOptions, p.DNFKind), "dnf_kind", "")
+	}
+	if p.Abridged != "" {
+		writeFilterChip(buf, p, "Edition", activeOptionLabel(allAbridgedFilterOptions, p.Abridged), "abridged", "")
+	}
+	if p.HasNotes != "" {
+		writeFilterChip(buf, p, "Has notes", "", "has_notes", "")
+	}
+	if p.HasQuote != "" {
+		writeFilterChip(buf, p, "Has quote", "", "has_quote", "")
+	}
+	buf.WriteString(`</div>`)
 }
 
 func writeShelfCount(buf *bytes.Buffer, data *shelfPageData) {
@@ -969,6 +1456,12 @@ func writeShelfResults(w http.ResponseWriter, buf *bytes.Buffer, data *shelfPage
 					writeUint(buf, uint64(card.UserBook.FavoriteRank))
 				}
 				buf.WriteString(`</span>`)
+			}
+			switch card.EffectiveProfile.Continuity() {
+			case model.AxisExtremeA:
+				buf.WriteString(`<span class="badge">Dip-in</span>`)
+			case model.AxisExtremeB:
+				buf.WriteString(`<span class="badge">Cumulative</span>`)
 			}
 			buf.WriteString(`</div>`)
 			if !data.IsTrash && card.HasProgress {

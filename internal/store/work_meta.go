@@ -1,6 +1,8 @@
 package store
 
 import (
+	"fmt"
+
 	"hashbooks/internal/model"
 )
 
@@ -62,6 +64,11 @@ func (s *Store) putClassification(record *classificationRecord, m mutation) erro
 	if err := c.Validate(); err != nil {
 		return invalid(err)
 	}
+	if m.mode != recovery && m.mode != publishing {
+		if s.materializedWorkEncodedSize(id, c.ReadingProfile, c.ToneMask, c.GenreThemes) > maxPayload {
+			return fmt.Errorf("%w: record exceeds %d bytes", ErrInvalid, maxPayload)
+		}
+	}
 	if err := s.commit(opClassification, record, m); err != nil || m.mode == staging {
 		return err
 	}
@@ -71,9 +78,9 @@ func (s *Store) putClassification(record *classificationRecord, m mutation) erro
 	meta.WorkID, meta.Classification = id, c
 	s.saveWorkMeta(meta)
 	slot := &s.works[id]
-	slot.moods, slot.genreThemes = c.Moods, c.GenreThemes
-	slot.setPace(c.Pace)
-	slot.setFocus(c.Focus)
+	slot.readingProfile = c.ReadingProfile
+	slot.toneMask = c.ToneMask
+	slot.genreThemes = c.GenreThemes
 	slot.setClassified(true)
 	s.catalogRev.Add(1)
 	s.applied(m)
@@ -88,7 +95,7 @@ func emptyClassification(c model.Classification) bool {
 	if len(c.Themes) != 0 || len(c.ContentWarnings) != 0 {
 		return false
 	}
-	return c.Moods == 0 && c.GenreThemes == 0 && c.Pace == 0 && c.Focus == 0 && c.Source == 0 &&
+	return c.ReadingProfile == 0 && c.ToneMask == 0 && c.GenreThemes == 0 && c.Source == 0 &&
 		c.TaxonomyVersion == 0 && c.Model == "" && c.PromptVersion == "" && c.ClassifiedAt == 0
 }
 

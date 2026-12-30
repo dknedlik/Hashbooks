@@ -226,7 +226,7 @@ func (c *Catalog) archiveWorkToHit(rec olarchive.WorkRecord, edNum uint32, isbn 
 		}
 	}
 	if workKey != "" {
-		if local, ok := c.st.FindWorkByKey(workKey); ok {
+		if local, ok := c.lookupWorkByKeyOrAlias(workKey); ok {
 			if len(local.Authors) == 0 && len(rec.Authors) > 0 {
 				local.Authors = cleanStrings(rec.Authors)
 			}
@@ -305,7 +305,11 @@ func (c *Catalog) archiveLookupBook(workKey, editionKey, isbn string) (SearchHit
 	}
 	resolvedWorkKey := archiveWorkKey(rec.OLWorkNum)
 	if workKey != "" && resolvedWorkKey != "" && workKey != resolvedWorkKey {
-		return SearchHit{}, model.WorkMeta{}, false, store.ErrConflict
+		id1, ok1 := c.resolveWorkIDByKeyOrAlias(workKey)
+		id2, ok2 := c.resolveWorkIDByKeyOrAlias(resolvedWorkKey)
+		if !ok1 || !ok2 || id1 != id2 {
+			return SearchHit{}, model.WorkMeta{}, false, store.ErrConflict
+		}
 	}
 	if edNum != 0 {
 		edRec, ok := pickArchiveEdition(rec, edNum, "")
@@ -379,6 +383,92 @@ func (c *Catalog) mergeWorkMeta(workID uint32, meta model.WorkMeta) (model.WorkM
 	return merged, nil
 }
 
+func primaryOLWorkKey(work model.Work) string {
+	if key := model.NormalizeOLWorkKey(work.Key); key != "" {
+		return key
+	}
+	for _, alias := range work.MergedOLKeys {
+		if key := model.NormalizeOLWorkKey(alias); key != "" {
+			return key
+		}
+	}
+	return ""
+}
+
+func archiveRecordHasUsableEdition(rec olarchive.WorkRecord) bool {
+	for _, raw := range rec.Editions {
+		if raw.OLEditionNum != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func archiveRecordCoverID(rec olarchive.WorkRecord) uint32 {
+	if rec.CoverID != 0 {
+		return rec.CoverID
+	}
+	for _, ed := range rec.Editions {
+		if ed.CoverID != 0 {
+			return ed.CoverID
+		}
+	}
+	return 0
+}
+
+func archiveRecordHasCover(rec olarchive.WorkRecord) bool {
+	return archiveRecordCoverID(rec) != 0
+}
+
+func (c *Catalog) archiveLookupWorkForModel(work model.Work) (olarchive.WorkRecord, bool, error) {
+	return c.archiveLookupWorkMatch(work, nil)
+}
+
+func (c *Catalog) archiveLookupWorkMatch(work model.Work, usable func(olarchive.WorkRecord) bool) (olarchive.WorkRecord, bool, error) {
+	if c.opts.OLArchive == nil {
+		return olarchive.WorkRecord{}, false, nil
+	}
+	seen := make(map[uint32]bool, 1+len(work.MergedOLKeys))
+	var (
+		fallback    olarchive.WorkRecord
+		hasFallback bool
+	)
+	check := func(raw string) (olarchive.WorkRecord, bool, error) {
+		workKey := model.NormalizeOLWorkKey(raw)
+		if workKey == "" {
+			return olarchive.WorkRecord{}, false, nil
+		}
+		workNum, ok := olarchive.ParseOLWorkNum(workKey)
+		if !ok || seen[workNum] {
+			return olarchive.WorkRecord{}, false, nil
+		}
+		seen[workNum] = true
+		rec, found, err := c.opts.OLArchive.LookupWork(workNum)
+		if err != nil || !found {
+			return olarchive.WorkRecord{}, false, err
+		}
+		if usable == nil || usable(rec) {
+			return rec, true, nil
+		}
+		if !hasFallback {
+			fallback, hasFallback = rec, true
+		}
+		return olarchive.WorkRecord{}, false, nil
+	}
+	if rec, found, err := check(work.Key); err != nil || found {
+		return rec, found, err
+	}
+	for _, alias := range work.MergedOLKeys {
+		if rec, found, err := check(alias); err != nil || found {
+			return rec, found, err
+		}
+	}
+	if hasFallback {
+		return fallback, true, nil
+	}
+	return olarchive.WorkRecord{}, false, nil
+}
+
 // OverlayWorkMeta returns existing filled with any missing display metadata
 // (subtitle, description, subjects, series) read from the local L2 archive
 // without mutating L1 store state or writing to the WAL.
@@ -390,15 +480,7 @@ func (c *Catalog) OverlayWorkMeta(work model.Work, existing model.WorkMeta) mode
 		len(existing.Subjects) > 0 && existing.SeriesName != "" && existing.SeriesPosition != "" {
 		return existing
 	}
-	workKey := model.NormalizeOLWorkKey(work.Key)
-	if workKey == "" {
-		return existing
-	}
-	workNum, ok := olarchive.ParseOLWorkNum(workKey)
-	if !ok {
-		return existing
-	}
-	rec, found, err := c.opts.OLArchive.LookupWork(workNum)
+	rec, found, err := c.archiveLookupWorkForModel(work)
 	if err != nil || !found {
 		return existing
 	}
@@ -436,29 +518,27 @@ func (c *Catalog) EnsureWorkMeta(ctx context.Context, workID uint32) (model.Work
 	if haveMeta && meta.Description != "" && len(meta.Subjects) > 0 && len(work.Authors) > 0 {
 		return meta, nil
 	}
+	if c.opts.OLArchive != nil {
+		rec, found, err := c.archiveLookupWorkForModel(work)
+		if err != nil {
+			return meta, err
+		}
+		if found {
+			l2Meta := archiveMetaFromWork(rec)
+			l2Authors := cleanStrings(rec.Authors)
+			c.writeMu.Lock()
+			defer c.writeMu.Unlock()
+			if len(l2Authors) > 0 {
+				if _, err := c.backfillWorkAuthorsLocked(workID, l2Authors); err != nil {
+					return meta, err
+				}
+			}
+			return c.mergeWorkMeta(workID, l2Meta)
+		}
+	}
 	workKey := model.NormalizeOLWorkKey(work.Key)
 	if workKey == "" {
 		return meta, nil
-	}
-	if c.opts.OLArchive != nil {
-		if workNum, ok := olarchive.ParseOLWorkNum(workKey); ok {
-			rec, found, err := c.opts.OLArchive.LookupWork(workNum)
-			if err != nil {
-				return meta, err
-			}
-			if found {
-				l2Meta := archiveMetaFromWork(rec)
-				l2Authors := cleanStrings(rec.Authors)
-				c.writeMu.Lock()
-				defer c.writeMu.Unlock()
-				if len(l2Authors) > 0 {
-					if _, err := c.backfillWorkAuthorsLocked(workID, l2Authors); err != nil {
-						return meta, err
-					}
-				}
-				return c.mergeWorkMeta(workID, l2Meta)
-			}
-		}
 	}
 	if c.opts.DisableRemote {
 		return meta, nil

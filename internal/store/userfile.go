@@ -2,6 +2,7 @@ package store
 
 import (
 	"bufio"
+	"bytes"
 	"cmp"
 	"encoding/binary"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"hash/crc32"
 	"io"
 	"math"
+	"math/bits"
 	"os"
 	"path/filepath"
 	"slices"
@@ -222,6 +224,8 @@ func userFileSection(op byte) uint8 {
 		return 9
 	case opImportRow:
 		return 10
+	case opReadThroughTranslator:
+		return 11
 	default:
 		return 0
 	}
@@ -401,7 +405,7 @@ func encodeUserGenStream(dst io.Writer, userID uint32, gen uint64, includedLSN u
 			t := lib.bookText[id]
 			uid := userID
 			w.beginRecord()
-			w.c.fields(&uid, &t.UserBookID, &t.ReviewText, &t.PrivateNotes, &t.ContentWarningNote)
+			w.c.fields(&uid, &t.UserBookID, &t.ReviewText, &t.PrivateNotes, &t.ContentWarningNote, &t.Translator)
 			w.finishRecord(opUserBookText)
 		}
 	}
@@ -473,11 +477,7 @@ func encodeUserGenStream(dst io.Writer, userID uint32, gen uint64, includedLSN u
 				sh := &lib.smartShelves[idx]
 				uid := userID
 				w.beginRecord()
-				w.c.fields(&uid, &sh.ID, &sh.Name, &sh.HasStatus, (*uint8)(&sh.Status), &sh.ShelfSlot,
-					(*uint8)(&sh.Format), &sh.YearFinished, (*uint64)(&sh.Mood), (*uint8)(&sh.Pace), (*uint8)(&sh.Focus),
-					(*uint64)(&sh.GenreTheme), (*uint8)(&sh.MinRating), (*uint8)(&sh.MaxRating), &sh.OwnedOnly,
-					&sh.MinPages, &sh.MaxPages, &sh.MinPubYear, &sh.MaxPubYear, &sh.Author, &sh.Series, &sh.Query, &sh.Sort,
-					&sh.FavoriteOnly, &sh.Contributor, (*uint8)(&sh.DNFKind), (*uint8)(&sh.Abridged), &sh.HasNotes, &sh.HasQuote)
+				w.c.smartShelf(&uid, sh, false)
 				w.finishRecord(opSmartShelf)
 			}
 		} else {
@@ -498,7 +498,7 @@ func encodeUserGenStream(dst io.Writer, userID uint32, gen uint64, includedLSN u
 		prevID = j.ID
 		w.beginRecord()
 		w.c.fields(&j.ID, &j.UserID, (*uint8)(&j.Source), (*uint8)(&j.Status), &j.TotalRows, &j.MatchedRows,
-			&j.NeedsReviewRows, &j.SkippedRows, &j.ErrorText, &j.CreatedAt, &j.CompletedAt)
+			&j.NeedsReviewRows, &j.SkippedRows, &j.ErrorText, &j.CreatedAt, &j.CompletedAt, &j.SkippedLegacyCols)
 		w.finishRecord(opImportJob)
 	}
 
@@ -521,6 +521,25 @@ func encodeUserGenStream(dst io.Writer, userID uint32, gen uint64, includedLSN u
 					&r.RawFormat, &r.RawStatus, &r.RawJSON, &r.ResolvedWorkID, &r.ResolvedEditionID)
 				w.finishRecord(opImportRow)
 			}
+		}
+	}
+
+	// 11. opReadThroughTranslator (strictly ascending ReadThroughID)
+	if len(lib.readTranslators) > 0 && w.err == nil {
+		keys = sortedMapKeys(lib.readTranslators, keys)
+		for _, id := range keys {
+			if w.err != nil {
+				break
+			}
+			txt := lib.readTranslators[id]
+			if strings.TrimSpace(txt) == "" || len(txt) > model.MaxTranslatorBytes {
+				return userGenDesc{}, fmt.Errorf("%w: invalid read translator for read %d", ErrCorrupt, id)
+			}
+			uid := userID
+			rid := id
+			w.beginRecord()
+			w.c.fields(&uid, &rid, &txt)
+			w.finishRecord(opReadThroughTranslator)
 		}
 	}
 
@@ -836,21 +855,21 @@ func verifyUserGenFileStructural(path string, expected userGenDesc) error {
 func pzu1KnownTagLimit(op byte) int {
 	switch op {
 	case opBook:
-		return 21
+		return 25
 	case opRead:
 		return 13
 	case opLog:
 		return 5
 	case opUserBookText:
-		return 5
-	case opReadThroughReason, opUserShelf:
+		return 6
+	case opReadThroughReason, opReadThroughTranslator, opUserShelf:
 		return 3
 	case opProgressNote:
 		return 6
 	case opSmartShelf:
-		return 29
+		return 40
 	case opImportJob:
-		return 11
+		return 12
 	case opImportRow:
 		return 12
 	default:
@@ -869,9 +888,14 @@ func validatePZU1RecordStructural(op byte, src []byte, smartShelfNext uint32, la
 		return false
 	}
 	var (
-		seen      uint64
-		smartID   uint32
-		jobStatus model.ImportJobStatus
+		seen              uint64
+		smartID           uint32
+		jobStatus         model.ImportJobStatus
+		profileMask       uint8
+		profileOverride   model.ReadingProfile
+		toneOverridden    bool
+		toneOverride      model.ToneMask
+		hasTranslatorText bool
 	)
 	for len(src) != 0 {
 		tag := int(src[0])
@@ -907,6 +931,29 @@ func validatePZU1RecordStructural(op byte, src []byte, smartShelfNext uint32, la
 				if n <= 0 || n != len(value) || num > uint64(model.MaxPinnedFavorites) {
 					return false
 				}
+			case 22: // ProfileOverrideMask (uint8 <= 0x0f)
+				num, n := binary.Uvarint(value)
+				if n <= 0 || n != len(value) || num > uint64(model.ProfileOverrideAllMask) {
+					return false
+				}
+				profileMask = uint8(num)
+			case 23: // ProfileOverride (uint8)
+				num, n := binary.Uvarint(value)
+				if n <= 0 || n != len(value) || num > 0xff {
+					return false
+				}
+				profileOverride = model.ReadingProfile(num)
+			case 24: // ToneOverridden (bool)
+				if len(value) != 1 || value[0] > 1 {
+					return false
+				}
+				toneOverridden = value[0] != 0
+			case 25: // ToneOverride (uint8 <= 0x1f, <= 2 bits)
+				num, n := binary.Uvarint(value)
+				if n <= 0 || n != len(value) || num > uint64(model.AllTonesMask) || bits.OnesCount8(uint8(num)) > 2 {
+					return false
+				}
+				toneOverride = model.ToneMask(num)
 			}
 		case opRead:
 			switch tag {
@@ -920,6 +967,17 @@ func validatePZU1RecordStructural(op byte, src []byte, smartShelfNext uint32, la
 				if n <= 0 || n != len(value) || num > 20 {
 					return false
 				}
+			}
+		case opUserBookText:
+			if tag == 6 && len(value) > model.MaxTranslatorBytes {
+				return false
+			}
+		case opReadThroughTranslator:
+			if tag == 3 {
+				if len(value) > model.MaxTranslatorBytes || len(bytes.TrimSpace(value)) == 0 {
+					return false
+				}
+				hasTranslatorText = true
 			}
 		case opProgressNote:
 			switch tag {
@@ -955,23 +1013,71 @@ func validatePZU1RecordStructural(op byte, src []byte, smartShelfNext uint32, la
 				if n <= 0 || n != len(value) || num > uint64(model.DNFSoft) {
 					return false
 				}
-			case 27: // Abridged (uint8 <= AbridgedYes)
+			case 30, 31: // GenreThemeInclude, GenreThemeExclude (uint32 <= 0x07ffffff)
 				num, n := binary.Uvarint(value)
-				if n <= 0 || n != len(value) || num > uint64(model.AbridgedYes) {
+				if n <= 0 || n != len(value) || num > uint64(model.AllGenreThemesMask) {
+					return false
+				}
+			case 32: // ProfileInclude (uint16 <= 0x0fff)
+				num, n := binary.Uvarint(value)
+				if n <= 0 || n != len(value) || num > uint64(model.ProfileFilterAllMask) {
+					return false
+				}
+			case 33: // ProfileExclude (uint16 <= 0x0fff, unknown bits 0x0249 == 0)
+				num, n := binary.Uvarint(value)
+				if n <= 0 || n != len(value) || num > uint64(model.ProfileFilterAllMask) || num&uint64(model.ProfileExcludeUnknownBits) != 0 {
+					return false
+				}
+			case 34, 35: // ToneInclude, ToneExclude (uint8 <= 0x1f)
+				num, n := binary.Uvarint(value)
+				if n <= 0 || n != len(value) || num > uint64(model.AllTonesMask) {
+					return false
+				}
+			case 36: // TaxonomyFlags (uint8 <= 0x0f)
+				num, n := binary.Uvarint(value)
+				if n <= 0 || n != len(value) || num > uint64(model.TaxonomyFlagsAllMask) {
+					return false
+				}
+			case 37: // AbridgedFilter (uint8 <= AbridgedFilterUnknown)
+				num, n := binary.Uvarint(value)
+				if n <= 0 || n != len(value) || num > uint64(model.AbridgedFilterUnknown) {
+					return false
+				}
+			case 38: // Language (string <= 32 bytes)
+				if len(value) > 32 {
+					return false
+				}
+			case 39, 40: // MinAudioSeconds, MaxAudioSeconds (uint32)
+				num, n := binary.Uvarint(value)
+				if n <= 0 || n != len(value) || num > math.MaxUint32 {
 					return false
 				}
 			}
 		case opImportJob:
-			if tag == 4 {
+			switch tag {
+			case 4:
 				num, n := binary.Uvarint(value)
 				if n <= 0 || n != len(value) || num > uint64(model.ImportFailed) {
 					return false
 				}
 				jobStatus = model.ImportJobStatus(num)
+			case 12: // SkippedLegacyCols (uint8 <= 0x7f)
+				num, n := binary.Uvarint(value)
+				if n <= 0 || n != len(value) || num > uint64(model.SkipColAllMask) {
+					return false
+				}
 			}
 		}
 	}
 	switch op {
+	case opBook:
+		if !model.ValidProfileOverride(profileMask, profileOverride) || (!toneOverridden && toneOverride != 0) {
+			return false
+		}
+	case opReadThroughTranslator:
+		if !hasTranslatorText {
+			return false
+		}
 	case opSmartShelf:
 		if smartID == 0 || smartID <= *lastSmartID || smartID > smartShelfNext {
 			return false
@@ -1199,6 +1305,7 @@ func decodeUserGenReader(
 		lastRowJobID         uint32
 		lastRowIndex         uint32
 		hasRow               bool
+		lastTranslatorID     uint32
 	)
 
 	for limited.N != 0 {
@@ -1306,8 +1413,8 @@ func decodeUserGenReader(
 		case opUserBookText:
 			var uid uint32
 			var t model.UserBookText
-			c.fieldsUnique(&uid, &t.UserBookID, &t.ReviewText, &t.PrivateNotes, &t.ContentWarningNote)
-			if c.bad || len(c.src) != 0 || uid != userID || t.UserBookID == 0 || t.UserBookID <= lastBookTextID || !hasBookText(t) {
+			c.fieldsUnique(&uid, &t.UserBookID, &t.ReviewText, &t.PrivateNotes, &t.ContentWarningNote, &t.Translator)
+			if c.bad || len(c.src) != 0 || uid != userID || t.UserBookID == 0 || t.UserBookID <= lastBookTextID || !hasBookText(t) || t.Validate() != nil {
 				return nil, userGenDesc{}, fmt.Errorf("%w: PZU1 invalid book text", ErrCorrupt)
 			}
 			if _, found := lib.bookIndex(t.UserBookID); !found {
@@ -1378,11 +1485,7 @@ func decodeUserGenReader(
 		case opSmartShelf:
 			var uid uint32
 			var sh model.SmartShelf
-			c.fieldsUnique(&uid, &sh.ID, &sh.Name, &sh.HasStatus, (*uint8)(&sh.Status), &sh.ShelfSlot,
-				(*uint8)(&sh.Format), &sh.YearFinished, (*uint64)(&sh.Mood), (*uint8)(&sh.Pace), (*uint8)(&sh.Focus),
-				(*uint64)(&sh.GenreTheme), (*uint8)(&sh.MinRating), (*uint8)(&sh.MaxRating), &sh.OwnedOnly,
-				&sh.MinPages, &sh.MaxPages, &sh.MinPubYear, &sh.MaxPubYear, &sh.Author, &sh.Series, &sh.Query, &sh.Sort,
-				&sh.FavoriteOnly, &sh.Contributor, (*uint8)(&sh.DNFKind), (*uint8)(&sh.Abridged), &sh.HasNotes, &sh.HasQuote)
+			c.smartShelf(&uid, &sh, true)
 			if c.bad || len(c.src) != 0 || uid != userID || sh.ID == 0 || sh.ID <= lastSmartID || sh.ID > smartShelfNext {
 				return nil, userGenDesc{}, fmt.Errorf("%w: PZU1 invalid smart shelf", ErrCorrupt)
 			}
@@ -1407,7 +1510,7 @@ func decodeUserGenReader(
 			}
 			var j model.ImportJob
 			c.fieldsUnique(&j.ID, &j.UserID, (*uint8)(&j.Source), (*uint8)(&j.Status), &j.TotalRows, &j.MatchedRows,
-				&j.NeedsReviewRows, &j.SkippedRows, &j.ErrorText, &j.CreatedAt, &j.CompletedAt)
+				&j.NeedsReviewRows, &j.SkippedRows, &j.ErrorText, &j.CreatedAt, &j.CompletedAt, &j.SkippedLegacyCols)
 			if c.bad || len(c.src) != 0 || j.UserID != userID || j.ID == 0 || j.ID <= lastJobID || ((enforceBounds || maxJobID != 0) && j.ID > maxJobID) {
 				return nil, userGenDesc{}, fmt.Errorf("%w: PZU1 invalid import job", ErrCorrupt)
 			}
@@ -1454,6 +1557,22 @@ func decodeUserGenReader(
 			lastRowJobID = row.JobID
 			lastRowIndex = row.RowIndex
 			hasRow = true
+
+		case opReadThroughTranslator:
+			var uid, id uint32
+			var text string
+			c.fieldsUnique(&uid, &id, &text)
+			if c.bad || len(c.src) != 0 || uid != userID || id == 0 || id <= lastTranslatorID || strings.TrimSpace(text) == "" || len(text) > model.MaxTranslatorBytes {
+				return nil, userGenDesc{}, fmt.Errorf("%w: PZU1 invalid read translator", ErrCorrupt)
+			}
+			if _, found := lib.readIndex(id); !found {
+				return nil, userGenDesc{}, fmt.Errorf("%w: PZU1 orphan read translator %d", ErrCorrupt, id)
+			}
+			if lib.readTranslators == nil {
+				lib.readTranslators = make(map[uint32]string)
+			}
+			lib.readTranslators[id] = text
+			lastTranslatorID = id
 
 		default:
 			return nil, userGenDesc{}, fmt.Errorf("%w: PZU1 unexpected op %d", ErrCorrupt, op)

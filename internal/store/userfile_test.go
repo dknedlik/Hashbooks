@@ -34,11 +34,10 @@ func buildRichUserLibrary(userID uint32) *userLibrary {
 
 	b1 := model.UserBook{
 		ID: 7, UserID: userID, WorkID: 101, EditionID: 201, Status: model.StatusReading, Rating: 16,
-		MoodsOverridden: true, MoodOverrides: model.MoodTense | model.MoodDark,
-		PaceOverridden: true, PaceOverride: model.PaceFast,
-		FocusOverridden: true, FocusOverride: model.FocusPlot,
+		ProfileOverrideMask: model.ProfileOverrideDemand | model.ProfileOverridePace,
+		ProfileOverride:     model.DemandDemanding | model.PacePropulsive,
+		ToneOverridden:      true, ToneOverride: model.ToneTense | model.ToneAtmospheric,
 		Shelves: (1 << 0) | (1 << 63), OwnedFormats: model.OwnPaperback | model.OwnEbook,
-		CharTraits:        model.CharTraits(0).Set(model.TraitFlawed, model.TriYes),
 		ReviewHasSpoilers: true, AddedAt: 1700000001, UpdatedAt: 1700000100,
 	}
 	b2 := model.UserBook{
@@ -81,8 +80,8 @@ func buildRichUserLibrary(userID uint32) *userLibrary {
 	lib.shelves[63] = model.UserShelf{Slot: 63, Name: "翻訳"}
 
 	lib.smartShelves = []model.SmartShelf{
-		{ID: 2, Name: "Owned Fast", HasStatus: true, Status: model.StatusReading, ShelfSlot: 0, OwnedOnly: true, Pace: model.PaceFast, Sort: "rating_desc"},
-		{ID: 5, Name: "Long Classics", ShelfSlot: -1, MinPages: 500, GenreTheme: model.GenreClassics, Query: "monte cristo"},
+		{ID: 2, Name: "Owned Fast", HasStatus: true, Status: model.StatusReading, ShelfSlot: 0, OwnedOnly: true, ProfileInclude: model.ProfileFilterPacePropulsive, Sort: "rating_desc"},
+		{ID: 5, Name: "Long Classics", ShelfSlot: -1, MinPages: 500, GenreThemeInclude: uint32(model.GenreFiction | model.GenreHistorical), Query: "monte cristo"},
 	}
 
 	lib.jobs = []model.ImportJob{
@@ -824,10 +823,10 @@ func FuzzUserLibraryFileLoad(f *testing.F) {
 	check(f, writeUserGenFile(seedDir, 7, 4, 100, largeLib, true))
 	largeData := capture(os.ReadFile(userGenPath(seedDir, 7, 4))).must(f)
 
-	// Real Store -> deleted manual/smart shelves (tombstone gaps) + BCE work + active imports -> Compact().
+	// Real Store -> deleted manual/smart shelves (tombstone gaps) + BC work + active imports -> Compact().
 	realDir := f.TempDir()
 	rs := capture(Open(realDir, Options{DisableSync: true})).must(f)
-	rw := capture(rs.PutWork(model.Work{Title: "Odyssey", Year: -720, Moods: model.MoodAdventurous, Pace: model.PaceSlow, Focus: model.FocusCharacter})).must(f)
+	rw := capture(rs.PutWork(model.Work{Title: "Odyssey", Year: -720, ReadingProfile: model.DemandDemanding | model.PaceUnhurried, ToneMask: model.ToneAtmospheric})).must(f)
 	ru := capture(rs.CreateUser(model.User{Key: "fuzz-u", Handle: "fuzzu"})).must(f)
 	rb := capture(rs.PutUserBook(ru.ID, model.UserBook{WorkID: rw.ID, Status: model.StatusReading, Rating: 19, Shelves: 1 << 2, AddedAt: -10, UpdatedAt: 10})).must(f)
 	rr := capture(rs.PutReadThrough(ru.ID, model.ReadThrough{UserBookID: rb.ID, WorkID: rw.ID, Outcome: model.OutcomeDNF, StartedDate: 20240101, EndedDate: 20240102, DNFPercent: 15, DNFPages: 50})).must(f)

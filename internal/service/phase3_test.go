@@ -528,12 +528,12 @@ func TestPhase3ListBooksAndSmartShelfNewFilters(t *testing.T) {
 		t.Fatalf("DNFHard = %v, want [%d]", got, wHardDNF)
 	}
 
-	// 4. Abridged.
-	if got := workIDsOf(check(f.s.ListBooks(uid, service.BooksFilter{ShelfSlot: -1, Abridged: model.AbridgedUnabridged}))(t)); !slices.Equal(got, []uint32{wTrans}) {
-		t.Fatalf("AbridgedUnabridged = %v, want [%d]", got, wTrans)
+	// 4. AbridgedFilter.
+	if got := workIDsOf(check(f.s.ListBooks(uid, service.BooksFilter{ShelfSlot: -1, AbridgedFilter: model.AbridgedFilterUnabridged}))(t)); !slices.Equal(got, []uint32{wTrans}) {
+		t.Fatalf("AbridgedFilterUnabridged = %v, want [%d]", got, wTrans)
 	}
-	if got := workIDsOf(check(f.s.ListBooks(uid, service.BooksFilter{ShelfSlot: -1, Abridged: model.AbridgedYes}))(t)); !slices.Equal(got, []uint32{wAudio}) {
-		t.Fatalf("AbridgedYes = %v, want [%d]", got, wAudio)
+	if got := workIDsOf(check(f.s.ListBooks(uid, service.BooksFilter{ShelfSlot: -1, AbridgedFilter: model.AbridgedFilterAbridged}))(t)); !slices.Equal(got, []uint32{wAudio}) {
+		t.Fatalf("AbridgedFilterAbridged = %v, want [%d]", got, wAudio)
 	}
 
 	// 5. HasNotes (Thought or Quote ProgressNotes; excludes wPlain which has only ReviewText/PrivateNotes).
@@ -550,24 +550,24 @@ func TestPhase3ListBooksAndSmartShelfNewFilters(t *testing.T) {
 	// Validation rejections on ListBooks for invalid new filters.
 	_, err = f.s.ListBooks(uid, service.BooksFilter{ShelfSlot: -1, DNFKind: model.DNFKind(9)})
 	wantErr(t, err, service.ErrInvalid)
-	_, err = f.s.ListBooks(uid, service.BooksFilter{ShelfSlot: -1, Abridged: model.AbridgedState(9)})
+	_, err = f.s.ListBooks(uid, service.BooksFilter{ShelfSlot: -1, AbridgedFilter: model.AbridgedFilter(9)})
 	wantErr(t, err, service.ErrInvalid)
 	_, err = f.s.ListBooks(uid, service.BooksFilter{ShelfSlot: -1, Contributor: strings.Repeat("a", 129)})
 	wantErr(t, err, service.ErrInvalid)
 
 	// SaveSmartShelf with all 6 new fields + SmartShelfFilter + ExportJSON verification.
 	saved := check(f.s.SaveSmartShelf(uid, model.SmartShelf{
-		Name:         "Translated Favorite Quotes",
-		ShelfSlot:    -1,
-		FavoriteOnly: true,
-		Contributor:  "  Antonia   Lloyd-Jones ",
-		Abridged:     model.AbridgedUnabridged,
-		HasNotes:     true,
-		HasQuote:     true,
-		Sort:         "title_desc",
+		Name:           "Translated Favorite Quotes",
+		ShelfSlot:      -1,
+		FavoriteOnly:   true,
+		Contributor:    "  Antonia   Lloyd-Jones ",
+		AbridgedFilter: model.AbridgedFilterUnabridged,
+		HasNotes:       true,
+		HasQuote:       true,
+		Sort:           "title_desc",
 	}))(t)
 	if saved.Contributor != "Antonia Lloyd-Jones" || !saved.FavoriteOnly || !saved.HasNotes || !saved.HasQuote ||
-		saved.Abridged != model.AbridgedUnabridged || saved.Sort != "title_desc" {
+		saved.AbridgedFilter != model.AbridgedFilterUnabridged || saved.Sort != "title_desc" {
 		t.Fatalf("saved SmartShelf = %+v", saved)
 	}
 	if got := workIDsOf(check(f.s.ListBooks(uid, service.SmartShelfFilter(saved)))(t)); !slices.Equal(got, []uint32{wTrans}) {
@@ -595,7 +595,7 @@ func TestPhase3ListBooksAndSmartShelfNewFilters(t *testing.T) {
 		t.Fatalf("exported smart_shelves len = %d, want 2", len(exported.SmartShelves))
 	}
 	if !exported.SmartShelves[0].FavoriteOnly || exported.SmartShelves[0].Contributor != "Antonia Lloyd-Jones" ||
-		exported.SmartShelves[0].Abridged != model.AbridgedUnabridged || !exported.SmartShelves[0].HasNotes ||
+		exported.SmartShelves[0].AbridgedFilter != model.AbridgedFilterUnabridged || !exported.SmartShelves[0].HasNotes ||
 		!exported.SmartShelves[0].HasQuote || exported.SmartShelves[1].DNFKind != model.DNFSoft {
 		t.Fatalf("exported smart_shelves missing Phase 3 fields: %+v", exported.SmartShelves)
 	}
@@ -606,7 +606,7 @@ func TestPhase3ListBooksAndSmartShelfNewSorts(t *testing.T) {
 	uid := f.alice.ID
 
 	// Build 5 works with diverse titles (incl. non-ASCII), ratings (incl. unrated 0),
-	// pages (edition override, median fallback, unknown 0), and pub years (BCE, MinInt16, CE, unknown 0).
+	// pages (edition override, median fallback, unknown 0), and pub years (BC, MinInt16, AD, unknown 0).
 	wAncient := check(f.st.PutWork(model.Work{
 		Key: "s-ancient", Title: "Alpha Iliad", Authors: []string{"Homer"},
 		Year: -800, MedianPages: 500,
@@ -615,8 +615,8 @@ func TestPhase3ListBooksAndSmartShelfNewSorts(t *testing.T) {
 		WorkID: wAncient, Title: "Iliad Pocket", Format: model.FormatPaperback, PageCount: 150,
 	}))(t).ID // Edition.PageCount (150) overrides Work.MedianPages (500)!
 
-	wBCE := check(f.st.PutWork(model.Work{
-		Key: "s-bce", Title: "Éclair History", Authors: []string{"Plutarch"},
+	wBC := check(f.st.PutWork(model.Work{
+		Key: "s-bc", Title: "Éclair History", Authors: []string{"Plutarch"},
 		Year: -44, MedianPages: 320,
 	}))(t).ID // No edition -> uses Work.MedianPages (320).
 
@@ -625,7 +625,7 @@ func TestPhase3ListBooksAndSmartShelfNewSorts(t *testing.T) {
 		Year: 1965, MedianPages: 688,
 	}))(t).ID
 
-	wExtremeBCE := check(f.st.PutWork(model.Work{
+	wExtremeBC := check(f.st.PutWork(model.Work{
 		Key: "s-extreme", Title: "Zeta Prehistory", Authors: []string{"Unknown"},
 		Year: math.MinInt16, MedianPages: 0,
 	}))(t).ID // Pages = 0 (unknown), Year = -32768 (MinInt16 edge case!).
@@ -636,14 +636,14 @@ func TestPhase3ListBooksAndSmartShelfNewSorts(t *testing.T) {
 	}))(t).ID // Pages = 0 (unknown), Year = 0 (unknown), Rating = 0 (unrated).
 
 	_ = check(f.s.AddBook(uid, service.AddBookInput{WorkID: wAncient, EditionID: edAncient, Status: model.StatusFinished}))(t)
-	_ = check(f.s.AddBook(uid, service.AddBookInput{WorkID: wBCE, Status: model.StatusFinished}))(t)
+	_ = check(f.s.AddBook(uid, service.AddBookInput{WorkID: wBC, Status: model.StatusFinished}))(t)
 	_ = check(f.s.AddBook(uid, service.AddBookInput{WorkID: wModern, Status: model.StatusFinished}))(t)
-	_ = check(f.s.AddBook(uid, service.AddBookInput{WorkID: wExtremeBCE, Status: model.StatusFinished}))(t)
+	_ = check(f.s.AddBook(uid, service.AddBookInput{WorkID: wExtremeBC, Status: model.StatusFinished}))(t)
 	_ = check(f.s.AddBook(uid, service.AddBookInput{WorkID: wUnknown, Status: model.StatusFinished}))(t)
 
-	// Ratings: wAncient=12 (3.0), wBCE=4 (1.0), wModern=20 (5.0), wExtremeBCE=0 (unrated), wUnknown=0 (unrated).
+	// Ratings: wAncient=12 (3.0), wBC=4 (1.0), wModern=20 (5.0), wExtremeBC=0 (unrated), wUnknown=0 (unrated).
 	_ = check(f.s.PatchRateReviewAndOverrides(uid, wAncient, service.PatchBookInput{Rating: ratingPtr(12)}))(t)
-	_ = check(f.s.PatchRateReviewAndOverrides(uid, wBCE, service.PatchBookInput{Rating: ratingPtr(4)}))(t)
+	_ = check(f.s.PatchRateReviewAndOverrides(uid, wBC, service.PatchBookInput{Rating: ratingPtr(4)}))(t)
 	_ = check(f.s.PatchRateReviewAndOverrides(uid, wModern, service.PatchBookInput{Rating: ratingPtr(20)}))(t)
 
 	idsForSort := func(sort string) []uint32 {
@@ -658,46 +658,47 @@ func TestPhase3ListBooksAndSmartShelfNewSorts(t *testing.T) {
 
 	// 1. title_desc (reverse alphabetical: "éclair..." > "zeta..." > "middle..." > "dune" > "alpha...").
 	// Note: UTF-8 byte order places 'é' (0xC3 0xA9) > 'z' (0x7A).
-	wantTitleDesc := []uint32{wBCE, wExtremeBCE, wUnknown, wModern, wAncient}
+	wantTitleDesc := []uint32{wBC, wExtremeBC, wUnknown, wModern, wAncient}
 	if got := idsForSort("title_desc"); !slices.Equal(got, wantTitleDesc) {
 		t.Fatalf("title_desc = %v, want %v", got, wantTitleDesc)
 	}
 
-	// 2. rating_asc: 1.0 (wBCE) < 3.0 (wAncient) < 5.0 (wModern), then unrated 0 LAST (wExtremeBCE, wUnknown by bookID).
-	wantRatingAsc := []uint32{wBCE, wAncient, wModern, wExtremeBCE, wUnknown}
+	// 2. rating_asc: 1.0 (wBC) < 3.0 (wAncient) < 5.0 (wModern), then unrated 0 LAST (wExtremeBC, wUnknown by bookID).
+	wantRatingAsc := []uint32{wBC, wAncient, wModern, wExtremeBC, wUnknown}
 	if got := idsForSort("rating_asc"); !slices.Equal(got, wantRatingAsc) {
 		t.Fatalf("rating_asc = %v, want %v", got, wantRatingAsc)
 	}
 
-	// 3. pages_asc: 150 (wAncient edition override) < 320 (wBCE median) < 688 (wModern), then unknown 0 LAST!
-	wantPagesAsc := []uint32{wAncient, wBCE, wModern, wExtremeBCE, wUnknown}
+	// 3. pages_asc: 150 (wAncient edition override) < 320 (wBC median) < 688 (wModern), then unknown 0 LAST!
+	wantPagesAsc := []uint32{wAncient, wBC, wModern, wExtremeBC, wUnknown}
 	if got := idsForSort("pages_asc"); !slices.Equal(got, wantPagesAsc) {
 		t.Fatalf("pages_asc = %v, want %v", got, wantPagesAsc)
 	}
 
 	// 4. pages_desc: 688 > 320 > 150, then unknown 0 LAST!
-	wantPagesDesc := []uint32{wModern, wBCE, wAncient, wExtremeBCE, wUnknown}
+	wantPagesDesc := []uint32{wModern, wBC, wAncient, wExtremeBC, wUnknown}
 	if got := idsForSort("pages_desc"); !slices.Equal(got, wantPagesDesc) {
 		t.Fatalf("pages_desc = %v, want %v", got, wantPagesDesc)
 	}
 
-	// 5. pub_year_asc: -32768 (wExtremeBCE) < -800 (wAncient) < -44 (wBCE) < 1965 (wModern), then unknown 0 LAST!
-	wantPubAsc := []uint32{wExtremeBCE, wAncient, wBCE, wModern, wUnknown}
+	// 5. pub_year_asc: -32768 (wExtremeBC) < -800 (wAncient) < -44 (wBC) < 1965 (wModern), then unknown 0 LAST!
+	wantPubAsc := []uint32{wExtremeBC, wAncient, wBC, wModern, wUnknown}
 	if got := idsForSort("pub_year_asc"); !slices.Equal(got, wantPubAsc) {
 		t.Fatalf("pub_year_asc = %v, want %v", got, wantPubAsc)
 	}
 
 	// 6. pub_year_desc: 1965 > -44 > -800 > -32768, then unknown 0 LAST!
-	wantPubDesc := []uint32{wModern, wBCE, wAncient, wExtremeBCE, wUnknown}
+	wantPubDesc := []uint32{wModern, wBC, wAncient, wExtremeBC, wUnknown}
 	if got := idsForSort("pub_year_desc"); !slices.Equal(got, wantPubDesc) {
 		t.Fatalf("pub_year_desc = %v, want %v", got, wantPubDesc)
 	}
 
-	// SaveSmartShelf accepts all 13 valid SmartShelf sort keys and rejects "deleted_desc" + unknown keys.
+	// SaveSmartShelf accepts all 15 valid SmartShelf sort keys and rejects "deleted_desc" + unknown keys.
 	validSmartSorts := []string{
 		"", "added_desc", "updated_desc", "finished_desc",
 		"rating_desc", "rating_asc",
 		"title_asc", "title_desc",
+		"author_asc", "author_desc",
 		"pages_asc", "pages_desc",
 		"pub_year_asc", "pub_year_desc",
 		"favorite_rank_asc",
@@ -721,4 +722,85 @@ func TestPhase3ListBooksAndSmartShelfNewSorts(t *testing.T) {
 	_ = check(f.s.ListBooks(uid, service.BooksFilter{ShelfSlot: -1, RemovedOnly: true, Sort: "deleted_desc"}))(t)
 	_, err = f.s.ListBooks(uid, service.BooksFilter{ShelfSlot: -1, Sort: "bogus"})
 	wantErr(t, err, service.ErrInvalid)
+}
+
+func TestListBooksAuthorSort(t *testing.T) {
+	f := newFixture(t)
+	uid := f.alice.ID
+
+	wAusten := check(f.st.PutWork(model.Work{Key: "as-austen", Title: "Emma", Authors: []string{"Jane Austen"}}))(t).ID
+	wBronteC := check(f.st.PutWork(model.Work{Key: "as-bronte-c", Title: "Jane Eyre", Authors: []string{"Brontë, Charlotte"}}))(t).ID
+	wBronteE := check(f.st.PutWork(model.Work{Key: "as-bronte-e", Title: "Wuthering Heights", Authors: []string{"Brontë, Emily"}}))(t).ID
+	wDumasZ := check(f.st.PutWork(model.Work{Key: "as-dumas-z", Title: "The Three Musketeers", Authors: []string{"Alexandre Dumas, père"}}))(t).ID
+	wDumasA := check(f.st.PutWork(model.Work{Key: "as-dumas-a", Title: "The Count of Monte Cristo", Authors: []string{"Dumas, Alexandre"}}))(t).ID
+	wHomer1 := check(f.st.PutWork(model.Work{Key: "as-homer-1", Title: "The Iliad", Authors: []string{"Homer"}}))(t).ID
+	wHomer2 := check(f.st.PutWork(model.Work{Key: "as-homer-2", Title: "The Iliad", Authors: []string{"Homer"}}))(t).ID
+	wKing := check(f.st.PutWork(model.Work{Key: "as-king", Title: "Stride Toward Freedom", Authors: []string{"Martin Luther King, Jr."}}))(t).ID
+	wAnonZ := check(f.st.PutWork(model.Work{Key: "as-anon-z", Title: "Zeta Anonymous"}))(t).ID
+	wAnonA := check(f.st.PutWork(model.Work{Key: "as-anon-a", Title: "Alpha Anonymous", Authors: []string{"   "}}))(t).ID
+
+	// Add in deliberately scrambled order; add wHomer1 before wHomer2 so bookID(wHomer1) < bookID(wHomer2).
+	for _, wid := range []uint32{wAnonZ, wDumasZ, wKing, wBronteE, wHomer1, wAusten, wAnonA, wDumasA, wHomer2, wBronteC} {
+		_ = check(f.s.AddBook(uid, service.AddBookInput{WorkID: wid, Status: model.StatusTBR}))(t)
+	}
+
+	idsFor := func(sort string) []uint32 {
+		t.Helper()
+		page := check(f.s.ListBooks(uid, service.BooksFilter{ShelfSlot: -1, Sort: sort}))(t)
+		out := make([]uint32, len(page.Books))
+		for i, b := range page.Books {
+			out[i] = b.Work.ID
+		}
+		return out
+	}
+
+	// author_asc: surname-first A-Z -> Title A-Z -> ascending bookID; authorless LAST (ordered by Title A-Z).
+	wantAsc := []uint32{
+		wAusten,
+		wBronteC,
+		wBronteE,
+		wDumasA, // "The Count of Monte Cristo" before "The Three Musketeers"
+		wDumasZ,
+		wHomer1, // identical author & title -> ascending bookID
+		wHomer2,
+		wKing,
+		wAnonA, // authorless last, ordered by Title A-Z
+		wAnonZ,
+	}
+	if got := idsFor("author_asc"); !slices.Equal(got, wantAsc) {
+		t.Fatalf("author_asc = %v, want %v", got, wantAsc)
+	}
+
+	// author_desc: surname-first Z-A -> Title A-Z (NOT reversed!) -> ascending bookID; authorless STILL LAST (Title A-Z).
+	wantDesc := []uint32{
+		wKing,
+		wHomer1, // identical author & title -> ascending bookID
+		wHomer2,
+		wDumasA, // Title A-Z preserved within author
+		wDumasZ,
+		wBronteE,
+		wBronteC,
+		wAusten,
+		wAnonA, // authorless STILL last, ordered by Title A-Z
+		wAnonZ,
+	}
+	if got := idsFor("author_desc"); !slices.Equal(got, wantDesc) {
+		t.Fatalf("author_desc = %v, want %v", got, wantDesc)
+	}
+
+	// SmartShelf round-trip with author_asc and author_desc.
+	for _, sort := range []string{"author_asc", "author_desc"} {
+		sh := check(f.s.SaveSmartShelf(uid, model.SmartShelf{
+			Name:      "By " + sort,
+			ShelfSlot: -1,
+			Sort:      sort,
+		}))(t)
+		if sh.Sort != sort {
+			t.Fatalf("SaveSmartShelf(%s) got sort %q", sort, sh.Sort)
+		}
+	}
+	shelves := check(f.s.ListSmartShelves(uid))(t)
+	if len(shelves) != 2 || shelves[0].Sort != "author_asc" || shelves[1].Sort != "author_desc" {
+		t.Fatalf("ListSmartShelves round-trip = %+v", shelves)
+	}
 }

@@ -49,7 +49,7 @@
       Favorites: <strong>{{.Stats.FavoriteCount}}</strong> &middot;
       Soft DNF: <strong>{{.Stats.SoftDNFCount}}</strong> &middot;
       Hard DNF: <strong>{{.Stats.HardDNFCount}}</strong> &middot;
-      Unclassified mood: <strong>{{.Stats.UnclassifiedMoodCount}}</strong>
+      Unclassified: <strong>{{.Stats.UnclassifiedCount}}</strong>
     </p>
   </section>
 
@@ -84,23 +84,23 @@
 
     <div class="grid-2">
       <div class="card">
-        <h2>Moods</h2>
-        {{.MoodSVG}}
+        <h2>Kind</h2>
+        {{.KindSVG}}
       </div>
       <div class="card">
-        <h2>Genres &amp; Themes</h2>
+        <h2>Genres, Subjects &amp; Forms</h2>
         {{.GenreSVG}}
       </div>
     </div>
 
     <div class="grid-2">
       <div class="card">
-        <h2>Pace</h2>
-        {{.PaceSVG}}
+        <h2>Tone</h2>
+        {{.ToneSVG}}
       </div>
       <div class="card">
-        <h2>Focus</h2>
-        {{.FocusSVG}}
+        <h2>Reading Profile</h2>
+        {{.ProfileSVG}}
       </div>
     </div>
   </section>
@@ -190,36 +190,50 @@
         </section>
 
         <section class="stack">
-          <h2>Moods, Genres, Pace, Focus &amp; Formats</h2>
-          {{if .MoodRows}}
+          <h2>Kind, Genres, Tone, Reading Profile &amp; Formats</h2>
+          {{if .KindRows}}
             <div>
-              <h3>Moods</h3>
+              <h3>Kind</h3>
               <div class="tag-list">
-                {{range .MoodRows}}<a class="tag" href="/shelf?mood={{.Key}}">{{.Label}} ({{.Count}})</a>{{end}}
+                {{range .KindRows}}<a class="tag" href="/shelf?genre={{.Key}}">{{.Label}} ({{.Count}})</a>{{end}}
               </div>
             </div>
           {{end}}
           {{if .GenreRows}}
             <div>
-              <h3>Genres &amp; Themes</h3>
+              <h3>Genres, Subjects &amp; Forms</h3>
               <div class="tag-list">
                 {{range .GenreRows}}<a class="tag" href="/shelf?genre={{.Key}}">{{.Label}} ({{.Count}})</a>{{end}}
               </div>
             </div>
           {{end}}
-          {{if .PaceRows}}
+          {{if .ToneRows}}
             <div>
-              <h3>Pace</h3>
+              <h3>Tone</h3>
               <div class="tag-list">
-                {{range .PaceRows}}<a class="tag" href="/shelf?pace={{.Key}}">{{.Label}} ({{.Count}})</a>{{end}}
+                {{range .ToneRows}}<a class="tag" href="/shelf?tone={{.Key}}">{{.Label}} ({{.Count}})</a>{{end}}
               </div>
             </div>
           {{end}}
-          {{if .FocusRows}}
+          {{if .ProfileRows}}
             <div>
-              <h3>Focus</h3>
-              <div class="tag-list">
-                {{range .FocusRows}}<a class="tag" href="/shelf?focus={{.Key}}">{{.Label}} ({{.Count}})</a>{{end}}
+              <h3>Reading Profile</h3>
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr><th>Axis</th><th>Extreme A</th><th>Extreme B</th><th>Unknown</th></tr>
+                  </thead>
+                  <tbody>
+                    {{range .ProfileRows}}
+                      <tr>
+                        <td>{{.Label}}</td>
+                        <td><a href="/shelf?profile={{.ExtAKey}}">{{.ExtALabel}}</a> ({{.ExtACount}})</td>
+                        <td><a href="/shelf?profile={{.ExtBKey}}">{{.ExtBLabel}}</a> ({{.ExtBCount}})</td>
+                        <td>{{.Unknown}}</td>
+                      </tr>
+                    {{end}}
+                  </tbody>
+                </table>
               </div>
             </div>
           {{end}}

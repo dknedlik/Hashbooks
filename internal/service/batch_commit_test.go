@@ -169,26 +169,28 @@ func TestRateAndReviewBatchCommit(t *testing.T) {
 	_ = check(f.s.AddBook(uid, service.AddBookInput{WorkID: wid, EditionID: f.print.ID, Status: model.StatusFinished}))(t)
 
 	// Create rating + review text in one atomic opBatch frame.
-	traits := model.CharTraits(0).Set(model.TraitStrongDev, model.TriYes)
+	translator := "Robin Buss"
 	lsn := f.st.Stats().LSN
 	b := check(f.s.RateAndReview(uid, wid, service.RateReviewInput{
 		Rating:             18,
 		ReviewHasSpoilers:  true,
-		CharTraits:         traits,
 		ReviewText:         "Sharp pacing",
 		PrivateNotes:       "Re-read next winter",
 		ContentWarningNote: "Mild peril",
+		Translator:         &translator,
 	}))(t)
 	if delta := f.st.Stats().LSN - lsn; delta != 1 {
 		t.Fatalf("RateAndReview LSN delta = %d, want 1", delta)
 	}
-	if b.Rating != 18 || !b.ReviewHasSpoilers || b.CharTraits != traits {
+	if b.Rating != 18 || !b.ReviewHasSpoilers {
 		t.Fatalf("unexpected book after RateAndReview: %+v", b)
 	}
 	d := check(f.s.GetBookDetail(uid, wid))(t)
 	if d.UserBookText.ReviewText != "Sharp pacing" ||
 		d.UserBookText.PrivateNotes != "Re-read next winter" ||
-		d.UserBookText.ContentWarningNote != "Mild peril" {
+		d.UserBookText.ContentWarningNote != "Mild peril" ||
+		d.UserBookText.Translator != "Robin Buss" ||
+		d.Translator != "Robin Buss" {
 		t.Fatalf("unexpected text after RateAndReview: %+v", d.UserBookText)
 	}
 
@@ -207,7 +209,7 @@ func TestRateAndReviewBatchCommit(t *testing.T) {
 		t.Fatalf("invalid RateAndReview mutated state: book=%+v text=%+v", dAfterErr.UserBook, dAfterErr.UserBookText)
 	}
 
-	// Clear review text & notes atomically (1 opBatch frame).
+	// Clear review text & notes atomically (1 opBatch frame) while preserving Translator (H6).
 	lsn = f.st.Stats().LSN
 	b = check(f.s.RateAndReview(uid, wid, service.RateReviewInput{
 		Rating: 16,
@@ -217,8 +219,19 @@ func TestRateAndReviewBatchCommit(t *testing.T) {
 	}
 	dCleared := check(f.s.GetBookDetail(uid, wid))(t)
 	if dCleared.UserBook.Rating != 16 || dCleared.UserBook.ReviewHasSpoilers ||
-		dCleared.UserBookText != (model.UserBookText{}) {
-		t.Fatalf("expected cleared review text, got book=%+v text=%+v", dCleared.UserBook, dCleared.UserBookText)
+		dCleared.UserBookText.ReviewText != "" || dCleared.UserBookText.PrivateNotes != "" ||
+		dCleared.UserBookText.ContentWarningNote != "" || dCleared.UserBookText.Translator != "Robin Buss" {
+		t.Fatalf("expected cleared review text with preserved translator, got book=%+v text=%+v", dCleared.UserBook, dCleared.UserBookText)
+	}
+	// Explicitly passing empty Translator clears the remaining text record.
+	empty := ""
+	_ = check(f.s.RateAndReview(uid, wid, service.RateReviewInput{
+		Rating:     16,
+		Translator: &empty,
+	}))(t)
+	dFullyCleared := check(f.s.GetBookDetail(uid, wid))(t)
+	if dFullyCleared.UserBookText != (model.UserBookText{}) {
+		t.Fatalf("expected fully cleared UserBookText, got %+v", dFullyCleared.UserBookText)
 	}
 
 	// PatchRateReviewAndOverrides touching both book and text (1 opBatch frame).

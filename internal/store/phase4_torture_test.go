@@ -471,17 +471,17 @@ func TestPhase4Torture64Goroutines(t *testing.T) {
 					totalOps.Add(2)
 
 				case 2:
-					// SmartShelf with tags 24..29 (FavoriteOnly, Contributor, DNFKind, Abridged, HasNotes, HasQuote).
+					// SmartShelf with extended filter fields.
 					sh, err := s.PutSmartShelf(uid, model.SmartShelf{
-						Name:         fmt.Sprintf("smart-%d-%d", id, n%8),
-						ShelfSlot:    -1,
-						FavoriteOnly: n%2 == 0,
-						Contributor:  fmt.Sprintf("Translator %d", n%5),
-						DNFKind:      model.DNFKind(n % 3),
-						Abridged:     model.AbridgedState(n % 3),
-						HasNotes:     n%2 == 1,
-						HasQuote:     n%3 == 0,
-						Sort:         "pages_desc",
+						Name:           fmt.Sprintf("smart-%d-%d", id, n%8),
+						ShelfSlot:      -1,
+						FavoriteOnly:   n%2 == 0,
+						Contributor:    fmt.Sprintf("Translator %d", n%5),
+						DNFKind:        model.DNFKind(n % 3),
+						AbridgedFilter: model.AbridgedFilter(n % 4),
+						HasNotes:       n%2 == 1,
+						HasQuote:       n%3 == 0,
+						Sort:           "pages_desc",
 					})
 					if err != nil && !isPhase4TortureBenignErr(err) {
 						recordErr(fmt.Errorf("writer %d PutSmartShelf: %w", id, err))
@@ -766,7 +766,7 @@ func TestPhase4Torture64Goroutines(t *testing.T) {
 						return true
 					})
 					for _, sh := range v.SmartShelves() {
-						if !sh.DNFKind.Valid() || !sh.Abridged.Valid() {
+						if !sh.DNFKind.Valid() || !sh.AbridgedFilter.Valid() {
 							return fmt.Errorf("invalid smart shelf read: %+v", sh)
 						}
 					}
@@ -1470,10 +1470,10 @@ func FuzzPhase4StoreRecords(f *testing.F) {
 	pNoteBadAnchor := append(append([]byte(nil), pNotePages...), 6, 1, byte(model.UnitAnnotation))
 	pSmart, _ := encode(nil, &smartShelfRecord{user: 1, shelf: model.SmartShelf{
 		ID: 1, Name: "Phase3", ShelfSlot: -1, FavoriteOnly: true, Contributor: "Translator",
-		DNFKind: model.DNFSoft, Abridged: model.AbridgedUnabridged, HasNotes: true, HasQuote: true, Sort: "pages_desc",
+		DNFKind: model.DNFSoft, AbridgedFilter: model.AbridgedFilterUnabridged, HasNotes: true, HasQuote: true, Sort: "pages_desc",
 	}})
 	pSmartBadDNF := append(append([]byte(nil), pSmart...), 26, 1, 9)
-	pSmartBadAbridged := append(append([]byte(nil), pSmart...), 27, 1, 9)
+	pSmartBadAbridged := append(append([]byte(nil), pSmart...), 37, 1, 9)
 	snapValidErased := buildValidFuzzSnapV2Body(true)
 	snapValidLive := buildValidFuzzSnapV2Body(false)
 
@@ -1543,7 +1543,7 @@ func FuzzPhase4StoreRecords(f *testing.F) {
 			var v smartShelfRecord
 			c.record(&v)
 			if !c.bad {
-				if !v.shelf.DNFKind.Valid() || !v.shelf.Abridged.Valid() || len(v.shelf.Contributor) > 128 {
+				if !v.shelf.DNFKind.Valid() || !v.shelf.AbridgedFilter.Valid() || len(v.shelf.Contributor) > 128 {
 					t.Fatalf("opSmartShelf decoded invalid Phase 3 fields with c.bad==false: %+v", v.shelf)
 				}
 			}

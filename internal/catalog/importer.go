@@ -11,13 +11,13 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"os"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
-	"unicode"
 	"unicode/utf8"
 
 	"hashbooks/internal/model"
@@ -111,6 +111,7 @@ type importData struct {
 	Edition                       model.Edition
 	Series, SeriesNumbers         []string
 	Reading                       service.ImportedBook
+	RawTitle, RawAuthors          string
 	RawISBN, RawFormat, RawStatus string
 }
 
@@ -299,10 +300,12 @@ type parsedImportRow struct {
 }
 
 type importMatchResult struct {
-	work   model.Work
-	ed     model.Edition
-	status model.ImportRowStatus
-	done   bool
+	route         string
+	work          model.Work
+	ed            model.Edition
+	status        model.ImportRowStatus
+	forceWorkOnly bool
+	done          bool
 }
 
 func (c *Catalog) importRows(ctx context.Context, reader *csv.Reader, record *recordLimitReader, bounded *io.LimitedReader, input *bufio.Reader,
@@ -370,6 +373,9 @@ func (c *Catalog) importRows(ctx context.Context, reader *csv.Reader, record *re
 			return ""
 		}
 		data := normalizeImport(job.Source, get)
+		if job.Source == model.ImportStoryGraphCSV {
+			job.SkippedLegacyCols |= skippedStoryGraphLegacyCols(get)
+		}
 		raw, err := json.Marshal(data)
 		if err != nil {
 			if ctx.Err() == nil {
@@ -436,6 +442,17 @@ func (c *Catalog) processImportItems(ctx context.Context, job *model.ImportJob, 
 	defer cancel()
 
 	results := make([]importMatchResult, len(items))
+	trace := os.Getenv("HB_IMPORT_TRACE") == "1"
+	var initialWorks int64
+	if trace {
+		initialWorks = c.st.Stats().Works
+	}
+	finish := func() error {
+		if trace {
+			traceImport(job.ID, rematch, initialWorks, items, results)
+		}
+		return workerCtx.Err()
+	}
 	nextCommit := 0
 	committing := false
 	var mu sync.Mutex
@@ -602,9 +619,9 @@ func (c *Catalog) processImportItems(ctx context.Context, job *model.ImportJob, 
 		if err := workerCtx.Err(); err != nil {
 			return err
 		}
-		if w, ed, status, ok := c.matchLocalImport(item.data); ok {
-			results[i] = importMatchResult{work: w, ed: ed, status: status, done: true}
-			reportResolved(item, status)
+		if res, ok := c.matchLocalImportResult(item.data); ok {
+			results[i] = res
+			reportResolved(item, res.status)
 			continue
 		}
 		l2Pending = append(l2Pending, indexedItem{idx: i, item: item})
@@ -619,12 +636,28 @@ func (c *Catalog) processImportItems(ctx context.Context, job *model.ImportJob, 
 			return err
 		}
 		if c.opts.OLArchive != nil {
-			w, ed, status, ok, err := c.matchArchiveImport(workerCtx, entry.item.data)
+			res, ok, err := c.matchArchiveImport(workerCtx, entry.item.data)
 			if err != nil {
 				return err
 			}
 			if ok {
-				results[entry.idx] = importMatchResult{work: w, ed: ed, status: status, done: true}
+				results[entry.idx] = res
+				reportResolved(entry.item, res.status)
+				continue
+			}
+		}
+		isbn := first(entry.item.data.Edition.ISBN13, entry.item.data.Edition.ISBN10)
+		// Precedence 4: Work-only fallback to D'Artagnan canonical works or L1 title+author
+		// on unresolved ISBN/ASIN (for offline imports or ASIN-only rows where remote has
+		// no ASIN endpoint) strictly when identity is unambiguously and strongly corroborated.
+		if hasEditionIdentifier(entry.item.data.Edition) && (c.opts.DisableRemote || isbn == "") {
+			if w, ok := c.matchDArtagnanCanonical(entry.item.data); ok {
+				results[entry.idx] = importMatchResult{route: "dartagnan", work: w, status: model.ImportRowMatched, forceWorkOnly: true, done: true}
+				reportResolved(entry.item, model.ImportRowMatched)
+				continue
+			}
+			if local, status, ok := c.matchLocalStrongWorkOnly(entry.item.data); ok {
+				results[entry.idx] = importMatchResult{route: "l1_title_fallback", work: local, status: status, done: true}
 				reportResolved(entry.item, status)
 				continue
 			}
@@ -635,7 +668,7 @@ func (c *Catalog) processImportItems(ctx context.Context, job *model.ImportJob, 
 			continue
 		}
 		unresolved = append(unresolved, entry)
-		if isbn := first(entry.item.data.Edition.ISBN13, entry.item.data.Edition.ISBN10); isbn != "" && !seenPrimary[isbn] {
+		if isbn != "" && !seenPrimary[isbn] {
 			seenPrimary[isbn] = true
 			primaryISBNs = append(primaryISBNs, isbn)
 		}
@@ -646,7 +679,7 @@ func (c *Catalog) processImportItems(ctx context.Context, job *model.ImportJob, 
 		return err
 	}
 	if len(unresolved) == 0 {
-		return workerCtx.Err()
+		return finish()
 	}
 
 	// Step B: Batch ISBN prefetch via /api/books when there are 2+ unique ISBNs.
@@ -671,15 +704,16 @@ func (c *Catalog) processImportItems(ctx context.Context, job *model.ImportJob, 
 					setErr(workerCtx.Err())
 					continue
 				}
-				work, ed, status, err := c.matchRemoteImport(workerCtx, workItem.item.data, prefetched)
+				res, err := c.matchRemoteImport(workerCtx, workItem.item.data, prefetched)
 				if err != nil {
 					setErr(err)
 					continue
 				}
+				res.done = true
 				mu.Lock()
-				results[workItem.idx] = importMatchResult{work: work, ed: ed, status: status, done: true}
+				results[workItem.idx] = res
 				mu.Unlock()
-				reportResolved(workItem.item, status)
+				reportResolved(workItem.item, res.status)
 				_ = drainReady()
 			}
 		})
@@ -704,7 +738,7 @@ feed:
 	if err := drainReady(); err != nil {
 		return err
 	}
-	return workerCtx.Err()
+	return finish()
 }
 
 func (c *Catalog) recountImportJob(userID uint32, job *model.ImportJob) error {
@@ -829,23 +863,105 @@ func countImportRow(job *model.ImportJob, status model.ImportRowStatus) {
 	}
 }
 
-func (c *Catalog) importIdentifier(ed model.Edition) (model.Edition, bool) {
-	for _, isbn := range []string{ed.ISBN13, ed.ISBN10} {
-		if isbn != "" {
-			if match, ok := c.localISBN(isbn); ok {
-				return match, true
-			}
+func hasConflictingRowISBNs(ed model.Edition) bool {
+	if ed.ISBN10 == "" || ed.ISBN13 == "" {
+		return false
+	}
+	derived, ok := model.ISBN10To13(ed.ISBN10)
+	return ok && derived != ed.ISBN13
+}
+
+func editionIdentifiersConflict(row, stored model.Edition) bool {
+	if row.ISBN13 != "" && stored.ISBN13 != "" && row.ISBN13 != stored.ISBN13 {
+		return true
+	}
+	if row.ISBN10 != "" && stored.ISBN10 != "" && row.ISBN10 != stored.ISBN10 {
+		return true
+	}
+	if row.ISBN13 != "" && stored.ISBN10 != "" {
+		if derived, ok := model.ISBN10To13(stored.ISBN10); ok && derived != row.ISBN13 {
+			return true
+		}
+	}
+	if row.ISBN10 != "" && stored.ISBN13 != "" {
+		if derived, ok := model.ISBN10To13(row.ISBN10); ok && derived != stored.ISBN13 {
+			return true
+		}
+	}
+	if row.ASIN != "" && stored.ASIN != "" && row.ASIN != stored.ASIN {
+		return true
+	}
+	return false
+}
+
+// matchImportIdentifier checks exact L1 identifiers in strict precedence order
+// (ISBN-13/10 -> ASIN -> GoodreadsID) and flags conflicting identifier matches
+// so conflicting IDs are preserved for manual review instead of silently fused.
+func (c *Catalog) matchImportIdentifier(ed model.Edition) (matched model.Edition, found bool, conflict bool) {
+	if hasConflictingRowISBNs(ed) {
+		return model.Edition{}, false, true
+	}
+	var primary model.Edition
+	hasPrimary := false
+	matchedByISBN := false
+	check := func(cand model.Edition, ok, isISBN bool) bool {
+		if !ok {
+			return false
+		}
+		if editionIdentifiersConflict(ed, cand) {
+			return true
+		}
+		if !hasPrimary {
+			primary = cand
+			hasPrimary = true
+			matchedByISBN = isISBN
+			return false
+		}
+		if cand.WorkID != primary.WorkID {
+			return true
+		}
+		return false
+	}
+	if ed.ISBN13 != "" {
+		if m, ok := c.localISBN(ed.ISBN13); check(m, ok, true) {
+			return model.Edition{}, false, true
+		}
+	}
+	if ed.ISBN10 != "" {
+		if m, ok := c.localISBN(ed.ISBN10); check(m, ok, true) {
+			return model.Edition{}, false, true
 		}
 	}
 	if ed.ASIN != "" {
-		if match, ok := c.st.FindEditionByASIN(ed.ASIN); ok {
-			return match, true
+		if m, ok := c.st.FindEditionByASIN(ed.ASIN); check(m, ok, false) {
+			return model.Edition{}, false, true
 		}
 	}
 	if ed.GoodreadsID != "" {
-		return c.st.FindEditionByGoodreadsID(ed.GoodreadsID)
+		if m, ok := c.st.FindEditionByGoodreadsID(ed.GoodreadsID); check(m, ok, false) {
+			return model.Edition{}, false, true
+		}
 	}
-	return model.Edition{}, false
+	if !hasPrimary {
+		return model.Edition{}, false, false
+	}
+	// If matched only via ASIN/GoodreadsID while an explicit row ISBN resolves in L2
+	// to a different work, flag conflict for manual review rather than silently fusing.
+	if !matchedByISBN && c.opts.OLArchive != nil {
+		if isbn := first(ed.ISBN13, ed.ISBN10); isbn != "" {
+			if hit, _, ok, err := c.archiveLookupISBN(isbn); err == nil && ok {
+				if hit.Work.ID != 0 && hit.Work.ID != primary.WorkID {
+					return model.Edition{}, false, true
+				}
+				if hit.Work.ID == 0 && hit.Work.Key != "" {
+					if pw, ok := c.st.GetWork(primary.WorkID); ok && pw.Key != "" && !c.sameWorkKey(pw.ID, pw.Key, hit.Work.Key) {
+						return model.Edition{}, false, true
+					}
+				}
+			}
+		}
+	}
+	return primary, true, false
 }
 
 func isSoleAuthor(authors, targetAuthors []string) bool {
@@ -1023,57 +1139,1404 @@ func hasEditionIdentifier(ed model.Edition) bool {
 	return ed.ISBN13 != "" || ed.ISBN10 != "" || ed.ASIN != ""
 }
 
-func (c *Catalog) archiveEditionCount(workKey string) (int, bool) {
+func (c *Catalog) archiveEditionCount(work model.Work) (int, bool) {
 	if c.opts.OLArchive == nil {
 		return 0, false
 	}
-	key := model.NormalizeOLWorkKey(workKey)
-	if key == "" {
-		return 0, false
-	}
-	num, ok := olarchive.ParseOLWorkNum(key)
-	if !ok {
-		return 0, false
-	}
-	rec, found, err := c.opts.OLArchive.LookupWork(num)
+	rec, found, err := c.archiveLookupWorkForModel(work)
 	if err != nil || !found {
 		return 0, false
 	}
 	return len(rec.Editions), true
 }
 
+// parseTitleAndSeries peels alternating anchored edition/imprint noise and
+// trailing series tags in strictly linear time via service.StripEditionNoise
+// and service.SplitTitleSeries, returning the clean core title and all parsed
+// series references in left-to-right order.
+func parseTitleAndSeries(raw string) (string, []service.TitleSeriesRef) {
+	s := model.NormalizeWhitespace(raw)
+	if s == "" {
+		return "", nil
+	}
+	var refs []service.TitleSeriesRef
+	for {
+		s2 := service.StripEditionNoise(s)
+		base, more := service.SplitTitleSeries(s2)
+		if len(more) > 0 {
+			refs = append(more, refs...)
+			s = base
+			continue
+		}
+		if s2 != s {
+			s = s2
+			continue
+		}
+		break
+	}
+	return strings.TrimSpace(s), refs
+}
+
+func normalizeSeriesNum(s string) string {
+	s = strings.TrimSpace(strings.ToLower(s))
+	s = strings.TrimPrefix(s, "#")
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	if head, _, hasSlash := strings.Cut(s, "/"); hasSlash && strings.TrimSpace(head) != "" {
+		s = strings.TrimSpace(head)
+	}
+	for len(s) > 1 && s[0] == '0' && s[1] >= '0' && s[1] <= '9' {
+		s = s[1:]
+	}
+	return s
+}
+
+type normalizedSeriesPair struct {
+	name string
+	pos  string
+}
+
+func normalizeSeriesName(name string) string {
+	n := foldMatch(name)
+	if rest, ok := strings.CutPrefix(n, "the "); ok && rest != "" {
+		n = rest
+	}
+	if base, ok := strings.CutSuffix(n, " series"); ok && base != "" {
+		n = base
+	}
+	return strings.TrimSpace(n)
+}
+
+func parseWorkMetaSeriesPairs(seriesName, seriesPos string) []normalizedSeriesPair {
+	if strings.TrimSpace(seriesPos) == "" {
+		return nil
+	}
+	var names []string
+	for rn := range strings.SplitSeq(seriesName, ";") {
+		if trimmed := strings.TrimSpace(rn); trimmed != "" {
+			names = append(names, trimmed)
+		}
+	}
+	var posSemi []string
+	for rp := range strings.SplitSeq(seriesPos, ";") {
+		if trimmed := strings.TrimSpace(rp); trimmed != "" {
+			posSemi = append(posSemi, trimmed)
+		}
+	}
+	var out []normalizedSeriesPair
+	addPair := func(rawName, rawPos string) {
+		nn := normalizeSeriesName(rawName)
+		for part := range strings.FieldsFuncSeq(rawPos, func(r rune) bool { return r == ',' || r == ';' }) {
+			if np := normalizeSeriesNum(part); np != "" {
+				p := normalizedSeriesPair{name: nn, pos: np}
+				if !slices.Contains(out, p) {
+					out = append(out, p)
+				}
+			}
+		}
+	}
+	switch {
+	case len(names) == 0:
+		addPair("", seriesPos)
+	case len(names) == 1:
+		addPair(names[0], seriesPos)
+	case len(names) == len(posSemi):
+		for i := range names {
+			addPair(names[i], posSemi[i])
+		}
+	default:
+		for i, rp := range posSemi {
+			name := ""
+			if i < len(names) {
+				name = names[i]
+			}
+			addPair(name, rp)
+		}
+	}
+	return out
+}
+
+func collectSeriesPairs(explicitNames, explicitNums []string, refs []service.TitleSeriesRef) []normalizedSeriesPair {
+	var out []normalizedSeriesPair
+	add := func(name, num string) {
+		np := normalizeSeriesNum(num)
+		if np == "" {
+			return
+		}
+		p := normalizedSeriesPair{name: normalizeSeriesName(name), pos: np}
+		if !slices.Contains(out, p) {
+			out = append(out, p)
+		}
+	}
+	for i, rawNum := range explicitNums {
+		name := ""
+		if i < len(explicitNames) {
+			name = explicitNames[i]
+		}
+		add(name, rawNum)
+	}
+	for _, ref := range refs {
+		add(ref.Name, ref.Number)
+	}
+	return out
+}
+
+func mergeSeriesPairs(groups ...[]normalizedSeriesPair) []normalizedSeriesPair {
+	var out []normalizedSeriesPair
+	for _, g := range groups {
+		for _, p := range g {
+			if p.pos != "" && !slices.Contains(out, p) {
+				out = append(out, p)
+			}
+		}
+	}
+	return out
+}
+
+// seriesPairsConflict reports whether query and cand carry conflicting series
+// volume assignments. Named series are compared per normalized series name so a
+// secondary series number cannot mask a primary series volume conflict.
+func seriesPairsConflict(query, cand []normalizedSeriesPair) bool {
+	if len(query) == 0 || len(cand) == 0 {
+		return false
+	}
+	qByName := make(map[string][]string)
+	cByName := make(map[string][]string)
+	var qUnnamed, cUnnamed []string
+	var qAll, cAll []string
+
+	for _, p := range query {
+		if p.pos == "" {
+			continue
+		}
+		if !slices.Contains(qAll, p.pos) {
+			qAll = append(qAll, p.pos)
+		}
+		if p.name == "" {
+			if !slices.Contains(qUnnamed, p.pos) {
+				qUnnamed = append(qUnnamed, p.pos)
+			}
+		} else if !slices.Contains(qByName[p.name], p.pos) {
+			qByName[p.name] = append(qByName[p.name], p.pos)
+		}
+	}
+	for _, p := range cand {
+		if p.pos == "" {
+			continue
+		}
+		if !slices.Contains(cAll, p.pos) {
+			cAll = append(cAll, p.pos)
+		}
+		if p.name == "" {
+			if !slices.Contains(cUnnamed, p.pos) {
+				cUnnamed = append(cUnnamed, p.pos)
+			}
+		} else if !slices.Contains(cByName[p.name], p.pos) {
+			cByName[p.name] = append(cByName[p.name], p.pos)
+		}
+	}
+
+	hasOverlap := func(a, b []string) bool {
+		for _, x := range a {
+			if slices.Contains(b, x) {
+				return true
+			}
+		}
+		return false
+	}
+
+	matchedNamedSeries := false
+	for name, qPos := range qByName {
+		cPos, ok := cByName[name]
+		if !ok {
+			continue
+		}
+		matchedNamedSeries = true
+		if !hasOverlap(qPos, cPos) {
+			return true
+		}
+	}
+	if len(qUnnamed) > 0 && len(cUnnamed) > 0 && !hasOverlap(qUnnamed, cUnnamed) {
+		return true
+	}
+	if !matchedNamedSeries {
+		if len(qUnnamed) > 0 && !hasOverlap(qUnnamed, cAll) {
+			return true
+		}
+		if len(cUnnamed) > 0 && !hasOverlap(cUnnamed, qAll) {
+			return true
+		}
+	}
+	return false
+}
+
+// swapDeOf swaps standalone "de" <-> "of" tokens for secondary L1 lookup.
+func swapDeOf(s string) string {
+	fields := strings.Fields(s)
+	if len(fields) < 3 {
+		return ""
+	}
+	changed := false
+	for i, f := range fields {
+		switch strings.ToLower(f) {
+		case "de":
+			fields[i] = "of"
+			changed = true
+		case "of":
+			fields[i] = "de"
+			changed = true
+		}
+	}
+	if !changed {
+		return ""
+	}
+	return strings.Join(fields, " ")
+}
+
+// foldDeOfCanonical normalizes standalone "de" tokens to "of" in an already
+// folded title string as secondary match evidence only. Requires at least one
+// "de"/"of" particle and at least two non-particle content tokens.
+func foldDeOfCanonical(folded string) (string, bool) {
+	fields := strings.Fields(folded)
+	if len(fields) < 3 {
+		return "", false
+	}
+	hasParticle := false
+	contentTokens := 0
+	for i, f := range fields {
+		switch f {
+		case "de", "of":
+			fields[i] = "of"
+			hasParticle = true
+		case "the", "a", "an", "la", "le", "les", "el", "los", "las":
+		default:
+			contentTokens++
+		}
+	}
+	if !hasParticle || contentTokens < 2 {
+		return "", false
+	}
+	return strings.Join(fields, " "), true
+}
+
+func foldedAlternateTitles(s string) []string {
+	alts := alternateTitles(s)
+	if len(alts) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(alts))
+	for _, alt := range alts {
+		if fa := foldMatch(alt); fa != "" && !slices.Contains(out, fa) {
+			out = append(out, fa)
+		}
+	}
+	return out
+}
+
+func isSingleInitialName(tokens []string) bool {
+	return len(tokens) == 2 && utf8.RuneCountInString(tokens[0]) == 1
+}
+
+func hasCorroboratingFullAuthor(authors []string) bool {
+	for _, a := range authors {
+		fa := foldMatch(a)
+		if fa == "" {
+			continue
+		}
+		toks := strings.Fields(fa)
+		if len(toks) == 0 || isSingleInitialName(toks) || (len(toks) == 1 && utf8.RuneCountInString(toks[0]) < 2) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func middleTokenCompatible(a, b string) bool {
+	if a == b {
+		return true
+	}
+	if utf8.RuneCountInString(a) == 1 {
+		return strings.HasPrefix(b, a)
+	}
+	if utf8.RuneCountInString(b) == 1 {
+		return strings.HasPrefix(a, b)
+	}
+	return false
+}
+
+// authorPairFullNameMatch checks for a corroborating full-name author match
+// suitable for unresolved ISBN/ASIN work-only fallback. It rejects empty
+// authors, surname+first-initial-only matches (e.g. "L. Tolstoy" vs "Leo Tolstoy"),
+// and distinct first names sharing an initial (e.g. "John Smith" vs "Jane Smith").
+func authorPairFullNameMatch(a, b string) bool {
+	fa, fb := foldMatch(a), foldMatch(b)
+	if fa == "" || fb == "" {
+		return false
+	}
+	ta, tb := strings.Fields(fa), strings.Fields(fb)
+	if len(ta) == 0 || len(tb) == 0 {
+		return false
+	}
+	if isSingleInitialName(ta) || isSingleInitialName(tb) {
+		return false
+	}
+	if (len(ta) == 1 && utf8.RuneCountInString(ta[0]) < 2) ||
+		(len(tb) == 1 && utf8.RuneCountInString(tb[0]) < 2) {
+		return false
+	}
+	if fa == fb {
+		return true
+	}
+	if len(ta) < 2 || len(tb) < 2 ||
+		utf8.RuneCountInString(ta[0]) < 2 || utf8.RuneCountInString(tb[0]) < 2 {
+		return false
+	}
+	// Do not match across generational suffixes (e.g. "Alexandre Dumas fils" vs "Alexandre Dumas").
+	if authorGenerationalSuffix(ta) != authorGenerationalSuffix(tb) {
+		return false
+	}
+	short, long := ta, tb
+	if len(short) > len(long) {
+		short, long = long, short
+	}
+	if len(short) >= 2 && slices.Equal(short, long[:len(short)]) {
+		return true
+	}
+	if ta[0] != tb[0] || ta[len(ta)-1] != tb[len(tb)-1] {
+		return false
+	}
+	midA, midB := ta[1:len(ta)-1], tb[1:len(tb)-1]
+	if len(midA) == 0 || len(midB) == 0 {
+		return true
+	}
+	if len(midA) != len(midB) {
+		shortMid, longMid := midA, midB
+		if len(shortMid) > len(longMid) {
+			shortMid, longMid = longMid, shortMid
+		}
+		j := 0
+		for _, tok := range longMid {
+			if j < len(shortMid) && middleTokenCompatible(shortMid[j], tok) {
+				j++
+			}
+		}
+		return j == len(shortMid)
+	}
+	for i := range midA {
+		if !middleTokenCompatible(midA[i], midB[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func authorsFullNameMatch(a, b []string) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return false
+	}
+	for _, xa := range a {
+		for _, xb := range b {
+			if authorPairFullNameMatch(xa, xb) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (c *Catalog) workSeriesPairs(workID uint32) []normalizedSeriesPair {
+	if workID == 0 {
+		return nil
+	}
+	var name, pos string
+	c.st.ViewCatalog(func(cv store.CatalogView) {
+		name, pos, _ = cv.WorkMetaSeries(workID)
+	})
+	return parseWorkMetaSeriesPairs(name, pos)
+}
+
+func (c *Catalog) resolveDominantLocal(matched []model.Work, targetAuthors []string) (model.Work, model.ImportRowStatus, bool) {
+	if len(matched) == 0 {
+		return model.Work{}, 0, false
+	}
+	if len(matched) == 1 {
+		return matched[0], model.ImportRowMatched, true
+	}
+	if len(targetAuthors) == 0 {
+		return model.Work{}, model.ImportRowAmbiguous, true
+	}
+
+	if c.opts.OLArchive != nil {
+		bestIdx := -1
+		bestEd, secondEd := 0, 0
+		for i, w := range matched {
+			edCount, _ := c.archiveEditionCount(w)
+			if bestIdx < 0 || edCount > bestEd {
+				if bestIdx >= 0 {
+					secondEd = bestEd
+				}
+				bestEd = edCount
+				bestIdx = i
+			} else if edCount > secondEd {
+				secondEd = edCount
+			}
+		}
+		if bestIdx >= 0 && bestEd >= 5 && bestEd >= 2*secondEd {
+			return matched[bestIdx], model.ImportRowMatched, true
+		}
+	}
+
+	bestIdx := -1
+	var bestPop, secondPop uint64
+	for i, w := range matched {
+		pop := uint64(w.SeedPopularity)
+		if bestIdx < 0 || pop > bestPop {
+			if bestIdx >= 0 {
+				secondPop = bestPop
+			}
+			bestPop = pop
+			bestIdx = i
+		} else if pop > secondPop {
+			secondPop = pop
+		}
+	}
+	if bestIdx >= 0 && bestPop >= 50 && (bestPop >= 3*secondPop || bestPop >= secondPop+5000) {
+		return matched[bestIdx], model.ImportRowMatched, true
+	}
+	return model.Work{}, model.ImportRowAmbiguous, true
+}
+
+type strictWorkMatcher struct {
+	cleanedQ         string
+	foldedFullQ      string
+	foldedMainQ      string
+	queryHasSubtitle bool
+	querySeries      []normalizedSeriesPair
+	queryAlts        []string
+	queryDeOf        string
+	queryHasDeOf     bool
+	queryMainDeOf    string
+	queryHasMainDeOf bool
+	targetAuthors    []string
+}
+
+var (
+	reStrictDerivativeTitle  = regexp.MustCompile(`(?i)\b(?:manga|graphic novels?|comics?|retelling|retold by|study guides?|sparknotes|cliffsnotes|summary (?:and|&) analysis)\b|(?:[:(\[]\s*(?:a\s+)?(?:summary|analysis|adaptation|retelling|abridged)\b)`)
+	reStrictDerivativeFormat = regexp.MustCompile(`(?i)\b(?:manga|graphic novels?|comics?)\b`)
+)
+
+func isStrictDerivativeTitle(s string) bool {
+	s = model.NormalizeWhitespace(s)
+	if s == "" {
+		return false
+	}
+	return isDerivativeTitle(s) || reStrictDerivativeTitle.MatchString(s) || detectAbridgedTitle(s) == model.AbridgedYes
+}
+
+func isStrictDerivativeFormat(s string) bool {
+	s = model.NormalizeWhitespace(s)
+	if s == "" {
+		return false
+	}
+	return reStrictDerivativeFormat.MatchString(s) || detectAbridgedMetadata(s) == model.AbridgedYes
+}
+
+func isStrictDedupeDerivative(data importData, resolved model.Work, resolvedEd model.Edition) bool {
+	if isBlockedDerivativeTitleFallback(data) {
+		return true
+	}
+	if data.Edition.Abridged == model.AbridgedYes || resolvedEd.Abridged == model.AbridgedYes {
+		return true
+	}
+	if isStrictDerivativeFormat(data.RawFormat) {
+		return true
+	}
+	for _, s := range []string{data.RawTitle, data.Work.Title, resolved.Title, resolvedEd.Title} {
+		if isStrictDerivativeTitle(s) {
+			return true
+		}
+	}
+	return false
+}
+
+const minLeadingTheResidualRunes = 3
+
+func stripLeadingTheFolded(folded string) (string, bool) {
+	rest, ok := strings.CutPrefix(folded, "the ")
+	if !ok {
+		return "", false
+	}
+	rest = strings.TrimSpace(rest)
+	if utf8.RuneCountInString(rest) < minLeadingTheResidualRunes {
+		return "", false
+	}
+	return rest, true
+}
+
+func stripLeadingTheRaw(title string) (string, bool) {
+	s := strings.TrimSpace(title)
+	if len(s) <= 4 || !strings.EqualFold(s[:4], "the ") {
+		return "", false
+	}
+	rest := strings.TrimSpace(s[4:])
+	if utf8.RuneCountInString(foldMatch(rest)) < minLeadingTheResidualRunes {
+		return "", false
+	}
+	return rest, true
+}
+
+func foldedEqualViaLeadingThe(a, b string) bool {
+	if a == "" || b == "" || a == b {
+		return false
+	}
+	if na, ok := stripLeadingTheFolded(a); ok && na == b {
+		return true
+	}
+	if nb, ok := stripLeadingTheFolded(b); ok && a == nb {
+		return true
+	}
+	return false
+}
+
+func foldedEqualIgnoringLeadingThe(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	return a == b || foldedEqualViaLeadingThe(a, b)
+}
+
+func primaryAuthorFullNameMatch(candAuthors, queryAuthors []string) bool {
+	return len(candAuthors) > 0 && len(queryAuthors) > 0 && authorPairFullNameMatch(candAuthors[0], queryAuthors[0])
+}
+
+func normalizedWorkMetaSubtitle(subtitle string) string {
+	return foldMatch(model.NormalizeWhitespace(subtitle))
+}
+
+func titleInlineSubtitle(rawTitle string) string {
+	cleaned, _ := parseTitleAndSeries(rawTitle)
+	if cleaned == "" {
+		return ""
+	}
+	_, rest, ok := strings.Cut(cleaned, ":")
+	if !ok {
+		return ""
+	}
+	return foldMatch(strings.TrimSpace(rest))
+}
+
+func workSubtitlesConflict(aMeta, aTitle, bMeta, bTitle string) bool {
+	am := normalizedWorkMetaSubtitle(aMeta)
+	bm := normalizedWorkMetaSubtitle(bMeta)
+	if am != "" && bm != "" && am != bm {
+		return true
+	}
+	at := titleInlineSubtitle(aTitle)
+	bt := titleInlineSubtitle(bTitle)
+	aSub := first(am, at)
+	bSub := first(bm, bt)
+	return aSub != "" && bSub != "" && aSub != bSub
+}
+
+func (c *Catalog) worksHaveConflictingSubtitles(works []model.Work) bool {
+	var firstSub string
+	for _, w := range works {
+		meta, _ := c.st.GetWorkMeta(w.ID)
+		sub := first(normalizedWorkMetaSubtitle(meta.Subtitle), titleInlineSubtitle(w.Title))
+		if sub == "" {
+			continue
+		}
+		if firstSub == "" {
+			firstSub = sub
+		} else if sub != firstSub {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Catalog) searchHitSubtitle(h SearchHit) string {
+	var metaSub string
+	if h.Work.ID != 0 {
+		meta, _ := c.st.GetWorkMeta(h.Work.ID)
+		metaSub = meta.Subtitle
+	} else if h.Work.Key != "" {
+		if local, ok := c.lookupWorkByKeyOrAlias(h.Work.Key); ok {
+			meta, _ := c.st.GetWorkMeta(local.ID)
+			metaSub = first(meta.Subtitle, titleInlineSubtitle(local.Title))
+		}
+	}
+	return first(normalizedWorkMetaSubtitle(metaSub), titleInlineSubtitle(h.Work.Title))
+}
+
+func (c *Catalog) searchHitsHaveConflictingSubtitles(hits []SearchHit) bool {
+	var firstSub string
+	for _, h := range hits {
+		sub := c.searchHitSubtitle(h)
+		if sub == "" {
+			continue
+		}
+		if firstSub == "" {
+			firstSub = sub
+		} else if sub != firstSub {
+			return true
+		}
+	}
+	return false
+}
+
+func rowPrimaryAuthorCompatible(rowAuthors []string, candPrimary string) bool {
+	if len(rowAuthors) == 0 {
+		return true
+	}
+	rowPrimary := rowAuthors[0]
+	fa := foldMatch(rowPrimary)
+	if fa == "" {
+		return true
+	}
+	if isSingleInitialName(strings.Fields(fa)) {
+		return authorPairMatch(rowPrimary, candPrimary)
+	}
+	return authorPairFullNameMatch(rowPrimary, candPrimary)
+}
+
+func (c *Catalog) hasConflictingL1EditionIdentifier(canonWorkID uint32, rowEd, resolvedEd model.Edition) bool {
+	if hasConflictingRowISBNs(rowEd) || hasConflictingRowISBNs(resolvedEd) {
+		return true
+	}
+	if editionIdentifiersConflict(rowEd, resolvedEd) {
+		return true
+	}
+	check := func(stored model.Edition, ok bool) bool {
+		if !ok {
+			return false
+		}
+		if stored.WorkID != canonWorkID {
+			return true
+		}
+		return editionIdentifiersConflict(rowEd, stored) || editionIdentifiersConflict(resolvedEd, stored)
+	}
+	for _, ed := range []model.Edition{rowEd, resolvedEd} {
+		if ed.ISBN13 != "" {
+			if m, ok := c.localISBN(ed.ISBN13); check(m, ok) {
+				return true
+			}
+		}
+		if ed.ISBN10 != "" {
+			if m, ok := c.localISBN(ed.ISBN10); check(m, ok) {
+				return true
+			}
+		}
+		if ed.ASIN != "" {
+			if m, ok := c.st.FindEditionByASIN(ed.ASIN); check(m, ok) {
+				return true
+			}
+		}
+		if ed.GoodreadsID != "" {
+			if m, ok := c.st.FindEditionByGoodreadsID(ed.GoodreadsID); check(m, ok) {
+				return true
+			}
+		}
+		if ed.OpenLibraryKey != "" {
+			if m, ok := c.st.FindEditionByOpenLibraryKey(ed.OpenLibraryKey); check(m, ok) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func newStrictWorkMatcher(data importData) (strictWorkMatcher, bool) {
+	if !hasCorroboratingFullAuthor(data.Work.Authors) ||
+		isStrictDerivativeTitle(data.RawTitle) ||
+		isStrictDerivativeTitle(data.Work.Title) ||
+		isStrictDerivativeFormat(data.RawFormat) ||
+		isBlockedDerivativeTitleFallback(data) {
+		return strictWorkMatcher{}, false
+	}
+	cleanedQ, queryRefs := parseTitleAndSeries(data.Work.Title)
+	foldedFullQ := foldMatch(cleanedQ)
+	foldedMainQ := foldMatch(mainTitle(cleanedQ))
+	if foldedFullQ == "" {
+		return strictWorkMatcher{}, false
+	}
+	queryDeOf, queryHasDeOf := foldDeOfCanonical(foldedFullQ)
+	queryMainDeOf, queryHasMainDeOf := foldDeOfCanonical(foldedMainQ)
+	return strictWorkMatcher{
+		cleanedQ:         cleanedQ,
+		foldedFullQ:      foldedFullQ,
+		foldedMainQ:      foldedMainQ,
+		queryHasSubtitle: foldedMainQ != "" && foldedMainQ != foldedFullQ,
+		querySeries:      collectSeriesPairs(data.Series, data.SeriesNumbers, queryRefs),
+		queryAlts:        foldedAlternateTitles(cleanedQ),
+		queryDeOf:        queryDeOf,
+		queryHasDeOf:     queryHasDeOf,
+		queryMainDeOf:    queryMainDeOf,
+		queryHasMainDeOf: queryHasMainDeOf,
+		targetAuthors:    data.Work.Authors,
+	}, true
+}
+
+func (m strictWorkMatcher) classifyTitle(rawTitle string, allowLeadingThe bool) int {
+	if rawTitle == "" || isStrictDerivativeTitle(rawTitle) {
+		return 0
+	}
+	rawNoSeries, _ := service.SplitTitleSeries(model.NormalizeWhitespace(rawTitle))
+	rawCandFull := foldMatch(rawNoSeries)
+	cleanedC, _ := parseTitleAndSeries(rawTitle)
+	candFull := foldMatch(cleanedC)
+	if candFull == "" {
+		return 0
+	}
+	candMain := foldMatch(mainTitle(cleanedC))
+	candHasSubtitle := candMain != "" && candMain != candFull
+	eqTitle := func(a, b string) bool {
+		if allowLeadingThe {
+			return foldedEqualIgnoringLeadingThe(a, b)
+		}
+		return a != "" && a == b
+	}
+
+	// Tier 3 (highest): exact normalized title match (without stripping noise from candidate
+	// so a noisy candidate like "Dune: Collector Edition" cannot preempt a canonical or sibling work).
+	if rawCandFull == m.foldedFullQ {
+		return 3
+	}
+	// Tier 2: candidate-noise-stripped exact match, leading-"The " normalized exact match
+	// (only when primary full-name author corroborates), or normalized main-title
+	// match without conflicting subtitles.
+	if candFull == m.foldedFullQ ||
+		eqTitle(rawCandFull, m.foldedFullQ) ||
+		eqTitle(candFull, m.foldedFullQ) {
+		return 2
+	}
+	if m.foldedMainQ != "" {
+		if eqTitle(candFull, m.foldedMainQ) && !candHasSubtitle {
+			return 2
+		}
+		if !m.queryHasSubtitle && eqTitle(candMain, m.foldedFullQ) {
+			return 2
+		}
+	}
+	// Tier 1 (secondary evidence only): de<->of or ", or," alternate titles.
+	if m.queryHasDeOf {
+		if candDeOf, ok := foldDeOfCanonical(candFull); ok && candDeOf == m.queryDeOf {
+			return 1
+		}
+		if !m.queryHasSubtitle {
+			if candMainDeOf, ok := foldDeOfCanonical(candMain); ok && candMainDeOf == m.queryDeOf {
+				return 1
+			}
+		}
+	}
+	if m.queryHasMainDeOf && !candHasSubtitle {
+		if candDeOf, ok := foldDeOfCanonical(candFull); ok && candDeOf == m.queryMainDeOf {
+			return 1
+		}
+	}
+	for _, qa := range m.queryAlts {
+		if eqTitle(candFull, qa) || (!candHasSubtitle && eqTitle(candMain, qa)) {
+			return 1
+		}
+	}
+	for _, ca := range foldedAlternateTitles(cleanedC) {
+		if eqTitle(ca, m.foldedFullQ) || (!m.queryHasSubtitle && eqTitle(ca, m.foldedMainQ)) {
+			return 1
+		}
+	}
+	return 0
+}
+
+func (c *Catalog) strictCanonicalWorkMatches(m strictWorkMatcher, work model.Work, l1Series []normalizedSeriesPair) bool {
+	if work.ID == 0 || isDerivativeTitle(work.Title) || !authorsFullNameMatch(work.Authors, m.targetAuthors) {
+		return false
+	}
+	if seriesPairsConflict(m.querySeries, l1Series) {
+		return false
+	}
+	_, workRefs := parseTitleAndSeries(work.Title)
+	if seriesPairsConflict(m.querySeries, collectSeriesPairs(nil, nil, workRefs)) {
+		return false
+	}
+	candMeta, _ := c.st.GetWorkMeta(work.ID)
+	if workSubtitlesConflict("", m.cleanedQ, candMeta.Subtitle, work.Title) {
+		return false
+	}
+	allowLeadingThe := primaryAuthorFullNameMatch(work.Authors, m.targetAuthors)
+	if m.classifyTitle(work.Title, allowLeadingThe) > 0 {
+		return true
+	}
+	for _, ed := range c.st.ListEditions(work.ID) {
+		if ed.Title == "" || isDerivativeTitle(ed.Title) {
+			continue
+		}
+		_, edRefs := parseTitleAndSeries(ed.Title)
+		if seriesPairsConflict(m.querySeries, collectSeriesPairs(nil, nil, edRefs)) {
+			continue
+		}
+		if m.classifyTitle(ed.Title, allowLeadingThe) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// pickStrictRemoteHit applies the exact same strict title, full-name author,
+// non-derivative, and paired series-volume corroboration (including canonical
+// L1 WorkMetaSeries) as matchLocalStrongWorkOnly before an unresolved ISBN/ASIN
+// row may auto-match or materialize a remote Open Library work. Unlike
+// pickCanonicalHit, it never falls back to author-only translated-classic
+// matching and requires meaningful dominance on ties.
+func (c *Catalog) pickStrictRemoteHit(hits []SearchHit, data importData) (SearchHit, bool) {
+	m, ok := newStrictWorkMatcher(data)
+	if !ok {
+		return SearchHit{}, false
+	}
+	blockDArtagnanWorks := isAlexandreDumasData(data) && dArtagnanCanonicalKey(data) == ""
+	subtitleRejected := isDArtagnanSubtitleRejected(data)
+	seen := make(map[string]int, len(hits))
+	dedup := make([]SearchHit, 0, len(hits))
+	for _, h := range hits {
+		key := model.NormalizeOLWorkKey(h.Work.Key)
+		if key == "" {
+			continue
+		}
+		h.Work.Key = key
+		if idx, exists := seen[key]; exists {
+			if h.EditionCount > dedup[idx].EditionCount ||
+				(dedup[idx].Edition.OpenLibraryKey == "" && h.Edition.OpenLibraryKey != "") {
+				dedup[idx] = h
+			}
+			continue
+		}
+		seen[key] = len(dedup)
+		dedup = append(dedup, h)
+	}
+
+	var exactHits, mainHits, secondaryHits []SearchHit
+	var tierSubtitleConflict [4]bool
+	for _, cand := range dedup {
+		if (blockDArtagnanWorks && isCanonicalDArtagnanWork(cand.Work)) || (subtitleRejected && isDArtagnanWork(cand.Work)) {
+			continue
+		}
+		if isDerivativeTitle(cand.Work.Title) || !authorsFullNameMatch(cand.Work.Authors, m.targetAuthors) {
+			continue
+		}
+		var (
+			local     model.Work
+			hasLocal  bool
+			localMeta model.WorkMeta
+			l1Series  []normalizedSeriesPair
+		)
+		if cand.Work.ID != 0 {
+			local, hasLocal = c.st.GetWork(cand.Work.ID)
+		} else if cand.Work.Key != "" {
+			local, hasLocal = c.lookupWorkByKeyOrAlias(cand.Work.Key)
+		}
+		if hasLocal {
+			l1Series = c.workSeriesPairs(local.ID)
+			localMeta, _ = c.st.GetWorkMeta(local.ID)
+		}
+		_, candRefs := parseTitleAndSeries(cand.Work.Title)
+		if seriesPairsConflict(m.querySeries, l1Series) ||
+			seriesPairsConflict(m.querySeries, collectSeriesPairs(nil, nil, candRefs)) {
+			continue
+		}
+		allowLeadingThe := primaryAuthorFullNameMatch(cand.Work.Authors, m.targetAuthors)
+		tier := m.classifyTitle(cand.Work.Title, allowLeadingThe)
+		if tier < 3 && cand.Edition.Title != "" && cand.Edition.Title != cand.Work.Title && !isDerivativeTitle(cand.Edition.Title) {
+			_, edRefs := parseTitleAndSeries(cand.Edition.Title)
+			if !seriesPairsConflict(m.querySeries, l1Series) &&
+				!seriesPairsConflict(m.querySeries, collectSeriesPairs(nil, nil, edRefs)) {
+				if et := m.classifyTitle(cand.Edition.Title, allowLeadingThe); et > tier {
+					tier = et
+				}
+			}
+		}
+		if hasLocal && !c.strictCanonicalWorkMatches(m, local, l1Series) {
+			if tier > 0 && authorsFullNameMatch(local.Authors, m.targetAuthors) &&
+				workSubtitlesConflict("", m.cleanedQ, localMeta.Subtitle, local.Title) {
+				tierSubtitleConflict[tier] = true
+			}
+			continue
+		}
+		if workSubtitlesConflict("", m.cleanedQ, localMeta.Subtitle, cand.Work.Title) {
+			if tier > 0 {
+				tierSubtitleConflict[tier] = true
+			}
+			continue
+		}
+		if subtitleRejected && tier < 3 {
+			continue
+		}
+		switch tier {
+		case 3:
+			exactHits = append(exactHits, cand)
+		case 2:
+			mainHits = append(mainHits, cand)
+		case 1:
+			secondaryHits = append(secondaryHits, cand)
+		}
+	}
+
+	var group []SearchHit
+	var groupTier int
+	switch {
+	case len(exactHits) > 0:
+		group, groupTier = exactHits, 3
+	case len(mainHits) > 0:
+		group, groupTier = mainHits, 2
+	case len(secondaryHits) > 0:
+		group, groupTier = secondaryHits, 1
+	}
+	if len(group) == 0 {
+		if tierSubtitleConflict[3] || tierSubtitleConflict[2] || tierSubtitleConflict[1] {
+			return SearchHit{}, true
+		}
+		return SearchHit{}, false
+	}
+	if tierSubtitleConflict[groupTier] {
+		return SearchHit{}, true
+	}
+	if len(group) > 1 {
+		var primary []SearchHit
+		for _, cand := range group {
+			if len(cand.Work.Authors) > 0 && authorsFullNameMatch(cand.Work.Authors[:1], m.targetAuthors) {
+				primary = append(primary, cand)
+			}
+		}
+		if len(primary) > 0 {
+			group = primary
+		}
+	}
+	if len(group) > 1 && c.searchHitsHaveConflictingSubtitles(group) {
+		return SearchHit{}, true
+	}
+	if len(group) == 1 {
+		return group[0], false
+	}
+	sortHitsByEditionCount(group, m.targetAuthors)
+	if group[0].EditionCount >= 5 && group[0].EditionCount >= 2*group[1].EditionCount {
+		return group[0], false
+	}
+	return SearchHit{}, true
+}
+
+// matchLocalStrongWorkOnly performs the strict Precedence-4 work-only L1
+// fallback for rows carrying an unresolved ISBN/ASIN. It only matches when:
+//   - query title is non-derivative and normalized via StripEditionNoise + SplitTitleSeries,
+//   - query carries a non-empty full-name author (rejecting missing and initial-only authors),
+//   - candidate is non-derivative, matches full-name author, and has no series volume conflict,
+//   - de<->of and ", or," alternate titles are treated strictly as secondary evidence,
+//   - a unique dominant L1 candidate exists (close ties stay Ambiguous).
+func (c *Catalog) matchLocalStrongWorkOnly(data importData) (model.Work, model.ImportRowStatus, bool) {
+	m, ok := newStrictWorkMatcher(data)
+	if !ok {
+		return model.Work{}, 0, false
+	}
+	blockDArtagnanWorks := isAlexandreDumasData(data) && dArtagnanCanonicalKey(data) == ""
+	subtitleRejected := isDArtagnanSubtitleRejected(data)
+	return c.matchLocalStrongWithMatcher(m, data.Work.Title, data.Work.Authors, blockDArtagnanWorks, subtitleRejected, nil)
+}
+
+func (c *Catalog) matchLocalStrongWithMatcher(
+	m strictWorkMatcher,
+	rawTitle string,
+	queryAuthors []string,
+	blockDArtagnanWorks, subtitleRejected bool,
+	extraFilter func(model.Work) bool,
+) (model.Work, model.ImportRowStatus, bool) {
+	seen := make(map[uint32]bool)
+	var pool []model.Work
+	add := func(works []model.Work) {
+		for _, w := range works {
+			if w.ID == 0 || seen[w.ID] {
+				continue
+			}
+			seen[w.ID] = true
+			pool = append(pool, w)
+		}
+	}
+	canQueryLeadingThe := len(queryAuthors) > 0 && hasCorroboratingFullAuthor(queryAuthors[:1])
+	add(c.st.FindWorksByIdentity(m.cleanedQ, queryAuthors, 0))
+	if m.cleanedQ != rawTitle {
+		add(c.st.FindWorksByIdentity(rawTitle, queryAuthors, 0))
+	}
+	if canQueryLeadingThe {
+		if noThe, ok := stripLeadingTheRaw(m.cleanedQ); ok {
+			add(c.st.FindWorksByIdentity(noThe, queryAuthors, 0))
+		} else if utf8.RuneCountInString(m.foldedFullQ) >= minLeadingTheResidualRunes {
+			add(c.st.FindWorksByIdentity("The "+m.cleanedQ, queryAuthors, 0))
+		}
+	}
+	if m.queryHasSubtitle {
+		mainQ := mainTitle(m.cleanedQ)
+		add(c.st.FindWorksByIdentity(mainQ, queryAuthors, 0))
+		if canQueryLeadingThe {
+			if noThe, ok := stripLeadingTheRaw(mainQ); ok {
+				add(c.st.FindWorksByIdentity(noThe, queryAuthors, 0))
+			}
+		}
+	}
+	for _, alt := range alternateTitles(m.cleanedQ) {
+		add(c.st.FindWorksByIdentity(alt, queryAuthors, 0))
+	}
+	if swapped := swapDeOf(m.cleanedQ); swapped != "" {
+		add(c.st.FindWorksByIdentity(swapped, queryAuthors, 0))
+	}
+	// Supplement with author-anchored local search so L1 works storing trailing
+	// edition noise, leading "The ", or ", or," alternate titles are discoverable.
+	anchorTitle := first(mainTitle(m.cleanedQ), m.cleanedQ)
+	add(c.st.SearchWorks(model.NormalizeWhitespace(anchorTitle+" "+queryAuthors[0]), 20))
+	if canQueryLeadingThe {
+		if noThe, ok := stripLeadingTheRaw(anchorTitle); ok {
+			add(c.st.SearchWorks(model.NormalizeWhitespace(noThe+" "+queryAuthors[0]), 20))
+		}
+	}
+	if len(pool) == 0 {
+		return model.Work{}, 0, false
+	}
+
+	var exactLocal, mainLocal, secondaryLocal []model.Work
+	for _, w := range pool {
+		if (blockDArtagnanWorks && isCanonicalDArtagnanWork(w)) || (subtitleRejected && isDArtagnanWork(w)) {
+			continue
+		}
+		if isStrictDerivativeTitle(w.Title) {
+			continue
+		}
+		if !authorsFullNameMatch(w.Authors, queryAuthors) {
+			continue
+		}
+		if extraFilter != nil && !extraFilter(w) {
+			continue
+		}
+		_, candRefs := parseTitleAndSeries(w.Title)
+		if seriesPairsConflict(m.querySeries, c.workSeriesPairs(w.ID)) ||
+			seriesPairsConflict(m.querySeries, collectSeriesPairs(nil, nil, candRefs)) {
+			continue
+		}
+		allowLeadingThe := primaryAuthorFullNameMatch(w.Authors, queryAuthors)
+		tier := m.classifyTitle(w.Title, allowLeadingThe)
+		if tier < 3 {
+			for _, ed := range c.st.ListEditions(w.ID) {
+				if ed.Title == "" || isStrictDerivativeTitle(ed.Title) {
+					continue
+				}
+				_, edRefs := parseTitleAndSeries(ed.Title)
+				if seriesPairsConflict(m.querySeries, collectSeriesPairs(nil, nil, edRefs)) {
+					continue
+				}
+				if et := m.classifyTitle(ed.Title, allowLeadingThe); et > tier {
+					tier = et
+					if tier == 3 {
+						break
+					}
+				}
+			}
+		}
+		if subtitleRejected && tier < 3 {
+			continue
+		}
+		switch tier {
+		case 3:
+			exactLocal = append(exactLocal, w)
+		case 2:
+			mainLocal = append(mainLocal, w)
+		case 1:
+			secondaryLocal = append(secondaryLocal, w)
+		}
+	}
+
+	matched := exactLocal
+	if len(matched) == 0 {
+		matched = mainLocal
+	}
+	if len(matched) == 0 {
+		matched = secondaryLocal
+	}
+	if len(matched) == 0 {
+		return model.Work{}, 0, false
+	}
+
+	if len(matched) > 1 {
+		var primary []model.Work
+		for _, w := range matched {
+			if len(w.Authors) > 0 && authorsFullNameMatch(w.Authors[:1], queryAuthors) {
+				primary = append(primary, w)
+			}
+		}
+		if len(primary) > 0 {
+			matched = primary
+		}
+	}
+	if len(matched) > 1 && c.worksHaveConflictingSubtitles(matched) {
+		return model.Work{}, model.ImportRowAmbiguous, true
+	}
+	for _, w := range matched {
+		candMeta, _ := c.st.GetWorkMeta(w.ID)
+		if workSubtitlesConflict("", m.cleanedQ, candMeta.Subtitle, w.Title) {
+			return model.Work{}, model.ImportRowAmbiguous, true
+		}
+	}
+	return c.resolveDominantLocal(matched, queryAuthors)
+}
+
+func (c *Catalog) strictCanonicalWorkMatchesTitle(m strictWorkMatcher, work model.Work) bool {
+	allowLeadingThe := primaryAuthorFullNameMatch(work.Authors, m.targetAuthors)
+	if m.classifyTitle(work.Title, allowLeadingThe) > 0 {
+		return true
+	}
+	for _, ed := range c.st.ListEditions(work.ID) {
+		if ed.Title == "" || isStrictDerivativeTitle(ed.Title) {
+			continue
+		}
+		_, edRefs := parseTitleAndSeries(ed.Title)
+		if seriesPairsConflict(m.querySeries, collectSeriesPairs(nil, nil, edRefs)) {
+			continue
+		}
+		if m.classifyTitle(ed.Title, allowLeadingThe) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// dedupeResolvedWorkToL1 is the strong-dedupe gate executed before materializing
+// a brand-new L2 or L3 work whose OL key (and MergedOLKeys aliases) is not
+// already in L1. When an unambiguous canonical L1 work strongly corroborates the
+// resolved work's title, primary full-name author, series, and non-conflicting
+// identifiers (as well as the CSV row's title/author/series when present), it
+// returns that canonical L1 work so callers attach work-only (EditionID=0,
+// forceWorkOnly=true) without creating a duplicate L1 work.
+func (c *Catalog) dedupeResolvedWorkToL1(data importData, resolved model.Work, resolvedEd model.Edition, resolvedMeta model.WorkMeta) (model.Work, bool) {
+	if resolved.ID != 0 {
+		return model.Work{}, false
+	}
+	if key := model.NormalizeOLWorkKey(resolved.Key); key != "" {
+		if _, exists := c.lookupWorkByKeyOrAlias(key); exists {
+			return model.Work{}, false
+		}
+	}
+	for _, alias := range resolved.MergedOLKeys {
+		if key := model.NormalizeOLWorkKey(alias); key != "" {
+			if _, exists := c.lookupWorkByKeyOrAlias(key); exists {
+				return model.Work{}, false
+			}
+		}
+	}
+	if isStrictDedupeDerivative(data, resolved, resolvedEd) {
+		return model.Work{}, false
+	}
+	if len(resolved.Authors) == 0 || !hasCorroboratingFullAuthor(resolved.Authors[:1]) {
+		return model.Work{}, false
+	}
+	if !rowPrimaryAuthorCompatible(data.Work.Authors, resolved.Authors[0]) {
+		return model.Work{}, false
+	}
+	if isDArtagnanSubtitleRejected(data) {
+		cleanedRow, _ := parseTitleAndSeries(data.Work.Title)
+		cleanedRes, _ := parseTitleAndSeries(resolved.Title)
+		if foldMatch(cleanedRes) != foldMatch(cleanedRow) {
+			return model.Work{}, false
+		}
+	}
+
+	_, rawRowRefs := parseTitleAndSeries(data.RawTitle)
+	_, rowRefs := parseTitleAndSeries(data.Work.Title)
+	rowSeries := mergeSeriesPairs(
+		collectSeriesPairs(data.Series, data.SeriesNumbers, rowRefs),
+		collectSeriesPairs(nil, nil, rawRowRefs),
+	)
+	_, resolvedRefs := parseTitleAndSeries(resolved.Title)
+	_, resolvedEdRefs := parseTitleAndSeries(resolvedEd.Title)
+	resolvedSeries := mergeSeriesPairs(
+		collectSeriesPairs(nil, nil, resolvedRefs),
+		collectSeriesPairs(nil, nil, resolvedEdRefs),
+		parseWorkMetaSeriesPairs(resolvedMeta.SeriesName, resolvedMeta.SeriesPosition),
+	)
+	if seriesPairsConflict(rowSeries, resolvedSeries) {
+		return model.Work{}, false
+	}
+	if workSubtitlesConflict("", data.Work.Title, resolvedMeta.Subtitle, resolved.Title) {
+		return model.Work{}, false
+	}
+	mergedSeries := mergeSeriesPairs(rowSeries, resolvedSeries)
+
+	var (
+		rowMatcher    strictWorkMatcher
+		hasRowMatcher bool
+	)
+	if foldMatch(data.Work.Title) != "" {
+		rowAuthors := data.Work.Authors
+		if len(rowAuthors) == 0 || !hasCorroboratingFullAuthor(rowAuthors) {
+			rowAuthors = resolved.Authors
+		}
+		rowData := importData{
+			Work: model.Work{
+				Title:   data.Work.Title,
+				Authors: rowAuthors,
+			},
+			Series:        data.Series,
+			SeriesNumbers: data.SeriesNumbers,
+			RawTitle:      data.RawTitle,
+			RawAuthors:    data.RawAuthors,
+			RawFormat:     data.RawFormat,
+		}
+		var ok bool
+		rowMatcher, ok = newStrictWorkMatcher(rowData)
+		if !ok {
+			return model.Work{}, false
+		}
+		rowMatcher.querySeries = mergedSeries
+		hasRowMatcher = true
+	}
+
+	candData := importData{
+		Work: model.Work{
+			Title:   resolved.Title,
+			Authors: resolved.Authors,
+		},
+		RawTitle:  resolved.Title,
+		RawFormat: data.RawFormat,
+	}
+	m, ok := newStrictWorkMatcher(candData)
+	if !ok {
+		return model.Work{}, false
+	}
+	m.querySeries = mergedSeries
+
+	blockDArtagnanWorks := (isAlexandreDumasData(data) && dArtagnanCanonicalKey(data) == "") ||
+		(isAlexandreDumasData(candData) && dArtagnanCanonicalKey(candData) == "")
+	subtitleRejected := isDArtagnanSubtitleRejected(data) || isDArtagnanSubtitleRejected(candData)
+
+	w, status, matched := c.matchLocalStrongWithMatcher(m, resolved.Title, resolved.Authors, blockDArtagnanWorks, subtitleRejected, func(cand model.Work) bool {
+		if len(cand.Authors) == 0 || !authorPairFullNameMatch(cand.Authors[0], resolved.Authors[0]) {
+			return false
+		}
+		if !rowPrimaryAuthorCompatible(data.Work.Authors, cand.Authors[0]) {
+			return false
+		}
+		candMeta, _ := c.st.GetWorkMeta(cand.ID)
+		if workSubtitlesConflict(resolvedMeta.Subtitle, resolved.Title, candMeta.Subtitle, cand.Title) {
+			return false
+		}
+		if workSubtitlesConflict("", data.Work.Title, candMeta.Subtitle, cand.Title) {
+			return false
+		}
+		if hasRowMatcher && !c.strictCanonicalWorkMatchesTitle(rowMatcher, cand) {
+			return false
+		}
+		if c.hasConflictingL1EditionIdentifier(cand.ID, data.Edition, resolvedEd) {
+			return false
+		}
+		return true
+	})
+	if !matched || status != model.ImportRowMatched || w.ID == 0 {
+		return model.Work{}, false
+	}
+	return w, true
+}
+
 func (c *Catalog) matchLocalTitleAuthor(data importData) (model.Work, model.ImportRowStatus, bool) {
-	foldedFull := foldMatch(data.Work.Title)
-	foldedMain := foldMatch(mainTitle(data.Work.Title))
+	if isBlockedDerivativeTitleFallback(data) {
+		return model.Work{}, 0, false
+	}
+	blockDArtagnanWorks := isAlexandreDumasData(data) && dArtagnanCanonicalKey(data) == ""
+	subtitleRejected := isDArtagnanSubtitleRejected(data)
+	cleanedQ, queryRefs := parseTitleAndSeries(data.Work.Title)
+	foldedFull := foldMatch(cleanedQ)
+	foldedMain := foldMatch(mainTitle(cleanedQ))
 	if foldedFull == "" {
 		return model.Work{}, 0, false
 	}
-	matchTitle := func(t string) (exact, main bool) {
-		wf := foldMatch(t)
-		wm := foldMatch(mainTitle(t))
-		if wf == foldedFull {
+	querySeries := collectSeriesPairs(data.Series, data.SeriesNumbers, queryRefs)
+	querySub := titleInlineSubtitle(data.Work.Title)
+	matchTitle := func(t string, allowLeadingThe bool) (exact, main bool) {
+		rawNoSeries, _ := service.SplitTitleSeries(model.NormalizeWhitespace(t))
+		ct, _ := parseTitleAndSeries(t)
+		rawFold := foldMatch(rawNoSeries)
+		wf := foldMatch(ct)
+		wm := foldMatch(mainTitle(ct))
+		if rawFold == foldedFull {
 			return true, false
 		}
-		if foldedMain != "" && (wm == foldedMain || wf == foldedMain || wm == foldedFull) {
+		if wf == foldedFull {
 			return false, true
+		}
+		if allowLeadingThe && (foldedEqualViaLeadingThe(rawFold, foldedFull) || foldedEqualViaLeadingThe(wf, foldedFull)) {
+			return false, true
+		}
+		if foldedMain != "" {
+			if wm == foldedMain || wf == foldedMain || wm == foldedFull {
+				return false, true
+			}
+			if allowLeadingThe && (foldedEqualViaLeadingThe(wm, foldedMain) || foldedEqualViaLeadingThe(wf, foldedMain) || foldedEqualViaLeadingThe(wm, foldedFull)) {
+				return false, true
+			}
 		}
 		return false, false
 	}
 	// Step 1: Exact vs main-title bucketing (treating Work.Title and Edition.Title
 	// exact matches equally so English-titled duplicate stubs do not preempt
 	// translated canonical works before dominance comparison).
+	seen := make(map[uint32]bool)
+	var pool []model.Work
+	add := func(works []model.Work) {
+		for _, w := range works {
+			if w.ID == 0 || seen[w.ID] {
+				continue
+			}
+			seen[w.ID] = true
+			pool = append(pool, w)
+		}
+	}
+	canQueryLeadingThe := len(data.Work.Authors) > 0 && hasCorroboratingFullAuthor(data.Work.Authors[:1])
+	add(c.st.FindWorksByIdentity(cleanedQ, data.Work.Authors, 0))
+	if cleanedQ != data.Work.Title {
+		add(c.st.FindWorksByIdentity(data.Work.Title, data.Work.Authors, 0))
+	}
+	if canQueryLeadingThe {
+		if noThe, ok := stripLeadingTheRaw(cleanedQ); ok {
+			add(c.st.FindWorksByIdentity(noThe, data.Work.Authors, 0))
+		} else if utf8.RuneCountInString(foldedFull) >= minLeadingTheResidualRunes {
+			add(c.st.FindWorksByIdentity("The "+cleanedQ, data.Work.Authors, 0))
+		}
+		if foldedMain != "" && foldedMain != foldedFull {
+			if noThe, ok := stripLeadingTheRaw(mainTitle(cleanedQ)); ok {
+				add(c.st.FindWorksByIdentity(noThe, data.Work.Authors, 0))
+			}
+		}
+	}
+
 	var exactLocal, mainLocal []model.Work
-	for _, w := range c.st.FindWorksByIdentity(data.Work.Title, data.Work.Authors, 0) {
+	for _, w := range pool {
+		if (blockDArtagnanWorks && isCanonicalDArtagnanWork(w)) || (subtitleRejected && isDArtagnanWork(w)) {
+			continue
+		}
 		if len(data.Work.Authors) > 0 && !authorsMatch(w.Authors, data.Work.Authors) {
 			continue
 		}
-		isExact, isMain := matchTitle(w.Title)
+		_, candRefs := parseTitleAndSeries(w.Title)
+		candSeries := mergeSeriesPairs(c.workSeriesPairs(w.ID), collectSeriesPairs(nil, nil, candRefs))
+		if seriesPairsConflict(querySeries, candSeries) {
+			continue
+		}
+		allowLeadingThe := primaryAuthorFullNameMatch(w.Authors, data.Work.Authors)
+		isExact, isMain := matchTitle(w.Title, allowLeadingThe)
 		if !isExact {
 			for _, ed := range c.st.ListEditions(w.ID) {
 				if ed.Title == "" {
 					continue
 				}
-				edExact, edMain := matchTitle(ed.Title)
+				_, edRefs := parseTitleAndSeries(ed.Title)
+				if seriesPairsConflict(querySeries, collectSeriesPairs(nil, nil, edRefs)) {
+					continue
+				}
+				edExact, edMain := matchTitle(ed.Title, allowLeadingThe)
 				if edExact {
 					isExact = true
 					break
@@ -1085,7 +2548,7 @@ func (c *Catalog) matchLocalTitleAuthor(data importData) (model.Work, model.Impo
 		}
 		if isExact {
 			exactLocal = append(exactLocal, w)
-		} else if isMain {
+		} else if isMain && !subtitleRejected {
 			mainLocal = append(mainLocal, w)
 		}
 	}
@@ -1099,7 +2562,7 @@ func (c *Catalog) matchLocalTitleAuthor(data importData) (model.Work, model.Impo
 
 	// Step 2: Drop derivative/adaptation works when >=1 non-derivative remains
 	// (unless the raw CSV title itself looks derivative).
-	if len(matched) > 1 && !isDerivativeTitle(data.Work.Title) {
+	if len(matched) > 1 && !isDerivativeTitle(data.RawTitle) && !isDerivativeTitle(data.Work.Title) {
 		var nonDeriv []model.Work
 		for _, w := range matched {
 			if !isDerivativeTitle(w.Title) {
@@ -1126,72 +2589,19 @@ func (c *Catalog) matchLocalTitleAuthor(data importData) (model.Work, model.Impo
 		}
 	}
 
-	if len(matched) == 1 {
-		return matched[0], model.ImportRowMatched, true
-	}
-
-	// Never use popularity or edition-count dominance to auto-pick among
-	// colliding titles when the CSV row has no corroborating author identity.
-	if len(data.Work.Authors) == 0 {
+	if len(matched) > 1 && c.worksHaveConflictingSubtitles(matched) {
 		return model.Work{}, model.ImportRowAmbiguous, true
 	}
-
-	// Step 4: Canonical dominance and exact-duplicate canonicalization across
-	// duplicate/sibling works. Require full normalized primary-author equality
-	// (not first-initial matching) so distinct authors like John Smith and
-	// Jane Smith never collapse into a single canonical work.
-	targetPrimary := foldMatch(data.Work.Authors[0])
-	allExactDuplicates := targetPrimary != ""
-	for _, w := range matched {
-		if foldMatch(w.Title) != foldedFull || len(w.Authors) == 0 || foldMatch(w.Authors[0]) != targetPrimary {
-			allExactDuplicates = false
-			break
-		}
-	}
-
-	if c.opts.OLArchive != nil {
-		bestIdx := -1
-		bestEd, secondEd := 0, 0
-		for i, w := range matched {
-			edCount, _ := c.archiveEditionCount(w.Key)
-			if bestIdx < 0 || edCount > bestEd {
-				if bestIdx >= 0 {
-					secondEd = bestEd
-				}
-				bestEd = edCount
-				bestIdx = i
-			} else if edCount > secondEd {
-				secondEd = edCount
+	if len(exactLocal) == 0 && querySub != "" {
+		for _, w := range matched {
+			candMeta, _ := c.st.GetWorkMeta(w.ID)
+			if workSubtitlesConflict("", data.Work.Title, candMeta.Subtitle, w.Title) {
+				return model.Work{}, model.ImportRowAmbiguous, true
 			}
 		}
-		if bestIdx >= 0 && bestEd >= 5 && (bestEd >= 2*secondEd || (allExactDuplicates && bestEd > secondEd)) {
-			return matched[bestIdx], model.ImportRowMatched, true
-		}
 	}
 
-	bestIdx := -1
-	var bestPop, secondPop uint64
-	for i, w := range matched {
-		pop := uint64(w.SeedPopularity)
-		if bestIdx < 0 || pop > bestPop {
-			if bestIdx >= 0 {
-				secondPop = bestPop
-			}
-			bestPop = pop
-			bestIdx = i
-		} else if pop > secondPop {
-			secondPop = pop
-		}
-	}
-	if bestIdx >= 0 {
-		if bestPop >= 50 && (bestPop >= 3*secondPop || bestPop >= secondPop+5000) {
-			return matched[bestIdx], model.ImportRowMatched, true
-		}
-		if allExactDuplicates && bestPop >= 1000 && bestPop > secondPop {
-			return matched[bestIdx], model.ImportRowMatched, true
-		}
-	}
-	return model.Work{}, model.ImportRowAmbiguous, true
+	return c.resolveDominantLocal(matched, data.Work.Authors)
 }
 
 // FindLocalReviewCandidates returns up to limit deduplicated local catalog
@@ -1351,22 +2761,38 @@ func (c *Catalog) FindLocalReviewCandidates(rawTitle, rawAuthor string, limit in
 }
 
 func (c *Catalog) matchLocalImport(data importData) (model.Work, model.Edition, model.ImportRowStatus, bool) {
-	if ed, ok := c.importIdentifier(data.Edition); ok {
-		w, _ := c.st.GetWork(ed.WorkID)
-		return w, ed, model.ImportRowMatched, true
-	}
-	// Never silently fall through to a title/author match when a row carries
-	// a valid ISBN or ASIN that did not match any local edition.
-	if hasEditionIdentifier(data.Edition) {
+	res, ok := c.matchLocalImportResult(data)
+	if !ok {
 		return model.Work{}, model.Edition{}, 0, false
+	}
+	return res.work, res.ed, res.status, true
+}
+
+func (c *Catalog) matchLocalImportResult(data importData) (importMatchResult, bool) {
+	if ed, ok, conflict := c.matchImportIdentifier(data.Edition); conflict {
+		return importMatchResult{status: model.ImportRowAmbiguous, done: true}, true
+	} else if ok {
+		w, _ := c.st.GetWork(ed.WorkID)
+		if cw, overridden := c.overrideDArtagnanResolvedWork(data, w); overridden {
+			return importMatchResult{route: "dartagnan", work: cw, status: model.ImportRowMatched, forceWorkOnly: true, done: true}, true
+		}
+		return importMatchResult{route: "l1_identifier", work: w, ed: ed, status: model.ImportRowMatched, done: true}, true
+	}
+	// Never silently fall through to a title/author match before L2 exact ID
+	// lookup has run when a row carries an ISBN or ASIN.
+	if hasEditionIdentifier(data.Edition) {
+		return importMatchResult{}, false
+	}
+	if w, ok := c.matchDArtagnanCanonical(data); ok {
+		return importMatchResult{route: "dartagnan", work: w, status: model.ImportRowMatched, forceWorkOnly: true, done: true}, true
 	}
 	if local, status, ok := c.matchLocalTitleAuthor(data); ok {
 		if status != model.ImportRowMatched {
-			return model.Work{}, model.Edition{}, status, true
+			return importMatchResult{status: status, done: true}, true
 		}
-		return local, c.pickMatchingFormatEdition(local.ID, data.Edition.Format), model.ImportRowMatched, true
+		return importMatchResult{route: "l1_title", work: local, ed: c.pickMatchingFormatEdition(local.ID, data.Edition.Format), status: model.ImportRowMatched, done: true}, true
 	}
-	return model.Work{}, model.Edition{}, 0, false
+	return importMatchResult{}, false
 }
 
 // pickArchiveColdHit selects a cold-index archive work ONLY when author identity
@@ -1508,34 +2934,42 @@ func pickArchiveColdHit(recs []olarchive.WorkRecord, targetTitle string, targetA
 	return olarchive.WorkRecord{}, true
 }
 
-func (c *Catalog) matchArchiveImport(ctx context.Context, data importData) (model.Work, model.Edition, model.ImportRowStatus, bool, error) {
+func (c *Catalog) matchArchiveImport(ctx context.Context, data importData) (importMatchResult, bool, error) {
 	if c.opts.OLArchive == nil {
-		return model.Work{}, model.Edition{}, 0, false, nil
+		return importMatchResult{}, false, nil
 	}
 	// Re-check L1 in case an earlier row in Step A2 already materialized this work/edition.
-	if w, ed, status, ok := c.matchLocalImport(data); ok {
-		return w, ed, status, true, nil
+	if res, ok := c.matchLocalImportResult(data); ok {
+		return res, true, nil
 	}
 	isbn := first(data.Edition.ISBN13, data.Edition.ISBN10)
 	if isbn != "" {
 		hit, meta, found, err := c.archiveLookupISBN(isbn)
 		if err != nil {
 			if errors.Is(err, store.ErrConflict) {
-				return model.Work{}, model.Edition{}, model.ImportRowAmbiguous, true, nil
+				return importMatchResult{status: model.ImportRowAmbiguous, done: true}, true, nil
 			}
-			return model.Work{}, model.Edition{}, model.ImportRowPending, false, err
+			return importMatchResult{status: model.ImportRowPending}, false, err
 		}
 		if !found {
-			return model.Work{}, model.Edition{}, 0, false, nil
+			return importMatchResult{}, false, nil
 		}
-		w, ed, err := c.persistResolvedBook(ctx, hit, meta, SearchHit{})
+		if cw, overridden := c.overrideDArtagnanResolvedWork(data, hit.Work); overridden {
+			return importMatchResult{route: "dartagnan", work: cw, status: model.ImportRowMatched, forceWorkOnly: true, done: true}, true, nil
+		}
+		w, ed, deduped, err := c.persistResolvedBookWithDedupe(ctx, hit, meta, SearchHit{}, func(rw model.Work, red model.Edition, rmeta model.WorkMeta) (model.Work, bool) {
+			return c.dedupeResolvedWorkToL1(data, rw, red, rmeta)
+		})
 		if err != nil {
 			if errors.Is(err, store.ErrConflict) {
-				return model.Work{}, model.Edition{}, model.ImportRowAmbiguous, true, nil
+				return importMatchResult{status: model.ImportRowAmbiguous, done: true}, true, nil
 			}
-			return model.Work{}, model.Edition{}, model.ImportRowPending, false, err
+			return importMatchResult{status: model.ImportRowPending}, false, err
 		}
-		return w, ed, model.ImportRowMatched, true, nil
+		if deduped {
+			return importMatchResult{route: "l2_isbn", work: w, status: model.ImportRowMatched, forceWorkOnly: true, done: true}, true, nil
+		}
+		return importMatchResult{route: "l2_isbn", work: w, ed: ed, status: model.ImportRowMatched, done: true}, true, nil
 	}
 	if data.Edition.OpenLibraryKey != "" || data.Work.Key != "" {
 		workKey := model.NormalizeOLWorkKey(data.Work.Key)
@@ -1543,84 +2977,114 @@ func (c *Catalog) matchArchiveImport(ctx context.Context, data importData) (mode
 		hit, meta, found, err := c.archiveLookupBook(workKey, edKey, "")
 		if err != nil {
 			if errors.Is(err, store.ErrConflict) {
-				return model.Work{}, model.Edition{}, model.ImportRowAmbiguous, true, nil
+				return importMatchResult{status: model.ImportRowAmbiguous, done: true}, true, nil
 			}
-			return model.Work{}, model.Edition{}, model.ImportRowPending, false, err
+			return importMatchResult{status: model.ImportRowPending}, false, err
 		}
 		if found {
-			w, ed, err := c.persistResolvedBook(ctx, hit, meta, SearchHit{})
+			if cw, overridden := c.overrideDArtagnanResolvedWork(data, hit.Work); overridden {
+				return importMatchResult{route: "dartagnan", work: cw, status: model.ImportRowMatched, forceWorkOnly: true, done: true}, true, nil
+			}
+			w, ed, deduped, err := c.persistResolvedBookWithDedupe(ctx, hit, meta, SearchHit{}, func(rw model.Work, red model.Edition, rmeta model.WorkMeta) (model.Work, bool) {
+				return c.dedupeResolvedWorkToL1(data, rw, red, rmeta)
+			})
 			if err != nil {
 				if errors.Is(err, store.ErrConflict) {
-					return model.Work{}, model.Edition{}, model.ImportRowAmbiguous, true, nil
+					return importMatchResult{status: model.ImportRowAmbiguous, done: true}, true, nil
 				}
-				return model.Work{}, model.Edition{}, model.ImportRowPending, false, err
+				return importMatchResult{status: model.ImportRowPending}, false, err
 			}
-			return w, ed, model.ImportRowMatched, true, nil
+			if deduped {
+				return importMatchResult{route: "l2_key", work: w, status: model.ImportRowMatched, forceWorkOnly: true, done: true}, true, nil
+			}
+			return importMatchResult{route: "l2_key", work: w, ed: ed, status: model.ImportRowMatched, done: true}, true, nil
 		}
 	}
 	// Preserve Phase 1 identity invariant: never fall through to title/author
 	// matching when a row carries an unresolved ISBN or ASIN.
 	if hasEditionIdentifier(data.Edition) {
-		return model.Work{}, model.Edition{}, 0, false, nil
+		return importMatchResult{}, false, nil
+	}
+	if isBlockedDerivativeTitleFallback(data) {
+		return importMatchResult{}, false, nil
 	}
 	if !c.opts.OLArchive.Header().HasColdIndex() || foldMatch(data.Work.Title) == "" || len(data.Work.Authors) == 0 {
-		return model.Work{}, model.Edition{}, 0, false, nil
+		return importMatchResult{}, false, nil
 	}
 	queryMain := mainTitle(data.Work.Title)
 	recs, err := c.opts.OLArchive.SearchCold(queryMain+" "+data.Work.Authors[0], 20)
 	if err != nil {
-		return model.Work{}, model.Edition{}, model.ImportRowPending, false, err
+		return importMatchResult{status: model.ImportRowPending}, false, err
 	}
 	if len(recs) == 0 {
 		recs, err = c.opts.OLArchive.SearchCold(queryMain, 20)
 		if err != nil {
-			return model.Work{}, model.Edition{}, model.ImportRowPending, false, err
+			return importMatchResult{status: model.ImportRowPending}, false, err
 		}
 	}
+	recs = filterDArtagnanArchiveRecs(recs, data)
 	rec, ambiguous := pickArchiveColdHit(recs, data.Work.Title, data.Work.Authors)
 	if ambiguous {
-		return model.Work{}, model.Edition{}, model.ImportRowAmbiguous, true, nil
+		return importMatchResult{status: model.ImportRowAmbiguous, done: true}, true, nil
 	}
 	if rec.OLWorkNum == 0 {
-		return model.Work{}, model.Edition{}, 0, false, nil
+		return importMatchResult{}, false, nil
+	}
+	if cw, overridden := c.overrideDArtagnanResolvedWork(data, model.Work{Key: archiveWorkKey(rec.OLWorkNum), Title: rec.Title, Authors: rec.Authors}); overridden {
+		return importMatchResult{route: "dartagnan", work: cw, status: model.ImportRowMatched, forceWorkOnly: true, done: true}, true, nil
 	}
 	// Respect imported format: only attach an archive edition whose format matches
 	// data.Edition.Format; otherwise materialize the work alone (EditionID=0).
 	if edRec, ok := pickArchiveEditionForFormat(rec, data.Edition.Format); ok {
 		hit, meta := c.archiveWorkToHit(rec, edRec.OLEditionNum, "")
 		if hit.Work.ID == 0 && hit.Work.Validate() != nil {
-			return model.Work{}, model.Edition{}, 0, false, nil
+			return importMatchResult{}, false, nil
 		}
-		w, ed, err := c.persistResolvedBook(ctx, hit, meta, SearchHit{})
+		w, ed, deduped, err := c.persistResolvedBookWithDedupe(ctx, hit, meta, SearchHit{}, func(rw model.Work, red model.Edition, rmeta model.WorkMeta) (model.Work, bool) {
+			return c.dedupeResolvedWorkToL1(data, rw, red, rmeta)
+		})
 		if err != nil {
 			if errors.Is(err, store.ErrConflict) {
-				return model.Work{}, model.Edition{}, model.ImportRowAmbiguous, true, nil
+				return importMatchResult{status: model.ImportRowAmbiguous, done: true}, true, nil
 			}
-			return model.Work{}, model.Edition{}, model.ImportRowPending, false, err
+			return importMatchResult{status: model.ImportRowPending}, false, err
 		}
-		return w, ed, model.ImportRowMatched, true, nil
+		if deduped {
+			return importMatchResult{route: "l2_title", work: w, status: model.ImportRowMatched, forceWorkOnly: true, done: true}, true, nil
+		}
+		return importMatchResult{route: "l2_title", work: w, ed: ed, status: model.ImportRowMatched, done: true}, true, nil
 	}
 	hit, meta := c.archiveWorkToHit(rec, 0, "")
 	if hit.Work.ID == 0 && hit.Work.Validate() != nil {
-		return model.Work{}, model.Edition{}, 0, false, nil
+		return importMatchResult{}, false, nil
 	}
-	w, err := c.persistResolvedWorkOnly(ctx, hit, meta)
+	w, deduped, err := c.persistResolvedWorkOnlyWithDedupe(ctx, hit, meta, func(rw model.Work, red model.Edition, rmeta model.WorkMeta) (model.Work, bool) {
+		return c.dedupeResolvedWorkToL1(data, rw, red, rmeta)
+	})
 	if err != nil {
 		if errors.Is(err, store.ErrConflict) {
-			return model.Work{}, model.Edition{}, model.ImportRowAmbiguous, true, nil
+			return importMatchResult{status: model.ImportRowAmbiguous, done: true}, true, nil
 		}
-		return model.Work{}, model.Edition{}, model.ImportRowPending, false, err
+		return importMatchResult{status: model.ImportRowPending}, false, err
 	}
-	return w, model.Edition{}, model.ImportRowMatched, true, nil
+	if deduped {
+		return importMatchResult{route: "l2_title", work: w, status: model.ImportRowMatched, forceWorkOnly: true, done: true}, true, nil
+	}
+	return importMatchResult{route: "l2_title", work: w, status: model.ImportRowMatched, done: true}, true, nil
 }
 
-func (c *Catalog) matchRemoteImport(ctx context.Context, data importData, prefetched map[string]olBook) (model.Work, model.Edition, model.ImportRowStatus, error) {
+func (c *Catalog) matchRemoteImport(ctx context.Context, data importData, prefetched map[string]olBook) (importMatchResult, error) {
 	// Re-check local store in case an earlier concurrent row just materialized this work.
-	if w, ed, status, ok := c.matchLocalImport(data); ok {
-		return w, ed, status, nil
+	if res, ok := c.matchLocalImportResult(data); ok {
+		return res, nil
 	}
 	if c.opts.DisableRemote {
-		return model.Work{}, model.Edition{}, model.ImportRowUnmatched, nil
+		if hasEditionIdentifier(data.Edition) {
+			if w, ok := c.matchDArtagnanCanonical(data); ok {
+				return importMatchResult{route: "dartagnan", work: w, status: model.ImportRowMatched, forceWorkOnly: true, done: true}, nil
+			}
+		}
+		return importMatchResult{status: model.ImportRowUnmatched, done: true}, nil
 	}
 	timeout := c.opts.importRowTimeout
 	if timeout <= 0 {
@@ -1629,17 +3093,17 @@ func (c *Catalog) matchRemoteImport(ctx context.Context, data importData, prefet
 	rowCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	w, ed, status, err := c.matchRemoteImportWithCtx(ctx, rowCtx, data, prefetched)
+	res, err := c.matchRemoteImportWithCtx(ctx, rowCtx, data, prefetched)
 	if err != nil {
 		if ctx.Err() != nil {
-			return model.Work{}, model.Edition{}, model.ImportRowPending, ctx.Err()
+			return importMatchResult{status: model.ImportRowPending}, ctx.Err()
 		}
 		if rowCtx.Err() != nil {
-			return model.Work{}, model.Edition{}, model.ImportRowUnmatched, nil
+			return importMatchResult{status: model.ImportRowUnmatched, done: true}, nil
 		}
-		return model.Work{}, model.Edition{}, model.ImportRowPending, err
+		return importMatchResult{status: model.ImportRowPending}, err
 	}
-	return w, ed, status, nil
+	return res, nil
 }
 
 func hasValidOLWorkLink(works []olKey) bool {
@@ -1651,7 +3115,97 @@ func hasValidOLWorkLink(works []olKey) bool {
 	return false
 }
 
-func (c *Catalog) matchRemoteImportWithCtx(parentCtx, ctx context.Context, data importData, prefetched map[string]olBook) (model.Work, model.Edition, model.ImportRowStatus, error) {
+// resolveRemoteForImport resolves a work/edition via L1, L2 archive, or L3 remote
+// without persisting a brand-new L2/L3 work to L1 yet. When alreadyLocal is true,
+// w and ed are already stored in L1; otherwise hit and meta hold the resolved
+// candidate ready for strong L1 deduplication or persistence.
+func (c *Catalog) resolveRemoteForImport(ctx context.Context, workKey, editionKey, isbn string, preview SearchHit, prefetched *olBook) (
+	w model.Work, ed model.Edition, alreadyLocal bool, hit SearchHit, meta model.WorkMeta, err error,
+) {
+	if workKey != "" {
+		workKey = model.NormalizeOLWorkKey(workKey)
+		if workKey == "" {
+			return model.Work{}, model.Edition{}, false, SearchHit{}, model.WorkMeta{}, store.ErrInvalid
+		}
+	}
+	if editionKey != "" {
+		editionKey = model.NormalizeOLEditionKey(editionKey)
+		if editionKey == "" {
+			return model.Work{}, model.Edition{}, false, SearchHit{}, model.WorkMeta{}, store.ErrInvalid
+		}
+	}
+	isbn = model.ValidISBN(isbn)
+	previewAuthors := authoritativePreviewAuthors(preview)
+	if lw, led, ok, lerr := c.localRemoteBook(workKey, editionKey, isbn); ok || lerr != nil {
+		if lerr == nil && len(lw.Authors) == 0 && len(previewAuthors) > 0 {
+			c.writeMu.Lock()
+			lw, lerr = c.backfillWorkAuthorsLocked(lw.ID, previewAuthors)
+			c.writeMu.Unlock()
+			if lerr != nil {
+				return model.Work{}, model.Edition{}, false, SearchHit{}, model.WorkMeta{}, lerr
+			}
+		}
+		return lw, led, true, SearchHit{}, model.WorkMeta{}, lerr
+	}
+	if c.opts.OLArchive != nil && prefetched == nil {
+		ah, am, found, aerr := c.archiveLookupBook(workKey, editionKey, isbn)
+		if aerr != nil {
+			return model.Work{}, model.Edition{}, false, SearchHit{}, model.WorkMeta{}, aerr
+		}
+		if found {
+			return model.Work{}, model.Edition{}, false, ah, am, nil
+		}
+	}
+	rh, rm, rerr := c.remoteBookWith(ctx, workKey, editionKey, isbn, previewAuthors, prefetched)
+	if rerr != nil {
+		return model.Work{}, model.Edition{}, false, SearchHit{}, model.WorkMeta{}, remoteBookError{rerr}
+	}
+	return model.Work{}, model.Edition{}, false, rh, rm, nil
+}
+
+func (c *Catalog) matchRemoteImportWithCtx(parentCtx, ctx context.Context, data importData, prefetched map[string]olBook) (importMatchResult, error) {
+	materializeRemoteImportBook := func(workKey, editionKey, isbnArg string, preview SearchHit, prefetchedBook *olBook, fallbackISBN string) (importMatchResult, error) {
+		route := "remote_title"
+		if isbnArg != "" {
+			route = "remote_isbn"
+		}
+		w, ed, alreadyLocal, hit, meta, err := c.resolveRemoteForImport(ctx, workKey, editionKey, isbnArg, preview, prefetchedBook)
+		if err != nil {
+			return importMatchResult{}, err
+		}
+		if alreadyLocal {
+			if cw, overridden := c.overrideDArtagnanResolvedWork(data, w); overridden {
+				return importMatchResult{route: "dartagnan", work: cw, status: model.ImportRowMatched, forceWorkOnly: true, done: true}, nil
+			}
+			return importMatchResult{route: route, work: w, ed: ed, status: model.ImportRowMatched, done: true}, nil
+		}
+		persistCtx := ctx
+		if prefetchedBook != nil && (hit.Work.Key == "" || len(hit.Work.Authors) == 0) && fallbackISBN != "" {
+			fbHit, fbMeta, fbErr := c.remoteBookWith(ctx, "", "", fallbackISBN, nil, nil)
+			if fbErr == nil {
+				hit, meta = fbHit, fbMeta
+			} else if parentCtx.Err() != nil {
+				return importMatchResult{status: model.ImportRowPending}, parentCtx.Err()
+			} else if ctx.Err() != nil {
+				persistCtx = parentCtx
+			}
+		}
+		if cw, overridden := c.overrideDArtagnanResolvedWork(data, hit.Work); overridden {
+			return importMatchResult{route: "dartagnan", work: cw, status: model.ImportRowMatched, forceWorkOnly: true, done: true}, nil
+		}
+		var deduped bool
+		w, ed, deduped, err = c.persistResolvedBookWithDedupe(persistCtx, hit, meta, preview, func(rw model.Work, red model.Edition, rmeta model.WorkMeta) (model.Work, bool) {
+			return c.dedupeResolvedWorkToL1(data, rw, red, rmeta)
+		})
+		if err != nil {
+			return importMatchResult{}, err
+		}
+		if deduped {
+			return importMatchResult{route: route, work: w, status: model.ImportRowMatched, forceWorkOnly: true, done: true}, nil
+		}
+		return importMatchResult{route: route, work: w, ed: ed, status: model.ImportRowMatched, done: true}, nil
+	}
+
 	isbn := first(data.Edition.ISBN13, data.Edition.ISBN10)
 	if isbn != "" {
 		var pre *olBook
@@ -1672,113 +3226,137 @@ func (c *Catalog) matchRemoteImportWithCtx(parentCtx, ctx context.Context, data 
 			pre = nil
 			preISBN = isbn
 		}
-		w, ed, err := c.materializeWith(ctx, "", "", preISBN, SearchHit{}, pre)
+		res, err := materializeRemoteImportBook("", "", preISBN, SearchHit{}, pre, isbn)
 		if err == nil {
-			if pre != nil && (w.Key == "" || len(w.Authors) == 0) {
-				fbHit, fbMeta, fbErr := c.remoteBookWith(ctx, "", "", isbn, nil, nil)
-				if fbErr == nil {
-					fbW, fbEd, pErr := c.persistResolvedBook(ctx, fbHit, fbMeta, SearchHit{})
-					if pErr == nil {
-						w, ed = fbW, fbEd
-					} else if parentCtx.Err() != nil {
-						return model.Work{}, model.Edition{}, model.ImportRowPending, parentCtx.Err()
-					} else if !errors.Is(pErr, context.DeadlineExceeded) && !errors.Is(pErr, context.Canceled) && !errors.Is(pErr, store.ErrConflict) {
-						return model.Work{}, model.Edition{}, model.ImportRowPending, pErr
-					}
-				} else if parentCtx.Err() != nil {
-					return model.Work{}, model.Edition{}, model.ImportRowPending, parentCtx.Err()
-				}
-			}
-			return w, ed, model.ImportRowMatched, nil
+			return res, nil
 		}
 		if ctx.Err() != nil {
-			return model.Work{}, model.Edition{}, model.ImportRowPending, ctx.Err()
+			return importMatchResult{status: model.ImportRowPending}, ctx.Err()
 		}
 		if errors.Is(err, store.ErrConflict) {
-			return model.Work{}, model.Edition{}, model.ImportRowAmbiguous, nil
+			return importMatchResult{status: model.ImportRowAmbiguous, done: true}, nil
 		}
 		var unavailable remoteBookError
 		if !errors.As(err, &unavailable) {
-			return model.Work{}, model.Edition{}, model.ImportRowPending, err
+			return importMatchResult{status: model.ImportRowPending}, err
 		}
 		// If a prefetched batch entry was incomplete, fall back once to /isbn/<isbn>.json.
 		if pre != nil {
-			w, ed, err = c.materializeWith(ctx, "", "", isbn, SearchHit{}, nil)
+			res, err = materializeRemoteImportBook("", "", isbn, SearchHit{}, nil, "")
 			if err == nil {
-				return w, ed, model.ImportRowMatched, nil
+				return res, nil
 			}
 			if ctx.Err() != nil {
-				return model.Work{}, model.Edition{}, model.ImportRowPending, ctx.Err()
+				return importMatchResult{status: model.ImportRowPending}, ctx.Err()
 			}
 			if errors.Is(err, store.ErrConflict) {
-				return model.Work{}, model.Edition{}, model.ImportRowAmbiguous, nil
+				return importMatchResult{status: model.ImportRowAmbiguous, done: true}, nil
 			}
 			if !errors.As(err, &unavailable) {
-				return model.Work{}, model.Edition{}, model.ImportRowPending, err
+				return importMatchResult{status: model.ImportRowPending}, err
 			}
 		}
 	}
 	// When an unknown ISBN/ASIN could not be resolved directly (e.g. OL 404 or
-	// ASIN-only audiobook), match an existing local work with EditionID=0 so we
-	// never attach a conflicting seeded edition. RawJSON stays preserved.
+	// ASIN-only audiobook), try D'Artagnan canonical mapping first (no conflicting
+	// ID exists in L1/L2/L3), then strict work-only L1 fallback (EditionID=0, RawJSON preserved).
 	if hasEditionIdentifier(data.Edition) {
-		if local, status, ok := c.matchLocalTitleAuthor(data); ok {
-			return local, model.Edition{}, status, nil
+		if w, ok := c.matchDArtagnanCanonical(data); ok {
+			return importMatchResult{route: "dartagnan", work: w, status: model.ImportRowMatched, forceWorkOnly: true, done: true}, nil
+		}
+		if local, status, ok := c.matchLocalStrongWorkOnly(data); ok {
+			return importMatchResult{route: "l1_title_fallback", work: local, status: status, done: true}, nil
+		}
+		if !hasCorroboratingFullAuthor(data.Work.Authors) || isStrictDerivativeTitle(data.RawTitle) || isStrictDerivativeTitle(data.Work.Title) || isStrictDerivativeFormat(data.RawFormat) || isBlockedDerivativeTitleFallback(data) {
+			return importMatchResult{status: model.ImportRowUnmatched, done: true}, nil
 		}
 	}
-	foldedFull := foldMatch(data.Work.Title)
+	if isBlockedDerivativeTitleFallback(data) {
+		return importMatchResult{status: model.ImportRowUnmatched, done: true}, nil
+	}
+	cleanedTitle, _ := parseTitleAndSeries(data.Work.Title)
+	foldedFull := foldMatch(cleanedTitle)
 	if foldedFull == "" || len(data.Work.Authors) == 0 {
-		return model.Work{}, model.Edition{}, model.ImportRowUnmatched, nil
+		return importMatchResult{status: model.ImportRowUnmatched, done: true}, nil
 	}
 	primaryAuthor := data.Work.Authors[0]
-	cleanedTitle := cleanSearchTitle(data.Work.Title)
 	queryMain := mainTitle(cleanedTitle)
 	hits, _ := c.searchStructured(ctx, queryMain, primaryAuthor, 20)
 	if len(hits) == 0 && ctx.Err() == nil {
 		hits, _ = c.remoteSearch(ctx, cleanedTitle+" "+primaryAuthor, "", 20)
 	}
-	hit, ambiguous := pickCanonicalHit(hits, data.Work.Title, data.Work.Authors)
+	var hit SearchHit
+	var ambiguous bool
+	if hasEditionIdentifier(data.Edition) {
+		hit, ambiguous = c.pickStrictRemoteHit(hits, data)
+	} else {
+		hits = filterDArtagnanRemoteHits(hits, data)
+		hit, ambiguous = pickCanonicalHit(hits, data.Work.Title, data.Work.Authors)
+	}
 	if err := ctx.Err(); err != nil {
-		return model.Work{}, model.Edition{}, model.ImportRowPending, err
+		return importMatchResult{status: model.ImportRowPending}, err
 	}
 	if ambiguous {
-		return model.Work{}, model.Edition{}, model.ImportRowAmbiguous, nil
+		return importMatchResult{status: model.ImportRowAmbiguous, done: true}, nil
 	}
 	if hit.Work.Key != "" || hit.Edition.OpenLibraryKey != "" {
 		if hasEditionIdentifier(data.Edition) {
-			w, _, err := c.materialize(ctx, hit.Work.Key, "", "", hit)
+			w, _, alreadyLocal, resolvedHit, resolvedMeta, err := c.resolveRemoteForImport(ctx, hit.Work.Key, "", "", hit, nil)
+			var forceWorkOnly bool
+			if err == nil && !alreadyLocal {
+				if workSubtitlesConflict("", data.Work.Title, resolvedMeta.Subtitle, resolvedHit.Work.Title) {
+					return importMatchResult{status: model.ImportRowAmbiguous, done: true}, nil
+				}
+				if cw, overridden := c.overrideDArtagnanResolvedWork(data, resolvedHit.Work); overridden {
+					return importMatchResult{route: "dartagnan", work: cw, status: model.ImportRowMatched, forceWorkOnly: true, done: true}, nil
+				}
+				strictDedupe := func(rw model.Work, _ model.Edition, rmeta model.WorkMeta) (model.Work, bool) {
+					canon, ok := c.dedupeResolvedWorkToL1(data, rw, model.Edition{}, rmeta)
+					if !ok {
+						return model.Work{}, false
+					}
+					if m, ok := newStrictWorkMatcher(data); ok && c.strictCanonicalWorkMatches(m, canon, c.workSeriesPairs(canon.ID)) {
+						return canon, true
+					}
+					return model.Work{}, false
+				}
+				w, _, forceWorkOnly, err = c.persistResolvedBookWithDedupe(ctx, resolvedHit, resolvedMeta, hit, strictDedupe)
+			}
 			var unavailable remoteBookError
 			switch {
 			case err == nil:
-				return w, model.Edition{}, model.ImportRowMatched, nil
+				if m, ok := newStrictWorkMatcher(data); !ok || !c.strictCanonicalWorkMatches(m, w, c.workSeriesPairs(w.ID)) {
+					return importMatchResult{status: model.ImportRowAmbiguous, done: true}, nil
+				}
+				return importMatchResult{route: "remote_title", work: w, status: model.ImportRowMatched, forceWorkOnly: forceWorkOnly, done: true}, nil
 			case ctx.Err() != nil:
-				return model.Work{}, model.Edition{}, model.ImportRowPending, ctx.Err()
+				return importMatchResult{status: model.ImportRowPending}, ctx.Err()
 			case errors.Is(err, store.ErrConflict):
-				return model.Work{}, model.Edition{}, model.ImportRowAmbiguous, nil
+				return importMatchResult{status: model.ImportRowAmbiguous, done: true}, nil
 			case errors.As(err, &unavailable):
-				return model.Work{}, model.Edition{}, model.ImportRowUnmatched, nil
+				return importMatchResult{status: model.ImportRowUnmatched, done: true}, nil
 			default:
-				return model.Work{}, model.Edition{}, model.ImportRowPending, err
+				return importMatchResult{status: model.ImportRowPending}, err
 			}
 		}
 		// Only forward a queried ISBN when the ISBN lookup actually found the edition.
-		w, ed, err := c.materialize(ctx, hit.Work.Key, hit.Edition.OpenLibraryKey,
-			first(hit.Edition.ISBN13, hit.Edition.ISBN10), hit)
+		res, err := materializeRemoteImportBook(hit.Work.Key, hit.Edition.OpenLibraryKey,
+			first(hit.Edition.ISBN13, hit.Edition.ISBN10), hit, nil, "")
 		var unavailable remoteBookError
 		switch {
 		case err == nil:
-			return w, ed, model.ImportRowMatched, nil
+			return res, nil
 		case ctx.Err() != nil:
-			return model.Work{}, model.Edition{}, model.ImportRowPending, ctx.Err()
+			return importMatchResult{status: model.ImportRowPending}, ctx.Err()
 		case errors.Is(err, store.ErrConflict):
-			return model.Work{}, model.Edition{}, model.ImportRowAmbiguous, nil
+			return importMatchResult{status: model.ImportRowAmbiguous, done: true}, nil
 		case errors.As(err, &unavailable):
-			return model.Work{}, model.Edition{}, model.ImportRowUnmatched, nil
+			return importMatchResult{status: model.ImportRowUnmatched, done: true}, nil
 		default:
-			return model.Work{}, model.Edition{}, model.ImportRowPending, err
+			return importMatchResult{status: model.ImportRowPending}, err
 		}
 	}
-	return model.Work{}, model.Edition{}, model.ImportRowUnmatched, nil
+	return importMatchResult{status: model.ImportRowUnmatched, done: true}, nil
 }
 
 func (c *Catalog) pickMatchingFormatEdition(workID uint32, format model.Format) model.Edition {
@@ -1807,9 +3385,13 @@ func (c *Catalog) pickEdition(workID uint32, format model.Format) model.Edition 
 }
 
 func buildImportedBook(work model.Work, ed model.Edition, data importData) service.ImportedBook {
+	return buildImportedBookWithWorkOnly(work, ed, data, isDArtagnanWorkOnlyMatch(work, ed, data))
+}
+
+func buildImportedBookWithWorkOnly(work model.Work, ed model.Edition, data importData, forceWorkOnly bool) service.ImportedBook {
 	in := data.Reading
 	in.Book.WorkID, in.Book.EditionID = work.ID, ed.ID
-	in.KeepUnresolvedEdition = ed.ID == 0 && hasEditionIdentifier(data.Edition)
+	in.KeepUnresolvedEdition = ed.ID == 0 && (forceWorkOnly || hasEditionIdentifier(data.Edition))
 	if ed.Format != model.FormatUnknown && data.Edition.Format == model.FormatUnknown && in.Book.OwnedFormats != 0 {
 		in.Book.OwnedFormats = ownership(ed.Format)
 	}
@@ -1826,7 +3408,7 @@ func buildImportedRowCommit(userID uint32, item parsedImportRow, res importMatch
 	rc := service.ImportedRowCommit{Row: row}
 	if res.work.ID != 0 {
 		rc.HasMerge = true
-		rc.Merge = buildImportedBook(res.work, res.ed, item.data)
+		rc.Merge = buildImportedBookWithWorkOnly(res.work, res.ed, item.data, res.forceWorkOnly)
 	}
 	return rc
 }
@@ -1969,20 +3551,40 @@ func (c *Catalog) createLocal(row model.ImportRow, data importData) (model.Work,
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	key := fmt.Sprintf("import:%d:%d", row.JobID, row.RowIndex)
-	w, ok := c.st.FindWorkByKey(key)
+	w, ok := c.lookupWorkByKeyOrAlias(key)
 	ed := data.Edition
-	if match, found := c.importIdentifier(ed); found {
+	match, found, conflict := c.matchImportIdentifier(ed)
+	if conflict {
+		return model.Work{}, model.Edition{}, store.ErrConflict
+	}
+	if found {
 		if ok && match.WorkID == w.ID {
 			return w, match, nil
 		}
 		// Explicitly creating a separate work cannot claim an existing identifier.
 		return model.Work{}, model.Edition{}, store.ErrConflict
 	}
+	if ed.OpenLibraryKey != "" {
+		if existing, exists := c.st.FindEditionByOpenLibraryKey(ed.OpenLibraryKey); exists {
+			if ok && existing.WorkID == w.ID {
+				return w, existing, nil
+			}
+			return model.Work{}, model.Edition{}, store.ErrConflict
+		}
+	}
 	if !ok {
+		candWork := data.Work
+		candWork.Key = key
+		if err := candWork.Validate(); err != nil {
+			return model.Work{}, model.Edition{}, err
+		}
+		candEd := ed
+		candEd.WorkID = 1
+		if err := candEd.Validate(); err != nil {
+			return model.Work{}, model.Edition{}, err
+		}
 		var err error
-		w = data.Work
-		w.Key = key
-		w, err = c.st.PutWork(w)
+		w, err = c.st.PutWork(candWork)
 		if err != nil {
 			return w, model.Edition{}, err
 		}
@@ -2010,6 +3612,7 @@ func normalizeImport(source model.ImportSource, get func(string) string) importD
 	var readCount uint32
 	if source == model.ImportGoodreadsCSV {
 		authors = get("author")
+		data.RawTitle, data.RawAuthors = title, authors
 		data.RawISBN = first(model.CleanISBN(get("isbn13")), model.CleanISBN(get("isbn")))
 		setImportISBN(&data.Edition, get("isbn"))
 		setImportISBN(&data.Edition, get("isbn13"))
@@ -2053,9 +3656,11 @@ func normalizeImport(source model.ImportSource, get func(string) string) importD
 			data.Reading.Reads = append(data.Reading.Reads, model.ReadThrough{Outcome: outcome, EndedDate: end})
 		}
 	} else {
-		data.RawISBN = model.CleanISBN(get("isbn/uid"))
+		rawUID := get("isbn/uid")
+		data.RawTitle, data.RawAuthors = title, authors
+		data.RawISBN = model.CleanISBN(rawUID)
 		setImportISBN(&data.Edition, data.RawISBN)
-		data.Edition.ASIN = asin(data.RawISBN)
+		data.Edition.ASIN = asin(rawUID)
 		data.Edition.Contributors = importContributors(get("contributors"))
 		data.RawFormat, data.RawStatus = get("format"), get("read status")
 		data.Reading.Book.Rating, _ = model.ParseRating(get("star rating"))
@@ -2063,14 +3668,13 @@ func normalizeImport(source model.ImportSource, get func(string) string) importD
 		data.Reading.Text.ContentWarningNote = cleanReview(get("content warning description"))
 		dateAdded = importDate(get("date added"))
 		yearPublished, pageCount = get("publication year"), get("number of pages")
-		owned = triState(get("owned?")) == model.TriYes
+		owned = parseOwned(get("owned?"))
 		data.Reading.Shelves = importShelves(get("tags"), false)
-		facets(&data.Reading.Book, get)
 		data.Reading.Reads = storyDates(get("dates read"), importStatus(data.RawStatus))
 	}
 	data.Work.Title = model.NormalizeWhitespace(title)
 	if source == model.ImportStoryGraphCSV {
-		data.Work.Authors = cleanStrings(strings.Split(authors, ","))
+		data.Work.Authors = cleanStrings(recombineDumasAuthorParts(strings.Split(authors, ","), ", "))
 	} else {
 		data.Work.Authors = cleanStrings([]string{authors})
 	}
@@ -2125,6 +3729,300 @@ func normalizeImport(source model.ImportSource, get func(string) string) importD
 	return data
 }
 
+var reDArtagnanDerivative = regexp.MustCompile(`\b(?:manga|graphic novel|comics?|adaptation|retelling|abridged|study guide|sparknotes|cliffsnotes|summary|analysis)\b`)
+
+func recombineDumasAuthorParts(parts []string, sep string) []string {
+	var out []string
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		f := foldMatch(p)
+		if f == "" {
+			continue
+		}
+		if len(out) > 0 {
+			switch f {
+			case "fils", "jr", "pere", "sr":
+				out[len(out)-1] += sep + p
+				continue
+			}
+			if foldMatch(out[len(out)-1]) == "dumas" && slices.Contains(strings.Fields(f), "alexandre") {
+				out[len(out)-1] += sep + p
+				continue
+			}
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+func isAlexandreDumasData(data importData) bool {
+	var candidates []string
+	if strings.TrimSpace(data.RawAuthors) != "" {
+		candidates = recombineDumasAuthorParts(strings.Split(data.RawAuthors, ","), " ")
+	} else {
+		candidates = recombineDumasAuthorParts(data.Work.Authors, " ")
+	}
+	for _, a := range candidates {
+		f := foldMatch(a)
+		if f == "" {
+			continue
+		}
+		toks := strings.Fields(f)
+		if slices.Contains(toks, "fils") || slices.Contains(toks, "jr") {
+			continue
+		}
+		if slices.Contains(toks, "alexandre") && slices.Contains(toks, "dumas") {
+			return true
+		}
+	}
+	return false
+}
+
+func isDArtagnanExcludedDerivative(data importData) bool {
+	if data.Edition.Abridged == model.AbridgedYes {
+		return true
+	}
+	for _, raw := range []string{data.RawTitle, data.Work.Title, data.RawFormat} {
+		if raw == "" {
+			continue
+		}
+		if isDerivativeTitle(raw) {
+			return true
+		}
+		if f := foldMatch(raw); f != "" && reDArtagnanDerivative.MatchString(f) {
+			return true
+		}
+	}
+	return false
+}
+
+func dArtagnanSplitKeyTarget(key string) string {
+	switch model.NormalizeOLWorkKey(key) {
+	case "/works/OL36371W", "/works/OL36787W":
+		return "/works/OL36738W"
+	default:
+		return ""
+	}
+}
+
+func dArtagnanSplitTargetForWork(w model.Work) string {
+	if target := dArtagnanSplitKeyTarget(w.Key); target != "" {
+		return target
+	}
+	for _, k := range w.MergedOLKeys {
+		if target := dArtagnanSplitKeyTarget(k); target != "" {
+			return target
+		}
+	}
+	return ""
+}
+
+func isDArtagnanCanonicalKey(key string) bool {
+	switch model.NormalizeOLWorkKey(key) {
+	case "/works/OL36861W", "/works/OL36462W", "/works/OL36738W":
+		return true
+	default:
+		return false
+	}
+}
+
+func isCanonicalDArtagnanWork(w model.Work) bool {
+	if isDArtagnanCanonicalKey(w.Key) {
+		return true
+	}
+	for _, k := range w.MergedOLKeys {
+		if isDArtagnanCanonicalKey(k) {
+			return true
+		}
+	}
+	return false
+}
+
+func isDArtagnanWork(w model.Work) bool {
+	if isCanonicalDArtagnanWork(w) || dArtagnanSplitKeyTarget(w.Key) != "" {
+		return true
+	}
+	for _, k := range w.MergedOLKeys {
+		if dArtagnanSplitKeyTarget(k) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func hasStrippedDerivativeMarker(data importData) bool {
+	if isDerivativeTitle(data.RawTitle) && !isDerivativeTitle(data.Work.Title) {
+		return true
+	}
+	rawFold := foldMatch(data.RawTitle)
+	if rawFold == "" || !reDArtagnanDerivative.MatchString(rawFold) {
+		return false
+	}
+	return !reDArtagnanDerivative.MatchString(foldMatch(data.Work.Title))
+}
+
+func isBlockedDerivativeTitleFallback(data importData) bool {
+	if isAlexandreDumasData(data) && isDArtagnanExcludedDerivative(data) {
+		return true
+	}
+	return hasStrippedDerivativeMarker(data)
+}
+
+func isDArtagnanSubtitleRejected(data importData) bool {
+	if !isAlexandreDumasData(data) || dArtagnanCanonicalKey(data) != "" {
+		return false
+	}
+	return dArtagnanTitleCanonicalKey(mainTitle(cleanSearchTitle(data.Work.Title))) != ""
+}
+
+func filterDArtagnanArchiveRecs(recs []olarchive.WorkRecord, data importData) []olarchive.WorkRecord {
+	blockDArtagnanWorks := isAlexandreDumasData(data) && dArtagnanCanonicalKey(data) == ""
+	subtitleRejected := isDArtagnanSubtitleRejected(data)
+	if !blockDArtagnanWorks && !subtitleRejected {
+		return recs
+	}
+	foldedFull := foldMatch(data.Work.Title)
+	out := make([]olarchive.WorkRecord, 0, len(recs))
+	for _, rec := range recs {
+		key := archiveWorkKey(rec.OLWorkNum)
+		if (blockDArtagnanWorks && isDArtagnanCanonicalKey(key)) || (subtitleRejected && dArtagnanSplitKeyTarget(key) != "") {
+			continue
+		}
+		if subtitleRejected {
+			exact := foldedFull != "" && foldMatch(rec.Title) == foldedFull
+			if !exact {
+				for _, ed := range rec.Editions {
+					if ed.Title != "" && foldMatch(ed.Title) == foldedFull {
+						exact = true
+						break
+					}
+				}
+			}
+			if !exact {
+				continue
+			}
+		}
+		out = append(out, rec)
+	}
+	return out
+}
+
+func filterDArtagnanRemoteHits(hits []SearchHit, data importData) []SearchHit {
+	blockDArtagnanWorks := isAlexandreDumasData(data) && dArtagnanCanonicalKey(data) == ""
+	subtitleRejected := isDArtagnanSubtitleRejected(data)
+	if !blockDArtagnanWorks && !subtitleRejected {
+		return hits
+	}
+	foldedFull := foldMatch(data.Work.Title)
+	out := make([]SearchHit, 0, len(hits))
+	for _, h := range hits {
+		if (blockDArtagnanWorks && isCanonicalDArtagnanWork(h.Work)) || (subtitleRejected && isDArtagnanWork(h.Work)) {
+			continue
+		}
+		if subtitleRejected {
+			exact := foldedFull != "" && (foldMatch(h.Work.Title) == foldedFull ||
+				(h.Edition.Title != "" && foldMatch(h.Edition.Title) == foldedFull))
+			if !exact {
+				continue
+			}
+		}
+		out = append(out, h)
+	}
+	return out
+}
+
+// dArtagnanCanonicalKey maps Alexandre Dumas's D'Artagnan Romances splits onto
+// the canonical 3-volume Standard Ebooks Open Library works. Returns "" when
+// the row is not an eligible D'Artagnan volume.
+func dArtagnanCanonicalKey(data importData) string {
+	if isDArtagnanExcludedDerivative(data) || !isAlexandreDumasData(data) {
+		return ""
+	}
+	if target := dArtagnanSplitKeyTarget(data.Work.Key); target != "" {
+		return target
+	}
+	return dArtagnanTitleCanonicalKey(data.Work.Title)
+}
+
+func dArtagnanTitleCanonicalKey(title string) string {
+	folded := foldMatch(cleanSearchTitle(title))
+	switch folded {
+	case "the three musketeers",
+		"les trois mousquetaires":
+		return "/works/OL36861W"
+	case "twenty years after",
+		"twenty years after a sequel to the three musketeers",
+		"vingt ans apres",
+		"blood royal",
+		"blood royal or the son of milady",
+		"blood royal the son of milady":
+		return "/works/OL36462W"
+	case "the vicomte de bragelonne",
+		"the vicomte of bragelonne",
+		"the vicomte de bragelonne ten years later",
+		"the vicomte of bragelonne ten years later",
+		"the vicomte de bragelonne or ten years later",
+		"the vicomte of bragelonne or ten years later",
+		"the vicomte de bragelonne louise de la valliere",
+		"the vicomte of bragelonne louise de la valliere",
+		"the vicomte de bragelonne the man in the iron mask",
+		"the vicomte of bragelonne the man in the iron mask",
+		"ten years later",
+		"le vicomte de bragelonne",
+		"le vicomte de bragelonne ou dix ans plus tard",
+		"le vicomte de bragelonne dix ans plus tard",
+		"louise de la valliere",
+		"louise de la valliere or the love of bragelonne",
+		"the man in the iron mask",
+		"le masque de fer":
+		return "/works/OL36738W"
+	default:
+		return ""
+	}
+}
+
+func isDArtagnanWorkOnlyMatch(work model.Work, ed model.Edition, data importData) bool {
+	if ed.ID != 0 {
+		return false
+	}
+	targetKey := dArtagnanCanonicalKey(data)
+	if targetKey == "" {
+		return false
+	}
+	if model.NormalizeOLWorkKey(work.Key) == targetKey {
+		return true
+	}
+	for _, k := range work.MergedOLKeys {
+		if model.NormalizeOLWorkKey(k) == targetKey {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Catalog) overrideDArtagnanResolvedWork(data importData, w model.Work) (model.Work, bool) {
+	if isDArtagnanExcludedDerivative(data) || !isAlexandreDumasData(data) {
+		return model.Work{}, false
+	}
+	targetKey := dArtagnanSplitTargetForWork(w)
+	if targetKey == "" {
+		return model.Work{}, false
+	}
+	canonical, ok := c.lookupWorkByKeyOrAlias(targetKey)
+	if !ok || canonical.ID == 0 || canonical.ID == w.ID {
+		return model.Work{}, false
+	}
+	return canonical, true
+}
+
+func (c *Catalog) matchDArtagnanCanonical(data importData) (model.Work, bool) {
+	targetKey := dArtagnanCanonicalKey(data)
+	if targetKey == "" {
+		return model.Work{}, false
+	}
+	return c.lookupWorkByKeyOrAlias(targetKey)
+}
+
 func setImportISBN(ed *model.Edition, s string) {
 	s = model.ValidISBN(s)
 	switch len(s) {
@@ -2140,6 +4038,9 @@ func setImportISBN(ed *model.Edition, s string) {
 
 func asin(s string) string {
 	s = strings.ToUpper(strings.TrimSpace(s))
+	if after, ok := strings.CutPrefix(s, "ASIN"); ok {
+		s = strings.TrimLeft(after, " \t:-")
+	}
 	if len(s) == 10 && strings.HasPrefix(s, "B0") && !strings.ContainsFunc(s, func(r rune) bool {
 		return (r < 'A' || r > 'Z') && (r < '0' || r > '9')
 	}) {
@@ -2263,95 +4164,23 @@ func storyDates(s string, status model.Status) []model.ReadThrough {
 }
 
 var (
-	seriesPart   = regexp.MustCompile(`^(.*?)\s*(?:,\s*)?#\s*(\d+(?:\.\d+)?(?:/\d+)?)$`)
-	seriesSplit  = regexp.MustCompile(`[;|]|,\s+([^,#;|]+,\s*#)`)
-	seriesNumber = regexp.MustCompile(`^\d+(?:\.\d+)?(?:/\d+)?$`)
 	contributors = regexp.MustCompile(`\s*([^()]+?)\s*\(([^()]+)\)\s*[,;]?\s*`)
 	reviewBreaks = regexp.MustCompile(`(?i)<\s*(?:br\s*/?|/\s*(?:div|p|li)\s*)>`)
 	reviewTags   = regexp.MustCompile(`(?is)<!--.*?-->|</?[a-z][a-z0-9]*(?:\s[^>]*|/?)>`)
 )
 
-func trimRightSpace(s string, end int) int {
-	for end > 0 {
-		r, size := utf8.DecodeLastRuneInString(s[:end])
-		if !unicode.IsSpace(r) {
-			break
-		}
-		end -= size
-	}
-	return end
-}
-
 func titleSeries(title string) (string, []string, []string) {
-	var names, positions []string
-	end := trimRightSpace(title, len(title))
-	stripped := false
-	for end > 0 && title[end-1] == ')' {
-		open := -1
-		for i := end - 2; i >= 0; i-- {
-			if title[i] == ')' {
-				break
-			}
-			if title[i] == '(' {
-				open = i
-				break
-			}
-		}
-		if open < 0 || open+1 == end-1 {
-			break
-		}
-		group := title[open+1 : end-1]
-		group = seriesSplit.ReplaceAllStringFunc(group, func(match string) string {
-			if strings.HasPrefix(match, ",") {
-				return ";" + strings.TrimSpace(match[1:])
-			}
-			return ";"
-		})
-		var groupNames, groupPositions []string
-		for part := range strings.SplitSeq(group, ";") {
-			match := seriesPart.FindStringSubmatch(strings.TrimSpace(part))
-			if match == nil {
-				groupPositions = nil
-				break
-			}
-			groupNames = append(groupNames, strings.TrimRight(model.NormalizeWhitespace(match[1]), ","))
-			groupPositions = append(groupPositions, match[2])
-		}
-		if len(groupPositions) == 0 {
-			break
-		}
-		for i := len(groupNames) - 1; i >= 0; i-- {
-			names = append(names, groupNames[i])
-			positions = append(positions, groupPositions[i])
-		}
-		end = trimRightSpace(title, open)
-		stripped = true
+	base, refs := service.SplitTitleSeries(title)
+	if len(refs) == 0 {
+		return base, nil, nil
 	}
-	// Check for a trailing " #N" series number in O(length of number).
-	i := end
-	for i > 0 {
-		c := title[i-1]
-		if (c >= '0' && c <= '9') || c == '.' || c == '/' {
-			i--
-			continue
-		}
-		break
+	names := make([]string, len(refs))
+	positions := make([]string, len(refs))
+	for i, ref := range refs {
+		names[i] = ref.Name
+		positions[i] = ref.Number
 	}
-	if i < end && i >= 2 && title[i-1] == '#' {
-		r, _ := utf8.DecodeLastRuneInString(title[:i-1])
-		if unicode.IsSpace(r) && seriesNumber.MatchString(title[i:end]) {
-			names = append(names, "")
-			positions = append(positions, title[i:end])
-			end = trimRightSpace(title, i-1)
-			stripped = true
-		}
-	}
-	slices.Reverse(names)
-	slices.Reverse(positions)
-	if stripped {
-		title = strings.TrimSpace(title[:end])
-	}
-	return title, names, positions
+	return base, names, positions
 }
 
 func importContributors(s string) []model.Contributor {
@@ -2378,51 +4207,37 @@ func cleanReview(s string) string {
 	return strings.TrimSpace(strings.Join(lines, "\n"))
 }
 
-func triState(s string) model.TriState {
+func parseOwned(s string) bool {
 	switch normalized(s) {
 	case "yes", "true":
-		return model.TriYes
-	case "no", "false":
-		return model.TriNo
-	case "it's complicated", "it’s complicated":
-		return model.TriComplicated
+		return true
+	default:
+		return false
 	}
-	return model.TriUnset
 }
 
-func facets(b *model.UserBook, get func(string) string) {
-	for s := range strings.SplitSeq(get("moods"), ",") {
-		if mood, ok := model.ParseMood(s); ok {
-			b.MoodsOverridden = true
-			b.MoodOverrides |= mood
-		}
+func skippedStoryGraphLegacyCols(get func(string) string) uint8 {
+	var mask uint8
+	if get("moods") != "" {
+		mask |= model.SkipColMoods
 	}
-	switch normalized(get("pace")) {
-	case "slow":
-		b.PaceOverride = model.PaceSlow
-	case "medium":
-		b.PaceOverride = model.PaceMedium
-	case "fast":
-		b.PaceOverride = model.PaceFast
+	if get("pace") != "" {
+		mask |= model.SkipColPace
 	}
-	switch normalized(get("character- or plot-driven?")) {
-	case "character", "character-driven":
-		b.FocusOverride = model.FocusCharacter
-	case "plot", "plot-driven":
-		b.FocusOverride = model.FocusPlot
-	case "a mix", "mix", "balanced", "both":
-		b.FocusOverride = model.FocusBalanced
+	if get("character- or plot-driven?") != "" {
+		mask |= model.SkipColFocus
 	}
-	b.PaceOverridden, b.FocusOverridden = b.PaceOverride != 0, b.FocusOverride != 0
-	for _, trait := range []struct {
-		name  string
-		shift uint8
-	}{
-		{"strong character development?", model.TraitStrongDev},
-		{"loveable characters?", model.TraitLoveable},
-		{"diverse characters?", model.TraitDiverse},
-		{"flaws of characters a main focus?", model.TraitFlawed},
-	} {
-		b.CharTraits = b.CharTraits.Set(trait.shift, triState(get(trait.name)))
+	if get("strong character development?") != "" {
+		mask |= model.SkipColStrongDev
 	}
+	if get("loveable characters?") != "" {
+		mask |= model.SkipColLoveable
+	}
+	if get("diverse characters?") != "" {
+		mask |= model.SkipColDiverse
+	}
+	if get("flaws of characters a main focus?") != "" {
+		mask |= model.SkipColFlawed
+	}
+	return mask
 }

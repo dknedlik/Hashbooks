@@ -67,15 +67,16 @@ type exportShareLink struct {
 }
 
 type exportImportJob struct {
-	ID              uint32 `json:"id"`
-	Source          string `json:"source"`
-	Status          string `json:"status"`
-	TotalRows       uint32 `json:"total_rows"`
-	MatchedRows     uint32 `json:"matched_rows"`
-	NeedsReviewRows uint32 `json:"needs_review_rows"`
-	SkippedRows     uint32 `json:"skipped_rows"`
-	CreatedAt       int64  `json:"created_at"`
-	CompletedAt     int64  `json:"completed_at"`
+	ID                uint32 `json:"id"`
+	Source            string `json:"source"`
+	Status            string `json:"status"`
+	TotalRows         uint32 `json:"total_rows"`
+	MatchedRows       uint32 `json:"matched_rows"`
+	NeedsReviewRows   uint32 `json:"needs_review_rows"`
+	SkippedRows       uint32 `json:"skipped_rows"`
+	SkippedLegacyCols uint8  `json:"skipped_legacy_cols,omitempty"`
+	CreatedAt         int64  `json:"created_at"`
+	CompletedAt       int64  `json:"completed_at"`
 }
 
 type exportProgressLog struct {
@@ -286,9 +287,10 @@ func (s *Service) ExportJSONWithOptions(userID uint32, w io.Writer, opts ExportJ
 				edition, _ := s.st.GetEdition(r.EditionID)
 				read := struct {
 					model.ReadThrough
-					Edition   model.Edition `json:"edition"`
-					DNFReason string        `json:"dnf_reason"`
-				}{r.ReadThrough, edition, r.DNFReason}
+					Edition    model.Edition `json:"edition"`
+					DNFReason  string        `json:"dnf_reason"`
+					Translator string        `json:"translator,omitempty"`
+				}{r.ReadThrough, edition, r.DNFReason, r.Translator}
 				if err := encodeObjectStart(w, read, `,"progress_logs":[`); err != nil {
 					return err
 				}
@@ -351,9 +353,10 @@ func (s *Service) ExportCSV(userID uint32, w io.Writer) error {
 	if err := out.Write([]string{
 		"title", "authors", "isbn13", "isbn10", "asin", "format", "status", "rating",
 		"read_count", "dates_read", "shelves", "review", "private_notes", "content_warning_note",
-		"review_has_spoilers", "moods_overridden", "mood_overrides", "pace_overridden",
-		"pace_override", "focus_overridden", "focus_override",
-		"owned_formats", "dnf_reason", "char_traits", "started_date",
+		"translator", "review_has_spoilers",
+		"reading_profile", "tone", "genre_themes",
+		"profile_override_mask", "profile_override", "tone_overridden", "tone_override",
+		"owned_formats", "dnf_reason", "started_date",
 	}); err != nil {
 		return err
 	}
@@ -396,15 +399,17 @@ func (s *Service) ExportCSV(userID uint32, w io.Writer) error {
 				[...]string{"tbr", "reading", "finished", "dnf", "paused"}[b.UserBook.Status],
 				rating, strconv.Itoa(readCount), strings.Join(dates, "; "), strings.Join(names, "; "),
 				entry.text.ReviewText, entry.text.PrivateNotes, entry.text.ContentWarningNote,
+				entry.text.Translator,
 				strconv.FormatBool(b.UserBook.ReviewHasSpoilers),
-				strconv.FormatBool(b.UserBook.MoodsOverridden), strings.Join(b.UserBook.MoodOverrides.Strings(), "; "),
-				strconv.FormatBool(b.UserBook.PaceOverridden),
-				[...]string{"", "slow", "medium", "fast"}[b.UserBook.PaceOverride],
-				strconv.FormatBool(b.UserBook.FocusOverridden),
-				[...]string{"", "character", "plot", "balanced"}[b.UserBook.FocusOverride],
+				formatReadingProfile(b.EffectiveProfile),
+				strings.Join(b.EffectiveTone.Names(), "; "),
+				strings.Join(b.Work.GenreThemes.Names(), "; "),
+				formatProfileOverrideMask(b.UserBook.ProfileOverrideMask),
+				formatReadingProfile(b.UserBook.ProfileOverride),
+				strconv.FormatBool(b.UserBook.ToneOverridden),
+				strings.Join(b.UserBook.ToneOverride.Names(), "; "),
 				strings.Join(ownedFormatNames(b.UserBook.OwnedFormats), "; "),
 				strings.Join(dnfReasons, "; "),
-				formatCharTraits(b.UserBook.CharTraits),
 				strings.Join(startedDates, "; "),
 			}
 			for i := range record {
@@ -439,21 +444,21 @@ func ownedFormatNames(owned model.OwnedFormats) []string {
 	return names
 }
 
-func formatCharTraits(traits model.CharTraits) string {
-	defs := [...]struct {
-		shift uint8
-		name  string
-	}{
-		{model.TraitStrongDev, "strong_dev"},
-		{model.TraitLoveable, "loveable"},
-		{model.TraitDiverse, "diverse"},
-		{model.TraitFlawed, "flawed"},
-	}
-	stateNames := [...]string{"", "yes", "no", "complicated"}
+func formatReadingProfile(p model.ReadingProfile) string {
 	var parts []string
-	for _, d := range defs {
-		if st := traits.Get(d.shift); st != model.TriUnset && int(st) < len(stateNames) {
-			parts = append(parts, d.name+"="+stateNames[st])
+	for a := range model.ProfileAxis(4) {
+		if v := p.Axis(a); v != model.AxisUnknown {
+			parts = append(parts, a.String()+"="+model.FormatAxisValue(a, v))
+		}
+	}
+	return strings.Join(parts, "; ")
+}
+
+func formatProfileOverrideMask(mask uint8) string {
+	var parts []string
+	for a := range model.ProfileAxis(4) {
+		if mask&(1<<uint(a)) != 0 {
+			parts = append(parts, a.String())
 		}
 	}
 	return strings.Join(parts, "; ")
@@ -494,7 +499,7 @@ func (s *Service) ExportReadsCSV(userID uint32, w io.Writer) error {
 	if err := out.Write([]string{
 		"work_id", "title", "authors", "edition_id", "isbn13", "format", "abridged",
 		"read_through_id", "outcome", "dnf_kind", "dnf_percent", "dnf_pages",
-		"dnf_reason", "started_date", "ended_date", "rating", "reflection",
+		"dnf_reason", "translator", "started_date", "ended_date", "rating", "reflection",
 	}); err != nil {
 		return err
 	}
@@ -550,6 +555,7 @@ func (s *Service) ExportReadsCSV(userID uint32, w io.Writer) error {
 					dnfPercent,
 					dnfPages,
 					r.DNFReason,
+					r.Translator,
 					r.StartedDate.String(),
 					r.EndedDate.String(),
 					rating,
@@ -659,15 +665,16 @@ func (s *Service) exportLibraryMeta(userID uint32, includeRemoved bool) ([]uint3
 		})
 		v.ImportJobs(func(j model.ImportJob) bool {
 			jobs = append(jobs, exportImportJob{
-				ID:              j.ID,
-				Source:          importSourceName(j.Source),
-				Status:          importJobStatusName(j.Status),
-				TotalRows:       j.TotalRows,
-				MatchedRows:     j.MatchedRows,
-				NeedsReviewRows: j.NeedsReviewRows,
-				SkippedRows:     j.SkippedRows,
-				CreatedAt:       j.CreatedAt,
-				CompletedAt:     j.CompletedAt,
+				ID:                j.ID,
+				Source:            importSourceName(j.Source),
+				Status:            importJobStatusName(j.Status),
+				TotalRows:         j.TotalRows,
+				MatchedRows:       j.MatchedRows,
+				NeedsReviewRows:   j.NeedsReviewRows,
+				SkippedRows:       j.SkippedRows,
+				SkippedLegacyCols: j.SkippedLegacyCols,
+				CreatedAt:         j.CreatedAt,
+				CompletedAt:       j.CompletedAt,
 			})
 			return true
 		})

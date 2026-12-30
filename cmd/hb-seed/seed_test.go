@@ -59,8 +59,8 @@ func TestEndToEndPipeline(t *testing.T) {
 		`/type/work	/works/OL100W	2	2024-01-01	{"title":"Dune","subtitle":"Desert Planet","authors":[{"author":{"key":"/authors/OL10A"}}],"first_publish_date":"August 1965","covers":[-1,12345],"description":"Set on Arrakis.","subjects":["Science fiction","Arrakis"],"series":["Dune Chronicles"]}`,
 		// Duplicate older revision of OL100W — must be ignored in favor of rev 2.
 		`/type/work	/works/OL100W	1	2023-01-01	{"title":"Dune Old Rev","authors":[{"author":{"key":"/authors/OL10A"}}]}`,
-		// Work 400: The Odyssey — BCE date, object description.
-		`/type/work	/works/OL400W	1	2024-01-01	{"title":"The Odyssey","authors":[{"key":"/authors/OL20A"}],"first_publish_date":"c. 750 BCE","covers":[22222],"description":{"type":"/type/text","value":"Epic poem of Odysseus."},"subjects":["Classics","Epic poetry"]}`,
+		// Work 400: The Odyssey — BC date, object description.
+		`/type/work	/works/OL400W	1	2024-01-01	{"title":"The Odyssey","authors":[{"key":"/authors/OL20A"}],"first_publish_date":"c. 750 BC","covers":[22222],"description":{"type":"/type/text","value":"Epic poem of Odysseus."},"subjects":["Classics","Epic poetry"]}`,
 		// Work 750: The Hobbit — valid edition with ISBN-10 only.
 		`/type/work	/works/OL750W	1	2024-01-01	{"title":"The Hobbit","authors":[{"author":{"key":"/authors/OL30A"}}],"first_publish_date":"1937","description":"There and back again.","subjects":["Fantasy"]}`,
 		// Work 1200: No reliable edition (only bad ISBN checksum and no cover/pages) -> L1 work has 0 editions.
@@ -564,7 +564,7 @@ func TestParallelWorkersDeterminism(t *testing.T) {
 		}
 		year := fmt.Sprintf(`"August %d"`, 1900+(i%125))
 		if i%10 == 0 {
-			year = `"c. 450 BCE"`
+			year = `"c. 450 BC"`
 		}
 		workLines = append(workLines, fmt.Sprintf(
 			`/type/work	/works/OL%dW	2	2024-01-01	{"title":"Work Title %04d","subtitle":"Sub %d","authors":[{"author":{"key":"/authors/OL%dA"}},{"key":"/authors/OL%dA"}],"first_publish_date":%s,"covers":[%d],"description":%s,"subjects":%s,"series":%s}`,
@@ -939,7 +939,7 @@ func TestPathologicalDumpTorture(t *testing.T) {
 	)
 	writeGzipLines(t, authorsPath, authorLines)
 
-	weirdDates := []string{"c1845", "430 B.C.", "199?", "May 12, 2024", "-500", "0000", "c. 750 BCE", "99999999", ""}
+	weirdDates := []string{"c1845", "430 B.C.", "199?", "May 12, 2024", "-500", "0000", "c. 750 BC", "99999999", ""}
 	hugeDesc := strings.Repeat("Long description paragraph with unicode café 日本語. ", 5200) // ~260 KiB > 256 KiB
 
 	var workLines []string
@@ -1168,7 +1168,7 @@ func TestPathologicalDumpTorture(t *testing.T) {
 		t.Fatalf("expected parseYear('c1845')=0 (non-word-boundary prefix), got %d", y)
 	}
 	if hot.FirstPublishYear != -750 {
-		t.Fatalf("expected FirstPublishYear=-750 derived from earliest edition ('c. 750 BCE'), got %d", hot.FirstPublishYear)
+		t.Fatalf("expected FirstPublishYear=-750 derived from earliest edition ('c. 750 BC'), got %d", hot.FirstPublishYear)
 	}
 	if y := parseYear("430 B.C."); y != -430 {
 		t.Fatalf("expected -430 for '430 B.C.', got %d", y)
@@ -1210,8 +1210,8 @@ func TestDeriveFirstPublishYear(t *testing.T) {
 		{name: "no dated editions", eds: eds(0, 0), want: 0},
 		{name: "ignores implausible future", eds: eds(2029, 2099, 1965), want: 1965},
 		{name: "only implausible future", eds: eds(2029, 2099), want: 0},
-		{name: "ancient BCE single edition", eds: eds(-750), want: -750},
-		{name: "ancient BCE multiple editions", eds: eds(-750, -700, -500), want: -750},
+		{name: "ancient BC single edition", eds: eds(-750), want: -750},
+		{name: "ancient BC multiple editions", eds: eds(-750, -700, -500), want: -750},
 		{name: "19th century work", eds: eds(1813, 1850, 1920), want: 1813},
 		{name: "19th century work ignores <1400 typo", eds: eds(100, 1813, 1850, 1890), want: 1813},
 		{name: "modern book ignores typo 100", eds: eds(1965, 1977, 1990, 100), want: 1965},
@@ -1253,7 +1253,7 @@ func TestFirstPublishYearFallbackEndToEnd(t *testing.T) {
 		`/type/work	/works/OL10W	1	2024-01-01	{"title":"Dune","authors":[{"author":{"key":"/authors/OL1A"}}]}`,
 		// Non-zero work year must remain untouched even with earlier editions.
 		`/type/work	/works/OL20W	1	2024-01-01	{"title":"1984","authors":[{"author":{"key":"/authors/OL4A"}}],"first_publish_date":"1949"}`,
-		// Ancient BCE work with blank work year.
+		// Ancient BC work with blank work year.
 		`/type/work	/works/OL30W	1	2024-01-01	{"title":"Iliad","authors":[{"author":{"key":"/authors/OL2A"}}]}`,
 		// 19th-century work with blank work year.
 		`/type/work	/works/OL40W	1	2024-01-01	{"title":"Pride and Prejudice","authors":[{"author":{"key":"/authors/OL3A"}}]}`,
@@ -1266,7 +1266,7 @@ func TestFirstPublishYearFallbackEndToEnd(t *testing.T) {
 		`/type/edition	/books/OL104M	1	2024-01-01	{"title":"Dune typo","works":[{"key":"/works/OL10W"}],"publish_date":"100"}`,
 		`/type/edition	/books/OL105M	1	2024-01-01	{"title":"Dune future","works":[{"key":"/works/OL10W"}],"publish_date":"2050"}`,
 		`/type/edition	/books/OL201M	1	2024-01-01	{"title":"1984","works":[{"key":"/works/OL20W"}],"isbn_13":["9780451524935"],"publish_date":"1948","number_of_pages":328}`,
-		`/type/edition	/books/OL301M	1	2024-01-01	{"title":"Iliad","works":[{"key":"/works/OL30W"}],"isbn_13":["9780140275360"],"publish_date":"750 BCE","number_of_pages":683}`,
+		`/type/edition	/books/OL301M	1	2024-01-01	{"title":"Iliad","works":[{"key":"/works/OL30W"}],"isbn_13":["9780140275360"],"publish_date":"750 BC","number_of_pages":683}`,
 		`/type/edition	/books/OL401M	1	2024-01-01	{"title":"Pride and Prejudice","works":[{"key":"/works/OL40W"}],"isbn_13":["9780141439518"],"publish_date":"1813","number_of_pages":432}`,
 	})
 

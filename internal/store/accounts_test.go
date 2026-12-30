@@ -367,11 +367,11 @@ func seedLayer2(t testing.TB, s *Store) layer2Fixture {
 	f := layer2Fixture{fixture: seedFixture(t, s)}
 	f.meta = model.WorkMeta{WorkID: f.work.ID, Subtitle: "subtitle", Description: "description", SeriesName: "series",
 		SeriesPosition: "2.5", Subjects: []string{"history"},
-		Classification: model.Classification{Moods: model.MoodHopeful, GenreThemes: model.GenreHistory, Pace: model.PaceSlow,
-			Focus: model.FocusPlot, Themes: []string{"family"}, ContentWarnings: []string{"grief"}, Source: model.ClassificationCurated}}
+		Classification: model.Classification{ReadingProfile: model.DemandAccessible | model.PaceUnhurried, ToneMask: model.ToneHopeful, GenreThemes: model.GenreHistory,
+			Themes: []string{"family"}, ContentWarnings: []string{"grief"}, Source: model.ClassificationCurated}}
 	check(t, s.PutWorkMeta(f.meta))
 	check(t, s.PutClassification(f.work.ID, f.meta.Classification))
-	f.work.GenreThemes, f.work.Focus = f.meta.Classification.GenreThemes, f.meta.Classification.Focus
+	f.work.ReadingProfile, f.work.ToneMask, f.work.GenreThemes = f.meta.Classification.ReadingProfile, f.meta.Classification.ToneMask, f.meta.Classification.GenreThemes
 	now := time.Now().Unix()
 	f.auth = model.AuthIdentity{Provider: "oidc", SubjectID: "alice", UserID: f.user.ID, ProviderEmail: f.user.Email,
 		CreatedAt: now - 2, LastLoginAt: now - 1}
@@ -471,7 +471,8 @@ func TestLayer2WireRecovery(t *testing.T) {
 		ResolvedWorkID: f.row.ResolvedWorkID, ResolvedEditionID: f.row.ResolvedEditionID}))
 	f.meta.Description = "revised"
 	check(t, s.PutWorkMeta(f.meta))
-	f.meta.Classification.Pace, f.work.Pace = model.PaceFast, model.PaceFast
+	f.meta.Classification.ReadingProfile = model.DemandDemanding | model.PacePropulsive
+	f.work.ReadingProfile = f.meta.Classification.ReadingProfile
 	check(t, s.PutClassification(f.work.ID, f.meta.Classification))
 	lsn = s.LSN()
 	check(t, s.Close())

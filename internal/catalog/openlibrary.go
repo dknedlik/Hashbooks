@@ -27,6 +27,74 @@ type SearchOptions struct {
 	LocalOnly     bool
 }
 
+func (c *Catalog) lookupWorkByKeyOrAlias(key string) (model.Work, bool) {
+	if key == "" {
+		return model.Work{}, false
+	}
+	if c.svc != nil {
+		return c.svc.GetWorkByKey(key)
+	}
+	trimmed := strings.TrimSpace(key)
+	if trimmed == "" {
+		return model.Work{}, false
+	}
+	normalized := model.NormalizeWorkKey(trimmed)
+	var work model.Work
+	var ok bool
+	c.st.ViewCatalog(func(cv store.CatalogView) {
+		var id uint32
+		if normalized != "" {
+			id, ok = cv.LookupWorkByKeyOrAlias(normalized)
+		}
+		if !ok && normalized != trimmed {
+			id, ok = cv.LookupWorkByKeyOrAlias(trimmed)
+		}
+		if ok {
+			work, ok = cv.GetWork(id)
+		}
+	})
+	return work, ok
+}
+
+func (c *Catalog) resolveWorkIDByKeyOrAlias(key string) (uint32, bool) {
+	if key == "" {
+		return 0, false
+	}
+	if c.svc != nil {
+		return c.svc.ResolveWorkByKey(key)
+	}
+	trimmed := strings.TrimSpace(key)
+	if trimmed == "" {
+		return 0, false
+	}
+	normalized := model.NormalizeWorkKey(trimmed)
+	var id uint32
+	var ok bool
+	c.st.ViewCatalog(func(cv store.CatalogView) {
+		if normalized != "" {
+			id, ok = cv.LookupWorkByKeyOrAlias(normalized)
+		}
+		if !ok && normalized != trimmed {
+			id, ok = cv.LookupWorkByKeyOrAlias(trimmed)
+		}
+	})
+	return id, ok
+}
+
+func (c *Catalog) sameWorkKey(workID uint32, canonicalKey, otherKey string) bool {
+	if otherKey == "" {
+		return true
+	}
+	if canonicalKey != "" && canonicalKey == otherKey {
+		return true
+	}
+	if workID == 0 {
+		return false
+	}
+	resolvedID, ok := c.resolveWorkIDByKeyOrAlias(otherKey)
+	return ok && resolvedID == workID
+}
+
 // HasOLArchive reports whether a local L2 Open Library archive is attached.
 func (c *Catalog) HasOLArchive() bool {
 	return c != nil && c.opts.OLArchive != nil
@@ -104,7 +172,7 @@ func (c *Catalog) SearchCombined(ctx context.Context, userID uint32, query strin
 		if h.Work.ID != 0 {
 			add(SearchHit{Work: h.Work})
 			l2Hits[i].Work.ID = h.Work.ID
-		} else if work, ok := c.st.FindWorkByKey(h.Work.Key); ok {
+		} else if work, ok := c.lookupWorkByKeyOrAlias(h.Work.Key); ok {
 			add(SearchHit{Work: work})
 			l2Hits[i].Work.ID = work.ID
 		}
@@ -116,7 +184,7 @@ func (c *Catalog) SearchCombined(ctx context.Context, userID uint32, query strin
 	}
 	for i, h := range remote {
 		if isbn == "" {
-			if work, ok := c.st.FindWorkByKey(h.Work.Key); ok {
+			if work, ok := c.lookupWorkByKeyOrAlias(h.Work.Key); ok {
 				add(SearchHit{Work: work})
 				remote[i].Work.ID = work.ID
 			}
@@ -261,16 +329,36 @@ var (
 	reDerivativeTitle = regexp.MustCompile(`(?i)\[\s*adaptation\s*\]|\(\s*adaptation\s*\)|\b(?:adapted by|abridged adaptation|retold by|graphic novel adaptation|sparknotes|cliffsnotes|study guide|summary (?:and|&) analysis)\b`)
 )
 
-func mainTitle(s string) string {
-	s = model.NormalizeWhitespace(s)
-	lower := strings.ToLower(s)
-	cut := len(s)
-	for _, sep := range []string{":", ", or ", ", or,", "; or ", "; or,", " or,"} {
-		if idx := strings.Index(lower, sep); idx > 0 && idx < cut {
-			cut = idx
+func hasASCIIFoldPrefix(s, sep string) bool {
+	if len(s) < len(sep) {
+		return false
+	}
+	for i := range len(sep) {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != sep[i] {
+			return false
 		}
 	}
-	return strings.TrimSpace(s[:cut])
+	return true
+}
+
+func mainTitle(s string) string {
+	s = model.NormalizeWhitespace(s)
+	for i := range s {
+		if i == 0 {
+			continue
+		}
+		rest := s[i:]
+		for _, sep := range []string{":", ", or ", ", or,", "; or ", "; or,", " or,"} {
+			if hasASCIIFoldPrefix(rest, sep) {
+				return strings.TrimSpace(s[:i])
+			}
+		}
+	}
+	return s
 }
 
 // cleanSearchTitle strips trailing parenthetical (...) and bracketed [...]
@@ -370,6 +458,16 @@ func isDerivativeTitle(s string) bool {
 	return reDerivativeTitle.MatchString(s)
 }
 
+func authorGenerationalSuffix(tokens []string) string {
+	for _, tok := range tokens {
+		switch tok {
+		case "fils", "jr", "sr", "ii", "iii":
+			return tok
+		}
+	}
+	return ""
+}
+
 func authorPairMatch(a, b string) bool {
 	fa, fb := foldMatch(a), foldMatch(b)
 	if fa == "" || fb == "" {
@@ -380,6 +478,10 @@ func authorPairMatch(a, b string) bool {
 	}
 	ta, tb := strings.Fields(fa), strings.Fields(fb)
 	if len(ta) == 0 || len(tb) == 0 {
+		return false
+	}
+	// Do not match across generational suffixes (e.g. "Alexandre Dumas fils" vs "Alexandre Dumas").
+	if authorGenerationalSuffix(ta) != authorGenerationalSuffix(tb) {
 		return false
 	}
 	// Handle extra trailing surnames such as "Miguel de Cervantes Saavedra" vs "Miguel de Cervantes".
@@ -569,7 +671,17 @@ func (c *Catalog) FindRemoteCandidatesWithQuery(ctx context.Context, rawTitle, r
 		if h.Work.Key == "" && foldMatch(h.Work.Title) == "" {
 			return
 		}
-		k := first(model.NormalizeOLWorkKey(h.Work.Key), h.Work.Key)
+		k := first(model.NormalizeWorkKey(h.Work.Key), h.Work.Key)
+		if k != "" {
+			if local, ok := c.lookupWorkByKeyOrAlias(k); ok {
+				if local.Key != "" {
+					k = local.Key
+				}
+				if h.Work.ID == 0 {
+					h.Work.ID = local.ID
+				}
+			}
+		}
 		if k == "" {
 			var primary string
 			if len(h.Work.Authors) > 0 {
@@ -1126,12 +1238,16 @@ func (c *Catalog) remoteBookWith(ctx context.Context, workKey, editionKey, isbn 
 		}
 	}
 	if workKey != "" && parent != "" && workKey != parent {
-		return SearchHit{}, model.WorkMeta{}, store.ErrConflict
+		id1, ok1 := c.resolveWorkIDByKeyOrAlias(workKey)
+		id2, ok2 := c.resolveWorkIDByKeyOrAlias(parent)
+		if !ok1 || !ok2 || id1 != id2 {
+			return SearchHit{}, model.WorkMeta{}, store.ErrConflict
+		}
 	}
 	workKey = first(workKey, parent)
 	w := model.Work{}
 	if workKey != "" {
-		if local, ok := c.st.FindWorkByKey(workKey); ok {
+		if local, ok := c.lookupWorkByKeyOrAlias(workKey); ok {
 			w = local
 		}
 	}
@@ -1159,28 +1275,24 @@ func (c *Catalog) remoteBookWith(ctx context.Context, workKey, editionKey, isbn 
 		return SearchHit{Work: w, Edition: edition}, meta, nil
 	}
 	var names []string
-	if len(previewAuthors) > 0 {
-		names = previewAuthors
-	} else {
-		// Prefer inline author names (e.g. from /api/books?jscmd=details) to avoid /authors/*.json calls.
-		edHasInline := slices.ContainsFunc(ed.Authors[:min(len(ed.Authors), 16)], func(a olAuthor) bool {
-			return model.NormalizeWhitespace(a.Name) != ""
-		})
-		useEdAuthors := edHasInline || len(work.Authors) == 0
-		authors := work.Authors
-		if useEdAuthors {
-			authors = ed.Authors
-		}
-		var err error
-		names, err = c.fetchAuthorNames(ctx, authors)
+	// Prefer inline author names (e.g. from /api/books?jscmd=details) to avoid /authors/*.json calls.
+	edHasInline := slices.ContainsFunc(ed.Authors[:min(len(ed.Authors), 16)], func(a olAuthor) bool {
+		return model.NormalizeWhitespace(a.Name) != ""
+	})
+	useEdAuthors := edHasInline || len(work.Authors) == 0
+	authors := work.Authors
+	if useEdAuthors {
+		authors = ed.Authors
+	}
+	var err error
+	names, err = c.fetchAuthorNames(ctx, authors)
+	if err != nil {
+		return SearchHit{}, model.WorkMeta{}, err
+	}
+	if !useEdAuthors && len(cleanStrings(names)) == 0 && len(ed.Authors) > 0 {
+		names, err = c.fetchAuthorNames(ctx, ed.Authors)
 		if err != nil {
 			return SearchHit{}, model.WorkMeta{}, err
-		}
-		if !useEdAuthors && len(cleanStrings(names)) == 0 && len(ed.Authors) > 0 {
-			names, err = c.fetchAuthorNames(ctx, ed.Authors)
-			if err != nil {
-				return SearchHit{}, model.WorkMeta{}, err
-			}
 		}
 	}
 	if len(cleanStrings(names)) == 0 {
@@ -1189,6 +1301,9 @@ func (c *Catalog) remoteBookWith(ctx context.Context, workKey, editionKey, isbn 
 				names = append(names, person.Name)
 			}
 		}
+	}
+	if len(cleanStrings(names)) == 0 {
+		names = previewAuthors
 	}
 	if w.ID != 0 {
 		w.Authors = cleanStrings(names)
@@ -1221,31 +1336,33 @@ func (c *Catalog) remoteWorkOnly(ctx context.Context, workKey string, previewAut
 		Format:             model.FormatUnknown,
 		OpenLibraryCoverID: firstCover(work.Covers),
 	}
-	if local, ok := c.st.FindWorkByKey(workKey); ok {
+	if local, ok := c.lookupWorkByKeyOrAlias(workKey); ok {
 		if len(local.Authors) > 0 {
 			return SearchHit{Work: local, Edition: edition}, meta, nil
 		}
-		names := previewAuthors
-		if len(names) == 0 {
-			names, err = c.fetchAuthorNames(ctx, work.Authors)
-			if err != nil {
-				return SearchHit{}, model.WorkMeta{}, err
-			}
-		}
-		local.Authors = cleanStrings(names)
-		return SearchHit{Work: local, Edition: edition}, meta, nil
-	}
-	names := previewAuthors
-	if len(names) == 0 {
-		names, err = c.fetchAuthorNames(ctx, work.Authors)
+		names, err := c.fetchAuthorNames(ctx, work.Authors)
 		if err != nil {
 			return SearchHit{}, model.WorkMeta{}, err
 		}
+		names = cleanStrings(names)
+		if len(names) == 0 {
+			names = cleanStrings(previewAuthors)
+		}
+		local.Authors = names
+		return SearchHit{Work: local, Edition: edition}, meta, nil
+	}
+	names, err := c.fetchAuthorNames(ctx, work.Authors)
+	if err != nil {
+		return SearchHit{}, model.WorkMeta{}, err
+	}
+	names = cleanStrings(names)
+	if len(names) == 0 {
+		names = cleanStrings(previewAuthors)
 	}
 	w := model.Work{
 		Key:         workKey,
 		Title:       model.NormalizeWhitespace(work.Title),
-		Authors:     cleanStrings(names),
+		Authors:     names,
 		Year:        year(work.FirstPublish),
 		MedianPages: work.MedianPages,
 		GenreThemes: MapSubjectsToGenres(subjects),
@@ -1385,43 +1502,56 @@ func (c *Catalog) backfillWorkAuthorsLocked(workID uint32, candidates ...[]strin
 	return old, nil
 }
 
+type resolvedWorkDedupeFn func(resolved model.Work, resolvedEd model.Edition, meta model.WorkMeta) (model.Work, bool)
+
 func (c *Catalog) persistResolvedBook(ctx context.Context, hit SearchHit, meta model.WorkMeta, preview SearchHit) (model.Work, model.Edition, error) {
+	w, ed, _, err := c.persistResolvedBookWithDedupe(ctx, hit, meta, preview, nil)
+	return w, ed, err
+}
+
+func (c *Catalog) persistResolvedBookWithDedupe(
+	ctx context.Context,
+	hit SearchHit,
+	meta model.WorkMeta,
+	preview SearchHit,
+	dedupe resolvedWorkDedupeFn,
+) (model.Work, model.Edition, bool, error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	if err := ctx.Err(); err != nil {
-		return model.Work{}, model.Edition{}, err
+		return model.Work{}, model.Edition{}, false, err
 	}
 	w, ed := hit.Work, hit.Edition
 	previewAuthors := authoritativePreviewAuthors(preview)
 	if old, existing, ok, err := c.localRemoteBook(w.Key, ed.OpenLibraryKey, first(ed.ISBN13, ed.ISBN10)); ok || err != nil {
 		if err != nil {
-			return old, existing, err
+			return old, existing, false, err
 		}
 		if len(old.Authors) == 0 {
 			if old, err = c.backfillWorkAuthorsLocked(old.ID, w.Authors, previewAuthors); err != nil {
-				return old, existing, err
+				return old, existing, false, err
 			}
 		}
-		return old, existing, nil
+		return old, existing, false, nil
 	}
 	if existing, ok := c.st.FindEditionByGoodreadsID(ed.GoodreadsID); ed.GoodreadsID != "" && ok {
 		old, _ := c.st.GetWork(existing.WorkID)
-		if old.Key == "" || old.Key == w.Key {
+		if old.Key == "" || c.sameWorkKey(old.ID, old.Key, w.Key) {
 			if len(old.Authors) == 0 {
 				var err error
 				if old, err = c.backfillWorkAuthorsLocked(old.ID, w.Authors, previewAuthors); err != nil {
-					return old, existing, err
+					return old, existing, false, err
 				}
 			}
-			return old, existing, nil
+			return old, existing, false, nil
 		}
-		return model.Work{}, model.Edition{}, store.ErrConflict
+		return model.Work{}, model.Edition{}, false, store.ErrConflict
 	}
 	var err error
-	if old, ok := c.st.FindWorkByKey(w.Key); w.Key != "" && ok {
+	if old, ok := c.lookupWorkByKeyOrAlias(w.Key); w.Key != "" && ok {
 		if len(old.Authors) == 0 {
 			if old, err = c.backfillWorkAuthorsLocked(old.ID, w.Authors, previewAuthors); err != nil {
-				return old, model.Edition{}, err
+				return old, model.Edition{}, false, err
 			}
 		}
 		w = old
@@ -1432,52 +1562,72 @@ func (c *Catalog) persistResolvedBook(ctx context.Context, hit SearchHit, meta m
 		if w.MedianPages == 0 && (preview.Work.Key != "" || preview.Edition.OpenLibraryKey != "") {
 			w.MedianPages = preview.Work.MedianPages
 		}
+		if dedupe != nil {
+			if canon, ok := dedupe(w, ed, meta); ok {
+				return canon, model.Edition{}, true, nil
+			}
+		}
 		w, err = c.st.PutWork(w)
 		if err != nil {
-			return w, model.Edition{}, err
+			return w, model.Edition{}, false, err
 		}
 	} else if len(w.Authors) == 0 {
 		if w, err = c.backfillWorkAuthorsLocked(w.ID, previewAuthors); err != nil {
-			return w, model.Edition{}, err
+			return w, model.Edition{}, false, err
 		}
 	}
 	if meta.Description != "" || len(meta.Subjects) != 0 || meta.Subtitle != "" || meta.SeriesName != "" || meta.SeriesPosition != "" {
 		if _, err := c.mergeWorkMeta(w.ID, meta); err != nil {
-			return w, model.Edition{}, err
+			return w, model.Edition{}, false, err
 		}
 	}
 	ed.WorkID = w.ID
 	ed, err = c.st.PutEdition(ed)
-	return w, ed, err
+	return w, ed, false, err
 }
 
 func (c *Catalog) persistResolvedWorkOnly(ctx context.Context, hit SearchHit, meta model.WorkMeta) (model.Work, error) {
+	w, _, err := c.persistResolvedWorkOnlyWithDedupe(ctx, hit, meta, nil)
+	return w, err
+}
+
+func (c *Catalog) persistResolvedWorkOnlyWithDedupe(
+	ctx context.Context,
+	hit SearchHit,
+	meta model.WorkMeta,
+	dedupe resolvedWorkDedupeFn,
+) (model.Work, bool, error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	if err := ctx.Err(); err != nil {
-		return model.Work{}, err
+		return model.Work{}, false, err
 	}
 	w := hit.Work
 	var err error
-	if old, ok := c.st.FindWorkByKey(w.Key); w.Key != "" && ok {
+	if old, ok := c.lookupWorkByKeyOrAlias(w.Key); w.Key != "" && ok {
 		if len(old.Authors) == 0 && len(w.Authors) > 0 {
 			if old, err = c.backfillWorkAuthorsLocked(old.ID, w.Authors); err != nil {
-				return old, err
+				return old, false, err
 			}
 		}
 		w = old
 	} else if w.ID == 0 {
+		if dedupe != nil {
+			if canon, ok := dedupe(w, model.Edition{}, meta); ok {
+				return canon, true, nil
+			}
+		}
 		w, err = c.st.PutWork(w)
 		if err != nil {
-			return w, err
+			return w, false, err
 		}
 	}
 	if meta.Description != "" || len(meta.Subjects) != 0 || meta.Subtitle != "" || meta.SeriesName != "" || meta.SeriesPosition != "" {
 		if _, err := c.mergeWorkMeta(w.ID, meta); err != nil {
-			return w, err
+			return w, false, err
 		}
 	}
-	return w, nil
+	return w, false, nil
 }
 
 func (c *Catalog) localRemoteBook(workKey, editionKey, isbn string) (model.Work, model.Edition, bool, error) {
@@ -1490,14 +1640,14 @@ func (c *Catalog) localRemoteBook(workKey, editionKey, isbn string) (model.Work,
 	}
 	if ed.ID != 0 {
 		w, _ := c.st.GetWork(ed.WorkID)
-		if (workKey != "" && w.Key != "" && w.Key != workKey) ||
+		if (workKey != "" && w.Key != "" && !c.sameWorkKey(w.ID, w.Key, workKey)) ||
 			(editionKey != "" && ed.OpenLibraryKey != "" && ed.OpenLibraryKey != editionKey) {
 			return model.Work{}, model.Edition{}, false, store.ErrConflict
 		}
 		return w, ed, true, nil
 	}
 	if workKey != "" && editionKey == "" && isbn == "" {
-		if w, ok := c.st.FindWorkByKey(workKey); ok {
+		if w, ok := c.lookupWorkByKeyOrAlias(workKey); ok {
 			if eds := c.st.ListEditions(w.ID); len(eds) > 0 {
 				return w, eds[0], true, nil
 			}
@@ -1507,31 +1657,61 @@ func (c *Catalog) localRemoteBook(workKey, editionKey, isbn string) (model.Work,
 }
 
 func (c *Catalog) ListRemoteEditions(ctx context.Context, workKey string, limit int) ([]RemoteEdition, error) {
-	workKey = model.NormalizeOLWorkKey(workKey)
+	rawKey := strings.TrimSpace(workKey)
+	var (
+		local    model.Work
+		hasLocal bool
+	)
+	workKey = model.NormalizeOLWorkKey(rawKey)
+	if workKey == "" {
+		local, hasLocal = c.lookupWorkByKeyOrAlias(rawKey)
+		if hasLocal {
+			workKey = primaryOLWorkKey(local)
+		}
+	}
 	if workKey == "" {
 		return nil, store.ErrInvalid
 	}
 	limit = searchLimit(limit, 25)
 	if c.opts.OLArchive != nil {
+		var (
+			rec   olarchive.WorkRecord
+			found bool
+			err   error
+		)
 		if workNum, ok := olarchive.ParseOLWorkNum(workKey); ok {
-			rec, found, err := c.opts.OLArchive.LookupWork(workNum)
+			rec, found, err = c.opts.OLArchive.LookupWork(workNum)
 			if err != nil {
 				return nil, err
 			}
-			if found && len(rec.Editions) > 0 {
-				editions := make([]RemoteEdition, 0, min(limit, len(rec.Editions)))
-				for _, raw := range rec.Editions {
-					if len(editions) >= limit {
-						break
-					}
-					ed := archiveEditionToModel(raw, rec.CoverID)
-					if ed.OpenLibraryKey != "" {
-						editions = append(editions, RemoteEdition{Edition: ed, WorkKey: workKey})
-					}
+		}
+		if !found || !archiveRecordHasUsableEdition(rec) {
+			if !hasLocal {
+				local, hasLocal = c.lookupWorkByKeyOrAlias(workKey)
+			}
+			if hasLocal {
+				aliasRec, aliasFound, aliasErr := c.archiveLookupWorkMatch(local, archiveRecordHasUsableEdition)
+				if aliasErr != nil {
+					return nil, aliasErr
 				}
-				if len(editions) > 0 {
-					return editions, nil
+				if aliasFound && archiveRecordHasUsableEdition(aliasRec) {
+					rec, found = aliasRec, true
 				}
+			}
+		}
+		if found && archiveRecordHasUsableEdition(rec) {
+			editions := make([]RemoteEdition, 0, min(limit, len(rec.Editions)))
+			for _, raw := range rec.Editions {
+				if len(editions) >= limit {
+					break
+				}
+				ed := archiveEditionToModel(raw, rec.CoverID)
+				if ed.OpenLibraryKey != "" {
+					editions = append(editions, RemoteEdition{Edition: ed, WorkKey: workKey})
+				}
+			}
+			if len(editions) > 0 {
+				return editions, nil
 			}
 		}
 	}
@@ -1785,32 +1965,66 @@ func MapSubjectsToGenres(subjects []string) (mask model.GenreThemeMask) {
 		head, _, _ := strings.Cut(subject, ",")
 		head, _, _ = strings.Cut(head, " -- ")
 		switch head = strings.TrimSpace(head); head {
-		case "science fiction", "science-fiction", "scifi":
-			head = "sci-fi"
+		// Kind (2)
+		case "general fiction", "novels", "novel":
+			head = "fiction"
+		case "non-fiction", "non fiction":
+			head = "nonfiction"
+
+		// Genre (11)
 		case "fantasy fiction":
 			head = "fantasy"
-		case "detective and mystery stories", "mystery fiction":
+		case "science fiction", "science-fiction", "scifi":
+			head = "sci-fi"
+		case "detective and mystery stories", "mystery fiction", "detective fiction", "mysteries":
 			head = "mystery"
-		case "thriller fiction", "thrillers", "suspense fiction":
+		case "thriller fiction", "thrillers", "suspense fiction", "suspense":
 			head = "thriller"
-		case "horror fiction", "horror tales":
+		case "horror fiction", "horror tales", "horror stories":
 			head = "horror"
 		case "historical fiction":
 			head = "historical"
 		case "romance fiction", "love stories":
 			head = "romance"
-		case "adventure stories", "adventure fiction":
+		case "adventure stories", "adventure fiction", "action and adventure":
 			head = "adventure"
-		case "dystopian fiction", "dystopias":
-			head = "dystopian"
-		case "crime fiction", "crime and criminals":
-			head = "crime"
-		case "classic literature", "classic":
-			head = "classics"
 		case "literary fiction":
 			head = "literary"
-		case "non-fiction", "non fiction":
-			head = "nonfiction"
+		case "dystopian fiction", "dystopias", "dystopia":
+			head = "dystopian"
+		case "crime fiction", "crime and criminals", "true crime":
+			head = "crime"
+
+		// Subject (9)
+		case "biographies", "biography & autobiography", "autobiography":
+			head = "biography"
+		case "world history", "ancient history", "modern history":
+			head = "history"
+		case "religions", "theology", "spirituality":
+			head = "religion"
+		case "sciences", "popular science", "natural science", "physics", "biology", "astronomy", "mathematics":
+			head = "science"
+		case "war stories", "military history", "world war":
+			head = "war"
+		case "nature", "natural history", "ecology", "environment", "travel", "voyages and travels", "travel writing", "description and travel":
+			head = "nature-travel"
+		case "art", "arts", "culture", "music", "architecture", "photography", "cinema", "film", "performing arts", "literary criticism":
+			head = "arts-culture"
+		case "society", "politics", "politics and government", "political science", "sociology", "economics", "social sciences", "current events", "public policy", "law":
+			head = "society-politics"
+
+		// Form (5)
+		case "poems", "verse":
+			head = "poetry"
+		case "plays", "theater", "theatre", "tragedy", "comedy":
+			head = "drama"
+		case "essay", "literary essays":
+			head = "essays"
+		case "memoirs", "personal narratives":
+			head = "memoir"
+		case "short stories", "short story", "short fiction":
+			head = "short-stories"
+
 		default:
 			if strings.HasSuffix(head, " fiction") {
 				head = "fiction"

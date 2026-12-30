@@ -241,19 +241,17 @@ func TestImportCSVAuthorFallbackAndPersistBackfill(t *testing.T) {
 
 		// Pre-existing authorless L1 work with classification fields.
 		existing := checked(st.PutWork(model.Work{
-			Key:         "/works/OL922W",
-			Title:       "Mythos",
-			Authors:     nil,
-			Moods:       model.MoodFunny | model.MoodLighthearted,
-			GenreThemes: model.GenreHistory,
-			Pace:        model.PaceMedium,
-			Focus:       model.FocusBalanced,
+			Key:            "/works/OL922W",
+			Title:          "Mythos",
+			Authors:        nil,
+			ReadingProfile: model.DemandAccessible | model.PacePropulsive,
+			ToneMask:       model.ToneWitty | model.ToneHopeful,
+			GenreThemes:    model.GenreHistory,
 		}))(t)
 		ok(t, st.PutClassification(existing.ID, model.Classification{
-			Moods:       model.MoodFunny | model.MoodLighthearted,
-			GenreThemes: model.GenreHistory,
-			Pace:        model.PaceMedium,
-			Focus:       model.FocusBalanced,
+			ReadingProfile: model.DemandAccessible | model.PacePropulsive,
+			ToneMask:       model.ToneWitty | model.ToneHopeful,
+			GenreThemes:    model.GenreHistory,
 		}))
 
 		// Unkeyed CSV preview must NOT contaminate an authorless shared L1 work.
@@ -287,10 +285,9 @@ func TestImportCSVAuthorFallbackAndPersistBackfill(t *testing.T) {
 		}
 		stored, _ := st.GetWork(existing.ID)
 		if !slices.Equal(stored.Authors, []string{"Stephen Fry"}) ||
-			stored.Moods != (model.MoodFunny|model.MoodLighthearted) ||
-			stored.GenreThemes != model.GenreHistory ||
-			stored.Pace != model.PaceMedium ||
-			stored.Focus != model.FocusBalanced {
+			stored.ReadingProfile != (model.DemandAccessible|model.PacePropulsive) ||
+			stored.ToneMask != (model.ToneWitty|model.ToneHopeful) ||
+			stored.GenreThemes != model.GenreHistory {
 			t.Fatalf("stored work after backfill = %+v", stored)
 		}
 

@@ -59,6 +59,23 @@ func ok(t *testing.T, err error) {
 	}
 }
 
+func installDeterministicAppleMiss(c *Catalog) {
+	c.setAppleBooksConfig(appleBooksConfig{
+		httpClient: &http.Client{
+			Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
+				if strings.EqualFold(r.URL.Hostname(), "itunes.apple.com") {
+					return mockJSON(http.StatusOK, `{"resultCount":0,"results":[]}`), nil
+				}
+				return nil, fmt.Errorf("unexpected outbound Apple Books request in test: %s", r.URL.String())
+			}),
+		},
+		ratePerSec:  1000,
+		rateBurst:   100,
+		subDeadline: defaultAppleSubDeadline,
+		minScore:    defaultAppleMinScore,
+	})
+}
+
 func setup(t *testing.T, opts Options) (*Catalog, *store.Store, *service.Service, uint32, uint32) {
 	t.Helper()
 	st := checked(store.Open(t.TempDir(), store.Options{}))(t)
@@ -67,7 +84,9 @@ func setup(t *testing.T, opts Options) (*Catalog, *store.Store, *service.Service
 	alice := checked(svc.RegisterLocal(service.RegisterInput{Handle: "alice", Email: "alice@example.test", Password: "long password"}))(t)
 	bob := checked(svc.RegisterLocal(service.RegisterInput{Handle: "bob", Email: "bob@example.test", Password: "long password"}))(t)
 	opts.CoverDir = t.TempDir()
-	return New(st, svc, opts), st, svc, alice.ID, bob.ID
+	c := New(st, svc, opts)
+	installDeterministicAppleMiss(c)
+	return c, st, svc, alice.ID, bob.ID
 }
 
 type testServer struct {
@@ -219,7 +238,7 @@ func TestSearchAndMaterialize(t *testing.T) {
 	work, ed, err := c.MaterializeOpenLibrary(ctx, "/works/OL1W", "/books/OL3M", "")
 	ok(t, err)
 	if work.Title != "The Republic" || work.MedianPages != 416 || work.Year != -375 ||
-		work.GenreThemes != model.GenrePhilosophy|model.GenreClassics|model.GenreSciFi|model.GenreFiction {
+		work.GenreThemes != model.GenrePhilosophy|model.GenreSciFi|model.GenreFiction {
 		t.Fatalf("work = %+v", work)
 	}
 	if ed.Title != "La République" || ed.Format != model.FormatAudiobook || ed.PageCount != 0 ||
@@ -508,8 +527,8 @@ func TestStoryGraphImport(t *testing.T) {
 		[]string{"Pick a Book", "Example", "", "", "digital", "read", "", "2024/01/01", "4.25"},
 	)
 	job := checked(c.RunImport(ctx, alice, model.ImportStoryGraphCSV, strings.NewReader(csv), nil))(t)
-	if job.NeedsReviewRows != 2 {
-		t.Fatalf("StoryGraph job = %+v", job)
+	if job.NeedsReviewRows != 2 || job.SkippedLegacyCols != model.SkipColAllMask {
+		t.Fatalf("StoryGraph job = %+v, want NeedsReviewRows=2 SkippedLegacyCols=0x%x", job, model.SkipColAllMask)
 	}
 	ok(t, c.ResolveImportRow(ctx, alice, job.ID, 1, ResolveAction{Kind: ResolveCreateLocal}))
 	pick := checked(st.PutWork(model.Work{Title: "Different title"}))(t)
@@ -519,16 +538,15 @@ func TestStoryGraphImport(t *testing.T) {
 	detail := checked(svc.GetBookDetail(alice, rows[0].ResolvedWorkID))(t)
 	ed := detail.Editions[0]
 	b := detail.UserBook
-	if job.Status != model.ImportCompleted || ed.Title != "Audio Book" || ed.ASIN != "B000000000" ||
+	if job.Status != model.ImportCompleted || job.SkippedLegacyCols != model.SkipColAllMask ||
+		ed.Title != "Audio Book" || ed.ASIN != "B000000000" ||
 		ed.Format != model.FormatAudiobook || len(ed.Contributors) != 2 || len(detail.Work.Authors) != 0 ||
 		b.Status != model.StatusPaused || b.Rating != 15 || b.OwnedFormats != model.OwnAudiobook ||
 		b.AddedAt != time.Date(2025, 2, 1, 0, 0, 0, 0, time.UTC).Unix() ||
-		detail.EffectiveMoods != model.MoodDark|model.MoodTense || detail.EffectivePace != model.PaceMedium ||
-		detail.EffectiveFocus != model.FocusBalanced || b.CharTraits.Get(model.TraitStrongDev) != model.TriYes ||
-		b.CharTraits.Get(model.TraitLoveable) != model.TriNo || b.CharTraits.Get(model.TraitDiverse) != model.TriComplicated ||
-		b.CharTraits.Get(model.TraitFlawed) != model.TriYes || detail.UserBookText.ReviewText != "First part\nSecond\nline" ||
+		b.ProfileOverrideMask != 0 || b.ProfileOverride != 0 || b.ToneOverridden || b.ToneOverride != 0 ||
+		detail.UserBookText.ReviewText != "First part\nSecond\nline" ||
 		detail.UserBookText.ContentWarningNote != "violence & peril" || len(detail.Shelves) != 2 || len(detail.ReadThroughs) != 3 {
-		t.Fatalf("StoryGraph book = %+v", detail)
+		t.Fatalf("StoryGraph book = %+v (job=%+v)", detail, job)
 	}
 	if reads := detail.ReadThroughs; reads[0].StartedDate != 20200101 || reads[0].EndedDate != 20200131 ||
 		reads[1].EndedDate != 20220405 || reads[2].StartedDate != 20240601 || reads[2].Outcome != model.OutcomeInProgress {
@@ -616,10 +634,16 @@ func TestClassifierPublicInputAndDeduplication(t *testing.T) {
 	_ = checked(svc.RateAndReview(alice, work.ID, service.RateReviewInput{ReviewText: "private review", PrivateNotes: "private note"}))(t)
 
 	bad := classifierFunc(func(context.Context, PublicWorkInput) (RawClassification, error) {
-		return RawClassification{Moods: []string{"unsupported"}}, nil
+		return RawClassification{Tones: []string{"unsupported"}}, nil
 	})
 	if _, err := c.ClassifyWork(t.Context(), work.ID, 1, bad); !errors.Is(err, store.ErrInvalid) {
 		t.Fatalf("invalid label = %v", err)
+	}
+	tooManyTones := classifierFunc(func(context.Context, PublicWorkInput) (RawClassification, error) {
+		return RawClassification{Tones: []string{"atmospheric", "reflective", "tense"}}, nil
+	})
+	if _, err := c.ClassifyWork(t.Context(), work.ID, 1, tooManyTones); !errors.Is(err, store.ErrInvalid) {
+		t.Fatalf("3 tones should fail ErrInvalid, got %v", err)
 	}
 	var calls atomic.Int32
 	cl := classifierFunc(func(_ context.Context, got PublicWorkInput) (RawClassification, error) {
@@ -628,14 +652,22 @@ func TestClassifierPublicInputAndDeduplication(t *testing.T) {
 		if !reflect.DeepEqual(got, want) {
 			t.Errorf("classifier input = %+v", got)
 		}
-		return RawClassification{Moods: []string{"dark", "reflective"}, GenreThemes: []string{"history"},
-			Pace: model.PaceSlow, Focus: model.FocusCharacter, Model: "operator model", PromptVersion: "1"}, nil
+		return RawClassification{
+			ReadingProfile:  model.DemandDemanding | model.PaceUnhurried,
+			Tones:           []string{"atmospheric", "reflective"},
+			GenreThemes:     []string{"history"},
+			Themes:          []string{"Empire"},
+			ContentWarnings: []string{"War"},
+			Model:           "operator model",
+			PromptVersion:   "1",
+		}, nil
 	})
 	var wg sync.WaitGroup
 	for range 25 {
 		wg.Go(func() {
 			got, err := c.ClassifyWork(t.Context(), work.ID, 1, cl)
-			if err != nil || got.Moods != model.MoodDark|model.MoodReflective || got.TaxonomyVersion != 1 {
+			if err != nil || got.ToneMask != model.ToneAtmospheric|model.ToneReflective ||
+				got.ReadingProfile != model.DemandDemanding|model.PaceUnhurried || got.TaxonomyVersion != 1 {
 				t.Errorf("classification = %+v, %v", got, err)
 			}
 		})
@@ -644,7 +676,9 @@ func TestClassifierPublicInputAndDeduplication(t *testing.T) {
 	_ = checked(c.ClassifyWork(t.Context(), work.ID, 1, nil))(t)
 	_ = checked(c.ClassifyWork(t.Context(), work.ID, 2, cl))(t)
 	got := checked(c.ClassifyWork(t.Context(), work.ID, 1, nil))(t)
-	if calls.Load() != 2 || got.TaxonomyVersion != 2 || got.GenreThemes != model.GenreHistory {
+	if calls.Load() != 2 || got.TaxonomyVersion != 2 || got.GenreThemes != model.GenreHistory ||
+		got.ReadingProfile != model.DemandDemanding|model.PaceUnhurried ||
+		got.ToneMask != model.ToneAtmospheric|model.ToneReflective {
 		t.Fatalf("classified %d times, got %+v", calls.Load(), got)
 	}
 }
@@ -952,6 +986,12 @@ func TestFoldedTitleAndAuthorMatching(t *testing.T) {
 		{"Moby-Dick or, The Whale", "Moby-Dick"},
 		{"Frankenstein; or, The Modern Prometheus", "Frankenstein"},
 		{"Dune", "Dune"},
+		// Width-changing Unicode lowercase mappings (U+0130 'İ' -> 3 UTF-8 bytes, U+023A 'Ⱥ' -> 3 UTF-8 bytes)
+		// must never mis-index or corrupt the original UTF-8 title.
+		{"\u0130: Subtitle", "\u0130"},
+		{"\u0130STANBUL, OR, The City", "\u0130STANBUL"},
+		{"\u0130\u0130\u0130\u0130\u0130: After", "\u0130\u0130\u0130\u0130\u0130"},
+		{"\u023a: Width Test", "\u023a"},
 	}
 	for _, tc := range mainCases {
 		if got := mainTitle(tc[0]); got != tc[1] {
@@ -1620,6 +1660,10 @@ func TestCrossImportGoodreadsAndStoryGraphRoundTrip(t *testing.T) {
 	if page.Total != 3 {
 		t.Fatalf("total books = %d, want 3 (zero duplicates)", page.Total)
 	}
+	wantSkip := model.SkipColMoods | model.SkipColPace | model.SkipColFocus | model.SkipColStrongDev
+	if j2.SkippedLegacyCols != wantSkip {
+		t.Fatalf("j2.SkippedLegacyCols = 0x%x, want 0x%x", j2.SkippedLegacyCols, wantSkip)
+	}
 	d1 := checked(svc.GetBookDetail(alice, w1.ID))(t)
 	if len(d1.ReadThroughs) != 1 || d1.ReadThroughs[0].StartedDate != 20240501 || d1.ReadThroughs[0].EndedDate != 20240510 ||
 		d1.UserBook.Rating != 17 || d1.UserBook.Status != model.StatusFinished ||
@@ -1627,8 +1671,8 @@ func TestCrossImportGoodreadsAndStoryGraphRoundTrip(t *testing.T) {
 		d1.UserBookText.ReviewText != "Read this book.\n\nLine 2" ||
 		d1.UserBookText.PrivateNotes != "GR note 1" ||
 		d1.UserBookText.ContentWarningNote != "desert heat" ||
-		len(d1.Shelves) != 2 || !d1.UserBook.MoodsOverridden || d1.UserBook.PaceOverride != model.PaceMedium ||
-		d1.UserBook.FocusOverride != model.FocusBalanced || d1.UserBook.CharTraits.Get(model.TraitStrongDev) != model.TriYes {
+		len(d1.Shelves) != 2 || d1.UserBook.ProfileOverrideMask != 0 || d1.UserBook.ProfileOverride != 0 ||
+		d1.UserBook.ToneOverridden || d1.UserBook.ToneOverride != 0 {
 		t.Fatalf("GR->SG Dune = %+v, text=%+v, reads=%+v, shelves=%+v", d1.UserBook, d1.UserBookText, d1.ReadThroughs, d1.Shelves)
 	}
 	d2 := checked(svc.GetBookDetail(alice, w2.ID))(t)
@@ -1956,25 +2000,36 @@ func TestGoodreadsNonExclusiveStatusShelves(t *testing.T) {
 func TestUnknownIdentifierDoesNotAttachConflictingEdition(t *testing.T) {
 	ctx := t.Context()
 
-	t.Run("offline unknown valid ISBN and ASIN remain unmatched and preserve RawJSON", func(t *testing.T) {
+	t.Run("offline strongly corroborated unresolved ISBN and ASIN match work-only without attaching conflicting edition", func(t *testing.T) {
 		c, st, _, alice, _ := setup(t, Options{DisableRemote: true})
 		w := checked(st.PutWork(model.Work{Key: "/works/OL1W", Title: "Dune", Authors: []string{"Frank Herbert"}}))(t)
-		_ = checked(st.PutEdition(model.Edition{WorkID: w.ID, Title: "Dune", ISBN13: "9780441172719", Format: model.FormatPaperback}))(t)
+		paper := checked(st.PutEdition(model.Edition{WorkID: w.ID, Title: "Dune", ISBN13: "9780441172719", Format: model.FormatPaperback}))(t)
 
-		// Different valid ISBN (9780140449136) and audiobook ASIN (B08G9PRS1K).
+		// Strongly corroborated rows (full author + exact title) match work-only (EditionID=0, RawJSON preserved);
+		// weak author (initial-only or missing) stays unmatched for manual review.
 		sgCSV := csvFixture(t,
 			[]string{"Title", "Authors", "ISBN/UID", "Format", "Read Status", "Dates Read", "Review"},
 			[]string{"Dune", "Frank Herbert", "9780140449136", "hardcover", "read", "", "isbn note"},
 			[]string{"Dune", "Frank Herbert", "B08G9PRS1K", "audio", "read", "", "asin note"},
+			[]string{"Dune", "F. Herbert", "B08G9PRS1K", "audio", "read", "", "initial-only author"},
+			[]string{"Dune", "", "9780140449136", "hardcover", "read", "", "missing author"},
 		)
 		job := checked(c.RunImport(ctx, alice, model.ImportStoryGraphCSV, strings.NewReader(sgCSV), nil))(t)
-		if job.MatchedRows != 0 || job.NeedsReviewRows != 2 {
-			t.Fatalf("offline unknown IDs = %+v, want 0 matched / 2 needs review", job)
+		if job.MatchedRows != 2 || job.NeedsReviewRows != 2 {
+			t.Fatalf("offline unknown IDs = %+v, want 2 matched / 2 needs review", job)
 		}
 		_, rows := jobRows(t, st, alice, job.ID)
-		for _, r := range rows {
+		for i := range 2 {
+			r := rows[i]
+			if r.Status != model.ImportRowMatched || r.ResolvedWorkID != w.ID || r.ResolvedEditionID != 0 ||
+				r.ResolvedEditionID == paper.ID || r.RawJSON == "" || !strings.Contains(r.RawJSON, r.RawISBN) {
+				t.Fatalf("row %d attached conflicting edition or lost RawJSON: %+v", i, r)
+			}
+		}
+		for i := 2; i < 4; i++ {
+			r := rows[i]
 			if r.Status != model.ImportRowUnmatched || r.ResolvedEditionID != 0 || r.ResolvedWorkID != 0 || r.RawJSON == "" {
-				t.Fatalf("row silently matched or lost RawJSON: %+v", r)
+				t.Fatalf("weak row %d silently matched or lost RawJSON: %+v", i, r)
 			}
 		}
 	})
@@ -2322,16 +2377,19 @@ func TestOLArchiveImporterOffline(t *testing.T) {
 		t.Fatalf("unknown ISBN row lost RawJSON evidence: %+v", grRows[2])
 	}
 
-	// StoryGraph CSV: known ISBN, no-identifier title+author resolved via cold index, unknown ASIN (must NOT attach conflicting edition!).
+	// StoryGraph CSV: known ISBN, no-identifier title+author resolved via cold index,
+	// strongly corroborated unknown ASIN (matches work-only with EditionID=0 and RawJSON preserved),
+	// and uncorroborated unknown ASIN (stays unmatched with RawJSON preserved).
 	sgCSV := csvFixture(t,
 		[]string{"Title", "Authors", "ISBN/UID", "Format", "Read Status", "Dates Read"},
 		[]string{"The Hobbit", "J.R.R. Tolkien", "9780547928227", "print", "read", "2024/01/10"},
 		[]string{"Left Hand of Darkness", "Ursula K. Le Guin", "", "print", "to-read", ""},
 		[]string{"The Hobbit", "J.R.R. Tolkien", "B08G9PRS1K", "audio", "read", "2024/02/01"},
+		[]string{"Unknown Audiobook", "Nobody Known", "B09ZZZ1234", "audio", "read", "2024/02/02"},
 	)
 	sgJob := checked(c.RunImport(ctx, alice, model.ImportStoryGraphCSV, strings.NewReader(sgCSV), nil))(t)
-	if sgJob.MatchedRows != 2 || sgJob.NeedsReviewRows != 1 {
-		t.Fatalf("StoryGraph job = %+v, want 2 matched / 1 needs review", sgJob)
+	if sgJob.MatchedRows != 3 || sgJob.NeedsReviewRows != 1 {
+		t.Fatalf("StoryGraph job = %+v, want 3 matched / 1 needs review", sgJob)
 	}
 	_, sgRows := jobRows(t, st, alice, sgJob.ID)
 	if sgRows[0].Status != model.ImportRowMatched || sgRows[0].ResolvedEditionID == 0 {
@@ -2340,8 +2398,13 @@ func TestOLArchiveImporterOffline(t *testing.T) {
 	if sgRows[1].Status != model.ImportRowMatched || sgRows[1].ResolvedWorkID == 0 {
 		t.Fatalf("sg row 1 (cold title+author) = %+v", sgRows[1])
 	}
-	if sgRows[2].Status != model.ImportRowUnmatched || sgRows[2].ResolvedEditionID != 0 || !strings.Contains(sgRows[2].RawJSON, "B08G9PRS1K") {
-		t.Fatalf("sg row 2 (unknown ASIN) must remain unmatched with RawJSON preserved: %+v", sgRows[2])
+	if sgRows[2].Status != model.ImportRowMatched || sgRows[2].ResolvedWorkID != sgRows[0].ResolvedWorkID ||
+		sgRows[2].ResolvedEditionID != 0 || !strings.Contains(sgRows[2].RawJSON, "B08G9PRS1K") {
+		t.Fatalf("sg row 2 (corroborated ASIN) must match work-only with EditionID=0 and RawJSON preserved: %+v", sgRows[2])
+	}
+	if sgRows[3].Status != model.ImportRowUnmatched || sgRows[3].ResolvedWorkID != 0 ||
+		sgRows[3].ResolvedEditionID != 0 || !strings.Contains(sgRows[3].RawJSON, "B09ZZZ1234") {
+		t.Fatalf("sg row 3 (unknown ASIN) must remain unmatched with RawJSON preserved: %+v", sgRows[3])
 	}
 }
 

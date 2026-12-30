@@ -215,15 +215,14 @@ func seedServicePhase4Bench(b *testing.B, numBooks int) phase4BenchFixture {
 			audio = uint32(18000 + (i*613)%36000)
 		}
 		w, err := st.PutWork(model.Work{
-			Key:         fmt.Sprintf("svc-bench-w-%d", i+1),
-			Title:       fmt.Sprintf("Volume %04d of Chronicles", i+1),
-			Authors:     []string{fmt.Sprintf("Author %d", (i%30)+1)},
-			Year:        years[i%len(years)],
-			Moods:       model.MoodMask(1 << uint(i%16)),
-			GenreThemes: model.GenreThemeMask(1 << uint(i%20)),
-			Pace:        model.Pace(1 + i%3),
-			Focus:       model.Focus(1 + i%3),
-			MedianPages: pages,
+			Key:            fmt.Sprintf("svc-bench-w-%d", i+1),
+			Title:          fmt.Sprintf("Volume %04d of Chronicles", i+1),
+			Authors:        []string{fmt.Sprintf("Author %d", (i%30)+1)},
+			Year:           years[i%len(years)],
+			ReadingProfile: model.ReadingProfile(1 + (i % 3)),
+			ToneMask:       model.ToneMask(1 << uint(i%5)),
+			GenreThemes:    model.GenreThemeMask(1 << uint(i%27)),
+			MedianPages:    pages,
 		})
 		if err != nil {
 			b.Fatalf("PutWork: %v", err)
@@ -371,20 +370,22 @@ func BenchmarkListBooksPhase3(b *testing.B) {
 		{"FilterContributor", BooksFilter{ShelfSlot: -1, Contributor: "lloyd-jones", Limit: 50}},
 		{"FilterContributorUnicode", BooksFilter{ShelfSlot: -1, Contributor: "łukasz", Limit: 50}},
 		{"FilterDNFSoft", BooksFilter{ShelfSlot: -1, DNFKind: model.DNFSoft, Limit: 50}},
-		{"FilterAbridged", BooksFilter{ShelfSlot: -1, Abridged: model.AbridgedUnabridged, Limit: 50}},
+		{"FilterAbridged", BooksFilter{ShelfSlot: -1, AbridgedFilter: model.AbridgedFilterUnabridged, Limit: 50}},
 		{"FilterHasNotes", BooksFilter{ShelfSlot: -1, HasNotes: true, Limit: 50}},
 		{"FilterHasQuote", BooksFilter{ShelfSlot: -1, HasQuote: true, Limit: 50}},
 		{"FilterCombinedPhase3", BooksFilter{
-			ShelfSlot:    -1,
-			FavoriteOnly: true,
-			Contributor:  "antonia",
-			Abridged:     model.AbridgedUnabridged,
-			HasNotes:     true,
-			HasQuote:     true,
-			Sort:         "pages_desc",
-			Limit:        50,
+			ShelfSlot:      -1,
+			FavoriteOnly:   true,
+			Contributor:    "antonia",
+			AbridgedFilter: model.AbridgedFilterUnabridged,
+			HasNotes:       true,
+			HasQuote:       true,
+			Sort:           "pages_desc",
+			Limit:          50,
 		}},
 		{"SortTitleDesc", BooksFilter{ShelfSlot: -1, Sort: "title_desc", Limit: 50}},
+		{"SortAuthorAsc", BooksFilter{ShelfSlot: -1, Sort: "author_asc", Limit: 50}},
+		{"SortAuthorDesc", BooksFilter{ShelfSlot: -1, Sort: "author_desc", Limit: 50}},
 		{"SortRatingAsc", BooksFilter{ShelfSlot: -1, Sort: "rating_asc", Limit: 50}},
 		{"SortPagesDesc", BooksFilter{ShelfSlot: -1, Sort: "pages_desc", Limit: 50}},
 		{"SortPubYearAsc", BooksFilter{ShelfSlot: -1, Sort: "pub_year_asc", Limit: 50}},
@@ -398,6 +399,22 @@ func BenchmarkListBooksPhase3(b *testing.B) {
 			for b.Loop() {
 				if _, err := fx.svc.ListBooks(fx.uid, tc.filter); err != nil {
 					b.Fatalf("ListBooks(%s): %v", tc.name, err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkListBooksAuthorSort(b *testing.B) {
+	fx := seedServicePhase4Bench(b, 500)
+	for _, sort := range []string{"author_asc", "author_desc"} {
+		b.Run(sort, func(b *testing.B) {
+			f := BooksFilter{ShelfSlot: -1, Sort: sort, Limit: 50}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				if _, err := fx.svc.ListBooks(fx.uid, f); err != nil {
+					b.Fatalf("ListBooks(%s): %v", sort, err)
 				}
 			}
 		})

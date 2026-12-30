@@ -95,8 +95,11 @@ func seedBench5k(b *testing.B) (*Server, *http.Cookie, uint32) {
 		model.FormatAudiobook,
 		model.FormatPrint,
 	}
-	paces := [...]model.Pace{model.PaceSlow, model.PaceMedium, model.PaceFast}
-	focuses := [...]model.Focus{model.FocusCharacter, model.FocusPlot, model.FocusBalanced}
+	profiles := [...]model.ReadingProfile{
+		model.DemandAccessible | model.PaceUnhurried | model.ContinuityDipIn | model.EmotionalWeightGentle,
+		model.DemandDemanding | model.PacePropulsive | model.ContinuityCumulative | model.EmotionalWeightHeavy,
+		model.DemandNeither | model.PaceNeither | model.ContinuityNeither | model.EmotionalWeightNeither,
+	}
 	statuses := [...]model.Status{
 		model.StatusFinished,
 		model.StatusFinished,
@@ -115,8 +118,8 @@ func seedBench5k(b *testing.B) (*Server, *http.Cookie, uint32) {
 		if f == model.FormatAudiobook {
 			audio = uint32(18000 + (i*913)%36000)
 		}
-		moods := model.MoodMask(1<<uint((i*11)%16)) | model.MoodMask(1<<uint((i*13+5)%16))
-		genres := model.GenreThemeMask(1<<uint((i*17)%24)) | model.GenreThemeMask(1<<uint((i*19+7)%24))
+		tones := model.ToneMask(1<<uint((i*11)%5)) | model.ToneMask(1<<uint((i*13+2)%5))
+		genres := model.GenreThemeMask(1<<uint((i*17)%27)) | model.GenreThemeMask(1<<uint((i*19+7)%27))
 
 		authors := []string{fmt.Sprintf("Author %d", (i*37)%200+1)}
 		if i%5 == 0 {
@@ -125,15 +128,14 @@ func seedBench5k(b *testing.B) (*Server, *http.Cookie, uint32) {
 		title := fmt.Sprintf("%s %d", titlePrefixes[(i*7)%len(titlePrefixes)], i+1)
 
 		work, err := st.PutWork(model.Work{
-			Key:         fmt.Sprintf("bench5k:work:%d", i+1),
-			Title:       title,
-			Authors:     authors,
-			Year:        int16(1920 + (i*19)%107),
-			Moods:       moods,
-			GenreThemes: genres,
-			Pace:        paces[i%len(paces)],
-			Focus:       focuses[(i*2)%len(focuses)],
-			MedianPages: pages,
+			Key:            fmt.Sprintf("bench5k:work:%d", i+1),
+			Title:          title,
+			Authors:        authors,
+			Year:           int16(1920 + (i*19)%107),
+			ReadingProfile: profiles[i%len(profiles)],
+			ToneMask:       tones,
+			GenreThemes:    genres,
+			MedianPages:    pages,
 		})
 		if err != nil {
 			b.Fatalf("put work: %v", err)

@@ -30,7 +30,7 @@ func TestPhase2FavoriteAndAtomicRankDisplacement(t *testing.T) {
 	w1, w2 := f.work.ID, f.sibling.ID
 	w3 := check(f.st.PutWork(model.Work{
 		Key: "w3", Title: "Third Star", Authors: []string{"Author Three"},
-		Moods: model.MoodHopeful,
+		ToneMask: model.ToneHopeful,
 	}))(t).ID
 
 	_ = check(f.s.AddBook(uid, service.AddBookInput{WorkID: w1, EditionID: f.print.ID, Status: model.StatusFinished}))(t)
@@ -101,31 +101,31 @@ func TestPhase2FavoriteAndAtomicRankDisplacement(t *testing.T) {
 		t.Fatalf("unfavorited b1 = %+v, want Favorite=false FavoriteRank=0", b1Cleared)
 	}
 
-	// ClearMoodsOverride resets MoodsOverridden=false and reverts EffectiveMoods to Work.Moods.
-	overrideMoods := model.MoodFunny
+	// ClearToneOverride resets ToneOverridden=false and reverts EffectiveTone to Work.ToneMask.
+	overrideTone := model.ToneWitty
 	_ = check(f.s.PatchRateReviewAndOverrides(uid, w1, service.PatchBookInput{
-		MoodsOverridden: boolPtr(true),
-		MoodOverrides:   &overrideMoods,
+		ToneOverridden: boolPtr(true),
+		ToneOverride:   &overrideTone,
 	}))(t)
-	if d := check(f.s.GetBookDetail(uid, w1))(t); d.EffectiveMoods != model.MoodFunny || !d.UserBook.MoodsOverridden {
-		t.Fatalf("overridden moods = %v (overridden=%v), want MoodFunny", d.EffectiveMoods, d.UserBook.MoodsOverridden)
+	if d := check(f.s.GetBookDetail(uid, w1))(t); d.EffectiveTone != model.ToneWitty || !d.UserBook.ToneOverridden {
+		t.Fatalf("overridden tone = %v (overridden=%v), want ToneWitty", d.EffectiveTone, d.UserBook.ToneOverridden)
 	}
-	// Contradictory ClearMoodsOverride=true with MoodsOverridden=true returns ErrInvalid.
+	// Contradictory ClearToneOverride=true with ToneOverridden=true returns ErrInvalid.
 	_, err = f.s.PatchRateReviewAndOverrides(uid, w1, service.PatchBookInput{
-		ClearMoodsOverride: boolPtr(true),
-		MoodsOverridden:    boolPtr(true),
+		ClearToneOverride: boolPtr(true),
+		ToneOverridden:    boolPtr(true),
 	})
 	wantErr(t, err, service.ErrInvalid)
 	_, err = f.s.UpdateBook(uid, w1, service.UpdateBookInput{
-		ClearMoodsOverride: boolPtr(true),
-		MoodOverrides:      &overrideMoods,
+		ClearToneOverride: boolPtr(true),
+		ToneOverride:      &overrideTone,
 	})
 	wantErr(t, err, service.ErrInvalid)
-	// Valid ClearMoodsOverride reverts to Work.Moods (MoodDark|MoodTense).
-	_ = check(f.s.UpdateBook(uid, w1, service.UpdateBookInput{ClearMoodsOverride: boolPtr(true)}))(t)
-	if d := check(f.s.GetBookDetail(uid, w1))(t); d.UserBook.MoodsOverridden || d.UserBook.MoodOverrides != 0 || d.EffectiveMoods != f.work.Moods {
-		t.Fatalf("after ClearMoodsOverride: overridden=%v overrides=%v effective=%v, want %v",
-			d.UserBook.MoodsOverridden, d.UserBook.MoodOverrides, d.EffectiveMoods, f.work.Moods)
+	// Valid ClearToneOverride reverts to Work.ToneMask (ToneAtmospheric|ToneTense).
+	_ = check(f.s.UpdateBook(uid, w1, service.UpdateBookInput{ClearToneOverride: boolPtr(true)}))(t)
+	if d := check(f.s.GetBookDetail(uid, w1))(t); d.UserBook.ToneOverridden || d.UserBook.ToneOverride != 0 || d.EffectiveTone != f.work.ToneMask {
+		t.Fatalf("after ClearToneOverride: overridden=%v overrides=%v effective=%v, want %v",
+			d.UserBook.ToneOverridden, d.UserBook.ToneOverride, d.EffectiveTone, f.work.ToneMask)
 	}
 }
 
@@ -302,10 +302,10 @@ func TestPhase2DNFKindPerReadRatingReflectionAndStatsJournal(t *testing.T) {
 	f := newFixture(t)
 	uid := f.alice.ID
 
-	wFin := f.work.ID                                                                                                 // Moods: Dark|Tense
-	wSoft := f.sibling.ID                                                                                             // Moods: Dark
-	wHard := check(f.st.PutWork(model.Work{Key: "hard", Title: "Hard DNF Book", Authors: []string{"A"}}))(t).ID       // Unclassified moods (0)
-	wLegacy := check(f.st.PutWork(model.Work{Key: "legacy", Title: "Legacy DNF Book", Authors: []string{"B"}}))(t).ID // Unclassified moods (0)
+	wFin := f.work.ID                                                                                                 // Classified
+	wSoft := f.sibling.ID                                                                                             // Classified
+	wHard := check(f.st.PutWork(model.Work{Key: "hard", Title: "Hard DNF Book", Authors: []string{"A"}}))(t).ID       // Unclassified (0)
+	wLegacy := check(f.st.PutWork(model.Work{Key: "legacy", Title: "Legacy DNF Book", Authors: []string{"B"}}))(t).ID // Unclassified (0)
 
 	// 1. FinishBook: UserBook.Rating=18, ReadThrough.Rating stays 0 unless ReadRating is set.
 	_ = check(f.s.AddBook(uid, service.AddBookInput{WorkID: wFin, EditionID: f.print.ID, Status: model.StatusReading, StartedDate: 20260101}))(t)
@@ -398,7 +398,7 @@ func TestPhase2DNFKindPerReadRatingReflectionAndStatsJournal(t *testing.T) {
 	}
 
 	// Also verify UpdateBook with Status=StatusDNF + DNFKind + ReadRating + Reflection + displaced FavoriteRank.
-	wUpdate := check(f.st.PutWork(model.Work{Key: "upd-dnf", Title: "UpdateBook DNF", Authors: []string{"U"}, Moods: model.MoodDark}))(t).ID
+	wUpdate := check(f.st.PutWork(model.Work{Key: "upd-dnf", Title: "UpdateBook DNF", Authors: []string{"U"}, ToneMask: model.ToneAtmospheric}))(t).ID
 	_ = check(f.s.AddBook(uid, service.AddBookInput{WorkID: wUpdate, Status: model.StatusReading, StartedDate: 20260201}))(t)
 	bUpd := check(f.s.UpdateBook(uid, wUpdate, service.UpdateBookInput{
 		Status:       statusPtr(model.StatusDNF),
@@ -420,16 +420,16 @@ func TestPhase2DNFKindPerReadRatingReflectionAndStatsJournal(t *testing.T) {
 	// Remove wUpdate so stats assertions below stay focused on the 4 core books.
 	wantErr(t, f.s.RemoveBook(uid, wUpdate, false), nil)
 
-	// 4. StatsView & JournalView verify DNF breakdown, BooksFinished exclusion, FavoriteCount, UnclassifiedMoodCount.
+	// 4. StatsView & JournalView verify DNF breakdown, BooksFinished exclusion, FavoriteCount, UnclassifiedCount.
 	stats := check(f.s.GetStats(uid, service.StatsFilter{ShelfSlot: -1}))(t)
 	if stats.BooksFinished != 2 || stats.DNFCount != 3 || stats.SoftDNFCount != 1 || stats.HardDNFCount != 1 ||
-		stats.FavoriteCount != 1 || stats.UnclassifiedMoodCount != 2 {
-		t.Fatalf("stats = {Finished:%d DNF:%d Soft:%d Hard:%d Fav:%d UnclassifiedMood:%d}, want {2, 3, 1, 1, 1, 2}",
-			stats.BooksFinished, stats.DNFCount, stats.SoftDNFCount, stats.HardDNFCount, stats.FavoriteCount, stats.UnclassifiedMoodCount)
+		stats.FavoriteCount != 1 || stats.UnclassifiedCount != 2 {
+		t.Fatalf("stats = {Finished:%d DNF:%d Soft:%d Hard:%d Fav:%d Unclassified:%d}, want {2, 3, 1, 1, 1, 2}",
+			stats.BooksFinished, stats.DNFCount, stats.SoftDNFCount, stats.HardDNFCount, stats.FavoriteCount, stats.UnclassifiedCount)
 	}
 
 	jIdx := check(f.s.GetJournal(uid, 0, 0))(t)
-	if jIdx.FavoriteCount != 1 || jIdx.UnclassifiedMoodCount != 2 ||
+	if jIdx.FavoriteCount != 1 || jIdx.UnclassifiedCount != 2 ||
 		jIdx.SoftDNFCount != 1 || jIdx.HardDNFCount != 1 ||
 		len(jIdx.Years) != 1 ||
 		jIdx.Years[0].BooksFinished != 2 || jIdx.Years[0].DNFCount != 3 ||
@@ -439,19 +439,19 @@ func TestPhase2DNFKindPerReadRatingReflectionAndStatsJournal(t *testing.T) {
 
 	j2026 := check(f.s.GetJournal(uid, 2026, 0))(t)
 	if j2026.BooksFinished != 2 || j2026.DNFCount != 3 || j2026.SoftDNFCount != 1 || j2026.HardDNFCount != 1 ||
-		j2026.FavoriteCount != 1 || j2026.UnclassifiedMoodCount != 2 {
+		j2026.FavoriteCount != 1 || j2026.UnclassifiedCount != 2 {
 		t.Fatalf("journal 2026 = %+v", j2026)
 	}
 
-	// Overriding wHard's mood drops UnclassifiedMoodCount to 1; ClearMoodsOverride restores it to 2.
-	m := model.MoodTense
-	_ = check(f.s.PatchRateReviewAndOverrides(uid, wHard, service.PatchBookInput{MoodsOverridden: boolPtr(true), MoodOverrides: &m}))(t)
-	if st2 := check(f.s.GetStats(uid, service.StatsFilter{ShelfSlot: -1}))(t); st2.UnclassifiedMoodCount != 1 {
-		t.Fatalf("UnclassifiedMoodCount after override = %d, want 1", st2.UnclassifiedMoodCount)
+	// Overriding wHard's tone updates ToneCounts without changing work-level UnclassifiedCount.
+	tone := model.ToneTense
+	_ = check(f.s.PatchRateReviewAndOverrides(uid, wHard, service.PatchBookInput{ToneOverridden: boolPtr(true), ToneOverride: &tone}))(t)
+	if st2 := check(f.s.GetStats(uid, service.StatsFilter{ShelfSlot: -1}))(t); st2.UnclassifiedCount != 2 || st2.ToneCounts[3] != 2 {
+		t.Fatalf("after override: UnclassifiedCount=%d ToneTense=%d, want 2/2", st2.UnclassifiedCount, st2.ToneCounts[3])
 	}
-	_ = check(f.s.PatchRateReviewAndOverrides(uid, wHard, service.PatchBookInput{ClearMoodsOverride: boolPtr(true)}))(t)
-	if st3 := check(f.s.GetStats(uid, service.StatsFilter{ShelfSlot: -1}))(t); st3.UnclassifiedMoodCount != 2 {
-		t.Fatalf("UnclassifiedMoodCount after ClearMoodsOverride = %d, want 2", st3.UnclassifiedMoodCount)
+	_ = check(f.s.PatchRateReviewAndOverrides(uid, wHard, service.PatchBookInput{ClearToneOverride: boolPtr(true)}))(t)
+	if st3 := check(f.s.GetStats(uid, service.StatsFilter{ShelfSlot: -1}))(t); st3.UnclassifiedCount != 2 || st3.ToneCounts[3] != 1 {
+		t.Fatalf("after ClearToneOverride: UnclassifiedCount=%d ToneTense=%d, want 2/1", st3.UnclassifiedCount, st3.ToneCounts[3])
 	}
 }
 
@@ -724,16 +724,16 @@ func TestPhase2ExportsJSONAndNormalizedCSVs(t *testing.T) {
 	var readsBuf bytes.Buffer
 	wantErr(t, f.s.ExportReadsCSV(uid, &readsBuf), nil)
 	readRows := check(csv.NewReader(&readsBuf).ReadAll())(t)
-	if len(readRows) != 2 || len(readRows[0]) != 17 {
+	if len(readRows) != 2 || len(readRows[0]) != 18 {
 		t.Fatalf("ExportReadsCSV rows=%d cols=%d: %q", len(readRows), len(readRows[0]), readRows)
 	}
 	// Columns: work_id(0), title(1), authors(2), edition_id(3), isbn13(4), format(5), abridged(6),
 	// read_through_id(7), outcome(8), dnf_kind(9), dnf_percent(10), dnf_pages(11), dnf_reason(12),
-	// started_date(13), ended_date(14), rating(15), reflection(16)
+	// translator(13), started_date(14), ended_date(15), rating(16), reflection(17)
 	row := readRows[1]
 	if row[5] != "audiobook" || row[6] != "abridged" || row[8] != "dnf" || row[9] != "soft" ||
 		row[10] != "40" || row[11] != "80" || row[12] != "'=Too slow" ||
-		row[15] != "" || row[16] != "'@Come back in autumn" {
+		row[16] != "" || row[17] != "'@Come back in autumn" {
 		t.Fatalf("ExportReadsCSV row = %q", row)
 	}
 

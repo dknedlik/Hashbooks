@@ -201,3 +201,4 @@ Current `workSlot` in `internal/store/catalog.go` is **48 bytes** (`moods` `uint
 5. **`Tone` cap & era presets:** Enforce `max 2` strictly vs. `max 1–2` soft guidance; finalize exact era preset boundaries for `Original publication year`.
 6. **`GenreThemeMask` width:** Whether to narrow `GenreThemeMask` from `uint64` to `uint32` (`27/32` bits, or `28/32` with `Classics`) in the same schema pass.
 7. **Post-launch revisit:** Whether to reconsider `Verse` or translator/narration prose-voice hints after collecting real hard/soft DNF reflections.
+8. **Dimension hints & plain-language UI labels:** Add concise user-facing hints/tooltips (zero-JS, e.g. native `<details>` legend / short sub-hints / anchor examples) explaining what each axis and tone means in context — exact copy and placement TBD at implementation time.

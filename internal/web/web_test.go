@@ -269,15 +269,14 @@ func TestZeroJSAndStrictCSPAllRoutes(t *testing.T) {
 
 	// Seed a work, edition, and a content-addressed cover file.
 	work, err := env.st.PutWork(model.Work{
-		Key:         "work:dune",
-		Title:       "Dune",
-		Authors:     []string{"Frank Herbert"},
-		Year:        1965,
-		Moods:       model.MoodAdventurous | model.MoodAtmospheric,
-		GenreThemes: model.GenreSciFi,
-		Pace:        model.PaceMedium,
-		Focus:       model.FocusPlot,
-		MedianPages: 412,
+		Key:            "work:dune",
+		Title:          "Dune",
+		Authors:        []string{"Frank Herbert"},
+		Year:           1965,
+		ReadingProfile: model.DemandDemanding | model.PacePropulsive | model.ContinuityCumulative,
+		ToneMask:       model.ToneAtmospheric | model.ToneTense,
+		GenreThemes:    model.GenreFiction | model.GenreSciFi,
+		MedianPages:    412,
 	})
 	if err != nil {
 		t.Fatalf("put work: %v", err)
@@ -363,7 +362,7 @@ func TestZeroJSAndStrictCSPAllRoutes(t *testing.T) {
 	// Authenticated routes.
 	authRoutes := []string{
 		"/shelf",
-		"/shelf?status=reading&mood=dark&sort=title_asc",
+		"/shelf?status=reading&tone=atmospheric&sort=title_asc",
 		"/shelf?favorite_only=1&has_notes=1&has_quote=1&abridged=unabridged&contributor=Frank&sort=pages_desc",
 		"/shelf?status=dnf&dnf_kind=hard&sort=pub_year_asc",
 		"/shelf?show=removed",
@@ -1382,15 +1381,14 @@ func TestAutoApplyFiltersAndShelfPagination(t *testing.T) {
 			f = model.FormatAudiobook
 		}
 		w, err := env.st.PutWork(model.Work{
-			Key:         fmt.Sprintf("pg:w:%d", i+1),
-			Title:       fmt.Sprintf("Volume %02d", i+1),
-			Authors:     []string{"Jane Doe"},
-			Year:        2026,
-			Moods:       model.MoodDark,
-			GenreThemes: model.GenreSciFi,
-			Pace:        model.PaceFast,
-			Focus:       model.FocusPlot,
-			MedianPages: 300,
+			Key:            fmt.Sprintf("pg:w:%d", i+1),
+			Title:          fmt.Sprintf("Volume %02d", i+1),
+			Authors:        []string{"Jane Doe"},
+			Year:           2026,
+			ReadingProfile: model.PacePropulsive | model.ContinuityDipIn,
+			ToneMask:       model.ToneTense,
+			GenreThemes:    model.GenreFiction | model.GenreSciFi,
+			MedianPages:    300,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -1413,20 +1411,20 @@ func TestAutoApplyFiltersAndShelfPagination(t *testing.T) {
 	}
 
 	// Default /shelf shows 48 books with auto-apply <details class="filter-menu"> controls and pagination.
-	p1Rec := env.get("/shelf?format=audiobook&mood=dark", cookie)
+	p1Rec := env.get("/shelf?format=audiobook&tone=tense", cookie)
 	if p1Rec.Code != http.StatusOK {
 		t.Fatalf("GET filtered shelf = %d", p1Rec.Code)
 	}
-	assertZeroJSAndCSP(t, "/shelf?format=audiobook&mood=dark", p1Rec, true)
+	assertZeroJSAndCSP(t, "/shelf?format=audiobook&tone=tense", p1Rec, true)
 	p1Body := p1Rec.Body.String()
 	for _, want := range []string{
 		`class="filter-menu filter-menu-active"`,
 		`Format: Audiobook`,
-		`Mood: dark`,
+		`Tone: Tense`,
 		`name="format" value="audiobook"`,
-		`name="mood" value="dark"`,
-		`href="/shelf?format=audiobook&amp;mood=dark&amp;pace=fast"`,
-		`href="/shelf?mood=dark"`,
+		`name="tone" value="tense"`,
+		`href="/shelf?format=audiobook&amp;profile=propulsive&amp;tone=tense"`,
+		`href="/shelf?tone=tense"`,
 	} {
 		if !strings.Contains(p1Body, want) {
 			t.Errorf("filtered shelf missing %q", want)

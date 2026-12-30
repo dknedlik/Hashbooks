@@ -1102,6 +1102,12 @@ th {
   color: var(--accent-ink);
 }
 
+.shelf-filters {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
 .filter-bar {
   display: flex;
   flex-wrap: wrap;
@@ -1411,4 +1417,9 @@ th {
 .author-link:hover {
   color: var(--accent);
   text-decoration-color: var(--accent);
+}
+
+.filter-menu-heading {
+  padding: 0.25rem 0.5rem 0.1rem;
+  font-weight: 600;
 }

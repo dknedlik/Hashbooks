@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -842,29 +843,96 @@ func (c *Catalog) resolveGoogleBooksCover(
 }
 
 // RefetchCover bypasses any existing local ed.CoverSHA256 cache and negative
-// cache, trying Google Books first (when configured) and then Open Library.
-// It only replaces ed.CoverSHA256 if a valid cover is downloaded and cached.
+// cache, trying Apple Books first, then Google Books (when configured), and
+// finally Open Library. It coalesces concurrent requests for the same edition,
+// bounds the overall pass by coverRefetchTimeout, and only replaces
+// ed.CoverSHA256 if a valid cover is downloaded and cached. If no provider
+// succeeds and at least one failed transiently, it returns ErrCoverTransient.
 func (c *Catalog) RefetchCover(ctx context.Context, ed model.Edition) (string, error) {
 	if c.opts.DisableRemote {
 		return "", errOffline
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
 	current, ok := c.st.GetEdition(ed.ID)
 	if !ok {
 		return "", store.ErrNotFound
 	}
+
+	timeout := coverRefetchTimeout
+	if timeout <= 0 {
+		timeout = 12 * time.Second
+	}
+	refetchCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	key := strconv.FormatUint(uint64(current.ID), 10)
+	digest, err := c.refetchCovers.do(refetchCtx, key, func(flightCtx context.Context) (string, error) {
+		flightCtx, cancelFlight := context.WithTimeout(flightCtx, timeout)
+		defer cancelFlight()
+		return c.refetchCoverOnce(flightCtx, current.ID)
+	})
+	if err != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		if errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, ErrCoverTransient) {
+			return "", fmt.Errorf("%w: %w", ErrCoverTransient, err)
+		}
+		return "", err
+	}
+	return digest, nil
+}
+
+func (c *Catalog) refetchCoverOnce(ctx context.Context, editionID uint32) (string, error) {
+	current, ok := c.st.GetEdition(editionID)
+	if !ok {
+		return "", store.ErrNotFound
+	}
 	work, _ := c.st.GetWork(current.WorkID)
 	targetTitle := first(current.Title, work.Title)
+	transient := false
+
+	ctxErr := func() error {
+		err := ctx.Err()
+		if errors.Is(err, context.DeadlineExceeded) {
+			return fmt.Errorf("%w: %w", ErrCoverTransient, err)
+		}
+		return err
+	}
+
+	if digest, appleTransient, err := c.refetchAppleBooksCover(ctx, current, work); err != nil {
+		if ctx.Err() != nil {
+			return "", ctxErr()
+		}
+		return "", err
+	} else if digest != "" {
+		return digest, nil
+	} else if appleTransient {
+		transient = true
+	}
+
+	if ctx.Err() != nil {
+		return "", ctxErr()
+	}
 
 	if c.googleBooksEnabled() {
 		queries := googleBooksQueries(current, work)
 		for _, q := range queries {
+			if ctx.Err() != nil {
+				return "", ctxErr()
+			}
 			c.clearCoverNegative(q.negKey)
 			outcome, err := c.executeGoogleCoverQuery(ctx, q, targetTitle, work.Authors)
 			if err != nil {
 				if ctx.Err() != nil {
-					return "", err
+					return "", ctxErr()
 				}
-				break
+				return "", err
+			}
+			if outcome.transient {
+				transient = true
 			}
 			if outcome.digest != ([32]byte{}) {
 				c.clearCoverNegative(q.negKey)
@@ -883,47 +951,87 @@ func (c *Catalog) RefetchCover(ctx context.Context, ed model.Edition) (string, e
 		}
 	}
 
-	if err := ctx.Err(); err != nil {
-		return "", err
+	if ctx.Err() != nil {
+		return "", ctxErr()
 	}
 
-	// Fall back to Open Library cover paths (bypassing existing local cache).
-	for _, path := range coverPaths(current) {
+	downloadOL := func(path string) (string, bool, error) {
 		c.clearCoverNegative(path)
-		digest, err := c.downloadCover(ctx, path)
+		digest, err := c.downloadCoverChecked(ctx, path)
 		if err != nil {
-			return "", err
+			if ctx.Err() != nil {
+				return "", true, ctxErr()
+			}
+			if errors.Is(err, ErrCoverTransient) || errors.Is(err, context.DeadlineExceeded) {
+				return "", true, nil
+			}
+			var rw rateWaitError
+			if errors.As(err, &rw) {
+				return "", true, nil
+			}
+			return "", false, err
 		}
 		if digest != ([32]byte{}) {
 			digest, err = c.recordCoverDigest(current.ID, digest, true)
 			if err != nil {
-				return "", err
+				return "", false, err
 			}
-			return hex.EncodeToString(digest[:]), nil
+			return hex.EncodeToString(digest[:]), false, nil
 		}
+		return "", false, nil
 	}
-	if current.OpenLibraryCoverID == 0 && model.NormalizeOLWorkKey(work.Key) != "" {
-		coverID, err := c.lazyWorkCoverID(ctx, work)
+
+	// Fall back to Open Library cover paths (bypassing existing local cache).
+	for _, path := range coverPaths(current) {
+		if ctx.Err() != nil {
+			return "", ctxErr()
+		}
+		digest, olTransient, err := downloadOL(path)
 		if err != nil {
 			return "", err
 		}
-		if coverID > 0 {
+		if digest != "" {
+			return digest, nil
+		}
+		if olTransient {
+			transient = true
+		}
+	}
+
+	if ctx.Err() != nil {
+		return "", ctxErr()
+	}
+
+	if current.OpenLibraryCoverID == 0 && primaryOLWorkKey(work) != "" {
+		coverID, err := c.lazyWorkCoverID(ctx, work)
+		if err != nil {
+			if ctx.Err() != nil {
+				return "", ctxErr()
+			}
+			var rw rateWaitError
+			if errors.Is(err, ErrCoverTransient) || errors.Is(err, context.DeadlineExceeded) || errors.As(err, &rw) {
+				transient = true
+			} else {
+				return "", err
+			}
+		} else if coverID > 0 {
 			c.persistCoverID(current.ID, coverID)
 			path := fmt.Sprintf("/b/id/%d-M.jpg?default=false", coverID)
-			c.clearCoverNegative(path)
-			digest, err := c.downloadCover(ctx, path)
+			digest, olTransient, err := downloadOL(path)
 			if err != nil {
 				return "", err
 			}
-			if digest != ([32]byte{}) {
-				digest, err = c.recordCoverDigest(current.ID, digest, true)
-				if err != nil {
-					return "", err
-				}
-				return hex.EncodeToString(digest[:]), nil
+			if digest != "" {
+				return digest, nil
+			}
+			if olTransient {
+				transient = true
 			}
 		}
 	}
 
+	if transient {
+		return "", ErrCoverTransient
+	}
 	return "", store.ErrNotFound
 }

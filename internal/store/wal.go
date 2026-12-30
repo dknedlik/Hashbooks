@@ -51,6 +51,7 @@ const (
 	linkLogToNote
 	linkBookToText
 	linkReadToReason
+	linkReadToTranslator
 )
 
 type batchSubOp struct {
@@ -527,6 +528,8 @@ func unlinkSubOpParent(sub *batchSubOp) {
 		sub.record.(*progressNoteRecord).id = 0
 	case linkReadToReason:
 		sub.record.(*dnfReasonRecord).id = 0
+	case linkReadToTranslator:
+		sub.record.(*readTranslatorRecord).id = 0
 	case linkBookToText:
 		sub.record.(*bookTextRecord).UserBookID = 0
 	}
@@ -799,6 +802,14 @@ func (s *Store) flushGroupLocked(batch []*commitReq, directBatch *batchCommit) i
 							sub.linkedID = true
 						}
 					}
+				case linkReadToTranslator:
+					if stagedRead != nil {
+						tr := sub.record.(*readTranslatorRecord)
+						if tr.id == 0 {
+							tr.id = stagedRead.ID
+							sub.linkedID = true
+						}
+					}
 				}
 
 				id := recordAllocationID(sub.op, sub.record)
@@ -973,7 +984,7 @@ func (s *Store) flushGroupLocked(batch []*commitReq, directBatch *batchCommit) i
 			searchOverflow := false
 			if r.op == opWork || r.op == opEdition {
 				if r.op == opWork {
-					arena = max(len(s.workText), len(s.workAuthors), len(s.authorText))
+					arena = max(len(s.workText), len(s.workAuthors), len(s.authorText), len(s.mergedAliasText), len(s.mergedAliases))
 				} else {
 					arena = len(s.editionText)
 				}
@@ -1152,9 +1163,15 @@ func (s *Store) recordGroupAccesses(op byte, record any, user uint32, slot *user
 	switch v := record.(type) {
 	case *model.Work:
 		addID(opWork, v.ID, true)
-		addKey(opWork, 0, v.Key)
+		addKey(opWork, 0, model.CanonicalWorkKey(v.Key))
+		for _, alias := range v.MergedOLKeys {
+			addKey(opWork, 0, model.CanonicalWorkKey(alias))
+		}
 		if exists(v.ID, len(s.works)) {
-			addKey(opWork, 0, string(s.workKeyBytes(v.ID)))
+			addKey(opWork, 0, model.CanonicalWorkKey(string(s.workKeyBytes(v.ID))))
+			for aid := s.workAliasHead[v.ID]; aid != 0; aid = s.mergedAliasNext[aid] {
+				addKey(opWork, 0, model.CanonicalWorkKey(string(s.mergedAliasKeyBytes(aid))))
+			}
 		}
 	case *model.WorkMeta:
 		addID(opWork, v.WorkID, true)
@@ -1333,6 +1350,10 @@ func (s *Store) recordGroupAccesses(op byte, record any, user uint32, slot *user
 		addID(opUser, v.user, false)
 		addID(opRead, v.id, false)
 		addID(opReadThroughReason, v.id, true)
+	case *readTranslatorRecord:
+		addID(opUser, v.user, false)
+		addID(opRead, v.id, false)
+		addID(opReadThroughTranslator, v.id, true)
 	case *progressNoteRecord:
 		addID(opUser, v.user, false)
 		addID(opLog, v.id, false)

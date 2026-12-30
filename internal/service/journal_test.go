@@ -9,7 +9,7 @@ import (
 	"hashbooks/internal/service"
 )
 
-func TestGetJournalIndexAnnualMonthlyAndBCE(t *testing.T) {
+func TestGetJournalIndexAnnualMonthlyAndBC(t *testing.T) {
 	f := newFixture(t)
 	uid := f.alice.ID
 
@@ -119,8 +119,8 @@ func TestGetJournalIndexAnnualMonthlyAndBCE(t *testing.T) {
 		t.Fatalf("MostReadAuthors = %+v", ann.MostReadAuthors)
 	}
 	wantCenturies := []service.JournalCenturyStat{
-		{Century: -328, Label: "328th century BCE", Count: 1},
-		{Century: -8, Label: "8th century BCE", Count: 1},
+		{Century: -328, Label: "328th century BC", Count: 1},
+		{Century: -8, Label: "8th century BC", Count: 1},
 		{Century: 21, Label: "21st century", Count: 1},
 	}
 	if !slices.Equal(ann.PubCenturies, wantCenturies) {
@@ -274,7 +274,7 @@ func TestGetBookDetailOverlapsAndCurrentEdition(t *testing.T) {
 	}
 }
 
-func TestUpdateBookPatchCharTraitsAndUpdateGoals(t *testing.T) {
+func TestUpdateBookPatchTaxonomyAndUpdateGoals(t *testing.T) {
 	f := newFixture(t)
 	uid, wid := f.alice.ID, f.work.ID
 
@@ -296,17 +296,20 @@ func TestUpdateBookPatchCharTraitsAndUpdateGoals(t *testing.T) {
 	_, err := f.s.UpdateBook(uid, wid, service.UpdateBookInput{Status: &stReading})
 	wantErr(t, err, service.ErrNotFound)
 
-	// Setup book with shelf, owned format, rating, review.
+	// Setup book with shelf, owned format, rating, review, overrides, translator.
 	_ = check(f.s.CreateShelf(uid, "Favs"))(t)
 	_ = check(f.s.AddBook(uid, service.AddBookInput{WorkID: wid, EditionID: f.print.ID, Status: model.StatusTBR, Shelves: 1, OwnedFormats: model.OwnHardcover}))(t)
-	traits := model.CharTraits(0).Set(model.TraitDiverse, model.TriYes)
+	mask := model.ProfileOverrideDemand
+	prof := model.DemandAccessible
 	rating := model.Rating(18)
 	review := "great"
+	translator := "Robin Buss"
 	_ = check(f.s.PatchRateReviewAndOverrides(uid, wid, service.PatchBookInput{
-		Rating: &rating, ReviewText: &review, CharTraits: &traits,
+		Rating: &rating, ReviewText: &review, Translator: &translator,
+		ProfileOverrideMask: &mask, ProfileOverride: &prof,
 	}))(t)
 
-	// Non-destructive UpdateBook: change status to Reading + switch edition + start date; preserve shelf, owned, rating, review, char_traits.
+	// Non-destructive UpdateBook: change status to Reading + switch edition + start date; preserve shelf, owned, rating, review, overrides, translator.
 	newEd := f.audio.ID
 	start := model.Date(20260201)
 	updated := check(f.s.UpdateBook(uid, wid, service.UpdateBookInput{
@@ -314,12 +317,13 @@ func TestUpdateBookPatchCharTraitsAndUpdateGoals(t *testing.T) {
 	}))(t)
 	if updated.Status != model.StatusReading || updated.EditionID != newEd ||
 		updated.Shelves != 1 || updated.OwnedFormats != model.OwnHardcover ||
-		updated.Rating != 18 || updated.CharTraits != traits {
+		updated.Rating != 18 || updated.ProfileOverrideMask != mask || updated.ProfileOverride != prof {
 		t.Fatalf("UpdateBook overwrote fields: %+v", updated)
 	}
 	detail := check(f.s.GetBookDetail(uid, wid))(t)
-	if detail.UserBookText.ReviewText != "great" || len(detail.ReadThroughs) != 1 ||
-		detail.ReadThroughs[0].StartedDate != start || detail.ReadThroughs[0].EditionID != newEd {
+	if detail.UserBookText.ReviewText != "great" || detail.UserBookText.Translator != "Robin Buss" ||
+		len(detail.ReadThroughs) != 1 || detail.ReadThroughs[0].StartedDate != start ||
+		detail.ReadThroughs[0].EditionID != newEd {
 		t.Fatalf("detail after UpdateBook = %+v", detail)
 	}
 
@@ -418,67 +422,67 @@ func TestUpdateBookRepeatedTerminalStatusNoDuplicateReads(t *testing.T) {
 	}
 }
 
-func TestCharTraitPatchLockedMergeAndValidation(t *testing.T) {
+func TestTaxonomyOverridePatchLockedMergeAndValidation(t *testing.T) {
 	f := newFixture(t)
 	uid, wid := f.alice.ID, f.work.ID
 	_ = check(f.s.AddBook(uid, service.AddBookInput{WorkID: wid, EditionID: f.print.ID, Status: model.StatusTBR}))(t)
 
-	yes, no, comp, unset, invalid := model.TriYes, model.TriNo, model.TriComplicated, model.TriUnset, model.TriState(4)
+	badMask := uint8(0x10)
+	validMask := model.ProfileOverrideDemand
+	badProf := model.PacePropulsive // non-zero bit outside validMask
+	tooManyTones := model.ToneAtmospheric | model.ToneHopeful | model.ToneWitty
+	yes := true
 
-	// Invalid TriState rejects with ErrInvalid without mutating state.
-	_, err := f.s.UpdateBook(uid, wid, service.UpdateBookInput{CharTraitPatch: &service.CharTraitPatch{StrongDev: &invalid}})
+	// Invalid profile override / >2 tones reject with ErrInvalid without mutating state.
+	_, err := f.s.UpdateBook(uid, wid, service.UpdateBookInput{ProfileOverrideMask: &badMask})
 	wantErr(t, err, service.ErrInvalid)
-	_, err = f.s.PatchRateReviewAndOverrides(uid, wid, service.PatchBookInput{CharTraitPatch: &service.CharTraitPatch{Flawed: &invalid}})
+	_, err = f.s.PatchRateReviewAndOverrides(uid, wid, service.PatchBookInput{ProfileOverrideMask: &validMask, ProfileOverride: &badProf})
+	wantErr(t, err, service.ErrInvalid)
+	_, err = f.s.PatchRateReviewAndOverrides(uid, wid, service.PatchBookInput{ToneOverridden: &yes, ToneOverride: &tooManyTones})
 	wantErr(t, err, service.ErrInvalid)
 
-	// Empty patch is a no-op.
-	_ = check(f.s.UpdateBook(uid, wid, service.UpdateBookInput{CharTraitPatch: &service.CharTraitPatch{}}))(t)
-
-	// Partial updates preserve untouched traits and explicitly clear via TriUnset.
+	// Valid profile + tone overrides apply cleanly.
+	prof := model.DemandDemanding | model.PaceUnhurried
+	mask := model.ProfileOverrideDemand | model.ProfileOverridePace
+	tone := model.ToneReflective | model.ToneAtmospheric
 	b := check(f.s.UpdateBook(uid, wid, service.UpdateBookInput{
-		CharTraitPatch: &service.CharTraitPatch{StrongDev: &yes, Diverse: &comp},
+		ProfileOverrideMask: &mask,
+		ProfileOverride:     &prof,
+		ToneOverridden:      &yes,
+		ToneOverride:        &tone,
 	}))(t)
-	if b.CharTraits.Get(model.TraitStrongDev) != yes || b.CharTraits.Get(model.TraitDiverse) != comp ||
-		b.CharTraits.Get(model.TraitLoveable) != unset || b.CharTraits.Get(model.TraitFlawed) != unset {
-		t.Fatalf("after first patch traits = %v", b.CharTraits)
+	if b.ProfileOverrideMask != mask || b.ProfileOverride != prof || !b.ToneOverridden || b.ToneOverride != tone {
+		t.Fatalf("after override update = %+v", b)
 	}
 
-	b = check(f.s.PatchRateReviewAndOverrides(uid, wid, service.PatchBookInput{
-		CharTraitPatch: &service.CharTraitPatch{StrongDev: &unset, Loveable: &no, Flawed: &yes},
-	}))(t)
-	if b.CharTraits.Get(model.TraitStrongDev) != unset || b.CharTraits.Get(model.TraitDiverse) != comp ||
-		b.CharTraits.Get(model.TraitLoveable) != no || b.CharTraits.Get(model.TraitFlawed) != yes {
-		t.Fatalf("after second patch traits = %v", b.CharTraits)
-	}
-
-	// Concurrent partial patches under per-user lock must not clobber each other.
-	_ = check(f.s.UpdateBook(uid, wid, service.UpdateBookInput{
-		CharTraitPatch: &service.CharTraitPatch{StrongDev: &unset, Loveable: &unset, Diverse: &unset, Flawed: &unset},
-	}))(t)
+	// Concurrent non-overlapping patches under per-user lock must not clobber each other.
+	rating := model.Rating(16)
+	review := "layered"
+	translator := "Richard Pevear"
+	clearTone := true
 	var wg sync.WaitGroup
 	wg.Add(4)
 	go func() {
 		defer wg.Done()
-		_ = check(f.s.UpdateBook(uid, wid, service.UpdateBookInput{CharTraitPatch: &service.CharTraitPatch{StrongDev: &yes}}))(t)
+		_ = check(f.s.UpdateBook(uid, wid, service.UpdateBookInput{Rating: &rating}))(t)
 	}()
 	go func() {
 		defer wg.Done()
-		_ = check(f.s.PatchRateReviewAndOverrides(uid, wid, service.PatchBookInput{CharTraitPatch: &service.CharTraitPatch{Loveable: &no}}))(t)
+		_ = check(f.s.PatchRateReviewAndOverrides(uid, wid, service.PatchBookInput{ReviewText: &review}))(t)
 	}()
 	go func() {
 		defer wg.Done()
-		_ = check(f.s.UpdateBook(uid, wid, service.UpdateBookInput{CharTraitPatch: &service.CharTraitPatch{Diverse: &comp}}))(t)
+		_ = check(f.s.UpdateBook(uid, wid, service.UpdateBookInput{Translator: &translator}))(t)
 	}()
 	go func() {
 		defer wg.Done()
-		_ = check(f.s.PatchRateReviewAndOverrides(uid, wid, service.PatchBookInput{CharTraitPatch: &service.CharTraitPatch{Flawed: &yes}}))(t)
+		_ = check(f.s.PatchRateReviewAndOverrides(uid, wid, service.PatchBookInput{ClearToneOverride: &clearTone}))(t)
 	}()
 	wg.Wait()
 	detail := check(f.s.GetBookDetail(uid, wid))(t)
-	if detail.UserBook.CharTraits.Get(model.TraitStrongDev) != yes ||
-		detail.UserBook.CharTraits.Get(model.TraitLoveable) != no ||
-		detail.UserBook.CharTraits.Get(model.TraitDiverse) != comp ||
-		detail.UserBook.CharTraits.Get(model.TraitFlawed) != yes {
-		t.Fatalf("after concurrent patches traits = %v", detail.UserBook.CharTraits)
+	if detail.UserBook.Rating != rating || detail.UserBookText.ReviewText != review ||
+		detail.UserBookText.Translator != translator || detail.UserBook.ToneOverridden || detail.UserBook.ToneOverride != 0 ||
+		detail.UserBook.ProfileOverrideMask != mask || detail.UserBook.ProfileOverride != prof {
+		t.Fatalf("after concurrent patches detail = %+v", detail)
 	}
 }

@@ -348,7 +348,9 @@ func TestCoverNegativeCacheTTLAndGuards(t *testing.T) {
 	}
 
 	// Caller cancel and rateWaitError must NOT poison negative cache.
-	eCancel := checked(st.PutEdition(model.Edition{WorkID: w.ID, OpenLibraryCoverID: 3003}))(t)
+	// Use a separate work so e500's newly cached sibling cover does not satisfy ResolveCover locally.
+	wCancel := checked(st.PutWork(model.Work{Title: "Canceled Cover Book", Authors: []string{"Author"}}))(t)
+	eCancel := checked(st.PutEdition(model.Edition{WorkID: wCancel.ID, OpenLibraryCoverID: 3003}))(t)
 	if _, err := c.ResolveCover(t.Context(), eCancel.ID); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled cover err = %v, want context.Canceled", err)
 	}

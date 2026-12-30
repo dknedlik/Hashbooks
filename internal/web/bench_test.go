@@ -76,8 +76,11 @@ func seedBench500(b *testing.B) (*Server, *http.Cookie, uint32) {
 		model.FormatAudiobook,
 		model.FormatPrint,
 	}
-	paces := [...]model.Pace{model.PaceSlow, model.PaceMedium, model.PaceFast}
-	focuses := [...]model.Focus{model.FocusCharacter, model.FocusPlot, model.FocusBalanced}
+	profiles := [...]model.ReadingProfile{
+		model.DemandAccessible | model.PaceUnhurried | model.ContinuityDipIn | model.EmotionalWeightGentle,
+		model.DemandDemanding | model.PacePropulsive | model.ContinuityCumulative | model.EmotionalWeightHeavy,
+		model.DemandNeither | model.PaceNeither | model.ContinuityNeither | model.EmotionalWeightNeither,
+	}
 	statuses := [...]model.Status{
 		model.StatusFinished,
 		model.StatusFinished,
@@ -96,18 +99,17 @@ func seedBench500(b *testing.B) (*Server, *http.Cookie, uint32) {
 		if f == model.FormatAudiobook {
 			audio = uint32(18000 + (i*913)%36000)
 		}
-		moods := model.MoodMask(1<<uint(i%16)) | model.MoodMask(1<<uint((i+5)%16))
-		genres := model.GenreThemeMask(1<<uint(i%24)) | model.GenreThemeMask(1<<uint((i+7)%24))
+		tones := model.ToneMask(1<<uint(i%5)) | model.ToneMask(1<<uint((i+2)%5))
+		genres := model.GenreThemeMask(1<<uint(i%27)) | model.GenreThemeMask(1<<uint((i+7)%27))
 		work, err := st.PutWork(model.Work{
-			Key:         fmt.Sprintf("bench:work:%d", i+1),
-			Title:       fmt.Sprintf("Chronicles of Volume %d", i+1),
-			Authors:     []string{fmt.Sprintf("Author %d", (i%40)+1)},
-			Year:        int16(1950 + (i % 76)),
-			Moods:       moods,
-			GenreThemes: genres,
-			Pace:        paces[i%len(paces)],
-			Focus:       focuses[i%len(focuses)],
-			MedianPages: pages,
+			Key:            fmt.Sprintf("bench:work:%d", i+1),
+			Title:          fmt.Sprintf("Chronicles of Volume %d", i+1),
+			Authors:        []string{fmt.Sprintf("Author %d", (i%40)+1)},
+			Year:           int16(1950 + (i % 76)),
+			ReadingProfile: profiles[i%len(profiles)],
+			ToneMask:       tones,
+			GenreThemes:    genres,
+			MedianPages:    pages,
 		})
 		if err != nil {
 			b.Fatalf("put work: %v", err)

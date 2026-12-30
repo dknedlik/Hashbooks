@@ -61,7 +61,7 @@ type fixture struct {
 
 func seedFixture(t testing.TB, s *Store) fixture {
 	t.Helper()
-	w := capture(s.PutWork(model.Work{Key: "/works/OL1", Title: "A Way Home", Authors: []string{"Inez", "", "Émile"}, Year: -750, Moods: model.MoodHopeful, GenreThemes: model.GenreFiction, Pace: model.PaceSlow, Focus: model.FocusBalanced, MedianPages: 345})).must(t)
+	w := capture(s.PutWork(model.Work{Key: "/works/OL1", Title: "A Way Home", Authors: []string{"Inez", "", "Émile"}, Year: -750, ReadingProfile: model.DemandAccessible | model.PaceUnhurried, ToneMask: model.ToneHopeful, GenreThemes: model.GenreFiction, MedianPages: 345})).must(t)
 	e := capture(s.PutEdition(model.Edition{WorkID: w.ID, Title: "The Way Back", ISBN13: "9781234567890", ISBN10: "080442957X",
 		ASIN: "B001", OpenLibraryKey: "/books/OL1M", GoodreadsID: "123", Format: model.FormatHardcover,
 		PageCount: 350, AudioSeconds: 120, Publisher: "Press", PublishYear: -20, Language: "en",
@@ -70,8 +70,8 @@ func seedFixture(t testing.TB, s *Store) fixture {
 		Email: "alice@example.test", EmailVerified: true, PasswordHash: []byte{3, 4}, TOTPSecretEnc: []byte{5, 6},
 		YearlyGoals: []model.YearlyGoal{{Year: 2026, Books: 10, Pages: 900, AudioMinutes: 300}}, CreatedAt: 25})).must(t)
 	b := capture(s.PutUserBook(u.ID, model.UserBook{WorkID: w.ID, EditionID: e.ID, Status: model.StatusPaused, Rating: 17, Shelves: 1 << 63, OwnedFormats: model.OwnHardcover | model.OwnEbook,
-		MoodsOverridden: true, PaceOverridden: true, PaceOverride: model.PaceFast, FocusOverridden: true, FocusOverride: model.FocusPlot,
-		CharTraits: model.CharTraits(0).Set(model.TraitFlawed, model.TriComplicated), ReviewHasSpoilers: true, AddedAt: -5, UpdatedAt: 45})).must(t)
+		ProfileOverrideMask: model.ProfileOverridePace, ProfileOverride: model.PacePropulsive, ToneOverridden: true, ToneOverride: model.ToneWitty,
+		ReviewHasSpoilers: true, AddedAt: -5, UpdatedAt: 45})).must(t)
 	r := capture(s.PutReadThrough(u.ID, model.ReadThrough{UserBookID: b.ID, WorkID: w.ID, EditionID: e.ID,
 		Outcome: model.OutcomeFinished, StartedDate: 20240229, EndedDate: 20240301, DNFPercent: 75, DNFPages: 200})).must(t)
 	p := capture(s.AppendProgress(u.ID, model.ProgressLog{ReadThroughID: r.ID, LoggedAt: -9, Unit: model.UnitPercent, Value: 85})).must(t)
@@ -947,14 +947,13 @@ func TestWorkMetaClassificationRecovery(t *testing.T) {
 	dir := t.TempDir()
 	opts := Options{DisableSync: true}
 	s := capture(Open(dir, opts)).must(t)
-	w := capture(s.PutWork(model.Work{Title: "A", Moods: model.MoodDark, Year: -700})).must(t)
-	clear := capture(s.PutWork(model.Work{Title: "Explicitly cleared", Moods: model.MoodDark})).must(t)
+	w := capture(s.PutWork(model.Work{Title: "A", ToneMask: model.ToneTense, Year: -700})).must(t)
+	clear := capture(s.PutWork(model.Work{Title: "Explicitly cleared", ToneMask: model.ToneTense})).must(t)
 	check(t, s.PutClassification(clear.ID, model.Classification{}))
 	m := model.WorkMeta{WorkID: w.ID, Subtitle: "Subtitle", Description: "Description",
 		SeriesName: "Series", SeriesPosition: "1.5", Subjects: []string{"sailing"}}
-	c := model.Classification{Moods: model.MoodHopeful, GenreThemes: model.GenreAdventure | model.GenreWar,
-		Pace: model.PaceFast, Focus: model.FocusCharacter, Themes: []string{"family"},
-		ContentWarnings: []string{"grief"}, Source: model.ClassificationAIInferred, TaxonomyVersion: 1,
+	c := model.Classification{ReadingProfile: model.DemandAccessible | model.PacePropulsive, ToneMask: model.ToneHopeful, GenreThemes: model.GenreAdventure | model.GenreWar,
+		Themes: []string{"family"}, ContentWarnings: []string{"grief"}, Source: model.ClassificationAIInferred, TaxonomyVersion: 1,
 		Model: "classifier", PromptVersion: "1.2", ClassifiedAt: 123}
 	check(t, s.PutClassification(w.ID, c))
 	check(t, s.PutWorkMeta(m))
@@ -963,10 +962,9 @@ func TestWorkMetaClassificationRecovery(t *testing.T) {
 	m.Classification = c
 	w.Title = "Updated work"
 	w = capture(s.PutWork(w)).must(t)
-	equal(t, w.Moods, c.Moods)
+	equal(t, w.ReadingProfile, c.ReadingProfile)
+	equal(t, w.ToneMask, c.ToneMask)
 	equal(t, w.GenreThemes, c.GenreThemes)
-	equal(t, w.Pace, c.Pace)
-	equal(t, w.Focus, c.Focus)
 
 	for _, compact := range []bool{false, true} {
 		if compact {
@@ -983,7 +981,7 @@ func TestWorkMetaClassificationRecovery(t *testing.T) {
 		hot, _ := s.GetWork(w.ID)
 		equal(t, hot, w)
 		rewritten := capture(s.PutWork(clear)).must(t)
-		equal(t, rewritten.Moods, model.MoodMask(0))
+		equal(t, rewritten.ToneMask, model.ToneMask(0))
 		_, ok = s.GetWorkMeta(clear.ID)
 		equal(t, ok, false)
 	}
@@ -1019,7 +1017,9 @@ func TestUserSliceIsolation(t *testing.T) {
 }
 
 func TestHotCatalogLayouts(t *testing.T) {
-	equal(t, reflect.TypeFor[workSlot]().Size(), uintptr(48))
+	equal(t, reflect.TypeFor[workSlot]().Size(), uintptr(40))
+	equal(t, reflect.TypeFor[workSlot]().Align(), 4)
+	equal(t, reflect.TypeFor[mergedAlias]().Size(), uintptr(12))
 	var checkType func(reflect.Type)
 	checkType = func(typ reflect.Type) {
 		switch typ.Kind() {
@@ -1036,6 +1036,7 @@ func TestHotCatalogLayouts(t *testing.T) {
 	}
 	checkType(reflect.TypeFor[workSlot]())
 	checkType(reflect.TypeFor[editionSlot]())
+	checkType(reflect.TypeFor[mergedAlias]())
 }
 
 func TestGroupCommitCatalogConflicts(t *testing.T) {
@@ -1043,7 +1044,7 @@ func TestGroupCommitCatalogConflicts(t *testing.T) {
 	t.Cleanup(func() { check(t, s.Close()) })
 	w := capture(s.PutWork(model.Work{Title: "Work"})).must(t)
 	meta := &commitReq{op: opWorkMeta, record: &model.WorkMeta{WorkID: w.ID, Subtitle: "Catalog"}}
-	class := &commitReq{op: opClassification, record: &classificationRecord{w.ID, model.Classification{Moods: model.MoodDark}}}
+	class := &commitReq{op: opClassification, record: &classificationRecord{w.ID, model.Classification{ToneMask: model.ToneTense}}}
 	update := &commitReq{op: opWork, record: &model.Work{ID: w.ID, Title: "New work"}}
 	batch := []*commitReq{meta, class, update}
 	for len(batch) != 0 {
@@ -1053,9 +1054,9 @@ func TestGroupCommitCatalogConflicts(t *testing.T) {
 	}
 	got, _ := s.GetWorkMeta(w.ID)
 	equal(t, got.Subtitle, "Catalog")
-	equal(t, got.Classification.Moods, model.MoodDark)
+	equal(t, got.Classification.ToneMask, model.ToneTense)
 	hot, _ := s.GetWork(w.ID)
-	equal(t, hot.Moods, model.MoodDark)
+	equal(t, hot.ToneMask, model.ToneTense)
 	for _, duplicate := range []model.Edition{
 		{ISBN13: "9780804429573"}, {ISBN10: "0306406152"},
 		{ASIN: "ASIN"}, {OpenLibraryKey: "/books/OL1M"}, {GoodreadsID: "gr1"},
@@ -1084,7 +1085,7 @@ func TestGroupCommitCatalogConflicts(t *testing.T) {
 			if err := s.PutWorkMeta(model.WorkMeta{WorkID: w.ID, Subjects: []string{"subject"}}); err != nil {
 				t.Error(err)
 			}
-			if err := s.PutClassification(w.ID, model.Classification{Focus: model.FocusPlot}); err != nil {
+			if err := s.PutClassification(w.ID, model.Classification{ReadingProfile: model.DemandDemanding}); err != nil {
 				t.Error(err)
 			}
 			if _, err := s.PutEdition(model.Edition{WorkID: w.ID, ASIN: "ASIN"}); !errors.Is(err, ErrConflict) {
@@ -1095,7 +1096,7 @@ func TestGroupCommitCatalogConflicts(t *testing.T) {
 	wg.Wait()
 	result, _ := s.GetWorkMeta(w.ID)
 	equal(t, result.Subjects, []string{"subject"})
-	equal(t, result.Classification.Focus, model.FocusPlot)
+	equal(t, result.Classification.ReadingProfile, model.DemandDemanding)
 }
 
 func TestSmartShelvesWALAndCompaction(t *testing.T) {
@@ -1105,23 +1106,23 @@ func TestSmartShelvesWALAndCompaction(t *testing.T) {
 	bob := capture(s.CreateUser(model.User{Key: "bob", Handle: "bob"})).must(t)
 
 	sh1 := capture(s.PutSmartShelf(alice.ID, model.SmartShelf{
-		Name:       "  Cozy   Fantasy  ",
-		HasStatus:  true,
-		Status:     model.StatusFinished,
-		ShelfSlot:  -1,
-		Format:     model.FormatEbook,
-		Mood:       model.MoodLighthearted | model.MoodHopeful,
-		GenreTheme: model.GenreFantasy,
-		MinRating:  16,
-		OwnedOnly:  true,
-		MinPages:   200,
-		MaxPages:   500,
-		MinPubYear: 1990,
-		MaxPubYear: 2026,
-		Author:     "Le Guin",
-		Series:     "Earthsea",
-		Query:      "wizard",
-		Sort:       "rating_desc",
+		Name:              "  Cozy   Fantasy  ",
+		HasStatus:         true,
+		Status:            model.StatusFinished,
+		ShelfSlot:         -1,
+		Format:            model.FormatEbook,
+		ToneInclude:       model.ToneHopeful | model.ToneWitty,
+		GenreThemeInclude: uint32(model.GenreFantasy),
+		MinRating:         16,
+		OwnedOnly:         true,
+		MinPages:          200,
+		MaxPages:          500,
+		MinPubYear:        1990,
+		MaxPubYear:        2026,
+		Author:            "Le Guin",
+		Series:            "Earthsea",
+		Query:             "wizard",
+		Sort:              "rating_desc",
 	})).must(t)
 	equal(t, sh1.ID, uint32(1))
 	equal(t, sh1.Name, "Cozy Fantasy")

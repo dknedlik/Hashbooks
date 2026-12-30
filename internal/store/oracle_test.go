@@ -317,13 +317,13 @@ func (o *oracleState) step(t *testing.T, s *Store, r *rand.Rand, i uint64, op in
 		v.Classification = o.workMeta[w.ID].Classification
 		o.workMeta[w.ID] = v
 	case 5:
-		c := model.Classification{Moods: model.MoodDark, Pace: model.PaceFast, Source: model.ClassificationCurated,
+		c := model.Classification{ReadingProfile: model.DemandDemanding | model.PacePropulsive, ToneMask: model.ToneTense, Source: model.ClassificationCurated,
 			Themes: []string{tag}, ContentWarnings: []string{"warning"}, ClassifiedAt: int64(i)}
 		check(t, s.PutClassification(w.ID, c))
 		v := o.workMeta[w.ID]
 		v.WorkID, v.Classification = w.ID, c
 		o.workMeta[w.ID] = v
-		w.Moods, w.GenreThemes, w.Pace, w.Focus = c.Moods, c.GenreThemes, c.Pace, c.Focus
+		w.ReadingProfile, w.ToneMask, w.GenreThemes = c.ReadingProfile, c.ToneMask, c.GenreThemes
 		o.works[w.ID] = w
 	case 6, 7:
 		v := u

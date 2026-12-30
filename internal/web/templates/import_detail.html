@@ -20,6 +20,12 @@
     <div class="flash flash-err">{{.Job.ErrorText}}</div>
   {{end}}
 
+  {{if .SkippedLegacyCols}}
+    <div class="flash flash-ok" role="status">
+      <strong>Skipped legacy StoryGraph columns:</strong> {{join .SkippedLegacyCols ", "}}. HashBooks uses its new Reading Profile and Tone taxonomy instead of legacy mood, pace, focus, and character-trait columns.
+    </div>
+  {{end}}
+
   {{if .IsPending}}
     <section class="card stack">
       <h2>Queued</h2>

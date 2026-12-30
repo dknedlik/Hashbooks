@@ -338,6 +338,9 @@ func (s *Store) compactLocked(now int64, verified map[userGenKey]struct{}) (snap
 	if s.deadWorkText > len(s.workText)/4 || s.deadWorkAuthors > len(s.workAuthors)/4 {
 		s.repackWorkArenas()
 	}
+	if s.deadMergedAliasText > len(s.mergedAliasText)/4 || s.deadMergedAliases > len(s.mergedAliases)/4 {
+		s.repackMergedAliases()
+	}
 	if s.deadEditionText > len(s.editionText)/4 {
 		s.repackEditionText()
 	}
@@ -1080,6 +1083,9 @@ func (s *Store) writeLibrarySnapshot(w *snapshotWriter) {
 		for _, key := range slices.Sorted(maps.Keys(lib.reasons)) {
 			w.record(opReadThroughReason, &dnfReasonRecord{user: id, id: key, text: lib.reasons[key]})
 		}
+		for _, key := range slices.Sorted(maps.Keys(lib.readTranslators)) {
+			w.record(opReadThroughTranslator, &readTranslatorRecord{user: id, id: key, text: lib.readTranslators[key]})
+		}
 		for _, key := range slices.Sorted(maps.Keys(lib.notes)) {
 			w.record(opProgressNote, &progressNoteRecord{user: id, id: key, note: lib.notes[key]})
 		}
@@ -1758,6 +1764,14 @@ func (s *Store) reserveSnapshot(total counts) {
 	s.works = make([]workSlot, 1, wCap)
 	s.editions = make([]editionSlot, 1, eCap)
 	s.workEdHead = make([]uint32, 1, wCap)
+	s.workAliasHead = make([]uint32, 1, wCap)
+	s.mergedAliases = make([]mergedAlias, 1)
+	s.mergedAliasNext = make([]uint32, 1)
+	s.mergedAliasText = nil
+	s.mergedAliasHash = nil
+	s.mergedAliasCount = 0
+	s.deadMergedAliasText = 0
+	s.deadMergedAliases = 0
 	s.edNext = make([]uint32, 1, eCap)
 	s.users = make([]model.User, 1, uCap)
 	s.libs = make([]*userSlot, 1, uCap)
@@ -1774,6 +1788,14 @@ func (s *Store) reserveSnapshotV2(total counts) {
 	s.works = make([]workSlot, 1, wCap)
 	s.editions = make([]editionSlot, 1, eCap)
 	s.workEdHead = make([]uint32, 1, wCap)
+	s.workAliasHead = make([]uint32, 1, wCap)
+	s.mergedAliases = make([]mergedAlias, 1)
+	s.mergedAliasNext = make([]uint32, 1)
+	s.mergedAliasText = nil
+	s.mergedAliasHash = nil
+	s.mergedAliasCount = 0
+	s.deadMergedAliasText = 0
+	s.deadMergedAliases = 0
 	s.edNext = make([]uint32, 1, eCap)
 	s.users = make([]model.User, 1, uCap)
 	s.libs = make([]*userSlot, 1, uCap)

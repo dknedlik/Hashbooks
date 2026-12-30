@@ -13,20 +13,21 @@ import (
 
 // WorkNumericInfo holds the pointer-free numeric fields of a work.
 type WorkNumericInfo struct {
-	Moods       model.MoodMask
-	GenreThemes model.GenreThemeMask
-	Pace        model.Pace
-	Focus       model.Focus
-	Year        int16
-	MedianPages uint32
+	GenreThemes    model.GenreThemeMask
+	MedianPages    uint32
+	Year           int16
+	ReadingProfile model.ReadingProfile
+	ToneMask       model.ToneMask
+	Classified     bool
 }
 
 // EditionNumericInfo holds the pointer-free numeric fields of an edition.
 type EditionNumericInfo struct {
-	Format      model.Format
-	Abridged    model.AbridgedState
-	PageCount   uint32
-	PublishYear int16
+	Format       model.Format
+	Abridged     model.AbridgedState
+	PageCount    uint32
+	AudioSeconds uint32
+	PublishYear  int16
 }
 
 // CatalogView provides read-only, lock-held access to catalog arenas and maps.
@@ -51,12 +52,12 @@ func (cv CatalogView) WorkNumeric(id uint32) (WorkNumericInfo, bool) {
 	}
 	slot := cv.s.works[id]
 	return WorkNumericInfo{
-		Moods:       slot.moods,
-		GenreThemes: slot.genreThemes,
-		Pace:        slot.pace(),
-		Focus:       slot.focus(),
-		Year:        slot.year,
-		MedianPages: slot.medianPages,
+		GenreThemes:    slot.genreThemes,
+		MedianPages:    slot.medianPages,
+		Year:           slot.year,
+		ReadingProfile: slot.readingProfile,
+		ToneMask:       slot.toneMask,
+		Classified:     slot.classified(),
 	}, true
 }
 
@@ -67,11 +68,49 @@ func (cv CatalogView) EditionNumeric(id uint32) (EditionNumericInfo, bool) {
 	}
 	e := cv.s.editions[id]
 	return EditionNumericInfo{
-		Format:      e.format,
-		Abridged:    e.abridged,
-		PageCount:   e.pageCount,
-		PublishYear: e.publishYear,
+		Format:       e.format,
+		Abridged:     e.abridged,
+		PageCount:    e.pageCount,
+		AudioSeconds: e.audioSeconds,
+		PublishYear:  e.publishYear,
 	}, true
+}
+
+// LookupWorkByKeyOrAlias resolves either a canonical Work.Key or a merged alias
+// key to its work ID under the already-held catalogMu.RLock(). Zero allocations
+// for already-canonical keys.
+func (cv CatalogView) LookupWorkByKeyOrAlias(key string) (uint32, bool) {
+	if key == "" {
+		return 0, false
+	}
+	key = model.CanonicalWorkKey(key)
+	if id := cv.s.workKeyHash.find(key, cv.s.workKeyBytes); id != 0 {
+		return id, true
+	}
+	if aid := cv.s.mergedAliasHash.find(key, cv.s.mergedAliasKeyBytes); aid != 0 {
+		return cv.s.mergedAliases[aid].targetWorkID, true
+	}
+	return 0, false
+}
+
+// EditionLanguageEqualsFold reports whether editionID's Language matches lang
+// under strings.EqualFold. Zero heap allocations.
+func (cv CatalogView) EditionLanguageEqualsFold(editionID uint32, lang string) bool {
+	if !exists(editionID, len(cv.s.editions)) {
+		return false
+	}
+	return equalFoldBytesToString(cv.s.editionBytes(editionID, edLanguage), lang)
+}
+
+// EditionLanguageBytes returns the borrowed arena slice for editionID's Language.
+// Valid ONLY for the duration of the ViewCatalog callback; callers must never
+// retain or mutate the returned slice.
+func (cv CatalogView) EditionLanguageBytes(editionID uint32) []byte {
+	if !exists(editionID, len(cv.s.editions)) {
+		return nil
+	}
+	b := cv.s.editionBytes(editionID, edLanguage)
+	return b[:len(b):len(b)]
 }
 
 // WorkMetaSeries returns SeriesName and SeriesPosition for work id without
@@ -204,6 +243,279 @@ func compareASCIILowerToString(a []byte, lowerB string) int {
 		}
 	}
 	return cmp.Compare(len(a), len(lowerB))
+}
+
+func (cv CatalogView) primaryAuthorID(workID uint32) (uint32, bool) {
+	if !exists(workID, len(cv.s.works)) {
+		return 0, false
+	}
+	slot := cv.s.works[workID]
+	if !slot.hasAuthors() {
+		return 0, false
+	}
+	ids := cv.s.authorIDs(slot)
+	if len(ids) == 0 {
+		return 0, false
+	}
+	return ids[0], true
+}
+
+func (cv CatalogView) primaryAuthorBytes(workID uint32) []byte {
+	aid, ok := cv.primaryAuthorID(workID)
+	if !ok {
+		return nil
+	}
+	return cv.s.workAuthorBytes(aid)
+}
+
+// WorkHasAuthor reports whether workID exists and has a primary author with a
+// non-empty sort key. Zero heap allocations.
+func (cv CatalogView) WorkHasAuthor(workID uint32) bool {
+	p, s := splitAuthorSortKey(cv.primaryAuthorBytes(workID))
+	return len(p) > 0 || len(s) > 0
+}
+
+// CompareWorkPrimaryAuthor compares two works by their primary author
+// (authors[0]) using a bookshelf surname-first sort key with case-insensitive
+// Unicode folding and zero heap allocations:
+//   - Comma-inverted names ("Dumas, Alexandre", "Brontë, Charlotte") use the
+//     prefix before the comma as the primary (surname) key and the remainder
+//     as the secondary (given-name) key, ignoring trailing comma-separated
+//     generational/title suffixes ("Alexandre Dumas, père", "King, Martin Luther, Jr.").
+//   - Space-separated names ("Alexandre Dumas", "Martin Luther King Jr.") skip
+//     trailing generational/title suffixes to locate the surname token, with
+//     the leading given-name prefix as the secondary key.
+//   - Single-token names ("Homer", "Sophocles", "Plato") compare by that token.
+//   - Authorless works compare equal (0) to each other and sort after authored
+//     works (+1 when a is authorless, -1 when b is authorless).
+func (cv CatalogView) CompareWorkPrimaryAuthor(idA, idB uint32) int {
+	if idA == idB {
+		return 0
+	}
+	aidA, okA := cv.primaryAuthorID(idA)
+	aidB, okB := cv.primaryAuthorID(idB)
+	if okA && okB && aidA == aidB {
+		return 0
+	}
+	var rawA, rawB []byte
+	if okA {
+		rawA = cv.s.workAuthorBytes(aidA)
+	}
+	if okB {
+		rawB = cv.s.workAuthorBytes(aidB)
+	}
+	pA, sA := splitAuthorSortKey(rawA)
+	pB, sB := splitAuthorSortKey(rawB)
+	emptyA := len(pA) == 0 && len(sA) == 0
+	emptyB := len(pB) == 0 && len(sB) == 0
+	if emptyA && emptyB {
+		return 0
+	}
+	if emptyA {
+		return 1
+	}
+	if emptyB {
+		return -1
+	}
+	if order := compareFoldBytes(pA, pB); order != 0 {
+		return order
+	}
+	return compareFoldBytes(sA, sB)
+}
+
+func isASCIISpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\v' || b == '\f'
+}
+
+func trimSpace(b []byte) []byte {
+	start := 0
+	for start < len(b) {
+		if b[start] < utf8.RuneSelf {
+			if !isASCIISpace(b[start]) {
+				break
+			}
+			start++
+			continue
+		}
+		r, size := utf8.DecodeRune(b[start:])
+		if !unicode.IsSpace(r) {
+			break
+		}
+		start += size
+	}
+	end := len(b)
+	for end > start {
+		if b[end-1] < utf8.RuneSelf {
+			if !isASCIISpace(b[end-1]) {
+				break
+			}
+			end--
+			continue
+		}
+		r, size := utf8.DecodeLastRune(b[start:end])
+		if !unicode.IsSpace(r) {
+			break
+		}
+		end -= size
+	}
+	return b[start:end]
+}
+
+// indexSpace returns the byte index of the first Unicode whitespace rune in b,
+// or len(b) if none is found.
+func indexSpace(b []byte) int {
+	for i := 0; i < len(b); {
+		if b[i] < utf8.RuneSelf {
+			if isASCIISpace(b[i]) {
+				return i
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRune(b[i:])
+		if unicode.IsSpace(r) {
+			return i
+		}
+		i += size
+	}
+	return len(b)
+}
+
+// lastSpaceEnd returns the byte offset immediately after the last Unicode
+// whitespace rune in b, or 0 if none is found.
+func lastSpaceEnd(b []byte) int {
+	for i := len(b); i > 0; {
+		if b[i-1] < utf8.RuneSelf {
+			if isASCIISpace(b[i-1]) {
+				return i
+			}
+			i--
+			continue
+		}
+		r, size := utf8.DecodeLastRune(b[:i])
+		if unicode.IsSpace(r) {
+			return i
+		}
+		i -= size
+	}
+	return 0
+}
+
+func isAuthorSuffix(tok []byte) bool {
+	switch len(tok) {
+	case 1:
+		return tok[0] == 'v' || tok[0] == 'V'
+	case 2:
+		c0, c1 := asciiLowerByte(tok[0]), asciiLowerByte(tok[1])
+		return (c0 == 'j' && c1 == 'r') ||
+			(c0 == 's' && c1 == 'r') ||
+			(c0 == 'i' && c1 == 'i') ||
+			(c0 == 'i' && c1 == 'v') ||
+			(c0 == 'm' && c1 == 'd')
+	case 3:
+		c0, c1, c2 := asciiLowerByte(tok[0]), asciiLowerByte(tok[1]), asciiLowerByte(tok[2])
+		return (c0 == 'j' && c1 == 'r' && c2 == '.') ||
+			(c0 == 's' && c1 == 'r' && c2 == '.') ||
+			(c0 == 'i' && c1 == 'i' && c2 == 'i') ||
+			(c0 == 'p' && c1 == 'h' && c2 == 'd') ||
+			(c0 == 'm' && c1 == '.' && c2 == 'd') ||
+			(c0 == 'm' && c1 == 'd' && c2 == '.')
+	case 4:
+		c0, c1, c2, c3 := asciiLowerByte(tok[0]), asciiLowerByte(tok[1]), asciiLowerByte(tok[2]), asciiLowerByte(tok[3])
+		return (c0 == 'f' && c1 == 'i' && c2 == 'l' && c3 == 's') ||
+			(c0 == 'p' && c1 == 'e' && c2 == 'r' && c3 == 'e') ||
+			(c0 == 'p' && c1 == 'h' && c2 == '.' && c3 == 'd') ||
+			(c0 == 'p' && c1 == 'h' && c2 == 'd' && c3 == '.') ||
+			(c0 == 'm' && c1 == '.' && c2 == 'd' && c3 == '.')
+	case 5:
+		// "ph.d." (5 ASCII bytes) or "père" / "Père" / "PÈRE" (5 UTF-8 bytes: p + 0xC3 0xA8/0x88 + r + e).
+		if asciiLowerByte(tok[0]) != 'p' {
+			return false
+		}
+		if asciiLowerByte(tok[1]) == 'h' && tok[2] == '.' && asciiLowerByte(tok[3]) == 'd' && tok[4] == '.' {
+			return true
+		}
+		return tok[1] == 0xc3 && (tok[2] == 0xa8 || tok[2] == 0x88) &&
+			asciiLowerByte(tok[3]) == 'r' && asciiLowerByte(tok[4]) == 'e'
+	default:
+		return false
+	}
+}
+
+func allAuthorSuffixes(b []byte) bool {
+	b = trimSpace(b)
+	if len(b) == 0 {
+		return false
+	}
+	for len(b) > 0 {
+		i := indexSpace(b)
+		if !isAuthorSuffix(b[:i]) {
+			return false
+		}
+		b = trimSpace(b[i:])
+	}
+	return true
+}
+
+// stripTrailingAuthorSuffixes removes trailing whitespace-separated generational
+// or title suffix tokens from s, always preserving at least one leading token.
+func stripTrailingAuthorSuffixes(s []byte) []byte {
+	for {
+		end := len(s)
+		i := lastSpaceEnd(s)
+		if i == 0 {
+			return s
+		}
+		prefix := trimSpace(s[:i])
+		if len(prefix) == 0 {
+			return s
+		}
+		if !isAuthorSuffix(s[i:end]) {
+			return s
+		}
+		s = prefix
+	}
+}
+
+func splitAuthorSortKey(raw []byte) (primary, secondary []byte) {
+	s := trimSpace(raw)
+	if len(s) == 0 {
+		return nil, nil
+	}
+	if comma := bytes.LastIndexByte(s, ','); comma >= 0 {
+		// Strip trailing comma-separated empty or generational/title suffix segments
+		// (e.g., "Alexandre Dumas, père", "Martin Luther King, Jr.", "King, Martin Luther, Jr.").
+		for comma >= 0 {
+			before := trimSpace(s[:comma])
+			after := trimSpace(s[comma+1:])
+			if len(before) > 0 && (len(after) == 0 || allAuthorSuffixes(after)) {
+				s = before
+				comma = bytes.LastIndexByte(s, ',')
+				continue
+			}
+			break
+		}
+		// Comma-inverted format: "Surname, Given Names".
+		if comma >= 0 {
+			firstComma := bytes.IndexByte(s, ',')
+			before := trimSpace(s[:firstComma])
+			after := trimSpace(s[firstComma+1:])
+			if len(before) > 0 {
+				return before, stripTrailingAuthorSuffixes(after)
+			}
+			s = after
+			if len(s) == 0 {
+				return nil, nil
+			}
+		}
+	}
+	// Space-separated format: skip trailing generational/title suffixes to find the surname token.
+	s = stripTrailingAuthorSuffixes(s)
+	i := lastSpaceEnd(s)
+	if i == 0 {
+		return s, nil
+	}
+	return s[i:], trimSpace(s[:i])
 }
 
 // WorksShareAuthorFold reports whether works idA and idB share at least one
@@ -608,13 +920,13 @@ func maximalSuffix(pat string, ge bool) (int, int) {
 }
 
 // compareFoldBytes matches cmp.Compare(strings.ToLower(string(a)), strings.ToLower(string(b)))
-// identically for all ASCII, Unicode, and invalid UTF-8 inputs.
+// identically for all ASCII, Unicode, and invalid UTF-8 inputs with zero heap allocations.
 func compareFoldBytes(a, b []byte) int {
 	n := min(len(a), len(b))
 	for i := 0; i < n; i++ {
 		ca, cb := a[i], b[i]
 		if ca >= utf8.RuneSelf || cb >= utf8.RuneSelf {
-			return cmp.Compare(strings.ToLower(string(a)), strings.ToLower(string(b)))
+			return compareFoldUTF8(a[i:], b[i:])
 		}
 		la, lb := asciiLowerByte(ca), asciiLowerByte(cb)
 		if la != lb {
@@ -624,6 +936,31 @@ func compareFoldBytes(a, b []byte) int {
 	// All bytes in [:n] are pure ASCII and equal after lowercasing.
 	// strings.ToLower of any non-empty byte slice is always non-empty,
 	// so length comparison matches lexicographical order on the remaining tail.
+	return cmp.Compare(len(a), len(b))
+}
+
+func compareFoldUTF8(a, b []byte) int {
+	for len(a) > 0 && len(b) > 0 {
+		var ra, rb rune
+		var sa, sb int
+		if a[0] < utf8.RuneSelf {
+			ra, sa = rune(asciiLowerByte(a[0])), 1
+		} else {
+			ra, sa = utf8.DecodeRune(a)
+			ra = unicode.ToLower(ra)
+		}
+		if b[0] < utf8.RuneSelf {
+			rb, sb = rune(asciiLowerByte(b[0])), 1
+		} else {
+			rb, sb = utf8.DecodeRune(b)
+			rb = unicode.ToLower(rb)
+		}
+		if ra != rb {
+			return cmp.Compare(ra, rb)
+		}
+		a = a[sa:]
+		b = b[sb:]
+	}
 	return cmp.Compare(len(a), len(b))
 }
 
@@ -664,6 +1001,69 @@ func equalFoldUTF8(s, t []byte) bool {
 			tr, t = rune(t[0]), t[1:]
 		} else {
 			tr, size = utf8.DecodeRune(t)
+			t = t[size:]
+		}
+		if tr == sr {
+			continue
+		}
+		if tr < sr {
+			tr, sr = sr, tr
+		}
+		if tr < utf8.RuneSelf {
+			if 'A' <= sr && sr <= 'Z' && tr == sr+'a'-'A' {
+				continue
+			}
+			return false
+		}
+		r := unicode.SimpleFold(sr)
+		for r != sr && r < tr {
+			r = unicode.SimpleFold(r)
+		}
+		if r == tr {
+			continue
+		}
+		return false
+	}
+	return len(s) == len(t)
+}
+
+// equalFoldBytesToString matches strings.EqualFold(string(s), t) identically
+// for all ASCII, Unicode, and invalid UTF-8 inputs with zero heap allocations.
+func equalFoldBytesToString(s []byte, t string) bool {
+	i := 0
+	for ; i < len(s) && i < len(t); i++ {
+		sr, tr := s[i], t[i]
+		if sr|tr >= utf8.RuneSelf {
+			return equalFoldUTF8ToString(s[i:], t[i:])
+		}
+		if tr == sr {
+			continue
+		}
+		if tr < sr {
+			tr, sr = sr, tr
+		}
+		if 'A' <= sr && sr <= 'Z' && tr == sr+'a'-'A' {
+			continue
+		}
+		return false
+	}
+	return len(s) == len(t)
+}
+
+func equalFoldUTF8ToString(s []byte, t string) bool {
+	for len(s) > 0 && len(t) > 0 {
+		var sr, tr rune
+		var size int
+		if s[0] < utf8.RuneSelf {
+			sr, s = rune(s[0]), s[1:]
+		} else {
+			sr, size = utf8.DecodeRune(s)
+			s = s[size:]
+		}
+		if t[0] < utf8.RuneSelf {
+			tr, t = rune(t[0]), t[1:]
+		} else {
+			tr, size = utf8.DecodeRuneInString(t)
 			t = t[size:]
 		}
 		if tr == sr {

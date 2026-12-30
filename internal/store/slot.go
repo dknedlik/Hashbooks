@@ -97,6 +97,7 @@ func (lib *userLibrary) hasPersistedState() bool {
 		lib.nextSmartShelf > 0 ||
 		len(lib.bookText) > 0 ||
 		len(lib.reasons) > 0 ||
+		len(lib.readTranslators) > 0 ||
 		len(lib.notes) > 0 ||
 		len(lib.rows) > 0
 }

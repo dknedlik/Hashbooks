@@ -45,17 +45,19 @@ const (
 	defaultMaxBody = 1 << 20  // 1 MiB
 	maxImportBody  = 26 << 20 // 26 MiB (25 MiB CSV + multipart overhead)
 
-	totpPendingTTL      = 10 * time.Minute
-	maxPendingTOTP      = 2048
-	oauth2FAPendingTTL  = 5 * time.Minute
-	maxPendingOAuth2FA  = 2048
-	stagedLinkTTL       = 2 * time.Minute
-	maxStagedLinks      = 2048
-	oneTimeTokenTTL     = 5 * time.Minute
-	deleteReauthTTL     = 10 * time.Minute
-	maxDeleteReauth     = 2048
-	freshSessionMaxAge  = 15 * time.Minute
-	maxRateLimitEntries = 8192
+	totpPendingTTL           = 10 * time.Minute
+	maxPendingTOTP           = 2048
+	oauth2FAPendingTTL       = 5 * time.Minute
+	maxPendingOAuth2FA       = 2048
+	stagedLinkTTL            = 2 * time.Minute
+	maxStagedLinks           = 2048
+	oneTimeTokenTTL          = 5 * time.Minute
+	deleteReauthTTL          = 10 * time.Minute
+	maxDeleteReauth          = 2048
+	coverRefetchCooldown     = 30 * time.Second
+	maxCoverRefetchCooldowns = 4096
+	freshSessionMaxAge       = 15 * time.Minute
+	maxRateLimitEntries      = 8192
 )
 
 // Options configures a Web Server instance.
@@ -121,6 +123,9 @@ type Server struct {
 
 	deleteInFlightMu sync.Mutex
 	deleteInFlight   map[uint32]int
+
+	coverRefetchMu       sync.Mutex
+	coverRefetchCooldown map[coverRefetchKey]time.Time
 
 	genLimit       *ipLimiter
 	authLimit      *ipLimiter
@@ -283,6 +288,11 @@ type deleteReauthProof struct {
 	expires     time.Time
 }
 
+type coverRefetchKey struct {
+	userID    uint32
+	editionID uint32
+}
+
 type rateBucket struct {
 	key      string
 	tokens   float64
@@ -406,24 +416,25 @@ func New(st *store.Store, svc *service.Service, cat *catalog.Catalog, mcpSrv *mc
 		return nil, err
 	}
 	s := &Server{
-		st:              st,
-		svc:             svc,
-		cat:             cat,
-		mcpSrv:          mcpSrv,
-		opts:            opts,
-		mux:             http.NewServeMux(),
-		pages:           make(map[string]*template.Template),
-		staticAssets:    assets,
-		htmlCSP:         buildCSP(opts),
-		strictHTMLCSP:   buildCSPWithPrefix(strictZeroJSCSPPrefix, opts),
-		shareCards:      newShareCardCache(),
-		oauthKey:        oauthKey,
-		oauth2FAPending: make(map[string]pendingOAuth2FA),
-		stagedLinks:     make(map[string]stagedOAuthLink),
-		totpPending:     make(map[[32]byte]pendingTOTP),
-		tokFlash:        make(map[string]oneTimeToken),
-		deleteReauth:    make(map[string]deleteReauthProof),
-		deleteInFlight:  make(map[uint32]int),
+		st:                   st,
+		svc:                  svc,
+		cat:                  cat,
+		mcpSrv:               mcpSrv,
+		opts:                 opts,
+		mux:                  http.NewServeMux(),
+		pages:                make(map[string]*template.Template),
+		staticAssets:         assets,
+		htmlCSP:              buildCSP(opts),
+		strictHTMLCSP:        buildCSPWithPrefix(strictZeroJSCSPPrefix, opts),
+		shareCards:           newShareCardCache(),
+		oauthKey:             oauthKey,
+		oauth2FAPending:      make(map[string]pendingOAuth2FA),
+		stagedLinks:          make(map[string]stagedOAuthLink),
+		totpPending:          make(map[[32]byte]pendingTOTP),
+		tokFlash:             make(map[string]oneTimeToken),
+		deleteReauth:         make(map[string]deleteReauthProof),
+		deleteInFlight:       make(map[uint32]int),
+		coverRefetchCooldown: make(map[coverRefetchKey]time.Time),
 	}
 	if !opts.DisableRateLimit {
 		s.genLimit = newIPLimiter(20, 60, opts.Now)
@@ -474,8 +485,6 @@ func (s *Server) parseTemplates() error {
 		"join":       strings.Join,
 		"formatName": formatLabel,
 		"statusName": statusLabel,
-		"paceName":   paceLabel,
-		"focusName":  focusLabel,
 		"outcomeStr": outcomeLabel,
 		"ratingStr":  ratingLabel,
 		"ratingPct": func(r model.Rating) int {
@@ -492,13 +501,15 @@ func (s *Server) parseTemplates() error {
 		},
 		"yearStr":  formatYear,
 		"audioStr": formatAudioDuration,
-		"hasMood": func(mask, bit model.MoodMask) bool {
+		"hasTone": func(mask, bit model.ToneMask) bool {
 			return mask.Has(bit)
 		},
-		"moodBit": func(name string) model.MoodMask {
-			m, _ := model.ParseMood(name)
-			return m
+		"toneBit": func(name string) model.ToneMask {
+			t, _ := model.ParseTone(name)
+			return t
 		},
+		"toneLabel":            toneDisplayLabel,
+		"genreLabel":           genreDisplayLabel,
 		"classificationSource": classificationSourceLabel,
 		"abridgedLabel":        abridgedLabel,
 		"dnfKindLabel":         dnfKindLabel,
@@ -513,11 +524,11 @@ func (s *Server) parseTemplates() error {
 		"hasOwned": func(mask, bit model.OwnedFormats) bool {
 			return mask&bit != 0
 		},
-		"moodList": func(m model.MoodMask) []string {
-			return m.Strings()
+		"toneList": func(m model.ToneMask) []string {
+			return m.Names()
 		},
 		"genreList": func(m model.GenreThemeMask) []string {
-			return m.Strings()
+			return m.Names()
 		},
 		"scopeLabel": scopeLabel,
 		"add":        func(a, b int) int { return a + b },
@@ -620,8 +631,10 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /book/{id}/dnf", s.handleBookDNF)
 	s.mux.HandleFunc("POST /book/{id}/review", s.handleBookReview)
 	s.mux.HandleFunc("POST /book/{id}/overrides", s.handleBookOverrides)
+	s.mux.HandleFunc("POST /book/{id}/translator", s.handleBookTranslator)
 	s.mux.HandleFunc("POST /book/{id}/shelves", s.handleBookShelves)
 	s.mux.HandleFunc("POST /book/{id}/edition", s.handleBookEdition)
+	s.mux.HandleFunc("POST /book/{id}/cover/refetch", s.handleBookCoverRefetch)
 	s.mux.HandleFunc("POST /book/{id}/favorite", s.handleBookFavorite)
 	s.mux.HandleFunc("POST /book/{id}/remove", s.handleBookRemove)
 	s.mux.HandleFunc("POST /book/{id}/restore", s.handleBookRestore)

@@ -4,9 +4,11 @@ package model
 import (
 	"errors"
 	"fmt"
+	"math/bits"
 	"strings"
 	"time"
 	"unicode"
+	"unsafe"
 )
 
 type Format uint8
@@ -136,27 +138,63 @@ func (v AbridgedState) String() string {
 	}
 }
 
-type Pace uint8
+// AbridgedFilter is a 4-way filter distinct from AbridgedState so saved
+// SmartShelves distinguish "Any" from "Unknown".
+type AbridgedFilter uint8
 
 const (
-	PaceUnknown Pace = iota
-	PaceSlow
-	PaceMedium
-	PaceFast
+	AbridgedFilterAny        AbridgedFilter = 0
+	AbridgedFilterUnabridged AbridgedFilter = 1
+	AbridgedFilterAbridged   AbridgedFilter = 2
+	AbridgedFilterUnknown    AbridgedFilter = 3
 )
 
-func (v Pace) Valid() bool { return v <= PaceFast }
+func (f AbridgedFilter) Valid() bool { return f <= AbridgedFilterUnknown }
 
-type Focus uint8
+func (f AbridgedFilter) String() string {
+	switch f {
+	case AbridgedFilterAny:
+		return "any"
+	case AbridgedFilterUnabridged:
+		return "unabridged"
+	case AbridgedFilterAbridged:
+		return "abridged"
+	case AbridgedFilterUnknown:
+		return "unknown"
+	default:
+		return fmt.Sprintf("AbridgedFilter(%d)", f)
+	}
+}
 
-const (
-	FocusUnknown Focus = iota
-	FocusCharacter
-	FocusPlot
-	FocusBalanced
-)
+func ParseAbridgedFilter(s string) (AbridgedFilter, bool) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "any":
+		return AbridgedFilterAny, true
+	case "unabridged":
+		return AbridgedFilterUnabridged, true
+	case "abridged", "yes":
+		return AbridgedFilterAbridged, true
+	case "unknown":
+		return AbridgedFilterUnknown, true
+	default:
+		return 0, false
+	}
+}
 
-func (v Focus) Valid() bool { return v <= FocusBalanced }
+func (f AbridgedFilter) Matches(state AbridgedState) bool {
+	switch f {
+	case AbridgedFilterAny:
+		return true
+	case AbridgedFilterUnabridged:
+		return state == AbridgedUnabridged
+	case AbridgedFilterAbridged:
+		return state == AbridgedYes
+	case AbridgedFilterUnknown:
+		return state == AbridgedUnknown
+	default:
+		return false
+	}
+}
 
 type OwnedFormats uint8
 
@@ -170,29 +208,6 @@ const (
 
 func (v OwnedFormats) Valid() bool {
 	return v & ^(OwnPrint|OwnHardcover|OwnPaperback|OwnEbook|OwnAudiobook) == 0
-}
-
-type TriState uint8
-
-const (
-	TriUnset TriState = iota
-	TriYes
-	TriNo
-	TriComplicated
-)
-
-type CharTraits uint8
-
-const (
-	TraitStrongDev uint8 = 2 * iota
-	TraitLoveable
-	TraitDiverse
-	TraitFlawed
-)
-
-func (v CharTraits) Get(shift uint8) TriState { return TriState(v >> shift & 3) }
-func (v CharTraits) Set(shift uint8, state TriState) CharTraits {
-	return v & ^(3<<shift) | (CharTraits(state)&3)<<shift
 }
 
 type Rating uint8
@@ -232,49 +247,347 @@ func ParseRating(s string) (Rating, error) {
 	return 0, errors.New("invalid rating")
 }
 
-type MoodMask uint64
+// ProfileAxis identifies one of the 4 two-bit reading-profile axes packed in ReadingProfile.
+type ProfileAxis uint8
 
 const (
-	MoodAdventurous MoodMask = 1 << iota
-	MoodAtmospheric
-	MoodChallenging
-	MoodDark
-	MoodEmotional
-	MoodFunny
-	MoodHopeful
-	MoodInformative
-	MoodInspiring
-	MoodLighthearted
-	MoodMysterious
-	MoodReflective
-	MoodRelaxing
-	MoodSad
-	MoodSuspenseful
-	MoodTense
+	AxisDemand          ProfileAxis = 0 // bits 0..1 (0x03): Accessible / Demanding
+	AxisPace            ProfileAxis = 1 // bits 2..3 (0x0c): Unhurried / Propulsive
+	AxisContinuity      ProfileAxis = 2 // bits 4..5 (0x30): DipIn / Cumulative
+	AxisEmotionalWeight ProfileAxis = 3 // bits 6..7 (0xc0): Gentle / Heavy
 )
 
-var moods = [...]string{
-	"adventurous", "atmospheric", "challenging", "dark", "emotional", "funny",
-	"hopeful", "informative", "inspiring", "lighthearted", "mysterious",
-	"reflective", "relaxing", "sad", "suspenseful", "tense",
+func (a ProfileAxis) Valid() bool { return a <= AxisEmotionalWeight }
+
+func (a ProfileAxis) String() string {
+	switch a {
+	case AxisDemand:
+		return "demand"
+	case AxisPace:
+		return "pace"
+	case AxisContinuity:
+		return "continuity"
+	case AxisEmotionalWeight:
+		return "emotional_weight"
+	default:
+		return fmt.Sprintf("ProfileAxis(%d)", a)
+	}
 }
 
-func (m MoodMask) Valid() bool         { return m < 1<<len(moods) }
-func (m MoodMask) Has(v MoodMask) bool { return m&v == v }
-
-func (m MoodMask) Strings() []string { return maskStrings(uint64(m), moods[:]) }
-
-func ParseMood(s string) (MoodMask, bool) {
-	mask, ok := parseMask(s, moods[:])
-	return MoodMask(mask), ok
+func ParseProfileAxis(s string) (ProfileAxis, bool) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "demand":
+		return AxisDemand, true
+	case "pace":
+		return AxisPace, true
+	case "continuity":
+		return AxisContinuity, true
+	case "emotional_weight", "emotional-weight", "emotionalweight", "emotional weight":
+		return AxisEmotionalWeight, true
+	default:
+		return 0, false
+	}
 }
 
-type GenreThemeMask uint64
+// AxisValue is the 2-bit state for a single ReadingProfile axis.
+type AxisValue uint8
 
 const (
+	AxisUnknown  AxisValue = 0b00
+	AxisExtremeA AxisValue = 0b01
+	AxisExtremeB AxisValue = 0b10
+	AxisNeither  AxisValue = 0b11 // Internal-only; never matched by extA/extB/Unknown filters.
+)
+
+func (v AxisValue) Valid() bool { return v <= AxisNeither }
+
+// ReadingProfile packs 4 two-bit reading axes into a single byte:
+//   - Bits 0..1 (0x03): Demand (01 Accessible, 10 Demanding)
+//   - Bits 2..3 (0x0c): Pace (01 Unhurried, 10 Propulsive)
+//   - Bits 4..5 (0x30): Continuity (01 DipIn, 10 Cumulative)
+//   - Bits 6..7 (0xc0): EmotionalWeight (01 Gentle, 10 Heavy)
+type ReadingProfile uint8
+
+const (
+	DemandAccessible       ReadingProfile = ReadingProfile(AxisExtremeA) << (2 * AxisDemand)          // 0x01
+	DemandDemanding        ReadingProfile = ReadingProfile(AxisExtremeB) << (2 * AxisDemand)          // 0x02
+	DemandNeither          ReadingProfile = ReadingProfile(AxisNeither) << (2 * AxisDemand)           // 0x03
+	PaceUnhurried          ReadingProfile = ReadingProfile(AxisExtremeA) << (2 * AxisPace)            // 0x04
+	PacePropulsive         ReadingProfile = ReadingProfile(AxisExtremeB) << (2 * AxisPace)            // 0x08
+	PaceNeither            ReadingProfile = ReadingProfile(AxisNeither) << (2 * AxisPace)             // 0x0c
+	ContinuityDipIn        ReadingProfile = ReadingProfile(AxisExtremeA) << (2 * AxisContinuity)      // 0x10
+	ContinuityCumulative   ReadingProfile = ReadingProfile(AxisExtremeB) << (2 * AxisContinuity)      // 0x20
+	ContinuityNeither      ReadingProfile = ReadingProfile(AxisNeither) << (2 * AxisContinuity)       // 0x30
+	EmotionalWeightGentle  ReadingProfile = ReadingProfile(AxisExtremeA) << (2 * AxisEmotionalWeight) // 0x40
+	EmotionalWeightHeavy   ReadingProfile = ReadingProfile(AxisExtremeB) << (2 * AxisEmotionalWeight) // 0x80
+	EmotionalWeightNeither ReadingProfile = ReadingProfile(AxisNeither) << (2 * AxisEmotionalWeight)  // 0xc0
+)
+
+const (
+	ProfileOverrideDemand          uint8 = 1 << AxisDemand          // 0x01
+	ProfileOverridePace            uint8 = 1 << AxisPace            // 0x02
+	ProfileOverrideContinuity      uint8 = 1 << AxisContinuity      // 0x04
+	ProfileOverrideEmotionalWeight uint8 = 1 << AxisEmotionalWeight // 0x08
+	ProfileOverrideAllMask         uint8 = 0x0f
+)
+
+// SpreadProfileOverrideMask expands the 4-bit per-axis override mask into the
+// corresponding 8-bit ReadingProfile bitmask (two bits per axis).
+func SpreadProfileOverrideMask(mask uint8) uint8 {
+	var m uint8
+	if mask&ProfileOverrideDemand != 0 {
+		m |= 0x03
+	}
+	if mask&ProfileOverridePace != 0 {
+		m |= 0x0c
+	}
+	if mask&ProfileOverrideContinuity != 0 {
+		m |= 0x30
+	}
+	if mask&ProfileOverrideEmotionalWeight != 0 {
+		m |= 0xc0
+	}
+	return m
+}
+
+func ValidProfileOverride(mask uint8, override ReadingProfile) bool {
+	if mask&^ProfileOverrideAllMask != 0 {
+		return false
+	}
+	return uint8(override)&^SpreadProfileOverrideMask(mask) == 0
+}
+
+func (p ReadingProfile) Axis(a ProfileAxis) AxisValue {
+	if !a.Valid() {
+		return AxisUnknown
+	}
+	return AxisValue((uint8(p) >> (2 * uint8(a))) & 0x03)
+}
+
+func (p ReadingProfile) WithAxis(a ProfileAxis, v AxisValue) ReadingProfile {
+	if !a.Valid() {
+		return p
+	}
+	shift := 2 * uint8(a)
+	return ReadingProfile((uint8(p) &^ (0x03 << shift)) | ((uint8(v) & 0x03) << shift))
+}
+
+func (p ReadingProfile) Demand() AxisValue          { return p.Axis(AxisDemand) }
+func (p ReadingProfile) Pace() AxisValue            { return p.Axis(AxisPace) }
+func (p ReadingProfile) Continuity() AxisValue      { return p.Axis(AxisContinuity) }
+func (p ReadingProfile) EmotionalWeight() AxisValue { return p.Axis(AxisEmotionalWeight) }
+
+// ApplyOverride replaces every axis whose bit is set in mask (lower 4 bits)
+// with the corresponding 2-bit value from override.
+func (p ReadingProfile) ApplyOverride(mask uint8, override ReadingProfile) ReadingProfile {
+	bitMask := SpreadProfileOverrideMask(mask)
+	return ReadingProfile((uint8(p) &^ bitMask) | (uint8(override) & bitMask))
+}
+
+func (p ReadingProfile) AxisString(a ProfileAxis) string {
+	return FormatAxisValue(a, p.Axis(a))
+}
+
+func FormatAxisValue(a ProfileAxis, v AxisValue) string {
+	switch v {
+	case AxisUnknown:
+		return "unknown"
+	case AxisNeither:
+		return "neither"
+	case AxisExtremeA:
+		switch a {
+		case AxisDemand:
+			return "accessible"
+		case AxisPace:
+			return "unhurried"
+		case AxisContinuity:
+			return "dip_in"
+		case AxisEmotionalWeight:
+			return "gentle"
+		}
+	case AxisExtremeB:
+		switch a {
+		case AxisDemand:
+			return "demanding"
+		case AxisPace:
+			return "propulsive"
+		case AxisContinuity:
+			return "cumulative"
+		case AxisEmotionalWeight:
+			return "heavy"
+		}
+	}
+	return fmt.Sprintf("AxisValue(%d)", v)
+}
+
+func ParseAxisValue(a ProfileAxis, s string) (AxisValue, bool) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "unknown":
+		return AxisUnknown, a.Valid()
+	case "neither":
+		return AxisNeither, a.Valid()
+	case "accessible":
+		return AxisExtremeA, a == AxisDemand
+	case "demanding":
+		return AxisExtremeB, a == AxisDemand
+	case "unhurried":
+		return AxisExtremeA, a == AxisPace
+	case "propulsive":
+		return AxisExtremeB, a == AxisPace
+	case "dip_in", "dip-in", "dipin", "dip in":
+		return AxisExtremeA, a == AxisContinuity
+	case "cumulative":
+		return AxisExtremeB, a == AxisContinuity
+	case "gentle":
+		return AxisExtremeA, a == AxisEmotionalWeight
+	case "heavy":
+		return AxisExtremeB, a == AxisEmotionalWeight
+	default:
+		return AxisUnknown, false
+	}
+}
+
+func ParseProfilePole(s string) (ProfileAxis, AxisValue, bool) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "accessible":
+		return AxisDemand, AxisExtremeA, true
+	case "demanding":
+		return AxisDemand, AxisExtremeB, true
+	case "unhurried":
+		return AxisPace, AxisExtremeA, true
+	case "propulsive":
+		return AxisPace, AxisExtremeB, true
+	case "dip_in", "dip-in", "dipin", "dip in":
+		return AxisContinuity, AxisExtremeA, true
+	case "cumulative":
+		return AxisContinuity, AxisExtremeB, true
+	case "gentle":
+		return AxisEmotionalWeight, AxisExtremeA, true
+	case "heavy":
+		return AxisEmotionalWeight, AxisExtremeB, true
+	default:
+		return 0, AxisUnknown, false
+	}
+}
+
+// Profile filter masks use 12 bits (4 axes x 3 consecutive bits: [0]=unknown, [1]=extA, [2]=extB).
+// Upper 4 bits must be 0. ProfileExclude must additionally have ProfileExcludeUnknownBits == 0.
+const (
+	ProfileFilterDemandUnknown          uint16 = 1 << 0
+	ProfileFilterDemandAccessible       uint16 = 1 << 1
+	ProfileFilterDemandDemanding        uint16 = 1 << 2
+	ProfileFilterPaceUnknown            uint16 = 1 << 3
+	ProfileFilterPaceUnhurried          uint16 = 1 << 4
+	ProfileFilterPacePropulsive         uint16 = 1 << 5
+	ProfileFilterContinuityUnknown      uint16 = 1 << 6
+	ProfileFilterContinuityDipIn        uint16 = 1 << 7
+	ProfileFilterContinuityCumulative   uint16 = 1 << 8
+	ProfileFilterEmotionalWeightUnknown uint16 = 1 << 9
+	ProfileFilterEmotionalWeightGentle  uint16 = 1 << 10
+	ProfileFilterEmotionalWeightHeavy   uint16 = 1 << 11
+
+	ProfileFilterAllMask      uint16 = 0x0fff
+	ProfileExcludeUnknownBits uint16 = 0x0249 // bits 0, 3, 6, 9
+)
+
+// ProfileFilterBit returns the single filter mask bit for (axis, val).
+// Returns 0 for invalid axes or AxisNeither (which is internal-only).
+func ProfileFilterBit(axis ProfileAxis, val AxisValue) uint16 {
+	if !axis.Valid() || val > AxisExtremeB {
+		return 0
+	}
+	return uint16(1) << (3*uint(axis) + uint(val))
+}
+
+func ValidProfileInclude(mask uint16) bool {
+	return mask <= ProfileFilterAllMask
+}
+
+func ValidProfileExclude(mask uint16) bool {
+	return mask <= ProfileFilterAllMask && mask&ProfileExcludeUnknownBits == 0
+}
+
+// MatchesProfileFilter evaluates profile include/exclude algebra:
+//   - OR within each axis, AND across axes for include.
+//   - Exclude rejects matching known poles (extA/extB) and unconditionally retains 00 Unknown.
+//   - Internal-only 11 Neither is never matched by Unknown/extA/extB include bits
+//     and is not excluded by extA/extB exclude bits.
+func MatchesProfileFilter(p ReadingProfile, include, exclude uint16) bool {
+	for a := range ProfileAxis(4) {
+		shift := 3 * uint(a)
+		incAxis := (include >> shift) & 0x07
+		excAxis := (exclude >> shift) & 0x07
+		if incAxis == 0 && excAxis == 0 {
+			continue
+		}
+		v := p.Axis(a)
+		if incAxis != 0 {
+			if v == AxisNeither {
+				return false
+			}
+			if incAxis&(uint16(1)<<uint(v)) == 0 {
+				return false
+			}
+		}
+		if excAxis != 0 && (v == AxisExtremeA || v == AxisExtremeB) {
+			if excAxis&(uint16(1)<<uint(v)) != 0 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// ToneMask is a 5-bit tone bitmask (0x1f). Stored book/work values allow at most 2 tones.
+type ToneMask uint8
+
+const (
+	ToneAtmospheric ToneMask = 1 << iota // 0x01
+	ToneHopeful                          // 0x02
+	ToneReflective                       // 0x04
+	ToneTense                            // 0x08
+	ToneWitty                            // 0x10
+
+	AllTonesMask ToneMask = 0x1f
+)
+
+var toneNames = [...]string{
+	"atmospheric", "hopeful", "reflective", "tense", "witty",
+}
+
+// Valid checks whether m is a valid stored tone mask (<= 0x1f and at most 2 set bits).
+func (m ToneMask) Valid() bool {
+	return m <= AllTonesMask && bits.OnesCount8(uint8(m)) <= 2
+}
+
+// ValidFilter checks whether m is a valid tone filter mask (any combination of the 5 bits).
+func (m ToneMask) ValidFilter() bool {
+	return m <= AllTonesMask
+}
+
+func (m ToneMask) Has(v ToneMask) bool { return m&v == v }
+
+func (m ToneMask) Names() []string   { return maskStrings(uint64(m), toneNames[:]) }
+func (m ToneMask) Strings() []string { return m.Names() }
+
+func ParseTone(s string) (ToneMask, bool) {
+	mask, ok := parseMask(s, toneNames[:])
+	return ToneMask(mask), ok
+}
+
+// GenreThemeMask is a 27-bit taxonomy bitmask (0x07ffffff) matching golden_catalog_v1.jsonl:
+//   - Bits 0..1   Kind (2):    Fiction, Nonfiction
+//   - Bits 2..12  Genre (11):  Fantasy..Crime
+//   - Bits 13..21 Subject (9): Biography..SocietyPolitics
+//   - Bits 22..26 Form (5):    Poetry..ShortStories
+type GenreThemeMask uint32
+
+const (
+	// Bits 0..1: Kind (2)
 	GenreFiction GenreThemeMask = 1 << iota
-	GenreNonFiction
-	GenreClassics
+	GenreNonfiction
+
+	// Bits 2..12: Genre (11)
 	GenreFantasy
 	GenreSciFi
 	GenreMystery
@@ -282,36 +595,172 @@ const (
 	GenreHorror
 	GenreHistorical
 	GenreRomance
+	GenreAdventure
+	GenreLiterary
+	GenreDystopian
+	GenreCrime
+
+	// Bits 13..21: Subject (9)
 	GenreBiography
 	GenreHistory
 	GenrePhilosophy
 	GenreReligion
 	GenreScience
+	GenreWar
+	GenreNatureTravel
+	GenreArtsCulture
+	GenreSocietyPolitics
+
+	// Bits 22..26: Form (5)
 	GenrePoetry
 	GenreDrama
 	GenreEssays
-	GenreAdventure
-	GenreLiterary
-	GenreDystopian
-	GenreCrime
-	GenreHumor
-	GenreWar
+	GenreMemoir
+	GenreShortStories
+
+	KindMask           GenreThemeMask = 0x00000003
+	GenreMask          GenreThemeMask = 0x00001ffc
+	SubjectMask        GenreThemeMask = 0x003fe000
+	FormMask           GenreThemeMask = 0x07c00000
+	AllGenreThemesMask GenreThemeMask = 0x07ffffff
 )
 
 var genreThemes = [...]string{
-	"fiction", "nonfiction", "classics", "fantasy", "sci-fi", "mystery",
-	"thriller", "horror", "historical", "romance", "biography", "history",
-	"philosophy", "religion", "science", "poetry", "drama", "essays",
-	"adventure", "literary", "dystopian", "crime", "humor", "war",
+	// Kind (0..1)
+	"fiction", "nonfiction",
+	// Genre (2..12)
+	"fantasy", "sci-fi", "mystery", "thriller", "horror",
+	"historical", "romance", "adventure", "literary", "dystopian", "crime",
+	// Subject (13..21)
+	"biography", "history", "philosophy", "religion", "science",
+	"war", "nature-travel", "arts-culture", "society-politics",
+	// Form (22..26)
+	"poetry", "drama", "essays", "memoir", "short-stories",
 }
 
-func (m GenreThemeMask) Valid() bool               { return m < 1<<len(genreThemes) }
+func (m GenreThemeMask) Valid() bool               { return m <= AllGenreThemesMask }
 func (m GenreThemeMask) Has(v GenreThemeMask) bool { return m&v == v }
 func (m GenreThemeMask) Strings() []string         { return maskStrings(uint64(m), genreThemes[:]) }
+func (m GenreThemeMask) Names() []string           { return m.Strings() }
 
 func ParseGenreTheme(s string) (GenreThemeMask, bool) {
-	mask, ok := parseMask(s, genreThemes[:])
-	return GenreThemeMask(mask), ok
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "fiction":
+		return GenreFiction, true
+	case "nonfiction", "non-fiction", "non_fiction", "non fiction":
+		return GenreNonfiction, true
+	case "fantasy":
+		return GenreFantasy, true
+	case "sci-fi", "scifi", "sci_fi", "science-fiction", "science_fiction", "science fiction":
+		return GenreSciFi, true
+	case "mystery":
+		return GenreMystery, true
+	case "thriller":
+		return GenreThriller, true
+	case "horror":
+		return GenreHorror, true
+	case "historical", "historical-fiction", "historical_fiction", "historical fiction":
+		return GenreHistorical, true
+	case "romance":
+		return GenreRomance, true
+	case "adventure":
+		return GenreAdventure, true
+	case "literary", "literary-fiction", "literary_fiction", "literary fiction":
+		return GenreLiterary, true
+	case "dystopian":
+		return GenreDystopian, true
+	case "crime":
+		return GenreCrime, true
+	case "biography":
+		return GenreBiography, true
+	case "history":
+		return GenreHistory, true
+	case "philosophy":
+		return GenrePhilosophy, true
+	case "religion":
+		return GenreReligion, true
+	case "science":
+		return GenreScience, true
+	case "war":
+		return GenreWar, true
+	case "nature/travel", "nature-travel", "nature_travel", "naturetravel", "nature & travel", "nature and travel":
+		return GenreNatureTravel, true
+	case "arts/culture", "arts-culture", "arts_culture", "artsculture", "arts & culture", "arts and culture":
+		return GenreArtsCulture, true
+	case "society/politics", "society-politics", "society_politics", "societypolitics", "society & politics", "society and politics":
+		return GenreSocietyPolitics, true
+	case "poetry":
+		return GenrePoetry, true
+	case "drama":
+		return GenreDrama, true
+	case "essays":
+		return GenreEssays, true
+	case "memoir":
+		return GenreMemoir, true
+	case "short-stories", "shortstories", "short_stories", "short stories":
+		return GenreShortStories, true
+	default:
+		return 0, false
+	}
+}
+
+// TaxonomyFlags bit constants (upper 4 bits reserved = 0).
+const (
+	TaxonomyFlagUnclassifiedOnly uint8 = 0x01
+	TaxonomyFlagUnknownTone      uint8 = 0x02
+	TaxonomyFlagUnknownGenre     uint8 = 0x04
+	TaxonomyFlagUnknownKind      uint8 = 0x08
+	TaxonomyFlagsAllMask         uint8 = 0x0f
+)
+
+func ValidTaxonomyFlags(flags uint8) bool {
+	return flags&^TaxonomyFlagsAllMask == 0
+}
+
+// EraPreset defines a canonical publication-year era filter range.
+type EraPreset struct {
+	Key     string
+	Label   string
+	MinYear int16
+	MaxYear int16
+}
+
+// EraPresets is the shared single source of truth for era filter ranges.
+var EraPresets = [...]EraPreset{
+	{Key: "ancient", Label: "BC–499 AD", MinYear: -32768, MaxYear: 499},
+	{Key: "500-1799", Label: "500–1799", MinYear: 500, MaxYear: 1799},
+	{Key: "1800-1899", Label: "1800–1899", MinYear: 1800, MaxYear: 1899},
+	{Key: "1900-1959", Label: "1900–1959", MinYear: 1900, MaxYear: 1959},
+	{Key: "1960-1999", Label: "1960–1999", MinYear: 1960, MaxYear: 1999},
+	{Key: "2000-present", Label: "2000–present", MinYear: 2000, MaxYear: 9999},
+}
+
+func FindEraPreset(key string) (EraPreset, bool) {
+	k := strings.ToLower(strings.TrimSpace(key))
+	for _, p := range EraPresets {
+		if p.Key == k {
+			return p, true
+		}
+	}
+	return EraPreset{}, false
+}
+
+// MatchesYearRange reports whether workYear falls within [minYear, maxYear].
+// Unknown year (workYear == 0) is excluded whenever either bound is non-zero.
+func MatchesYearRange(workYear, minYear, maxYear int16) bool {
+	if minYear == 0 && maxYear == 0 {
+		return true
+	}
+	if workYear == 0 {
+		return false
+	}
+	if minYear != 0 && workYear < minYear {
+		return false
+	}
+	if maxYear != 0 && workYear > maxYear {
+		return false
+	}
+	return true
 }
 
 func maskStrings(mask uint64, labels []string) []string {
@@ -369,19 +818,18 @@ type Work struct {
 	Title          string
 	Authors        []string
 	Year           int16
-	Moods          MoodMask
+	ReadingProfile ReadingProfile
+	ToneMask       ToneMask
 	GenreThemes    GenreThemeMask
-	Pace           Pace
-	Focus          Focus
 	MedianPages    uint32
 	SeedPopularity uint16 `json:"-"`
+	MergedOLKeys   []string
 }
 
 type Classification struct {
-	Moods           MoodMask
+	ReadingProfile  ReadingProfile
+	ToneMask        ToneMask
 	GenreThemes     GenreThemeMask
-	Pace            Pace
-	Focus           Focus
 	Themes          []string
 	ContentWarnings []string
 	Source          ClassificationSource
@@ -428,33 +876,34 @@ type Edition struct {
 }
 
 const MaxPinnedFavorites uint8 = 5
+const MaxTranslatorBytes = 256
 
 type UserBook struct {
 	ID, UserID, WorkID, EditionID uint32
-	Status                        Status
-	Rating                        Rating
 	Shelves                       uint64
-	OwnedFormats                  OwnedFormats
-	MoodsOverridden               bool
-	MoodOverrides                 MoodMask
-	PaceOverridden                bool
-	PaceOverride                  Pace
-	FocusOverridden               bool
-	FocusOverride                 Focus
-	CharTraits                    CharTraits
-	ReviewHasSpoilers             bool
-	Favorite                      bool
-	FavoriteRank                  uint8
 	AddedAt                       int64
 	UpdatedAt                     int64
 	DeletedAt                     int64
+	Status                        Status
+	Rating                        Rating
+	OwnedFormats                  OwnedFormats
+	ProfileOverrideMask           uint8
+	ProfileOverride               ReadingProfile
+	ToneOverridden                bool
+	ToneOverride                  ToneMask
+	ReviewHasSpoilers             bool
+	Favorite                      bool
+	FavoriteRank                  uint8
 }
+
+var _ [64]byte = [unsafe.Sizeof(UserBook{})]byte{}
 
 type UserBookText struct {
 	UserBookID         uint32
 	ReviewText         string
 	PrivateNotes       string
 	ContentWarningNote string
+	Translator         string
 }
 
 type ReadThrough struct {
@@ -468,6 +917,8 @@ type ReadThrough struct {
 	DNFPages                                  uint32
 	Reflection                                string
 }
+
+var _ [56]byte = [unsafe.Sizeof(ReadThrough{})]byte{}
 
 type ProgressLog struct {
 	ID            uint32
@@ -484,25 +935,15 @@ type ProgressNote struct {
 	Text       string
 }
 
-func EffectiveMoods(workMoods MoodMask, ub UserBook) MoodMask {
-	if ub.MoodsOverridden {
-		return ub.MoodOverrides
-	}
-	return workMoods
+func EffectiveProfile(workProfile ReadingProfile, ub UserBook) ReadingProfile {
+	return workProfile.ApplyOverride(ub.ProfileOverrideMask, ub.ProfileOverride)
 }
 
-func EffectivePace(workPace Pace, ub UserBook) Pace {
-	if ub.PaceOverridden {
-		return ub.PaceOverride
+func EffectiveTone(workTone ToneMask, ub UserBook) ToneMask {
+	if ub.ToneOverridden {
+		return ub.ToneOverride
 	}
-	return workPace
-}
-
-func EffectiveFocus(workFocus Focus, ub UserBook) Focus {
-	if ub.FocusOverridden {
-		return ub.FocusOverride
-	}
-	return workFocus
+	return workTone
 }
 
 func NormalizeWhitespace(s string) string { return strings.Join(strings.Fields(s), " ") }
@@ -523,13 +964,79 @@ func CleanISBN(s string) string {
 	}, s)
 }
 
-func NormalizeOLWorkKey(key string) string    { return normalizeOLKey(key, "works", 'W') }
-func NormalizeOLEditionKey(key string) string { return normalizeOLKey(key, "books", 'M') }
-func NormalizeOLAuthorKey(key string) string  { return normalizeOLKey(key, "authors", 'A') }
+func NormalizeOLWorkKey(key string) string    { return normalizeOLKey(key, "/works/", 'W') }
+func NormalizeOLEditionKey(key string) string { return normalizeOLKey(key, "/books/", 'M') }
+func NormalizeOLAuthorKey(key string) string  { return normalizeOLKey(key, "/authors/", 'A') }
 
-func normalizeOLKey(key, kind string, suffix byte) string {
-	prefix := "/" + kind + "/"
-	id := strings.TrimPrefix(strings.TrimSpace(key), prefix)
+// IsValidOLWorkKey reports whether key is a canonical normalized Open Library
+// work key ("/works/OL<digits>W").
+func IsValidOLWorkKey(key string) bool {
+	return key != "" && NormalizeOLWorkKey(key) == key
+}
+
+// CanonicalWorkKey normalizes recognized Open Library work keys (such as bare
+// "OL123W" or whitespace-padded "/works/OL123W") to "/works/OL<digits>W" while
+// preserving non-OL keys (such as "loc:...", "se:...", or legacy keys) untouched.
+func CanonicalWorkKey(key string) string {
+	if norm := NormalizeOLWorkKey(key); norm != "" {
+		return norm
+	}
+	return key
+}
+
+// IsValidNonOLWorkKey reports whether key is a valid non-Open-Library work key
+// with prefix "loc:" or "se:" and a non-empty suffix containing no whitespace
+// or control characters.
+func IsValidNonOLWorkKey(key string) bool {
+	var rest string
+	switch {
+	case strings.HasPrefix(key, "loc:"):
+		rest = key[len("loc:"):]
+	case strings.HasPrefix(key, "se:"):
+		rest = key[len("se:"):]
+	default:
+		return false
+	}
+	if rest == "" {
+		return false
+	}
+	for _, r := range rest {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}
+
+// ValidateWorkKey reports whether key is a canonical Open Library work key
+// ("/works/OL<digits>W") or a valid non-OL work key ("loc:..." or "se:...").
+func ValidateWorkKey(key string) bool {
+	if key == "" {
+		return false
+	}
+	if IsValidNonOLWorkKey(key) {
+		return true
+	}
+	return NormalizeOLWorkKey(key) == key
+}
+
+// NormalizeWorkKey canonicalizes Open Library work keys while preserving valid
+// "loc:" and "se:" keys untouched (never passing them through NormalizeOLWorkKey).
+func NormalizeWorkKey(key string) string {
+	trimmed := strings.TrimSpace(key)
+	if IsValidNonOLWorkKey(trimmed) {
+		return trimmed
+	}
+	return NormalizeOLWorkKey(trimmed)
+}
+
+func normalizeOLKey(key, prefix string, suffix byte) string {
+	trimmed := strings.TrimSpace(key)
+	hasPrefix := strings.HasPrefix(trimmed, prefix)
+	id := trimmed
+	if hasPrefix {
+		id = trimmed[len(prefix):]
+	}
 	if len(id) < 4 || !strings.HasPrefix(id, "OL") || id[len(id)-1] != suffix {
 		return ""
 	}
@@ -537,6 +1044,9 @@ func normalizeOLKey(key, kind string, suffix byte) string {
 		if id[i] < '0' || id[i] > '9' {
 			return ""
 		}
+	}
+	if hasPrefix {
+		return trimmed
 	}
 	return prefix + id
 }
@@ -644,16 +1154,44 @@ func isbnDigits(s string, n int) bool {
 }
 
 func (w Work) Validate() error {
-	// Preserve unknown facet bits so older stores can carry future taxonomy values.
-	if strings.TrimSpace(w.Title) == "" || !w.Pace.Valid() || !w.Focus.Valid() {
-		return errors.New("invalid work title or classification facets")
+	if strings.TrimSpace(w.Title) == "" || !w.ToneMask.Valid() || !w.GenreThemes.Valid() {
+		return errors.New("invalid work title or taxonomy facets")
+	}
+	if (strings.HasPrefix(w.Key, "loc:") || strings.HasPrefix(w.Key, "se:")) && !IsValidNonOLWorkKey(w.Key) {
+		return errors.New("invalid non-OL work key")
+	}
+	if len(w.MergedOLKeys) > 0 {
+		canonKey := CanonicalWorkKey(w.Key)
+		var seen map[string]struct{}
+		if len(w.MergedOLKeys) > 16 {
+			seen = make(map[string]struct{}, len(w.MergedOLKeys))
+		}
+		for i, alias := range w.MergedOLKeys {
+			if !IsValidOLWorkKey(alias) {
+				return errors.New("invalid merged work key")
+			}
+			if alias == w.Key || alias == canonKey {
+				return errors.New("merged work key duplicates canonical key")
+			}
+			if seen != nil {
+				if _, dup := seen[alias]; dup {
+					return errors.New("duplicate merged work key")
+				}
+				seen[alias] = struct{}{}
+			} else {
+				for j := range i {
+					if w.MergedOLKeys[j] == alias {
+						return errors.New("duplicate merged work key")
+					}
+				}
+			}
+		}
 	}
 	return nil
 }
 
 func (c Classification) Validate() error {
-	if !c.Moods.Valid() || !c.GenreThemes.Valid() || !c.Pace.Valid() ||
-		!c.Focus.Valid() || c.Source > ClassificationCurated {
+	if !c.ToneMask.Valid() || !c.GenreThemes.Valid() || c.Source > ClassificationCurated {
 		return errors.New("invalid classification facets or source")
 	}
 	return nil
@@ -695,12 +1233,17 @@ func (b UserBookText) Validate() error {
 	if b.UserBookID == 0 {
 		return errors.New("book text requires a user book")
 	}
+	if len(b.Translator) > MaxTranslatorBytes {
+		return errors.New("book text translator exceeds max length")
+	}
 	return nil
 }
 
 func (b UserBook) Validate() error {
 	if b.UserID == 0 || b.WorkID == 0 || !b.Status.Valid() || !b.Rating.Valid() ||
-		!b.MoodOverrides.Valid() || !b.PaceOverride.Valid() || !b.FocusOverride.Valid() || !b.OwnedFormats.Valid() ||
+		!b.OwnedFormats.Valid() ||
+		!ValidProfileOverride(b.ProfileOverrideMask, b.ProfileOverride) ||
+		!b.ToneOverride.Valid() || (!b.ToneOverridden && b.ToneOverride != 0) ||
 		b.DeletedAt < 0 || b.FavoriteRank > MaxPinnedFavorites {
 		return errors.New("invalid user book owner, work, status, rating, formats, overrides, deletion timestamp, or favorite rank")
 	}
@@ -737,6 +1280,7 @@ func ValidBooksSort(s string) bool {
 	case "", "added_desc", "updated_desc", "finished_desc",
 		"rating_desc", "rating_asc",
 		"title_asc", "title_desc",
+		"author_asc", "author_desc",
 		"pages_asc", "pages_desc",
 		"pub_year_asc", "pub_year_desc",
 		"deleted_desc", "favorite_rank_asc":
@@ -756,34 +1300,40 @@ func ValidSmartShelfSort(s string) bool {
 const MaxSmartShelves = 32
 
 type SmartShelf struct {
-	ID           uint32
-	Name         string
-	HasStatus    bool
-	Status       Status
-	ShelfSlot    int8 // -1 = any, 0..63 = manual shelf slot
-	Format       Format
-	YearFinished uint16
-	Mood         MoodMask
-	Pace         Pace
-	Focus        Focus
-	GenreTheme   GenreThemeMask
-	MinRating    Rating
-	MaxRating    Rating
-	OwnedOnly    bool
-	MinPages     uint32
-	MaxPages     uint32
-	MinPubYear   int16
-	MaxPubYear   int16
-	Author       string
-	Series       string
-	Query        string
-	Sort         string
-	FavoriteOnly bool
-	Contributor  string
-	DNFKind      DNFKind
-	Abridged     AbridgedState
-	HasNotes     bool
-	HasQuote     bool
+	ID                uint32
+	Name              string
+	HasStatus         bool
+	Status            Status
+	ShelfSlot         int8 // -1 = any, 0..63 = manual shelf slot
+	Format            Format
+	YearFinished      uint16
+	MinRating         Rating
+	MaxRating         Rating
+	OwnedOnly         bool
+	MinPages          uint32
+	MaxPages          uint32
+	MinPubYear        int16
+	MaxPubYear        int16
+	Author            string
+	Series            string
+	Query             string
+	Sort              string
+	FavoriteOnly      bool
+	Contributor       string
+	DNFKind           DNFKind
+	HasNotes          bool
+	HasQuote          bool
+	GenreThemeInclude uint32
+	GenreThemeExclude uint32
+	ProfileInclude    uint16
+	ProfileExclude    uint16
+	ToneInclude       ToneMask
+	ToneExclude       ToneMask
+	TaxonomyFlags     uint8
+	AbridgedFilter    AbridgedFilter
+	Language          string
+	MinAudioSeconds   uint32
+	MaxAudioSeconds   uint32
 }
 
 func (s SmartShelf) Validate() error {
@@ -797,8 +1347,11 @@ func (s SmartShelf) Validate() error {
 	if s.HasStatus && !s.Status.Valid() {
 		return errors.New("invalid smart shelf status")
 	}
-	if !s.Format.Valid() || !s.Mood.Valid() || !s.Pace.Valid() || !s.Focus.Valid() || !s.GenreTheme.Valid() ||
-		!s.DNFKind.Valid() || !s.Abridged.Valid() {
+	if !s.Format.Valid() || !s.DNFKind.Valid() || !s.AbridgedFilter.Valid() ||
+		!GenreThemeMask(s.GenreThemeInclude).Valid() || !GenreThemeMask(s.GenreThemeExclude).Valid() ||
+		!ValidProfileInclude(s.ProfileInclude) || !ValidProfileExclude(s.ProfileExclude) ||
+		!s.ToneInclude.ValidFilter() || !s.ToneExclude.ValidFilter() ||
+		!ValidTaxonomyFlags(s.TaxonomyFlags) {
 		return errors.New("invalid smart shelf facet filter")
 	}
 	if s.YearFinished > 9999 {
@@ -810,10 +1363,13 @@ func (s SmartShelf) Validate() error {
 	if s.MinPages > 0 && s.MaxPages > 0 && s.MinPages > s.MaxPages {
 		return errors.New("invalid smart shelf page range")
 	}
+	if s.MinAudioSeconds > 0 && s.MaxAudioSeconds > 0 && s.MinAudioSeconds > s.MaxAudioSeconds {
+		return errors.New("invalid smart shelf audio duration range")
+	}
 	if s.MinPubYear != 0 && s.MaxPubYear != 0 && s.MinPubYear > s.MaxPubYear {
 		return errors.New("invalid smart shelf publication year range")
 	}
-	if len(s.Author) > 128 || len(s.Series) > 128 || len(s.Contributor) > 128 || len(s.Query) > 128 || len(s.Sort) > 32 {
+	if len(s.Author) > 128 || len(s.Series) > 128 || len(s.Contributor) > 128 || len(s.Query) > 128 || len(s.Sort) > 32 || len(s.Language) > 32 {
 		return errors.New("smart shelf text filter too long")
 	}
 	// Sort is intentionally only length-checked here so legacy WAL/PZU1 stores

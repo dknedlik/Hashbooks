@@ -171,10 +171,9 @@ func TestCatalogViewMethods(t *testing.T) {
 		Authors:        []string{"Ursula K. Le Guin"},
 		Year:           1969,
 		MedianPages:    304,
-		Moods:          model.MoodMysterious | model.MoodReflective,
+		ReadingProfile: model.DemandDemanding | model.PaceUnhurried,
+		ToneMask:       model.ToneAtmospheric | model.ToneReflective,
 		GenreThemes:    model.GenreSciFi,
-		Pace:           model.PaceMedium,
-		Focus:          model.FocusCharacter,
 		SeedPopularity: 90,
 	})
 	if err != nil {
@@ -230,7 +229,7 @@ func TestCatalogViewMethods(t *testing.T) {
 
 	s.ViewCatalog(func(cv CatalogView) {
 		num, ok := cv.WorkNumeric(w1.ID)
-		if !ok || num.Year != 1969 || num.MedianPages != 304 || num.Pace != model.PaceMedium || num.Focus != model.FocusCharacter || num.GenreThemes != model.GenreSciFi {
+		if !ok || num.Year != 1969 || num.MedianPages != 304 || num.ReadingProfile != model.DemandDemanding|model.PaceUnhurried || num.ToneMask != model.ToneAtmospheric|model.ToneReflective || num.GenreThemes != model.GenreSciFi {
 			t.Fatalf("unexpected WorkNumeric: %+v ok=%v", num, ok)
 		}
 		if _, ok := cv.WorkNumeric(999); ok {
@@ -888,4 +887,222 @@ func TestCatalogViewListEditionsAndContributorFold(t *testing.T) {
 	if containsAllocs != 0 {
 		t.Fatalf("EditionAnyContributorContainsFold allocated %.1f times/run, want 0", containsAllocs)
 	}
+}
+
+func TestCompareWorkPrimaryAuthor(t *testing.T) {
+	s, err := Open(t.TempDir(), Options{DisableSync: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	addWork := func(key, title string, authors ...string) uint32 {
+		t.Helper()
+		w, err := s.PutWork(model.Work{Key: key, Title: title, Authors: authors})
+		if err != nil {
+			t.Fatalf("PutWork(%s): %v", key, err)
+		}
+		return w.ID
+	}
+
+	wAusten := addWork("pa-austen", "Pride and Prejudice", "Jane Austen")
+	wBronteC := addWork("pa-bronte-c", "Jane Eyre", "Brontë, Charlotte")
+	wBronteCPlain := addWork("pa-bronte-c2", "Villette", "Charlotte Brontë")
+	wBronteE := addWork("pa-bronte-e", "Wuthering Heights", "Brontë, Emily")
+	wDumasInv := addWork("pa-dumas-inv", "The Count of Monte Cristo", "Dumas, Alexandre")
+	wDumasStd := addWork("pa-dumas-std", "The Three Musketeers", "Alexandre Dumas")
+	wDumasPere := addWork("pa-dumas-pere", "The Man in the Iron Mask", "Alexandre Dumas, père")
+	wDumasPereNoComma := addWork("pa-dumas-pere2", "Twenty Years After", "Alexandre Dumas père")
+	wDumasInvPere := addWork("pa-dumas-inv-pere", "Queen Margot", "Dumas, Alexandre, père")
+	wDumasFils := addWork("pa-dumas-fils", "La Dame aux Camélias", "Alexandre Dumas, fils")
+	wDumasSpace := addWork("pa-dumas-space", "The Black Tulip", "  Dumas,   Alexandre  ")
+	wDumasNBSP := addWork("pa-dumas-nbsp", "The Viscount of Bragelonne", "Alexandre\u00A0Dumas")
+	wDumasNBSPWrap := addWork("pa-dumas-nbsp-wrap", "Louise de la Vallière", "\u00A0Alexandre\u2003Dumas\u00A0")
+	wDumasNBSPPere := addWork("pa-dumas-nbsp-pere", "The Corsican Brothers", "Alexandre\u00A0Dumas\u00A0père")
+	wHomer := addWork("pa-homer", "The Iliad", "Homer")
+	wHomerJohn := addWork("pa-homer-john", "Modern Epic", "Homer, John")
+	wKingCommaJr := addWork("pa-king-cjr", "Stride Toward Freedom", "Martin Luther King, Jr.")
+	wKingSpaceJr := addWork("pa-king-sjr", "Why We Can't Wait", "Martin Luther King Jr.")
+	wKingInvJr := addWork("pa-king-ijr", "Strength to Love", "King, Martin Luther, Jr.")
+	wKingPlain := addWork("pa-king-plain", "Where Do We Go from Here", "Martin Luther King")
+	wPlato := addWork("pa-plato", "The Republic", "Plato")
+	wSmithVInit := addWork("pa-smith-vi", "Initial Work", "Smith, V.")
+	wSmithIII := addWork("pa-smith-iii", "Roman Work", "John Smith III")
+	wSmithPhD := addWork("pa-smith-phd", "Doctor Work", "John Smith, PhD")
+	wSmithMD := addWork("pa-smith-md", "Medical Work", "John Smith, M.D.")
+	wSmithSr := addWork("pa-smith-sr", "Senior Work", "John Smith Sr.")
+	wSmithIV := addWork("pa-smith-iv", "Fourth Work", "John Smith, IV")
+	wSmithV := addWork("pa-smith-v", "Fifth Work", "John Smith V")
+	wSophocles := addWork("pa-sophocles", "Antigone", "Sophocles")
+	wEmpty1 := addWork("pa-empty1", "Beowulf")
+	wEmpty2 := addWork("pa-empty2", "Gilgamesh", "   ")
+	wComma1 := addWork("pa-comma1", "Comma Only", ",")
+	wComma2 := addWork("pa-comma2", "Multi Comma", ", ,")
+	wCommaNBSP := addWork("pa-comma-nbsp", "Comma NBSP", ",\u00A0,")
+	wNBSP := addWork("pa-nbsp", "NBSP Only", "\u00A0")
+	wEmSpace := addWork("pa-emspace", "Em Space Only", "\u2003")
+	wSameAuthorA := addWork("pa-same-a", "Dune", "Frank Herbert")
+	wSameAuthorB := addWork("pa-same-b", "Dune Messiah", "Frank Herbert")
+
+	if p, s := splitAuthorSortKey([]byte("Alexandre\u00A0Dumas")); string(p) != "Dumas" || string(s) != "Alexandre" {
+		t.Fatalf("splitAuthorSortKey(NBSP) = (%q, %q), want (\"Dumas\", \"Alexandre\")", p, s)
+	}
+	if p, s := splitAuthorSortKey([]byte("\u00A0\u2003")); len(p) != 0 || len(s) != 0 {
+		t.Fatalf("splitAuthorSortKey(Unicode space) = (%q, %q), want empty", p, s)
+	}
+	for _, raw := range []string{",", ", ,", ",\u00A0,"} {
+		if p, s := splitAuthorSortKey([]byte(raw)); len(p) != 0 || len(s) != 0 {
+			t.Fatalf("splitAuthorSortKey(%q) = (%q, %q), want empty", raw, p, s)
+		}
+	}
+
+	s.ViewCatalog(func(cv CatalogView) {
+		// WorkHasAuthor
+		if !cv.WorkHasAuthor(wAusten) || !cv.WorkHasAuthor(wBronteC) || !cv.WorkHasAuthor(wHomer) || !cv.WorkHasAuthor(wDumasNBSP) {
+			t.Fatal("expected authored works to report WorkHasAuthor=true")
+		}
+		authorlessIDs := []uint32{wEmpty1, wEmpty2, wComma1, wComma2, wCommaNBSP, wNBSP, wEmSpace}
+		for _, id := range authorlessIDs {
+			if cv.WorkHasAuthor(id) {
+				t.Fatalf("expected authorless work id %d to report WorkHasAuthor=false", id)
+			}
+		}
+		if cv.WorkHasAuthor(9999) {
+			t.Fatal("expected missing work to report WorkHasAuthor=false")
+		}
+
+		// Surname-first + given-name secondary comparison
+		if got := cv.CompareWorkPrimaryAuthor(wAusten, wBronteC); got >= 0 {
+			t.Errorf("Austen vs Brontë = %d, want < 0", got)
+		}
+		if got := cv.CompareWorkPrimaryAuthor(wBronteC, wBronteE); got >= 0 {
+			t.Errorf("Brontë, Charlotte vs Brontë, Emily = %d, want < 0", got)
+		}
+		if got := cv.CompareWorkPrimaryAuthor(wBronteC, wBronteCPlain); got != 0 {
+			t.Errorf("Brontë, Charlotte vs Charlotte Brontë = %d, want 0", got)
+		}
+
+		// Comma-inverted and suffix equivalences
+		dumasIDs := []uint32{wDumasInv, wDumasStd, wDumasPere, wDumasPereNoComma, wDumasInvPere, wDumasFils, wDumasSpace, wDumasNBSP, wDumasNBSPWrap, wDumasNBSPPere}
+		for _, id := range dumasIDs {
+			if got := cv.CompareWorkPrimaryAuthor(wDumasInv, id); got != 0 {
+				t.Errorf("Dumas equivalence failed for id %d: got %d, want 0", id, got)
+			}
+		}
+		kingIDs := []uint32{wKingCommaJr, wKingSpaceJr, wKingInvJr, wKingPlain}
+		for _, id := range kingIDs {
+			if got := cv.CompareWorkPrimaryAuthor(wKingPlain, id); got != 0 {
+				t.Errorf("King Jr. equivalence failed for id %d: got %d, want 0", id, got)
+			}
+		}
+		smithJohnIDs := []uint32{wSmithIII, wSmithPhD, wSmithMD, wSmithSr, wSmithIV, wSmithV}
+		for _, id := range smithJohnIDs {
+			if got := cv.CompareWorkPrimaryAuthor(wSmithIII, id); got != 0 {
+				t.Errorf("Smith suffix equivalence failed for id %d: got %d, want 0", id, got)
+			}
+		}
+		// "Smith, V." preserves "V." as given-name initial ("John" < "V.").
+		if got := cv.CompareWorkPrimaryAuthor(wSmithIII, wSmithVInit); got >= 0 {
+			t.Errorf("John Smith vs Smith, V. = %d, want < 0", got)
+		}
+
+		// Single-token names
+		if got := cv.CompareWorkPrimaryAuthor(wHomer, wPlato); got >= 0 {
+			t.Errorf("Homer vs Plato = %d, want < 0", got)
+		}
+		if got := cv.CompareWorkPrimaryAuthor(wPlato, wSophocles); got >= 0 {
+			t.Errorf("Plato vs Sophocles = %d, want < 0", got)
+		}
+		if got := cv.CompareWorkPrimaryAuthor(wHomer, wHomerJohn); got >= 0 {
+			t.Errorf("Homer vs Homer, John = %d, want < 0", got)
+		}
+
+		// Same interned author fast path
+		if got := cv.CompareWorkPrimaryAuthor(wSameAuthorA, wSameAuthorB); got != 0 {
+			t.Errorf("same interned author = %d, want 0", got)
+		}
+
+		// Authorless works compare 0 against each other and sort after authored works
+		for _, a := range authorlessIDs {
+			for _, b := range authorlessIDs {
+				if got := cv.CompareWorkPrimaryAuthor(a, b); got != 0 {
+					t.Errorf("authorless (%d) vs authorless (%d) = %d, want 0", a, b, got)
+				}
+			}
+			if got := cv.CompareWorkPrimaryAuthor(a, 9999); got != 0 {
+				t.Errorf("authorless (%d) vs missing = %d, want 0", a, got)
+			}
+			if got := cv.CompareWorkPrimaryAuthor(wSophocles, a); got >= 0 {
+				t.Errorf("authored vs authorless (%d) = %d, want < 0", a, got)
+			}
+			if got := cv.CompareWorkPrimaryAuthor(a, wAusten); got <= 0 {
+				t.Errorf("authorless (%d) vs authored = %d, want > 0", a, got)
+			}
+		}
+
+		// Verify strict weak ordering (reflexivity, antisymmetry, transitivity)
+		all := []uint32{
+			wAusten, wBronteC, wBronteCPlain, wBronteE, wDumasInv, wDumasStd,
+			wDumasPere, wDumasNBSP, wDumasNBSPWrap, wDumasNBSPPere, wHomer,
+			wHomerJohn, wKingCommaJr, wKingPlain, wPlato, wSmithIII, wSmithVInit,
+			wSophocles, wEmpty1, wEmpty2, wComma1, wComma2, wCommaNBSP, wNBSP, wEmSpace,
+		}
+		for _, a := range all {
+			if cv.CompareWorkPrimaryAuthor(a, a) != 0 {
+				t.Fatalf("non-reflexive for id %d", a)
+			}
+			for _, b := range all {
+				ab := cv.CompareWorkPrimaryAuthor(a, b)
+				ba := cv.CompareWorkPrimaryAuthor(b, a)
+				if ab != -ba {
+					t.Fatalf("not antisymmetric for (%d,%d): %d vs %d", a, b, ab, ba)
+				}
+			}
+		}
+
+		// Zero allocations across ASCII, Unicode, comma+suffix, and empty cases
+		var sinkInt int
+		var sinkBool bool
+		assertZero := func(name string, fn func()) {
+			t.Helper()
+			if allocs := testing.AllocsPerRun(100, fn); allocs != 0 {
+				t.Errorf("%s allocated %.1f times/run, want 0", name, allocs)
+			}
+		}
+		assertZero("WorkHasAuthor", func() {
+			sinkBool = cv.WorkHasAuthor(wBronteC)
+		})
+		assertZero("CompareWorkPrimaryAuthor(ASCII)", func() {
+			sinkInt = cv.CompareWorkPrimaryAuthor(wAusten, wDumasStd)
+		})
+		assertZero("CompareWorkPrimaryAuthor(Unicode)", func() {
+			sinkInt = cv.CompareWorkPrimaryAuthor(wBronteC, wBronteE)
+		})
+		assertZero("CompareWorkPrimaryAuthor(CommaSuffix)", func() {
+			sinkInt = cv.CompareWorkPrimaryAuthor(wDumasPere, wKingCommaJr)
+		})
+		assertZero("CompareWorkPrimaryAuthor(SingleToken)", func() {
+			sinkInt = cv.CompareWorkPrimaryAuthor(wHomer, wSophocles)
+		})
+		assertZero("CompareWorkPrimaryAuthor(Empty)", func() {
+			sinkInt = cv.CompareWorkPrimaryAuthor(wAusten, wEmpty1)
+		})
+		assertZero("WorkHasAuthor(CommaOnly)", func() {
+			sinkBool = cv.WorkHasAuthor(wComma2)
+		})
+		assertZero("WorkHasAuthor(UnicodeSpace)", func() {
+			sinkBool = cv.WorkHasAuthor(wEmSpace)
+		})
+		assertZero("CompareWorkPrimaryAuthor(CommaOnly)", func() {
+			sinkInt = cv.CompareWorkPrimaryAuthor(wComma2, wAusten)
+		})
+		assertZero("CompareWorkPrimaryAuthor(UnicodeSpace)", func() {
+			sinkInt = cv.CompareWorkPrimaryAuthor(wNBSP, wAusten)
+		})
+		assertZero("CompareWorkPrimaryAuthor(UnicodeSpaceSeparator)", func() {
+			sinkInt = cv.CompareWorkPrimaryAuthor(wDumasNBSP, wDumasInv)
+		})
+		_ = sinkInt
+		_ = sinkBool
+	})
 }

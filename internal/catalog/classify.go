@@ -22,9 +22,10 @@ type Classifier interface {
 }
 
 type RawClassification struct {
-	Moods, GenreThemes   []string
-	Pace                 model.Pace
-	Focus                model.Focus
+	ReadingProfile       model.ReadingProfile
+	Tones, GenreThemes   []string
+	Themes               []string
+	ContentWarnings      []string
 	Model, PromptVersion string
 }
 
@@ -51,15 +52,22 @@ func (c *Catalog) ClassifyWork(ctx context.Context, workID uint32, taxonomyVersi
 		if err != nil {
 			return model.Classification{}, err
 		}
-		result := model.Classification{Pace: raw.Pace, Focus: raw.Focus,
-			Source: model.ClassificationAIInferred, TaxonomyVersion: taxonomyVersion,
-			Model: raw.Model, PromptVersion: raw.PromptVersion, ClassifiedAt: c.opts.Now().Unix()}
-		for _, tag := range raw.Moods {
-			mood, ok := model.ParseMood(tag)
+		result := model.Classification{
+			ReadingProfile:  raw.ReadingProfile,
+			Themes:          cleanStrings(raw.Themes),
+			ContentWarnings: cleanStrings(raw.ContentWarnings),
+			Source:          model.ClassificationAIInferred,
+			TaxonomyVersion: taxonomyVersion,
+			Model:           raw.Model,
+			PromptVersion:   raw.PromptVersion,
+			ClassifiedAt:    c.opts.Now().Unix(),
+		}
+		for _, tag := range raw.Tones {
+			tone, ok := model.ParseTone(tag)
 			if !ok {
-				return model.Classification{}, fmt.Errorf("%w: unknown mood %q", store.ErrInvalid, tag)
+				return model.Classification{}, fmt.Errorf("%w: unknown tone %q", store.ErrInvalid, tag)
 			}
-			result.Moods |= mood
+			result.ToneMask |= tone
 		}
 		for _, tag := range raw.GenreThemes {
 			genre, ok := model.ParseGenreTheme(tag)
@@ -69,7 +77,7 @@ func (c *Catalog) ClassifyWork(ctx context.Context, workID uint32, taxonomyVersi
 			result.GenreThemes |= genre
 		}
 		if err := result.Validate(); err != nil {
-			return model.Classification{}, err
+			return model.Classification{}, fmt.Errorf("%w: %w", store.ErrInvalid, err)
 		}
 		c.writeMu.Lock()
 		defer c.writeMu.Unlock()

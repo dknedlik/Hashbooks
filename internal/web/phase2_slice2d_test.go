@@ -29,24 +29,22 @@ func setupSlice2DUserAndBook(t *testing.T, abridged model.AbridgedState) (*testE
 		t.Fatal("missing session cookie")
 	}
 	work, err := env.st.PutWork(model.Work{
-		Key:         "work:phase2d",
-		Title:       "The Dispossessed",
-		Authors:     []string{"Ursula K. Le Guin"},
-		Year:        1974,
-		Moods:       model.MoodReflective | model.MoodHopeful,
-		GenreThemes: model.GenreSciFi | model.GenreLiterary,
-		Pace:        model.PaceMedium,
-		Focus:       model.FocusCharacter,
-		MedianPages: 387,
+		Key:            "work:phase2d",
+		Title:          "The Dispossessed",
+		Authors:        []string{"Ursula K. Le Guin"},
+		Year:           1974,
+		ReadingProfile: model.DemandDemanding | model.PaceUnhurried | model.ContinuityCumulative | model.EmotionalWeightHeavy,
+		ToneMask:       model.ToneReflective | model.ToneHopeful,
+		GenreThemes:    model.GenreFiction | model.GenreSciFi | model.GenreLiterary,
+		MedianPages:    387,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := env.st.PutClassification(work.ID, model.Classification{
-		Moods:           model.MoodReflective | model.MoodHopeful,
-		GenreThemes:     model.GenreSciFi | model.GenreLiterary,
-		Pace:            model.PaceMedium,
-		Focus:           model.FocusCharacter,
+		ReadingProfile:  model.DemandDemanding | model.PaceUnhurried | model.ContinuityCumulative | model.EmotionalWeightHeavy,
+		ToneMask:        model.ToneReflective | model.ToneHopeful,
+		GenreThemes:     model.GenreFiction | model.GenreSciFi | model.GenreLiterary,
 		Source:          model.ClassificationAIInferred,
 		Model:           "hb-cls-1",
 		TaxonomyVersion: 2,
@@ -77,15 +75,19 @@ func setupSlice2DUserAndBook(t *testing.T, abridged model.AbridgedState) (*testE
 	return env, sid, 1, work.ID, ed.ID
 }
 
-func TestMoodOverridePrecheckedAndClearAndProvenance(t *testing.T) {
+func TestToneAndProfileOverridePrecheckedAndClearAndProvenance(t *testing.T) {
 	env, sid, uid, workID, _ := setupSlice2DUserAndBook(t, model.AbridgedUnknown)
 
-	// Set a mood override directly.
+	// Set a tone + profile override directly.
 	overridden := true
-	moods := model.MoodDark | model.MoodTense
+	tones := model.ToneAtmospheric | model.ToneTense
+	profMask := model.ProfileOverrideDemand
+	profVal := model.DemandAccessible
 	if _, err := env.svc.PatchRateReviewAndOverrides(uid, workID, service.PatchBookInput{
-		MoodsOverridden: &overridden,
-		MoodOverrides:   &moods,
+		ProfileOverrideMask: &profMask,
+		ProfileOverride:     &profVal,
+		ToneOverridden:      &overridden,
+		ToneOverride:        &tones,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -94,22 +96,25 @@ func TestMoodOverridePrecheckedAndClearAndProvenance(t *testing.T) {
 	if page.Code != http.StatusOK {
 		t.Fatalf("GET book: %d", page.Code)
 	}
-	assertZeroJSAndCSP(t, "book with mood overrides", page, true)
+	assertZeroJSAndCSP(t, "book with taxonomy overrides", page, true)
 	body := page.Body.String()
 
-	// Check provenance on overridden moods.
-	if !strings.Contains(body, "dark (custom)") || !strings.Contains(body, "tense (custom)") {
-		t.Fatalf("expected (custom) provenance on overridden moods")
+	// Check provenance on overridden tones and profile.
+	if !strings.Contains(body, "Atmospheric (custom)") || !strings.Contains(body, "Tense (custom)") {
+		t.Fatalf("expected (custom) provenance on overridden tones")
 	}
-	// Check mood checkboxes are pre-checked for saved overrides, NOT unset moods.
-	if !strings.Contains(body, `<input type="checkbox" name="moods" value="dark" checked>`) {
-		t.Fatalf("expected dark mood checkbox to be pre-checked")
+	if !strings.Contains(body, "Accessible (custom)") {
+		t.Fatalf("expected (custom) provenance on overridden profile axis")
 	}
-	if !strings.Contains(body, `<input type="checkbox" name="moods" value="tense" checked>`) {
-		t.Fatalf("expected tense mood checkbox to be pre-checked")
+	// Check tone checkboxes are pre-checked for saved overrides, NOT unset tones.
+	if !strings.Contains(body, `<input type="checkbox" name="tones" value="atmospheric" checked>`) {
+		t.Fatalf("expected atmospheric tone checkbox to be pre-checked")
 	}
-	if strings.Contains(body, `<input type="checkbox" name="moods" value="funny" checked>`) {
-		t.Fatalf("expected funny mood checkbox to be unchecked")
+	if !strings.Contains(body, `<input type="checkbox" name="tones" value="tense" checked>`) {
+		t.Fatalf("expected tense tone checkbox to be pre-checked")
+	}
+	if strings.Contains(body, `<input type="checkbox" name="tones" value="witty" checked>`) {
+		t.Fatalf("expected witty tone checkbox to be unchecked")
 	}
 	// Check classification provenance.
 	for _, want := range []string{"AI-inferred", "hb-cls-1", "Taxonomy v2", "2026-03-15", "anarchism, utopia", "famine"} {
@@ -122,13 +127,14 @@ func TestMoodOverridePrecheckedAndClearAndProvenance(t *testing.T) {
 		t.Errorf("expected AbridgedUnknown to be omitted")
 	}
 
-	// Re-submit overrides keeping pre-checked moods.
+	// Re-submit overrides keeping pre-checked tones and profile.
 	ovAction := fmt.Sprintf("/book/%d/overrides", workID)
 	csrf := extractCSRFForAction(t, body, ovAction)
 	rec := env.postForm(ovAction, url.Values{
-		"csrf":             {csrf},
-		"moods_overridden": {"1"},
-		"moods":            {"dark", "tense"},
+		"csrf":            {csrf},
+		"demand":          {"accessible"},
+		"tone_overridden": {"1"},
+		"tones":           {"atmospheric", "tense"},
 	}, sid)
 	if rec.Code != http.StatusSeeOther {
 		t.Fatalf("POST overrides: %d", rec.Code)
@@ -137,18 +143,19 @@ func TestMoodOverridePrecheckedAndClearAndProvenance(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !det.UserBook.MoodsOverridden || det.UserBook.MoodOverrides != (model.MoodDark|model.MoodTense) {
-		t.Fatalf("overrides wiped or changed: overridden=%v mask=%v", det.UserBook.MoodsOverridden, det.UserBook.MoodOverrides)
+	if !det.UserBook.ToneOverridden || det.UserBook.ToneOverride != (model.ToneAtmospheric|model.ToneTense) ||
+		det.UserBook.ProfileOverrideMask != model.ProfileOverrideDemand || det.EffectiveProfile.Demand() != model.AxisExtremeA {
+		t.Fatalf("overrides wiped or changed: ub=%+v effProf=%x", det.UserBook, det.EffectiveProfile)
 	}
 
-	// Clear mood override back to catalog defaults.
+	// Clear tone override back to catalog defaults.
 	page = env.get(fmt.Sprintf("/book/%d", workID), sid)
 	csrf = extractCSRFForAction(t, page.Body.String(), ovAction)
 	rec = env.postForm(ovAction, url.Values{
-		"csrf":                 {csrf},
-		"moods_overridden":     {"1"},
-		"moods":                {"dark"},
-		"clear_moods_override": {"1"},
+		"csrf":                {csrf},
+		"tone_overridden":     {"1"},
+		"tones":               {"atmospheric"},
+		"clear_tone_override": {"1"},
 	}, sid)
 	if rec.Code != http.StatusSeeOther {
 		t.Fatalf("POST clear overrides: %d", rec.Code)
@@ -157,15 +164,15 @@ func TestMoodOverridePrecheckedAndClearAndProvenance(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if det.UserBook.MoodsOverridden || det.UserBook.MoodOverrides != 0 {
-		t.Fatalf("expected mood overrides cleared, got overridden=%v mask=%v", det.UserBook.MoodsOverridden, det.UserBook.MoodOverrides)
+	if det.UserBook.ToneOverridden || det.UserBook.ToneOverride != 0 {
+		t.Fatalf("expected tone overrides cleared, got overridden=%v mask=%v", det.UserBook.ToneOverridden, det.UserBook.ToneOverride)
 	}
-	if det.EffectiveMoods != (model.MoodReflective | model.MoodHopeful) {
-		t.Fatalf("expected effective moods to revert to catalog default, got %v", det.EffectiveMoods)
+	if det.EffectiveTone != (model.ToneReflective | model.ToneHopeful) {
+		t.Fatalf("expected effective tones to revert to catalog default, got %v", det.EffectiveTone)
 	}
 }
 
-func TestCharTraitsReviewAndAbridgedAndExportsAndStatsGenre(t *testing.T) {
+func TestTranslatorReviewAndAbridgedAndExportsAndStatsGenre(t *testing.T) {
 	env, sid, uid, workID, _ := setupSlice2DUserAndBook(t, model.AbridgedUnabridged)
 
 	page := env.get(fmt.Sprintf("/book/%d", workID), sid)
@@ -173,52 +180,45 @@ func TestCharTraitsReviewAndAbridgedAndExportsAndStatsGenre(t *testing.T) {
 	if !strings.Contains(body, "Unabridged") {
 		t.Fatalf("expected Unabridged label on book page")
 	}
-	if !strings.Contains(body, "<summary class=\"small muted\">Character notes</summary>") {
-		t.Fatalf("expected collapsed Character notes details section")
+	if !strings.Contains(body, `<summary class="small muted">Add translation</summary>`) {
+		t.Fatalf("expected collapsed Add translation details section")
 	}
 
-	reviewAction := fmt.Sprintf("/book/%d/review", workID)
-	csrf := extractCSRFForAction(t, body, reviewAction)
-	rec := env.postForm(reviewAction, url.Values{
-		"csrf":             {csrf},
-		"rating":           {"18"},
-		"review_text":      {"Brilliant"},
-		"trait_strong_dev": {"yes"},
-		"trait_loveable":   {"complicated"},
-		"trait_diverse":    {"yes"},
-		"trait_flawed":     {"no"},
+	trAction := fmt.Sprintf("/book/%d/translator", workID)
+	trCSRF := extractCSRFForAction(t, body, trAction)
+	trRec := env.postForm(trAction, url.Values{
+		"csrf":       {trCSRF},
+		"translator": {"Emily Wilson"},
 	}, sid)
-	if rec.Code != http.StatusSeeOther {
-		t.Fatalf("POST review: %d", rec.Code)
+	if trRec.Code != http.StatusSeeOther {
+		t.Fatalf("POST translator: %d", trRec.Code)
 	}
 	det, err := env.svc.GetBookDetail(uid, workID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if det.UserBook.CharTraits.Get(model.TraitStrongDev) != model.TriYes ||
-		det.UserBook.CharTraits.Get(model.TraitLoveable) != model.TriComplicated ||
-		det.UserBook.CharTraits.Get(model.TraitDiverse) != model.TriYes ||
-		det.UserBook.CharTraits.Get(model.TraitFlawed) != model.TriNo {
-		t.Fatalf("unexpected CharTraits: %v", det.UserBook.CharTraits)
+	if det.Translator != "Emily Wilson" {
+		t.Fatalf("expected translator Emily Wilson, got %q", det.Translator)
 	}
 
-	// Submitting review without trait fields preserves saved CharTraits.
+	// Submitting review without translator field preserves saved Translator.
 	page = env.get(fmt.Sprintf("/book/%d", workID), sid)
-	csrf = extractCSRFForAction(t, page.Body.String(), reviewAction)
-	rec = env.postForm(reviewAction, url.Values{
+	reviewAction := fmt.Sprintf("/book/%d/review", workID)
+	csrf := extractCSRFForAction(t, page.Body.String(), reviewAction)
+	rec := env.postForm(reviewAction, url.Values{
 		"csrf":        {csrf},
 		"rating":      {"18"},
 		"review_text": {"Brilliant updated"},
 	}, sid)
 	if rec.Code != http.StatusSeeOther {
-		t.Fatalf("POST review without traits: %d", rec.Code)
+		t.Fatalf("POST review without translator: %d", rec.Code)
 	}
 	det, err = env.svc.GetBookDetail(uid, workID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if det.UserBook.CharTraits.Get(model.TraitStrongDev) != model.TriYes {
-		t.Fatalf("omitting trait fields wiped CharTraits: %v", det.UserBook.CharTraits)
+	if det.Translator != "Emily Wilson" {
+		t.Fatalf("omitting translator field wiped Translator: %q", det.Translator)
 	}
 
 	// Favorite pin/unpin.
@@ -338,7 +338,7 @@ func TestCharTraitsReviewAndAbridgedAndExportsAndStatsGenre(t *testing.T) {
 	}
 	assertZeroJSAndCSP(t, "/stats?genre=sci-fi", statsRec, true)
 	sBody := statsRec.Body.String()
-	for _, want := range []string{"Genre: sci-fi", "Favorites:", "Soft DNF:", "Hard DNF:", "Unclassified mood:"} {
+	for _, want := range []string{"Genre &amp; Subject: Sci-Fi", "Favorites:", "Soft DNF:", "Hard DNF:", "Unclassified:"} {
 		if !strings.Contains(sBody, want) {
 			t.Errorf("expected %q on /stats", want)
 		}
@@ -349,7 +349,7 @@ func TestCharTraitsReviewAndAbridgedAndExportsAndStatsGenre(t *testing.T) {
 			t.Fatalf("GET %s: %d", jPath, jRec.Code)
 		}
 		jBody := strings.ToLower(jRec.Body.String())
-		for _, want := range []string{"favorites:", "unclassified mood:", "soft", "hard"} {
+		for _, want := range []string{"favorites:", "unclassified:", "soft", "hard"} {
 			if !strings.Contains(jBody, want) {
 				t.Errorf("expected %q on %s", want, jPath)
 			}

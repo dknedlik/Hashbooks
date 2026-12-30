@@ -19,27 +19,37 @@ func TestPhase3SmartShelfSchemaRoundTripAllPaths(t *testing.T) {
 
 	// 1. Direct PutSmartShelf create with all 6 new fields populated + new sort key.
 	sh1 := capture(s.PutSmartShelf(u.ID, model.SmartShelf{
-		Name:         "Translated Audio Favorites",
-		HasStatus:    true,
-		Status:       model.StatusFinished,
-		ShelfSlot:    0,
-		Format:       model.FormatAudiobook,
-		MinRating:    16,
-		OwnedOnly:    true,
-		Author:       "Lem",
-		Sort:         "favorite_rank_asc",
-		FavoriteOnly: true,
-		Contributor:  "Bill Johnston",
-		DNFKind:      model.DNFSoft,
-		Abridged:     model.AbridgedUnabridged,
-		HasNotes:     true,
-		HasQuote:     true,
+		Name:              "Translated Audio Favorites",
+		HasStatus:         true,
+		Status:            model.StatusFinished,
+		ShelfSlot:         0,
+		Format:            model.FormatAudiobook,
+		MinRating:         16,
+		OwnedOnly:         true,
+		Author:            "Lem",
+		Sort:              "favorite_rank_asc",
+		FavoriteOnly:      true,
+		Contributor:       "Bill Johnston",
+		DNFKind:           model.DNFSoft,
+		AbridgedFilter:    model.AbridgedFilterUnabridged,
+		GenreThemeInclude: uint32(model.GenreFiction | model.GenreSciFi),
+		GenreThemeExclude: uint32(model.GenreHorror),
+		ProfileInclude:    model.ProfileFilterDemandDemanding | model.ProfileFilterPaceUnhurried,
+		ProfileExclude:    model.ProfileFilterEmotionalWeightHeavy,
+		ToneInclude:       model.ToneAtmospheric | model.ToneReflective,
+		ToneExclude:       model.ToneWitty,
+		TaxonomyFlags:     model.TaxonomyFlagUnknownKind,
+		Language:          "en",
+		MinAudioSeconds:   3600,
+		MaxAudioSeconds:   72000,
+		HasNotes:          true,
+		HasQuote:          true,
 	})).must(t)
 	equal(t, sh1.ID, uint32(1))
 	equal(t, sh1.FavoriteOnly, true)
 	equal(t, sh1.Contributor, "Bill Johnston")
 	equal(t, sh1.DNFKind, model.DNFSoft)
-	equal(t, sh1.Abridged, model.AbridgedUnabridged)
+	equal(t, sh1.AbridgedFilter, model.AbridgedFilterUnabridged)
 	equal(t, sh1.HasNotes, true)
 	equal(t, sh1.HasQuote, true)
 	equal(t, sh1.Sort, "favorite_rank_asc")
@@ -47,13 +57,13 @@ func TestPhase3SmartShelfSchemaRoundTripAllPaths(t *testing.T) {
 	// Update sh1 to verify field updates including max-length 128-byte Contributor.
 	maxContrib := strings.Repeat("n", 128)
 	sh1.Contributor = maxContrib
-	sh1.Abridged = model.AbridgedYes
+	sh1.AbridgedFilter = model.AbridgedFilterAbridged
 	sh1.DNFKind = model.DNFHard
 	sh1.HasQuote = false
 	sh1.Sort = "pub_year_desc"
 	sh1 = capture(s.PutSmartShelf(u.ID, sh1)).must(t)
 	equal(t, sh1.Contributor, maxContrib)
-	equal(t, sh1.Abridged, model.AbridgedYes)
+	equal(t, sh1.AbridgedFilter, model.AbridgedFilterAbridged)
 	equal(t, sh1.DNFKind, model.DNFHard)
 	equal(t, sh1.HasQuote, false)
 	equal(t, sh1.Sort, "pub_year_desc")
@@ -62,15 +72,15 @@ func TestPhase3SmartShelfSchemaRoundTripAllPaths(t *testing.T) {
 	rec2 := smartShelfRecord{
 		user: u.ID,
 		shelf: model.SmartShelf{
-			Name:         "Quoted Soft DNFs",
-			ShelfSlot:    -1,
-			FavoriteOnly: false,
-			Contributor:  "Łukasz Nowak",
-			DNFKind:      model.DNFSoft,
-			Abridged:     model.AbridgedUnabridged,
-			HasNotes:     true,
-			HasQuote:     true,
-			Sort:         "pages_desc",
+			Name:           "Quoted Soft DNFs",
+			ShelfSlot:      -1,
+			FavoriteOnly:   false,
+			Contributor:    "Łukasz Nowak",
+			DNFKind:        model.DNFSoft,
+			AbridgedFilter: model.AbridgedFilterUnknown,
+			HasNotes:       true,
+			HasQuote:       true,
+			Sort:           "pages_desc",
 		},
 	}
 	rec3 := smartShelfRecord{
@@ -94,7 +104,8 @@ func TestPhase3SmartShelfSchemaRoundTripAllPaths(t *testing.T) {
 	// 3. Atomic opBatch must reject the whole batch if any sub-op fails validation.
 	for _, bad := range []model.SmartShelf{
 		{Name: "Bad DNFKind", ShelfSlot: -1, DNFKind: model.DNFSoft + 1},
-		{Name: "Bad Abridged", ShelfSlot: -1, Abridged: model.AbridgedYes + 1},
+		{Name: "Bad AbridgedFilter", ShelfSlot: -1, AbridgedFilter: model.AbridgedFilterUnknown + 1},
+		{Name: "Bad ProfileExclude Unknown", ShelfSlot: -1, ProfileExclude: model.ProfileFilterDemandUnknown},
 		{Name: "Bad Contributor", ShelfSlot: -1, Contributor: strings.Repeat("x", 129)},
 		{Name: "Too Long Sort", ShelfSlot: -1, Sort: strings.Repeat("x", 33)},
 	} {
@@ -168,7 +179,7 @@ func TestPhase3SmartShelfSchemaRoundTripAllPaths(t *testing.T) {
 }
 
 func TestPhase3SmartShelfLegacy23TagBackwardsCompat(t *testing.T) {
-	// Construct a legacy 23-tag opSmartShelf payload (tags 1..23 only, omitting tags 24..29).
+	// Construct a legacy 23-tag opSmartShelf payload (including retired tags 9..12, omitting tags 24..40).
 	orig := smartShelfRecord{
 		user: 1,
 		shelf: model.SmartShelf{
@@ -179,10 +190,6 @@ func TestPhase3SmartShelfLegacy23TagBackwardsCompat(t *testing.T) {
 			ShelfSlot:    -1,
 			Format:       model.FormatPrint,
 			YearFinished: 2025,
-			Mood:         model.MoodReflective,
-			Pace:         model.PaceMedium,
-			Focus:        model.FocusCharacter,
-			GenreTheme:   model.GenreClassics,
 			MinRating:    16,
 			MaxRating:    20,
 			OwnedOnly:    true,
@@ -198,13 +205,15 @@ func TestPhase3SmartShelfLegacy23TagBackwardsCompat(t *testing.T) {
 	}
 	var enc codec
 	s := &orig.shelf
+	legacyMood, legacyGenre := uint64(0x0800), uint64(0x0004)
+	legacyPace, legacyFocus := uint8(2), uint8(1)
 	enc.fields(&orig.user, &s.ID, &s.Name, &s.HasStatus, (*uint8)(&s.Status), &s.ShelfSlot,
-		(*uint8)(&s.Format), &s.YearFinished, (*uint64)(&s.Mood), (*uint8)(&s.Pace), (*uint8)(&s.Focus),
-		(*uint64)(&s.GenreTheme), (*uint8)(&s.MinRating), (*uint8)(&s.MaxRating), &s.OwnedOnly,
+		(*uint8)(&s.Format), &s.YearFinished, &legacyMood, &legacyPace, &legacyFocus,
+		&legacyGenre, (*uint8)(&s.MinRating), (*uint8)(&s.MaxRating), &s.OwnedOnly,
 		&s.MinPages, &s.MaxPages, &s.MinPubYear, &s.MaxPubYear, &s.Author, &s.Series, &s.Query, &s.Sort)
 	equal(t, enc.bad, false)
 
-	// Decode via codec.record: all 6 trailing fields must default to zero values.
+	// Decode via codec.record: retired tags 9..12 are skipped and trailing fields default to zero values.
 	var decoded smartShelfRecord
 	dec := codec{src: enc.dst, decoding: true}
 	dec.record(&decoded)
@@ -213,7 +222,7 @@ func TestPhase3SmartShelfLegacy23TagBackwardsCompat(t *testing.T) {
 	equal(t, decoded.shelf.FavoriteOnly, false)
 	equal(t, decoded.shelf.Contributor, "")
 	equal(t, decoded.shelf.DNFKind, model.DNFUnspecified)
-	equal(t, decoded.shelf.Abridged, model.AbridgedUnknown)
+	equal(t, decoded.shelf.AbridgedFilter, model.AbridgedFilterAny)
 	equal(t, decoded.shelf.HasNotes, false)
 	equal(t, decoded.shelf.HasQuote, false)
 
@@ -304,9 +313,15 @@ func TestPhase3SmartShelfCodecFailClosed(t *testing.T) {
 		{"invalid_favorite_only_bool", 24, []byte{2}},
 		{"contributor_129_bytes", 25, bytes.Repeat([]byte("a"), 129)},
 		{"invalid_dnf_kind", 26, encodeUvarintBytes(uint64(model.DNFSoft + 1))},
-		{"invalid_abridged", 27, encodeUvarintBytes(uint64(model.AbridgedYes + 1))},
 		{"invalid_has_notes_bool", 28, []byte{2}},
 		{"invalid_has_quote_bool", 29, []byte{2}},
+		{"invalid_genre_include_bit27", 30, encodeUvarintBytes(1 << 27)},
+		{"invalid_profile_include_bit12", 32, encodeUvarintBytes(1 << 12)},
+		{"invalid_profile_exclude_unknown_bit", 33, encodeUvarintBytes(uint64(model.ProfileFilterPaceUnknown))},
+		{"invalid_tone_include_bit5", 34, encodeUvarintBytes(0x20)},
+		{"invalid_taxonomy_flags_bit4", 36, encodeUvarintBytes(0x10)},
+		{"invalid_abridged_filter", 37, encodeUvarintBytes(uint64(model.AbridgedFilterUnknown + 1))},
+		{"language_33_bytes", 38, bytes.Repeat([]byte("e"), 33)},
 	}
 	for _, tc := range badCases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -202,20 +202,22 @@ func runParallelPartition(
 
 // Config configures an hb-seed build run.
 type Config struct {
-	AuthorsPath    string
-	WorksPath      string
-	EditionsPath   string
-	RatingsPath    string
-	ReadingLogPath string
-	CoversMetaPath string
-	OutArchive     string
-	OutL1Dir       string
-	L1MaxWorks     int
-	TempDir        string
-	Buckets        int
-	Workers        int
-	NoColdIndex    bool
-	Progress       int
+	AuthorsPath      string
+	WorksPath        string
+	EditionsPath     string
+	RatingsPath      string
+	ReadingLogPath   string
+	CoversMetaPath   string
+	OutArchive       string
+	OutL1Dir         string
+	GoldenPath       string
+	GoldenCoversRoot string
+	L1MaxWorks       int
+	TempDir          string
+	Buckets          int
+	Workers          int
+	NoColdIndex      bool
+	Progress         int
 
 	// Internal override for tests exercising multi-bucket joins with small IDs.
 	bucketWorkSpan uint64
@@ -307,16 +309,19 @@ type Manifest struct {
 	ParseStats ParseStats            `json:"parse_stats"`
 	Archive    *ArchiveManifestStats `json:"archive,omitempty"`
 	L1         *L1ManifestStats      `json:"l1,omitempty"`
+	Golden     *GoldenManifestStats  `json:"golden,omitempty"`
 }
 
 func main() {
 	var cfg Config
 	flag.StringVar(&cfg.AuthorsPath, "authors", "", "path to ol_dump_authors_latest.txt.gz (optional)")
-	flag.StringVar(&cfg.WorksPath, "works", "", "path to ol_dump_works_latest.txt.gz (required)")
-	flag.StringVar(&cfg.EditionsPath, "editions", "", "path to ol_dump_editions_latest.txt.gz (required)")
+	flag.StringVar(&cfg.WorksPath, "works", "", "path to ol_dump_works_latest.txt.gz (required in OL dump mode)")
+	flag.StringVar(&cfg.EditionsPath, "editions", "", "path to ol_dump_editions_latest.txt.gz (required in OL dump mode)")
 	flag.StringVar(&cfg.RatingsPath, "ratings", "", "path to ol_dump_ratings_latest.txt.gz (optional)")
 	flag.StringVar(&cfg.ReadingLogPath, "reading-log", "", "path to ol_dump_reading-log_latest.txt.gz (optional)")
 	flag.StringVar(&cfg.CoversMetaPath, "covers-meta", "", "path to Open Library covers metadata dump .txt or .txt.gz (optional)")
+	flag.StringVar(&cfg.GoldenPath, "golden", "", "path to golden_catalog_v1.jsonl (enables golden catalog import mode)")
+	flag.StringVar(&cfg.GoldenCoversRoot, "golden-covers-root", "", "base directory containing covers-l/ and covers-se-style-b/ for -golden mode")
 	flag.StringVar(&cfg.OutArchive, "out-archive", "", "output path for L2 ol-archive.bin")
 	flag.StringVar(&cfg.OutL1Dir, "out-l1", "", "output directory for L1 snapshot.bin + wal.log + seed-manifest.json")
 	flag.IntVar(&cfg.L1MaxWorks, "l1-max-works", 1_000_000, "maximum works to include in L1 RAM seed")
@@ -333,6 +338,20 @@ func main() {
 }
 
 func validateConfig(cfg *Config) error {
+	if cfg.GoldenPath != "" {
+		if cfg.OutL1Dir == "" {
+			return errors.New("-out-l1 is required when -golden is set")
+		}
+		if cfg.WorksPath != "" || cfg.EditionsPath != "" || cfg.AuthorsPath != "" ||
+			cfg.RatingsPath != "" || cfg.ReadingLogPath != "" || cfg.CoversMetaPath != "" ||
+			cfg.OutArchive != "" {
+			return errors.New("-golden cannot be combined with Open Library dump flags (-works, -editions, -authors, -ratings, -reading-log, -covers-meta, -out-archive)")
+		}
+		return nil
+	}
+	if cfg.GoldenCoversRoot != "" {
+		return errors.New("-golden-covers-root requires -golden")
+	}
 	if cfg.WorksPath == "" {
 		return errors.New("-works is required")
 	}
@@ -387,6 +406,9 @@ func run(cfg Config) (Manifest, error) {
 	start := time.Now().UTC()
 	if err := validateConfig(&cfg); err != nil {
 		return Manifest{}, err
+	}
+	if cfg.GoldenPath != "" {
+		return runGolden(cfg, start)
 	}
 
 	// Fail fast before expensive dump passes if L1 target is already populated.

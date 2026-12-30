@@ -1056,9 +1056,13 @@ func TestRenderFallbackSVGValidXML(t *testing.T) {
 
 func TestResolveCoverBoundedSiblingProbes(t *testing.T) {
 	t.Run("cap_404_siblings_no_own_cover_id", func(t *testing.T) {
-		var probes atomic.Int32
+		var appleProbes, probes atomic.Int32
 		client := &http.Client{
 			Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Host == "itunes.apple.com" {
+					appleProbes.Add(1)
+					return mockResp(http.StatusOK, "application/json", []byte(`{"resultCount":0,"results":[]}`)), nil
+				}
 				probes.Add(1)
 				return mockResp(http.StatusNotFound, "text/plain", nil), nil
 			}),
@@ -1087,6 +1091,9 @@ func TestResolveCoverBoundedSiblingProbes(t *testing.T) {
 		if res.Transient {
 			t.Fatalf("expected Transient=false for clean 404 sibling probes, got true")
 		}
+		if got := appleProbes.Load(); got > 1 {
+			t.Fatalf("appleProbes = %d, want <= 1", got)
+		}
 		if got := probes.Load(); got > maxSiblingCoverProbes {
 			t.Fatalf("remote sibling probes = %d, want <= %d", got, maxSiblingCoverProbes)
 		}
@@ -1099,9 +1106,13 @@ func TestResolveCoverBoundedSiblingProbes(t *testing.T) {
 	})
 
 	t.Run("cap_404_siblings_with_dead_own_cover_id", func(t *testing.T) {
-		var ownProbes, sibProbes atomic.Int32
+		var appleProbes, ownProbes, sibProbes atomic.Int32
 		client := &http.Client{
 			Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Host == "itunes.apple.com" {
+					appleProbes.Add(1)
+					return mockResp(http.StatusOK, "application/json", []byte(`{"resultCount":0,"results":[]}`)), nil
+				}
 				if r.URL.Path == "/b/id/49999-M.jpg" {
 					ownProbes.Add(1)
 				} else {
@@ -1127,6 +1138,9 @@ func TestResolveCoverBoundedSiblingProbes(t *testing.T) {
 		if res.ContentType != "image/svg+xml" {
 			t.Fatalf("ResolveCover = %+v, want fallback SVG", res)
 		}
+		if got := appleProbes.Load(); got > 1 {
+			t.Fatalf("appleProbes = %d, want <= 1", got)
+		}
 		if ownProbes.Load() != 1 {
 			t.Fatalf("ownProbes = %d, want 1", ownProbes.Load())
 		}
@@ -1140,9 +1154,13 @@ func TestResolveCoverBoundedSiblingProbes(t *testing.T) {
 		coverResolveTimeout = 250 * time.Millisecond
 		t.Cleanup(func() { coverResolveTimeout = origTimeout })
 
-		var probes atomic.Int32
+		var appleProbes, probes atomic.Int32
 		client := &http.Client{
 			Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Host == "itunes.apple.com" {
+					appleProbes.Add(1)
+					return mockResp(http.StatusOK, "application/json", []byte(`{"resultCount":0,"results":[]}`)), nil
+				}
 				probes.Add(1)
 				timer := time.NewTimer(2 * time.Second)
 				defer timer.Stop()
@@ -1177,6 +1195,9 @@ func TestResolveCoverBoundedSiblingProbes(t *testing.T) {
 		}
 		if !res.Transient {
 			t.Fatalf("expected Transient=true when ResolveCover hits overall deadline")
+		}
+		if got := appleProbes.Load(); got > 1 {
+			t.Fatalf("appleProbes = %d, want <= 1", got)
 		}
 		if got := probes.Load(); got > maxSiblingCoverProbes {
 			t.Fatalf("probes = %d, want <= %d", got, maxSiblingCoverProbes)
@@ -1371,5 +1392,72 @@ func TestRejectBlankCoverScan(t *testing.T) {
 	}))
 	if jpgFiles != 2 {
 		t.Fatalf("cached .jpg count in CoverDir = %d, want 2 (rejected blanks must not be cached)", jpgFiles)
+	}
+}
+
+func TestResolveCoverSiblingFirstZeroRemoteAndRefetchStillHitsRemote(t *testing.T) {
+	siblingPNG := encodeTestPNG(t, 200, 300)
+	remotePNG := encodeTestPNG(t, 240, 360)
+
+	var remoteCalls atomic.Int32
+	client := &http.Client{
+		Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
+			remoteCalls.Add(1)
+			if r.URL.Path == "/b/id/9002-M.jpg" {
+				return mockResp(http.StatusOK, "image/png", remotePNG), nil
+			}
+			return mockResp(http.StatusNotFound, "text/plain", nil), nil
+		}),
+	}
+	c, st, _, _, _ := setup(t, Options{
+		HTTPClient:       client,
+		RemoteRatePerSec: 1000,
+	})
+
+	work := checked(st.PutWork(model.Work{
+		Key:     "/works/OL20938W",
+		Title:   "The Mill on the Floss",
+		Authors: []string{"George Eliot"},
+	}))(t)
+
+	sibSHA, sibHex, sibPath := writeTestCoverFile(t, c.opts.CoverDir, siblingPNG)
+	c.rememberCoverFromProbe(sibSHA, c.coverGenSnapshot())
+	_ = checked(st.PutEdition(model.Edition{
+		WorkID:      work.ID,
+		Title:       "The Mill on the Floss",
+		CoverSHA256: sibSHA,
+	}))(t)
+
+	// Newly attached edition with ISBN + OL cover ID but zero CoverSHA256.
+	newEd := checked(st.PutEdition(model.Edition{
+		WorkID:             work.ID,
+		Title:              "The Mill on the Floss",
+		ISBN13:             "9780198707530",
+		OpenLibraryCoverID: 9002,
+	}))(t)
+
+	got := checked(c.ResolveCover(t.Context(), newEd.ID))(t)
+	if got.ContentType != "image/jpeg" || got.FilePath != sibPath || got.SHA256Hex != sibHex {
+		t.Fatalf("ResolveCover = %+v, want cached sibling (%s, %s)", got, sibHex, sibPath)
+	}
+	if calls := remoteCalls.Load(); calls != 0 {
+		t.Fatalf("ResolveCover made %d remote HTTP calls despite cached sibling, want 0", calls)
+	}
+	reloaded, _ := st.GetEdition(newEd.ID)
+	if reloaded.CoverSHA256 != ([32]byte{}) {
+		t.Fatalf("ResolveCover mutated edition CoverSHA256 = %x, want zero", reloaded.CoverSHA256)
+	}
+
+	// Explicit manual RefetchCover must still hit remote and update CoverSHA256.
+	refetchedHex := checked(c.RefetchCover(t.Context(), newEd))(t)
+	if calls := remoteCalls.Load(); calls == 0 {
+		t.Fatalf("RefetchCover made 0 remote HTTP calls, want > 0")
+	}
+	if refetchedHex == "" || refetchedHex == sibHex {
+		t.Fatalf("RefetchCover returned %q, want non-empty digest distinct from sibling %q", refetchedHex, sibHex)
+	}
+	reloaded, _ = st.GetEdition(newEd.ID)
+	if hex.EncodeToString(reloaded.CoverSHA256[:]) != refetchedHex {
+		t.Fatalf("RefetchCover persisted CoverSHA256 = %x, want %s", reloaded.CoverSHA256, refetchedHex)
 	}
 }

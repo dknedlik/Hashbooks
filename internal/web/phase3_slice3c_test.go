@@ -613,6 +613,123 @@ func TestShelfNewFiltersAndSorts(t *testing.T) {
 	}
 }
 
+func TestShelfAuthorSort(t *testing.T) {
+	env := newTestEnv(t, Options{InsecureHTTP: true})
+	user, err := env.svc.RegisterLocal(service.RegisterInput{
+		Handle:   "authorweb",
+		Email:    "authorweb@example.test",
+		Password: "correct-horse-battery",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	uid := user.ID
+	loginRec := env.postAnonForm(t, "/login", url.Values{
+		"identifier": {"authorweb"},
+		"password":   {"correct-horse-battery"},
+	})
+	sid := findCookie(loginRec, env.srv.sessionCookieName())
+	if sid == nil {
+		t.Fatal("missing session cookie")
+	}
+
+	w1, _ := env.st.PutWork(model.Work{Key: "wa-bronte-e", Title: "Wuthering Heights", Authors: []string{"Brontë, Emily"}})
+	w2, _ := env.st.PutWork(model.Work{Key: "wa-bronte-c", Title: "Jane Eyre", Authors: []string{"Brontë, Charlotte"}})
+	w3, _ := env.st.PutWork(model.Work{Key: "wa-dumas-z", Title: "The Three Musketeers", Authors: []string{"Alexandre Dumas, père"}})
+	w4, _ := env.st.PutWork(model.Work{Key: "wa-dumas-a", Title: "The Count of Monte Cristo", Authors: []string{"Dumas, Alexandre"}})
+	w5, _ := env.st.PutWork(model.Work{Key: "wa-anon", Title: "Beowulf"})
+	for _, wid := range []uint32{w5.ID, w3.ID, w1.ID, w4.ID, w2.ID} {
+		if _, err := env.svc.AddBook(uid, service.AddBookInput{WorkID: wid, Status: model.StatusTBR}); err != nil {
+			t.Fatalf("AddBook(%d): %v", wid, err)
+		}
+	}
+
+	sortCases := []struct {
+		sort  string
+		label string
+		order []string
+	}{
+		{
+			sort:  "author_asc",
+			label: "Author A–Z",
+			order: []string{"Jane Eyre", "Wuthering Heights", "The Count of Monte Cristo", "The Three Musketeers", "Beowulf"},
+		},
+		{
+			sort:  "author_desc",
+			label: "Author Z–A",
+			order: []string{"The Count of Monte Cristo", "The Three Musketeers", "Wuthering Heights", "Jane Eyre", "Beowulf"},
+		},
+	}
+
+	for _, tc := range sortCases {
+		path := "/shelf?sort=" + tc.sort
+		rec := env.get(path, sid)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d", path, rec.Code)
+		}
+		assertZeroJSAndCSP(t, path, rec, true)
+		body := rec.Body.String()
+		for _, opt := range []string{"sort=author_asc", "Author A–Z", "sort=author_desc", "Author Z–A"} {
+			if !strings.Contains(body, opt) {
+				t.Fatalf("%s: sort menu missing %q", path, opt)
+			}
+		}
+		if !strings.Contains(body, tc.label) {
+			t.Fatalf("%s: missing active sort label %q", path, tc.label)
+		}
+		prev := -1
+		for _, title := range tc.order {
+			idx := strings.Index(body, `<div class="book-card-title">`+title+`</div>`)
+			if idx < 0 {
+				t.Fatalf("%s: missing card %q", path, title)
+			}
+			if idx <= prev {
+				t.Fatalf("%s: wrong order at %q (idx=%d <= prev=%d)", path, title, idx, prev)
+			}
+			prev = idx
+		}
+	}
+
+	// Verify Trash view also renders author_asc / author_desc sort options.
+	trashRec := env.get("/shelf?show=removed&sort=author_asc", sid)
+	if trashRec.Code != http.StatusOK {
+		t.Fatalf("GET /shelf?show=removed&sort=author_asc = %d", trashRec.Code)
+	}
+	assertZeroJSAndCSP(t, "/shelf?show=removed&sort=author_asc", trashRec, true)
+	if !strings.Contains(trashRec.Body.String(), "Author A–Z") || !strings.Contains(trashRec.Body.String(), "Author Z–A") {
+		t.Fatalf("trash sort menu missing Author A–Z / Author Z–A options")
+	}
+
+	// Save smart shelf with sort=author_asc from a filtered /shelf view and verify round-trip.
+	filteredRec := env.get("/shelf?status=tbr&sort=author_asc", sid)
+	if filteredRec.Code != http.StatusOK {
+		t.Fatalf("GET /shelf?status=tbr&sort=author_asc = %d", filteredRec.Code)
+	}
+	filteredBody := filteredRec.Body.String()
+	if !strings.Contains(filteredBody, `name="sort" value="author_asc"`) {
+		t.Fatalf("missing hidden sort=author_asc input on smart-save form")
+	}
+	saveCSRF := extractCSRFForAction(t, filteredBody, "/shelf/smart")
+	createRec := env.postForm("/shelf/smart", url.Values{
+		"csrf":   {saveCSRF},
+		"name":   {"Author Sorted"},
+		"status": {"tbr"},
+		"sort":   {"author_asc"},
+	}, sid)
+	if createRec.Code != http.StatusSeeOther || !strings.HasPrefix(createRec.Header().Get("Location"), "/shelf?smart=") {
+		t.Fatalf("create smart shelf with author_asc = %d %q", createRec.Code, createRec.Header().Get("Location"))
+	}
+	shelves, err := env.svc.ListSmartShelves(uid)
+	if err != nil || len(shelves) != 1 || shelves[0].Sort != "author_asc" {
+		t.Fatalf("ListSmartShelves = %+v, err=%v", shelves, err)
+	}
+	viewRec := env.get(createRec.Header().Get("Location"), sid)
+	if viewRec.Code != http.StatusOK {
+		t.Fatalf("GET %s = %d", createRec.Header().Get("Location"), viewRec.Code)
+	}
+	assertZeroJSAndCSP(t, createRec.Header().Get("Location"), viewRec, true)
+}
+
 func TestSmartShelfSavesAndLoadsNewFields(t *testing.T) {
 	env, sid, uid, _, _ := setupSlice3CUserAndBooks(t)
 
@@ -675,7 +792,7 @@ func TestSmartShelfSavesAndLoadsNewFields(t *testing.T) {
 	}
 	sh := shelves[0]
 	if !sh.FavoriteOnly || sh.Contributor != "Moira Vance" || sh.DNFKind != model.DNFHard ||
-		sh.Abridged != model.AbridgedUnabridged || !sh.HasNotes || !sh.HasQuote || sh.Sort != "title_desc" {
+		sh.AbridgedFilter != model.AbridgedFilterUnabridged || !sh.HasNotes || !sh.HasQuote || sh.Sort != "title_desc" {
 		t.Fatalf("smart shelf fields not preserved: %+v", sh)
 	}
 
