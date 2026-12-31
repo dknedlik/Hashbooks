@@ -947,7 +947,7 @@ func (s *Server) handleListBooks(_ context.Context, user model.User, raw json.Ra
 		item := map[string]any{
 			"work_id": b.Work.ID, "work_key": b.Work.Key, "title": b.Work.Title, "authors": orEmpty(b.Work.Authors),
 			"year": b.Work.Year, "median_pages": b.Work.MedianPages, "edition_id": b.Edition.ID,
-			"edition_title": b.Edition.Title, "format": formatNames[b.Edition.Format],
+			"edition_title": b.Edition.Title, "format": formatNames[b.Format],
 			"abridged": b.Edition.Abridged.String(), "language": b.Edition.Language,
 			"page_count": b.Edition.PageCount, "audio_seconds": b.Edition.AudioSeconds,
 			"status": statusNames[b.UserBook.Status],

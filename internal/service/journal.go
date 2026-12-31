@@ -167,9 +167,9 @@ func (s *Service) GetJournal(userID uint32, year, month int) (JournalView, error
 	}
 
 	if year == 0 {
-		return s.buildJournalIndex(books, availableYears, pausedCount, favoriteCount), nil
+		return s.buildJournalIndex(userID, books, availableYears, pausedCount, favoriteCount), nil
 	}
-	return s.buildJournalPeriod(books, availableYears, pausedCount, favoriteCount, u.YearlyGoals, year, month), nil
+	return s.buildJournalPeriod(userID, books, availableYears, pausedCount, favoriteCount, u.YearlyGoals, year, month), nil
 }
 
 func sortModelLogs(logs []model.ProgressLog) {
@@ -181,7 +181,7 @@ func sortModelLogs(logs []model.ProgressLog) {
 	})
 }
 
-func (s *Service) buildJournalIndex(books []journalBookSnap, availableYears []int, pausedCount, favoriteCount uint32) JournalView {
+func (s *Service) buildJournalIndex(userID uint32, books []journalBookSnap, availableYears []int, pausedCount, favoriteCount uint32) JournalView {
 	type yearAcc struct {
 		activity  readingActivity
 		dnf       uint32
@@ -207,16 +207,16 @@ func (s *Service) buildJournalIndex(books []journalBookSnap, availableYears []in
 	var unclassifiedCount uint32
 	s.st.ViewCatalog(func(cv store.CatalogView) {
 		for _, entry := range books {
-			work, _ := cv.GetWork(entry.book.WorkID)
+			work, _ := cv.GetWorkForUser(entry.book.WorkID, userID)
 			if isWorkUnclassified(work.ReadingProfile, work.ToneMask, work.GenreThemes) {
 				unclassifiedCount++
 			}
-			defaultEd, _ := cv.GetEdition(entry.book.EditionID)
+			defaultEd, _ := cv.EffectiveEditionForUser(entry.book.WorkID, entry.book.EditionID, userID)
 			for i := range entry.reads {
 				rs := &entry.reads[i]
 				ed := defaultEd
 				if rs.read.EditionID != 0 {
-					ed, _ = cv.GetEdition(rs.read.EditionID)
+					ed, _ = cv.EffectiveEditionForUser(entry.book.WorkID, rs.read.EditionID, userID)
 				}
 				pages, seconds := readingSize(work, ed)
 				sortModelLogs(rs.logs)
@@ -299,7 +299,7 @@ func (s *Service) buildJournalIndex(books []journalBookSnap, availableYears []in
 	}
 }
 
-func (s *Service) buildJournalPeriod(books []journalBookSnap, availableYears []int, pausedCount, favoriteCount uint32, goals []model.YearlyGoal, year, month int) JournalView {
+func (s *Service) buildJournalPeriod(userID uint32, books []journalBookSnap, availableYears []int, pausedCount, favoriteCount uint32, goals []model.YearlyGoal, year, month int) JournalView {
 	var start, end time.Time
 	if month == 0 {
 		start = time.Date(year, time.January, 1, 0, 0, 0, 0, time.UTC)
@@ -337,17 +337,20 @@ func (s *Service) buildJournalPeriod(books []journalBookSnap, availableYears []i
 
 	s.st.ViewCatalog(func(cv store.CatalogView) {
 		for _, entry := range books {
-			work, _ := cv.GetWork(entry.book.WorkID)
+			work, _ := cv.GetWorkForUser(entry.book.WorkID, userID)
 			if isWorkUnclassified(work.ReadingProfile, work.ToneMask, work.GenreThemes) {
 				out.UnclassifiedCount++
 			}
-			defaultEd, _ := cv.GetEdition(entry.book.EditionID)
+			defaultEd, _ := cv.EffectiveEditionForUser(entry.book.WorkID, entry.book.EditionID, userID)
 			for i := range entry.reads {
 				rs := &entry.reads[i]
 				ed := defaultEd
+				var rtEdFormat model.Format
 				if rs.read.EditionID != 0 {
-					ed, _ = cv.GetEdition(rs.read.EditionID)
+					ed, _ = cv.EffectiveEditionForUser(entry.book.WorkID, rs.read.EditionID, userID)
+					rtEdFormat = ed.Format
 				}
+				readFormat := EffectiveReadFormat(entry.book, defaultEd.Format, rs.read, rtEdFormat)
 				pages, seconds := readingSize(work, ed)
 				sortModelLogs(rs.logs)
 				var prevPages, prevSeconds float64
@@ -399,12 +402,12 @@ func (s *Service) buildJournalPeriod(books []journalBookSnap, availableYears []i
 					WorkID:             entry.book.WorkID,
 					EditionID:          firstID(rs.read.EditionID, entry.book.EditionID),
 					ReadThroughID:      rs.read.ID,
-					Title:              displayTitleFromCatalog(cv, work, ed),
+					Title:              displayTitleFromCatalogForUser(cv, userID, work, ed),
 					Authors:            slices.Clone(work.Authors),
 					WorkYear:           work.Year,
-					CoverSHA256:        effectiveCoverSHA(cv, work.ID, ed),
+					CoverSHA256:        effectiveCoverSHAForUser(cv, userID, work.ID, ed),
 					OpenLibraryCoverID: ed.OpenLibraryCoverID,
-					Format:             ed.Format,
+					Format:             readFormat,
 					Rating:             entry.book.Rating,
 					Pages:              uint64(pages),
 					AudioMinutes:       whole(float64(seconds) / 60),

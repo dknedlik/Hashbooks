@@ -126,6 +126,19 @@ func importJobStatusName(st model.ImportJobStatus) string {
 	}
 }
 
+// exportReadEditionAndFormat resolves the edition and effective format for one
+// exported ReadThrough consistently across ExportJSON and ExportReadsCSV.
+// When r.EditionID == 0 (unresolved historical read), it never substitutes the
+// current book's concrete edition for either format or progress calculation,
+// while still honoring explicit ReadThrough / UserBook FormatOverrides.
+func (s *Service) exportReadEditionAndFormat(userID uint32, b BookSummary, r model.ReadThrough) (model.Edition, model.Format) {
+	if r.EditionID == 0 {
+		return model.Edition{}, EffectiveReadFormat(b.UserBook, model.FormatUnknown, r, model.FormatUnknown)
+	}
+	ed, _ := s.effectiveEditionForUser(b.Work.ID, r.EditionID, userID)
+	return ed, EffectiveReadFormat(b.UserBook, b.Edition.Format, r, ed.Format)
+}
+
 func (s *Service) ExportJSON(userID uint32, w io.Writer) error {
 	return s.ExportJSONWithOptions(userID, w, ExportJSONOptions{})
 }
@@ -267,14 +280,15 @@ func (s *Service) ExportJSONWithOptions(userID uint32, w io.Writer, opts ExportJ
 				}
 			}
 			b := s.summary(bookEntry.book)
-			meta, _ := s.st.GetWorkMeta(b.Work.ID)
+			meta, _ := s.st.GetWorkMetaForUser(b.Work.ID, userID)
 			book := struct {
-				Work     model.Work         `json:"work"`
-				WorkMeta model.WorkMeta     `json:"work_meta"`
-				Edition  model.Edition      `json:"edition"`
-				UserBook model.UserBook     `json:"user_book"`
-				Text     model.UserBookText `json:"text"`
-			}{b.Work, meta, b.Edition, b.UserBook, bookEntry.text}
+				Work            model.Work         `json:"work"`
+				WorkMeta        model.WorkMeta     `json:"work_meta"`
+				Edition         model.Edition      `json:"edition"`
+				UserBook        model.UserBook     `json:"user_book"`
+				EffectiveFormat model.Format       `json:"effective_format"`
+				Text            model.UserBookText `json:"text"`
+			}{b.Work, meta, b.Edition, b.UserBook, b.Format, bookEntry.text}
 			if err := encodeObjectStart(w, book, `,"read_throughs":[`); err != nil {
 				return err
 			}
@@ -284,13 +298,14 @@ func (s *Service) ExportJSONWithOptions(userID uint32, w io.Writer, opts ExportJ
 						return err
 					}
 				}
-				edition, _ := s.st.GetEdition(r.EditionID)
+				edition, effReadFormat := s.exportReadEditionAndFormat(userID, b, r.ReadThrough)
 				read := struct {
 					model.ReadThrough
-					Edition    model.Edition `json:"edition"`
-					DNFReason  string        `json:"dnf_reason"`
-					Translator string        `json:"translator,omitempty"`
-				}{r.ReadThrough, edition, r.DNFReason, r.Translator}
+					Edition         model.Edition `json:"edition"`
+					EffectiveFormat model.Format  `json:"effective_format"`
+					DNFReason       string        `json:"dnf_reason"`
+					Translator      string        `json:"translator,omitempty"`
+				}{r.ReadThrough, edition, effReadFormat, r.DNFReason, r.Translator}
 				if err := encodeObjectStart(w, read, `,"progress_logs":[`); err != nil {
 					return err
 				}
@@ -395,7 +410,7 @@ func (s *Service) ExportCSV(userID uint32, w io.Writer) error {
 			}
 			record := []string{
 				b.Work.Title, strings.Join(b.Work.Authors, ", "), b.Edition.ISBN13, b.Edition.ISBN10, b.Edition.ASIN,
-				[...]string{"unknown", "print", "ebook", "audiobook", "hardcover", "paperback"}[b.Edition.Format],
+				[...]string{"unknown", "print", "ebook", "audiobook", "hardcover", "paperback"}[b.Format],
 				[...]string{"tbr", "reading", "finished", "dnf", "paused"}[b.UserBook.Status],
 				rating, strconv.Itoa(readCount), strings.Join(dates, "; "), strings.Join(names, "; "),
 				entry.text.ReviewText, entry.text.PrivateNotes, entry.text.ContentWarningNote,
@@ -517,11 +532,10 @@ func (s *Service) ExportReadsCSV(userID uint32, w io.Writer) error {
 			b := s.summary(entry.book)
 			authors := strings.Join(b.Work.Authors, ", ")
 			for _, r := range entry.reads {
-				var ed model.Edition
+				ed, readFormat := s.exportReadEditionAndFormat(userID, b, r.ReadThrough)
 				edIDStr := ""
 				if r.EditionID != 0 {
 					edIDStr = strconv.FormatUint(uint64(r.EditionID), 10)
-					ed, _ = s.st.GetEdition(r.EditionID)
 				}
 				dnfKind := ""
 				dnfPercent := ""
@@ -547,7 +561,7 @@ func (s *Service) ExportReadsCSV(userID uint32, w io.Writer) error {
 					authors,
 					edIDStr,
 					ed.ISBN13,
-					formatNames[ed.Format],
+					formatNames[readFormat],
 					ed.Abridged.String(),
 					strconv.FormatUint(uint64(r.ID), 10),
 					outcomeNames[r.Outcome],

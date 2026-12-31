@@ -284,6 +284,12 @@ func (s *Service) ResolveShareLink(rawToken string) (ShareTarget, bool) {
 // BuildShareProjection builds an allowlisted public projection for t, capturing
 // libraryVersion and all user-library data in a single ViewLibrary call before
 // reading catalog metadata in ViewCatalog.
+//
+// Security invariant: public/anonymous share projections MUST remain strictly
+// global-only (OwnerUserID == 0). Private user-local works are excluded from
+// totals, book lists, ratings, centuries, and card covers; books/reads on a
+// global work referencing a private user-local edition fall back to the work's
+// global ReferenceEdition and never expose private edition IDs or covers.
 func (s *Service) BuildShareProjection(t ShareTarget) (ShareProjection, uint64, error) {
 	if t.UserID == 0 {
 		return ShareProjection{}, 0, ErrInvalid
@@ -307,6 +313,24 @@ func (s *Service) BuildShareProjection(t ShareTarget) (ShareProjection, uint64, 
 	default:
 		return ShareProjection{}, 0, ErrInvalid
 	}
+}
+
+// globalShareEdition resolves editionID strictly against global L1 catalog
+// records (OwnerUserID == 0). If editionID is 0 or points to a user-local
+// private edition, it falls back to the work's global ReferenceEdition (never
+// leaking private editions or pending covers into public share pages/cards).
+func globalShareEdition(cv store.CatalogView, workID, editionID uint32) model.Edition {
+	if editionID != 0 {
+		if ed, ok := cv.GetEdition(editionID); ok {
+			return ed
+		}
+	}
+	if refID := cv.ReferenceEditionID(workID); refID != 0 {
+		if refEd, ok := cv.GetEdition(refID); ok {
+			return refEd
+		}
+	}
+	return model.Edition{}
 }
 
 func (s *Service) buildWrapShareProjection(userID uint32, link ShareLinkView, ownerHandle string) (ShareProjection, uint64, error) {
@@ -365,16 +389,27 @@ func (s *Service) buildWrapShareProjection(userID uint32, link ShareLinkView, ow
 	var ratedCount uint32
 
 	// Strict lock discipline: ViewLibrary has already exited before ViewCatalog.
+	// Public share invariant: read strictly global L1 works/editions (OwnerUserID == 0).
 	s.st.ViewCatalog(func(cv store.CatalogView) {
 		for _, entry := range books {
-			work, _ := cv.GetWork(entry.book.WorkID)
-			defaultEd, _ := cv.GetEdition(entry.book.EditionID)
+			work, ok := cv.GetWork(entry.book.WorkID)
+			if !ok {
+				continue
+			}
+			defaultEd := globalShareEdition(cv, work.ID, entry.book.EditionID)
+			ubGlobal := entry.book
+			ubGlobal.EditionID = defaultEd.ID
 			for i := range entry.reads {
 				rs := &entry.reads[i]
 				ed := defaultEd
+				var rtEdFormat model.Format
 				if rs.read.EditionID != 0 {
-					ed, _ = cv.GetEdition(rs.read.EditionID)
+					ed = globalShareEdition(cv, work.ID, rs.read.EditionID)
+					rtEdFormat = ed.Format
 				}
+				rtGlobal := rs.read
+				rtGlobal.EditionID = ed.ID
+				readFormat := EffectiveReadFormat(ubGlobal, defaultEd.Format, rtGlobal, rtEdFormat)
 				pages, seconds := readingSize(work, ed)
 				sortModelLogs(rs.logs)
 				var prevPages, prevSeconds float64
@@ -409,14 +444,14 @@ func (s *Service) buildWrapShareProjection(userID uint32, link ShareLinkView, ow
 				}
 				primaryCover, fallbackCover := shareCoverPair(cv, work.ID, ed)
 				sb := ShareBook{
-					WorkID:              entry.book.WorkID,
-					EditionID:           firstID(rs.read.EditionID, entry.book.EditionID),
+					WorkID:              work.ID,
+					EditionID:           ed.ID,
 					Title:               displayTitleFromCatalog(cv, work, ed),
 					Authors:             slices.Clone(work.Authors),
 					WorkYear:            work.Year,
 					CoverSHA256:         primaryCover,
 					FallbackCoverSHA256: fallbackCover,
-					Format:              ed.Format,
+					Format:              readFormat,
 					Rating:              entry.book.Rating,
 					Pages:               uint64(pages),
 					AudioMinutes:        whole(float64(seconds) / 60),
@@ -591,27 +626,37 @@ func (s *Service) buildFavoritesShareProjection(userID uint32, link ShareLinkVie
 		return cmp.Compare(a.WorkID, b.WorkID)
 	})
 
-	totalBooks := len(favBooks)
-	htmlCount := min(MaxShareFavoriteBooks, totalBooks)
-	selected := favBooks[:htmlCount]
-	htmlBooks := make([]ShareBook, 0, htmlCount)
+	var totalBooks int
+	htmlBooks := make([]ShareBook, 0, min(MaxShareFavoriteBooks, len(favBooks)))
 
 	// Strict lock discipline: ViewLibrary has already exited before ViewCatalog.
+	// Public share invariant: exclude private user-local works and never expose
+	// private editions (fall back to global ReferenceEdition).
 	s.st.ViewCatalog(func(cv store.CatalogView) {
-		for _, b := range selected {
-			work, _ := cv.GetWork(b.WorkID)
-			ed, _ := cv.GetEdition(b.EditionID)
+		for _, b := range favBooks {
+			if !cv.WorkVisibleTo(b.WorkID, 0) {
+				continue
+			}
+			totalBooks++
+			if len(htmlBooks) >= MaxShareFavoriteBooks {
+				continue
+			}
+			work, ok := cv.GetWork(b.WorkID)
+			if !ok {
+				continue
+			}
+			ed := globalShareEdition(cv, work.ID, b.EditionID)
 			pages, seconds := readingSize(work, ed)
 			primaryCover, fallbackCover := shareCoverPair(cv, work.ID, ed)
 			htmlBooks = append(htmlBooks, ShareBook{
-				WorkID:              b.WorkID,
-				EditionID:           b.EditionID,
+				WorkID:              work.ID,
+				EditionID:           ed.ID,
 				Title:               displayTitleFromCatalog(cv, work, ed),
 				Authors:             slices.Clone(work.Authors),
 				WorkYear:            work.Year,
 				CoverSHA256:         primaryCover,
 				FallbackCoverSHA256: fallbackCover,
-				Format:              ed.Format,
+				Format:              EffectiveBookFormat(b, ed.Format),
 				Rating:              b.Rating,
 				Pages:               uint64(pages),
 				AudioMinutes:        whole(float64(seconds) / 60),

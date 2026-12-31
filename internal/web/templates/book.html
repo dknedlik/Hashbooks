@@ -440,7 +440,7 @@
               {{if .Rating}}<span class="badge badge-star">&#9733; {{ratingStr .Rating}}</span>{{end}}
               {{if dnfKindLabel .DNFKind}}<span class="badge badge-dnf">{{dnfKindLabel .DNFKind}}</span>{{end}}
               {{if .DNFPercent}}<span class="badge badge-dnf">{{.DNFPercent}}%</span>{{end}}
-              {{if .Edition.Format}}<span class="tag">{{formatName .Edition.Format}}</span>{{end}}
+              {{if .Format}}<span class="tag">{{formatName .Format}}</span>{{end}}
             </div>
             {{if .Reflection}}<p class="small">{{.Reflection}}</p>{{end}}
             {{if .Translator}}<p class="small muted">Translation: {{.Translator}}</p>{{end}}

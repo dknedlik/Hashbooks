@@ -133,6 +133,11 @@ func (v LibraryView) GetBookByID(userBookID uint32) (model.UserBook, bool) {
 	return v.lib.books[i], found
 }
 
+func (v LibraryView) GetReadThrough(readThroughID uint32) (model.ReadThrough, bool) {
+	i, found := v.lib.readIndex(readThroughID)
+	return v.lib.reads[i], found
+}
+
 func (v LibraryView) BookText(userBookID uint32) (model.UserBookText, bool) {
 	t, ok := v.lib.bookText[userBookID]
 	return t, ok

@@ -172,8 +172,10 @@ func refListBooks(t *testing.T, st *store.Store, userID uint32, f service.BooksF
 			UserBook:         b,
 			EffectiveProfile: model.EffectiveProfile(work.ReadingProfile, b),
 			EffectiveTone:    model.EffectiveTone(work.ToneMask, b),
+			Format:           service.EffectiveBookFormat(b, edition.Format),
+			FormatOverride:   b.FormatOverride,
 		}
-		if (f.Format != 0 && row.Edition.Format != f.Format) ||
+		if (f.Format != 0 && row.Format != f.Format) ||
 			(f.AbridgedFilter != model.AbridgedFilterAny && !f.AbridgedFilter.Matches(row.Edition.Abridged)) ||
 			(strings.TrimSpace(f.Language) != "" && (row.Edition.ID == 0 || !strings.EqualFold(row.Edition.Language, strings.TrimSpace(f.Language)))) ||
 			(f.MinAudioSeconds > 0 && row.Edition.AudioSeconds < f.MinAudioSeconds) ||

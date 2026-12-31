@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"encoding/binary"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -63,10 +64,16 @@ func (s *Store) ViewCatalog(fn func(CatalogView)) {
 
 // WorkNumeric returns the numeric fields of global L1 work id with zero heap allocations.
 func (cv CatalogView) WorkNumeric(id uint32) (WorkNumericInfo, bool) {
-	if !cv.WorkVisibleTo(id, 0) {
+	return cv.WorkNumericForUser(id, 0)
+}
+
+// WorkNumericForUser returns the numeric fields of workID if visible to viewerID
+// (viewerID == 0 sees global L1 only). Zero heap allocations.
+func (cv CatalogView) WorkNumericForUser(workID, viewerID uint32) (WorkNumericInfo, bool) {
+	if !cv.WorkVisibleTo(workID, viewerID) {
 		return WorkNumericInfo{}, false
 	}
-	slot := cv.s.works[id]
+	slot := cv.s.works[workID]
 	return WorkNumericInfo{
 		GenreThemes:    slot.genreThemes,
 		MedianPages:    slot.medianPages,
@@ -79,10 +86,16 @@ func (cv CatalogView) WorkNumeric(id uint32) (WorkNumericInfo, bool) {
 
 // EditionNumeric returns the numeric fields of global L1 edition id with zero heap allocations.
 func (cv CatalogView) EditionNumeric(id uint32) (EditionNumericInfo, bool) {
-	if !cv.EditionVisibleTo(id, 0) {
+	return cv.EditionNumericForUser(id, 0)
+}
+
+// EditionNumericForUser returns the numeric fields of editionID if visible to
+// viewerID (viewerID == 0 sees global L1 only). Zero heap allocations.
+func (cv CatalogView) EditionNumericForUser(editionID, viewerID uint32) (EditionNumericInfo, bool) {
+	if !cv.EditionVisibleTo(editionID, viewerID) {
 		return EditionNumericInfo{}, false
 	}
-	e := cv.s.editions[id]
+	e := cv.s.editions[editionID]
 	return EditionNumericInfo{
 		Format:       e.format,
 		Abridged:     e.abridged,
@@ -90,6 +103,52 @@ func (cv CatalogView) EditionNumeric(id uint32) (EditionNumericInfo, bool) {
 		AudioSeconds: e.audioSeconds,
 		PublishYear:  e.publishYear,
 	}, true
+}
+
+// WorkTitleBytesForUser returns the borrowed arena slice for workID's Title if
+// visible to viewerID (viewerID == 0 sees global L1 only).
+// Valid ONLY for the duration of the ViewCatalog callback; callers must never
+// retain or mutate the returned slice.
+func (cv CatalogView) WorkTitleBytesForUser(workID, viewerID uint32) []byte {
+	if !cv.WorkVisibleTo(workID, viewerID) {
+		return nil
+	}
+	b := cv.s.workTitleBytes(workID)
+	return b[:len(b):len(b)]
+}
+
+// WorkKeyForUser returns workID's canonical Key if visible to viewerID
+// (viewerID == 0 sees global L1 only).
+func (cv CatalogView) WorkKeyForUser(workID, viewerID uint32) (string, bool) {
+	if !cv.WorkVisibleTo(workID, viewerID) {
+		return "", false
+	}
+	return string(cv.s.workKeyBytes(workID)), true
+}
+
+// WorkAuthorsForUser returns a cloned slice of authors for workID if visible
+// to viewerID (viewerID == 0 sees global L1 only), handling both global
+// interned authors and user-local privateWorkAuthors.
+func (cv CatalogView) WorkAuthorsForUser(workID, viewerID uint32) []string {
+	if !cv.WorkVisibleTo(workID, viewerID) {
+		return nil
+	}
+	slot := cv.s.works[workID]
+	if !slot.hasAuthors() {
+		return nil
+	}
+	if cv.s.workOwners[workID] != 0 {
+		if priv := cv.s.privateWorkAuthors[workID]; len(priv) > 0 {
+			return slices.Clone(priv)
+		}
+		return []string{}
+	}
+	ids := cv.s.authorIDs(slot)
+	out := make([]string, len(ids))
+	for i, aid := range ids {
+		out[i] = string(cv.s.workAuthorBytes(aid))
+	}
+	return out
 }
 
 // WorkVisibleTo reports whether workID exists, is not scrubbed, and is visible
@@ -376,7 +435,14 @@ func (cv CatalogView) KeyOverrideCount() int {
 // EditionLanguageEqualsFold reports whether global L1 editionID's Language matches lang
 // under strings.EqualFold. Zero heap allocations.
 func (cv CatalogView) EditionLanguageEqualsFold(editionID uint32, lang string) bool {
-	if !cv.EditionVisibleTo(editionID, 0) {
+	return cv.EditionLanguageEqualsFoldForUser(editionID, 0, lang)
+}
+
+// EditionLanguageEqualsFoldForUser reports whether editionID's Language matches
+// lang under strings.EqualFold if visible to viewerID (viewerID == 0 sees global L1 only).
+// Zero heap allocations.
+func (cv CatalogView) EditionLanguageEqualsFoldForUser(editionID, viewerID uint32, lang string) bool {
+	if !cv.EditionVisibleTo(editionID, viewerID) {
 		return false
 	}
 	return equalFoldBytesToString(cv.s.editionBytes(editionID, edLanguage), lang)
@@ -386,7 +452,15 @@ func (cv CatalogView) EditionLanguageEqualsFold(editionID uint32, lang string) b
 // Valid ONLY for the duration of the ViewCatalog callback; callers must never
 // retain or mutate the returned slice.
 func (cv CatalogView) EditionLanguageBytes(editionID uint32) []byte {
-	if !cv.EditionVisibleTo(editionID, 0) {
+	return cv.EditionLanguageBytesForUser(editionID, 0)
+}
+
+// EditionLanguageBytesForUser returns the borrowed arena slice for editionID's
+// Language if visible to viewerID (viewerID == 0 sees global L1 only).
+// Valid ONLY for the duration of the ViewCatalog callback; callers must never
+// retain or mutate the returned slice.
+func (cv CatalogView) EditionLanguageBytesForUser(editionID, viewerID uint32) []byte {
+	if !cv.EditionVisibleTo(editionID, viewerID) {
 		return nil
 	}
 	b := cv.s.editionBytes(editionID, edLanguage)
@@ -396,7 +470,13 @@ func (cv CatalogView) EditionLanguageBytes(editionID uint32) []byte {
 // WorkMetaSeries returns SeriesName and SeriesPosition for global L1 work id without
 // cloning Subjects, Themes, or ContentWarnings (zero heap allocations).
 func (cv CatalogView) WorkMetaSeries(id uint32) (seriesName, seriesPos string, ok bool) {
-	if !cv.WorkVisibleTo(id, 0) {
+	return cv.WorkMetaSeriesForUser(id, 0)
+}
+
+// WorkMetaSeriesForUser returns SeriesName and SeriesPosition for work id if
+// visible to viewerID (viewerID == 0 sees global L1 only). Zero heap allocations.
+func (cv CatalogView) WorkMetaSeriesForUser(id, viewerID uint32) (seriesName, seriesPos string, ok bool) {
+	if !cv.WorkVisibleTo(id, viewerID) {
 		return "", "", false
 	}
 	meta, ok := cv.s.workMeta[id]
@@ -409,7 +489,14 @@ func (cv CatalogView) WorkMetaSeries(id uint32) (seriesName, seriesPos string, o
 // WorkTitleContainsFold reports whether strings.Contains(strings.ToLower(work.Title), lowerNeedle)
 // is true for global L1 work id, without allocating when both title and needle are pure ASCII.
 func (cv CatalogView) WorkTitleContainsFold(id uint32, lowerNeedle string) bool {
-	if !cv.WorkVisibleTo(id, 0) {
+	return cv.WorkTitleContainsFoldForUser(id, 0, lowerNeedle)
+}
+
+// WorkTitleContainsFoldForUser reports whether strings.Contains(strings.ToLower(work.Title), lowerNeedle)
+// is true for work id visible to viewerID (viewerID == 0 sees global L1 only),
+// without allocating when both title and needle are pure ASCII.
+func (cv CatalogView) WorkTitleContainsFoldForUser(id, viewerID uint32, lowerNeedle string) bool {
+	if !cv.WorkVisibleTo(id, viewerID) {
 		return false
 	}
 	return containsFoldBytes(cv.s.workTitleBytes(id), lowerNeedle)
@@ -419,10 +506,27 @@ func (cv CatalogView) WorkTitleContainsFold(id uint32, lowerNeedle string) bool 
 // strings.Contains(strings.ToLower(author), lowerNeedle), without allocating
 // when author bytes and needle are pure ASCII.
 func (cv CatalogView) WorkAnyAuthorContainsFold(id uint32, lowerNeedle string) bool {
-	if !cv.WorkVisibleTo(id, 0) {
+	return cv.WorkAnyAuthorContainsFoldForUser(id, 0, lowerNeedle)
+}
+
+// WorkAnyAuthorContainsFoldForUser reports whether any author of workID
+// (global interned authors or user-local privateWorkAuthors) visible to
+// viewerID satisfies strings.Contains(strings.ToLower(author), lowerNeedle).
+// Callers must pass an already-lowercased lowerNeedle to avoid redundant
+// per-row Unicode lowercasing in hot loops.
+func (cv CatalogView) WorkAnyAuthorContainsFoldForUser(workID, viewerID uint32, lowerNeedle string) bool {
+	if !cv.WorkVisibleTo(workID, viewerID) {
 		return false
 	}
-	for _, aid := range cv.s.authorIDs(cv.s.works[id]) {
+	if cv.s.workOwners[workID] != 0 {
+		for _, name := range cv.s.privateWorkAuthors[workID] {
+			if containsFoldString(name, lowerNeedle) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, aid := range cv.s.authorIDs(cv.s.works[workID]) {
 		if containsFoldBytes(cv.s.workAuthorBytes(aid), lowerNeedle) {
 			return true
 		}
@@ -430,10 +534,34 @@ func (cv CatalogView) WorkAnyAuthorContainsFold(id uint32, lowerNeedle string) b
 	return false
 }
 
+func lowercaseASCIIFast(q string) string {
+	for i := 0; i < len(q); i++ {
+		c := q[i]
+		if c >= utf8.RuneSelf || (c >= 'A' && c <= 'Z') {
+			return strings.ToLower(q)
+		}
+	}
+	return q
+}
+
+// WorkHasAuthorForUser reports whether any author of workID (global interned
+// authors or user-local privateWorkAuthors) visible to viewerID contains query
+// case-insensitively. Zero heap allocations when query is already lowercase
+// pure ASCII and author bytes are pure ASCII (<= 256 bytes for private authors).
+func (cv CatalogView) WorkHasAuthorForUser(workID, viewerID uint32, query string) bool {
+	return cv.WorkAnyAuthorContainsFoldForUser(workID, viewerID, lowercaseASCIIFast(query))
+}
+
 // EditionTitleContainsFold reports whether strings.Contains(strings.ToLower(edition.Title), lowerNeedle)
 // is true for global L1 edition id, without allocating when both title and needle are pure ASCII.
 func (cv CatalogView) EditionTitleContainsFold(id uint32, lowerNeedle string) bool {
-	if !cv.EditionVisibleTo(id, 0) {
+	return cv.EditionTitleContainsFoldForUser(id, 0, lowerNeedle)
+}
+
+// EditionTitleContainsFoldForUser reports whether strings.Contains(strings.ToLower(edition.Title), lowerNeedle)
+// is true for edition id visible to viewerID (viewerID == 0 sees global L1 only).
+func (cv CatalogView) EditionTitleContainsFoldForUser(id, viewerID uint32, lowerNeedle string) bool {
+	if !cv.EditionVisibleTo(id, viewerID) {
 		return false
 	}
 	return containsFoldBytes(cv.s.editionBytes(id, edTitle), lowerNeedle)
@@ -442,14 +570,21 @@ func (cv CatalogView) EditionTitleContainsFold(id uint32, lowerNeedle string) bo
 // CompareWorkTitleFold returns cmp.Compare(strings.ToLower(titleA), strings.ToLower(titleB)),
 // treating non-existent or private IDs as empty titles. Zero heap allocations on pure-ASCII titles.
 func (cv CatalogView) CompareWorkTitleFold(idA, idB uint32) int {
-	var a, b []byte
-	if cv.WorkVisibleTo(idA, 0) {
-		a = cv.s.workTitleBytes(idA)
+	return cv.CompareWorkTitleForUser(idA, idB, 0)
+}
+
+// CompareWorkTitleForUser returns cmp.Compare(strings.ToLower(titleA), strings.ToLower(titleB))
+// for works visible to viewerID (viewerID == 0 sees global L1 only), treating
+// invisible or non-existent IDs as empty titles. Zero heap allocations on pure-ASCII titles.
+func (cv CatalogView) CompareWorkTitleForUser(a, b, viewerID uint32) int {
+	var ta, tb []byte
+	if cv.WorkVisibleTo(a, viewerID) {
+		ta = cv.s.workTitleBytes(a)
 	}
-	if cv.WorkVisibleTo(idB, 0) {
-		b = cv.s.workTitleBytes(idB)
+	if cv.WorkVisibleTo(b, viewerID) {
+		tb = cv.s.workTitleBytes(b)
 	}
-	return compareFoldBytes(a, b)
+	return compareFoldBytes(ta, tb)
 }
 
 // WorkTitleLowerIfNonASCII returns "" (zero allocations) when global L1 work's title
@@ -457,7 +592,14 @@ func (cv CatalogView) CompareWorkTitleFold(idA, idB uint32) int {
 // non-ASCII byte. Pair with CompareWorkTitlePrelowered to avoid O(N log N)
 // Unicode lowercasing inside sort comparators.
 func (cv CatalogView) WorkTitleLowerIfNonASCII(id uint32) string {
-	if !cv.WorkVisibleTo(id, 0) {
+	return cv.WorkTitleLowerIfNonASCIIForUser(id, 0)
+}
+
+// WorkTitleLowerIfNonASCIIForUser returns "" (zero allocations) when work id's
+// title (visible to viewerID) is pure ASCII (or missing/invisible), and
+// strings.ToLower(title) when it contains any non-ASCII byte.
+func (cv CatalogView) WorkTitleLowerIfNonASCIIForUser(id, viewerID uint32) string {
+	if !cv.WorkVisibleTo(id, viewerID) {
 		return ""
 	}
 	raw := cv.s.workTitleBytes(id)
@@ -473,28 +615,45 @@ func (cv CatalogView) WorkTitleLowerIfNonASCII(id uint32) string {
 // with zero allocations during sort comparisons, using pre-lowered keys for any
 // non-ASCII title returned by WorkTitleLowerIfNonASCII.
 func (cv CatalogView) CompareWorkTitlePrelowered(idA uint32, lowerA string, idB uint32, lowerB string) int {
+	return cv.CompareWorkTitlePreloweredForUser(idA, lowerA, idB, lowerB, 0)
+}
+
+// CompareWorkTitlePreloweredForUser compares two works visible to viewerID
+// identically to CompareWorkTitleForUser with zero allocations during sort
+// comparisons, using pre-lowered keys from WorkTitleLowerIfNonASCIIForUser.
+// Invisible or non-existent IDs are always treated as empty titles even if the
+// caller passes non-empty pre-lowered strings.
+func (cv CatalogView) CompareWorkTitlePreloweredForUser(idA uint32, lowerA string, idB uint32, lowerB string, viewerID uint32) int {
+	visA := cv.WorkVisibleTo(idA, viewerID)
+	visB := cv.WorkVisibleTo(idB, viewerID)
+	if !visA {
+		lowerA = ""
+	}
+	if !visB {
+		lowerB = ""
+	}
 	if lowerA != "" && lowerB != "" {
 		return cmp.Compare(lowerA, lowerB)
 	}
 	if lowerA == "" && lowerB == "" {
 		var a, b []byte
-		if cv.WorkVisibleTo(idA, 0) {
+		if visA {
 			a = cv.s.workTitleBytes(idA)
 		}
-		if cv.WorkVisibleTo(idB, 0) {
+		if visB {
 			b = cv.s.workTitleBytes(idB)
 		}
 		return compareASCIILowerBytes(a, b)
 	}
 	if lowerA == "" {
 		var a []byte
-		if cv.WorkVisibleTo(idA, 0) {
+		if visA {
 			a = cv.s.workTitleBytes(idA)
 		}
 		return compareASCIILowerToString(a, lowerB)
 	}
 	var b []byte
-	if cv.WorkVisibleTo(idB, 0) {
+	if visB {
 		b = cv.s.workTitleBytes(idB)
 	}
 	return -compareASCIILowerToString(b, lowerA)
@@ -528,37 +687,50 @@ func compareASCIILowerToString(a []byte, lowerB string) int {
 	return cmp.Compare(len(a), len(lowerB))
 }
 
-func (cv CatalogView) primaryAuthorID(workID uint32) (uint32, bool) {
-	if !cv.WorkVisibleTo(workID, 0) {
-		return 0, false
+func (cv CatalogView) primaryAuthorForUser(workID, viewerID uint32, scratch *[256]byte) (aid uint32, raw []byte, hasGlobalID bool) {
+	if !cv.WorkVisibleTo(workID, viewerID) {
+		return 0, nil, false
 	}
 	slot := cv.s.works[workID]
 	if !slot.hasAuthors() {
-		return 0, false
+		return 0, nil, false
+	}
+	if cv.s.workOwners[workID] != 0 {
+		priv := cv.s.privateWorkAuthors[workID]
+		if len(priv) == 0 {
+			return 0, nil, false
+		}
+		s := priv[0]
+		if len(s) <= len(scratch) {
+			n := copy(scratch[:], s)
+			return 0, scratch[:n], false
+		}
+		return 0, []byte(s), false
 	}
 	ids := cv.s.authorIDs(slot)
 	if len(ids) == 0 {
-		return 0, false
+		return 0, nil, false
 	}
-	return ids[0], true
+	return ids[0], cv.s.workAuthorBytes(ids[0]), true
 }
 
-func (cv CatalogView) primaryAuthorBytes(workID uint32) []byte {
-	aid, ok := cv.primaryAuthorID(workID)
-	if !ok {
-		return nil
-	}
-	return cv.s.workAuthorBytes(aid)
-}
-
-// WorkHasAuthor reports whether workID exists and has a primary author with a
-// non-empty sort key. Zero heap allocations.
+// WorkHasAuthor reports whether global L1 workID exists and has a primary
+// author with a non-empty sort key. Zero heap allocations.
 func (cv CatalogView) WorkHasAuthor(workID uint32) bool {
-	p, s := splitAuthorSortKey(cv.primaryAuthorBytes(workID))
+	return cv.WorkHasPrimaryAuthorForUser(workID, 0)
+}
+
+// WorkHasPrimaryAuthorForUser reports whether workID visible to viewerID
+// (viewerID == 0 sees global L1 only) exists and has a primary author
+// (global interned or privateWorkAuthors) with a non-empty sort key.
+func (cv CatalogView) WorkHasPrimaryAuthorForUser(workID, viewerID uint32) bool {
+	var buf [256]byte
+	_, raw, _ := cv.primaryAuthorForUser(workID, viewerID, &buf)
+	p, s := splitAuthorSortKey(raw)
 	return len(p) > 0 || len(s) > 0
 }
 
-// CompareWorkPrimaryAuthor compares two works by their primary author
+// CompareWorkPrimaryAuthor compares two global L1 works by their primary author
 // (authors[0]) using a bookshelf surname-first sort key with case-insensitive
 // Unicode folding and zero heap allocations:
 //   - Comma-inverted names ("Dumas, Alexandre", "Brontë, Charlotte") use the
@@ -572,20 +744,22 @@ func (cv CatalogView) WorkHasAuthor(workID uint32) bool {
 //   - Authorless works compare equal (0) to each other and sort after authored
 //     works (+1 when a is authorless, -1 when b is authorless).
 func (cv CatalogView) CompareWorkPrimaryAuthor(idA, idB uint32) int {
-	if idA == idB {
+	return cv.CompareWorkPrimaryAuthorForUser(idA, idB, 0)
+}
+
+// CompareWorkPrimaryAuthorForUser compares two works visible to viewerID
+// (viewerID == 0 sees global L1 only) by their primary author using the same
+// bookshelf surname-first sort key as CompareWorkPrimaryAuthor, handling both
+// global interned authors and user-local privateWorkAuthors.
+func (cv CatalogView) CompareWorkPrimaryAuthorForUser(a, b, viewerID uint32) int {
+	if a == b {
 		return 0
 	}
-	aidA, okA := cv.primaryAuthorID(idA)
-	aidB, okB := cv.primaryAuthorID(idB)
-	if okA && okB && aidA == aidB {
+	var bufA, bufB [256]byte
+	aidA, rawA, globalA := cv.primaryAuthorForUser(a, viewerID, &bufA)
+	aidB, rawB, globalB := cv.primaryAuthorForUser(b, viewerID, &bufB)
+	if globalA && globalB && aidA == aidB {
 		return 0
-	}
-	var rawA, rawB []byte
-	if okA {
-		rawA = cv.s.workAuthorBytes(aidA)
-	}
-	if okB {
-		rawB = cv.s.workAuthorBytes(aidB)
 	}
 	pA, sA := splitAuthorSortKey(rawA)
 	pB, sB := splitAuthorSortKey(rawB)
@@ -801,25 +975,66 @@ func splitAuthorSortKey(raw []byte) (primary, secondary []byte) {
 	return s[i:], trimSpace(s[:i])
 }
 
-// WorksShareAuthorFold reports whether works idA and idB share at least one
-// author under strings.EqualFold. Zero heap allocations.
+// WorksShareAuthorFold reports whether global L1 works idA and idB share at
+// least one author under strings.EqualFold. Zero heap allocations.
 func (cv CatalogView) WorksShareAuthorFold(idA, idB uint32) bool {
-	if !cv.WorkVisibleTo(idA, 0) || !cv.WorkVisibleTo(idB, 0) {
+	return cv.WorksShareAuthorFoldForUser(idA, idB, 0)
+}
+
+// WorksShareAuthorFoldForUser reports whether works idA and idB visible to
+// viewerID (viewerID == 0 sees global L1 only) share at least one author under
+// strings.EqualFold, handling both global interned authors and privateWorkAuthors.
+func (cv CatalogView) WorksShareAuthorFoldForUser(idA, idB, viewerID uint32) bool {
+	if !cv.WorkVisibleTo(idA, viewerID) || !cv.WorkVisibleTo(idB, viewerID) {
+		return false
+	}
+	privA := cv.s.workOwners[idA] != 0
+	privB := cv.s.workOwners[idB] != 0
+	if !privA && !privB {
+		idsA := cv.s.authorIDs(cv.s.works[idA])
+		idsB := cv.s.authorIDs(cv.s.works[idB])
+		for _, aid := range idsA {
+			for _, bid := range idsB {
+				if aid == bid {
+					return true
+				}
+			}
+		}
+		for _, aid := range idsA {
+			ab := cv.s.workAuthorBytes(aid)
+			for _, bid := range idsB {
+				if equalFoldBytes(ab, cv.s.workAuthorBytes(bid)) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if privA && privB {
+		for _, a := range cv.s.privateWorkAuthors[idA] {
+			for _, b := range cv.s.privateWorkAuthors[idB] {
+				if strings.EqualFold(a, b) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if privA {
+		idsB := cv.s.authorIDs(cv.s.works[idB])
+		for _, a := range cv.s.privateWorkAuthors[idA] {
+			for _, bid := range idsB {
+				if equalFoldBytesToString(cv.s.workAuthorBytes(bid), a) {
+					return true
+				}
+			}
+		}
 		return false
 	}
 	idsA := cv.s.authorIDs(cv.s.works[idA])
-	idsB := cv.s.authorIDs(cv.s.works[idB])
-	for _, aid := range idsA {
-		for _, bid := range idsB {
-			if aid == bid {
-				return true
-			}
-		}
-	}
-	for _, aid := range idsA {
-		ab := cv.s.workAuthorBytes(aid)
-		for _, bid := range idsB {
-			if equalFoldBytes(ab, cv.s.workAuthorBytes(bid)) {
+	for _, b := range cv.s.privateWorkAuthors[idB] {
+		for _, aid := range idsA {
+			if equalFoldBytesToString(cv.s.workAuthorBytes(aid), b) {
 				return true
 			}
 		}
@@ -881,7 +1096,14 @@ func (cv CatalogView) EditionHasContributorFold(editionID uint32, role, name str
 // contributor whose Name satisfies strings.Contains(strings.ToLower(name), needleLower),
 // without allocating when contributor names are pure ASCII and <= 256 bytes.
 func (cv CatalogView) EditionAnyContributorContainsFold(editionID uint32, needleLower string) bool {
-	if !cv.EditionVisibleTo(editionID, 0) {
+	return cv.EditionAnyContributorContainsFoldForUser(editionID, 0, needleLower)
+}
+
+// EditionAnyContributorContainsFoldForUser reports whether editionID visible to
+// viewerID (viewerID == 0 sees global L1 only) has any contributor whose Name
+// contains already-lowercased needleLower case-insensitively.
+func (cv CatalogView) EditionAnyContributorContainsFoldForUser(editionID, viewerID uint32, needleLower string) bool {
+	if !cv.EditionVisibleTo(editionID, viewerID) {
 		return false
 	}
 	for _, c := range cv.s.editionContribs[editionID] {
@@ -890,6 +1112,14 @@ func (cv CatalogView) EditionAnyContributorContainsFold(editionID uint32, needle
 		}
 	}
 	return false
+}
+
+// EditionHasContributorForUser reports whether editionID visible to viewerID
+// (viewerID == 0 sees global L1 only) has any contributor whose Name contains
+// query case-insensitively. Zero heap allocations when query is already
+// lowercase pure ASCII and contributor names are pure ASCII (<= 256 bytes).
+func (cv CatalogView) EditionHasContributorForUser(editionID, viewerID uint32, query string) bool {
+	return cv.EditionAnyContributorContainsFoldForUser(editionID, viewerID, lowercaseASCIIFast(query))
 }
 
 func containsFoldString(haystack, lowerNeedle string) bool {

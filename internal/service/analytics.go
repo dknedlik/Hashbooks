@@ -141,8 +141,8 @@ func (s *Service) GetStats(userID uint32, f StatsFilter) (StatsView, error) {
 			f.TaxonomyFlags,
 		)
 		var formats uint64
-		if len(entry.reads) == 0 && f.Year == 0 && facets && (f.Format == 0 || b.Edition.Format == f.Format) {
-			formats = 1 << b.Edition.Format
+		if len(entry.reads) == 0 && f.Year == 0 && facets && (f.Format == 0 || b.Format == f.Format) {
+			formats = 1 << b.Format
 		}
 		var latestDNF, latestAnyDNF model.ReadThrough
 		var hasMatchingDNF, hasAnyDNF bool
@@ -151,10 +151,13 @@ func (s *Service) GetStats(userID uint32, f StatsFilter) (StatsView, error) {
 			addYear(startYear)
 			addYear(endYear)
 			edition := b.Edition
+			var rtEdFormat model.Format
 			if r.EditionID != 0 {
-				edition, _ = s.st.GetEdition(r.EditionID)
+				edition, _ = s.effectiveEditionForUser(b.Work.ID, r.EditionID, userID)
+				rtEdFormat = edition.Format
 			}
-			matches := facets && (f.Format == 0 || edition.Format == f.Format)
+			readFormat := EffectiveReadFormat(b.UserBook, b.Edition.Format, r.ReadThrough, rtEdFormat)
+			matches := facets && (f.Format == 0 || readFormat == f.Format)
 			readInYear := f.Year == 0 || startYear == f.Year || endYear == f.Year
 			ended := dateTime(r.EndedDate)
 			pages, seconds := readingSize(b.Work, edition)
@@ -196,7 +199,7 @@ func (s *Service) GetStats(userID uint32, f StatsFilter) (StatsView, error) {
 				continue
 			}
 			if readInYear {
-				formats |= 1 << edition.Format
+				formats |= 1 << readFormat
 			}
 			finished := r.Outcome == model.OutcomeFinished
 			if r.EndedDate == 0 {
@@ -222,7 +225,7 @@ func (s *Service) GetStats(userID uint32, f StatsFilter) (StatsView, error) {
 		}
 		countProfile := formats != 0
 		if f.Year == 0 {
-			countProfile = facets && (f.Format == 0 || b.Edition.Format == f.Format || formats != 0)
+			countProfile = facets && (f.Format == 0 || b.Format == f.Format || formats != 0)
 		}
 		if countProfile {
 			switch b.UserBook.Status {

@@ -195,10 +195,6 @@ func (s *Service) readingState(userID, workID uint32) (bookState, error) {
 	return b, err
 }
 
-func (s *Service) catalog(workID, editionID uint32) (model.Work, model.Edition, error) {
-	return s.catalogForUser(0, workID, editionID)
-}
-
 func (s *Service) catalogForUser(userID, workID, editionID uint32) (model.Work, model.Edition, error) {
 	work, ok := s.st.GetWorkForUser(workID, userID)
 	if !ok {
@@ -215,6 +211,56 @@ func (s *Service) catalogForUser(userID, workID, editionID uint32) (model.Work, 
 		return work, model.Edition{}, ErrInvalid
 	}
 	return work, edition, nil
+}
+
+func (s *Service) effectiveEditionForUser(workID, editionID, userID uint32) (model.Edition, bool) {
+	var ed model.Edition
+	var ok bool
+	s.st.ViewCatalog(func(cv store.CatalogView) {
+		ed, ok = cv.EffectiveEditionForUser(workID, editionID, userID)
+	})
+	return ed, ok
+}
+
+// EffectiveBookFormat returns the user's effective format for a book:
+// ub.FormatOverride when non-zero, otherwise effectiveEdFormat.
+func EffectiveBookFormat(ub model.UserBook, effectiveEdFormat model.Format) model.Format {
+	if ub.FormatOverride != model.FormatUnknown {
+		return ub.FormatOverride
+	}
+	return effectiveEdFormat
+}
+
+// EffectiveReadFormat returns the effective format for a ReadThrough:
+//  1. rt.FormatOverride when non-zero.
+//  2. rtEdFormat when rt specifies an explicit edition differing from ub.EditionID
+//     and rtEdFormat != FormatUnknown.
+//  3. ub.FormatOverride when non-zero.
+//  4. rtEdFormat when non-zero, otherwise effectiveEdFormat.
+func EffectiveReadFormat(ub model.UserBook, effectiveEdFormat model.Format, rt model.ReadThrough, rtEdFormat model.Format) model.Format {
+	if rt.FormatOverride != model.FormatUnknown {
+		return rt.FormatOverride
+	}
+	if rt.EditionID != 0 && rt.EditionID != ub.EditionID && rtEdFormat != model.FormatUnknown {
+		return rtEdFormat
+	}
+	if ub.FormatOverride != model.FormatUnknown {
+		return ub.FormatOverride
+	}
+	if rtEdFormat != model.FormatUnknown {
+		return rtEdFormat
+	}
+	return effectiveEdFormat
+}
+
+// clearFormatOverrideOnEditionSwitch clears *override only when switching from
+// prevEdID to a different edition newEdID whose concrete format is known
+// (newEdFormat != model.FormatUnknown). Same-edition resubmissions and
+// formatless editions preserve any existing override.
+func clearFormatOverrideOnEditionSwitch(override *model.Format, prevEdID, newEdID uint32, newEdFormat model.Format) {
+	if newEdID != 0 && newEdID != prevEdID && newEdFormat != model.FormatUnknown {
+		*override = model.FormatUnknown
+	}
 }
 
 func (s *Service) saveBook(b model.UserBook) (model.UserBook, error) {
@@ -387,13 +433,18 @@ func (s *Service) MarkDNF(userID, workID uint32, in MarkDNFInput) (model.UserBoo
 
 func (s *Service) prepareReading(b model.UserBook, r model.ReadThrough, status model.Status, editionID uint32, started, ended model.Date) (model.UserBook, model.ReadThrough, bool, error) {
 	previous := r
+	prevBookEdID := b.EditionID
+	prevReadEdID := r.EditionID
 	b.Status = status
 	r.UserID, r.WorkID, r.UserBookID = b.UserID, b.WorkID, b.ID
 	r.EditionID = firstID(editionID, r.EditionID, b.EditionID)
 	b.EditionID = r.EditionID
-	if _, _, err := s.catalog(b.WorkID, r.EditionID); err != nil {
+	_, ed, err := s.catalogForUser(b.UserID, b.WorkID, r.EditionID)
+	if err != nil {
 		return model.UserBook{}, model.ReadThrough{}, false, err
 	}
+	clearFormatOverrideOnEditionSwitch(&b.FormatOverride, prevBookEdID, b.EditionID, ed.Format)
+	clearFormatOverrideOnEditionSwitch(&r.FormatOverride, prevReadEdID, r.EditionID, ed.Format)
 	if !started.Valid() || !ended.Valid() || r.DNFPercent > 100 || b.Validate() != nil {
 		return model.UserBook{}, model.ReadThrough{}, false, ErrInvalid
 	}
@@ -512,10 +563,12 @@ func (s *Service) LogProgress(userID, workID uint32, in LogProgressInput) (Progr
 	if log.LoggedAt == 0 {
 		log.LoggedAt = now.Unix()
 	}
-	work, edition, err := s.catalog(workID, firstID(in.EditionID, state.active.EditionID, state.book.EditionID))
+	edID := firstID(in.EditionID, state.active.EditionID, state.book.EditionID)
+	work, rawEd, err := s.catalogForUser(userID, workID, edID)
 	if err != nil {
 		return ProgressResult{}, err
 	}
+	edition, _ := s.effectiveEditionForUser(workID, edID, userID)
 	started := model.Date(0)
 	if in.LoggedAt != 0 && state.active.ID == 0 {
 		started = dateOf(time.Unix(log.LoggedAt, 0).UTC())
@@ -523,9 +576,13 @@ func (s *Service) LogProgress(userID, workID uint32, in LogProgressInput) (Progr
 	b := state.book
 	previousRead := state.active
 	read := state.active
+	prevBookEdID := b.EditionID
+	prevReadEdID := read.EditionID
 	read.UserID, read.WorkID, read.UserBookID = b.UserID, b.WorkID, b.ID
-	read.EditionID = firstID(in.EditionID, read.EditionID, b.EditionID)
-	b.EditionID = read.EditionID
+	read.EditionID = edID
+	b.EditionID = edID
+	clearFormatOverrideOnEditionSwitch(&b.FormatOverride, prevBookEdID, b.EditionID, rawEd.Format)
+	clearFormatOverrideOnEditionSwitch(&read.FormatOverride, prevReadEdID, read.EditionID, rawEd.Format)
 	b.Status = model.StatusReading
 	if !started.Valid() || read.DNFPercent > 100 || b.Validate() != nil {
 		return ProgressResult{}, ErrInvalid
@@ -620,6 +677,50 @@ func (s *Service) SetOverrides(userID, workID uint32, in OverridesInput) (model.
 		b.ProfileOverrideMask, b.ProfileOverride = in.ProfileOverrideMask, in.ProfileOverride
 		b.ToneOverridden, b.ToneOverride = in.ToneOverridden, in.ToneOverride
 	})
+}
+
+// SetUserBookFormatOverride sets (or clears when f == model.FormatUnknown) the
+// book-level format override on a live book in userID's library.
+func (s *Service) SetUserBookFormatOverride(userID, workID uint32, f model.Format) error {
+	if !f.Valid() {
+		return ErrInvalid
+	}
+	_, err := s.editBook(userID, workID, func(b *model.UserBook) {
+		b.FormatOverride = f
+	})
+	return err
+}
+
+// SetReadThroughFormatOverride sets (or clears when f == model.FormatUnknown)
+// the per-read format override on an owned ReadThrough of a live book in
+// userID's library.
+func (s *Service) SetReadThroughFormatOverride(userID, readID uint32, f model.Format) error {
+	if !f.Valid() {
+		return ErrInvalid
+	}
+	if readID == 0 {
+		return ErrNotFound
+	}
+	defer s.lockUser(userID)()
+	var rt model.ReadThrough
+	err := s.st.ViewLibrary(userID, func(v store.LibraryView) error {
+		r, ok := v.GetReadThrough(readID)
+		if !ok {
+			return ErrNotFound
+		}
+		b, ok := v.GetBookByID(r.UserBookID)
+		if !ok || !isLiveBook(b) {
+			return ErrNotFound
+		}
+		rt = r
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	rt.FormatOverride = f
+	_, err = s.st.PutReadThrough(userID, rt)
+	return err
 }
 
 // SetUserBookTranslator updates (or clears when empty/spaces) the private
@@ -1069,9 +1170,12 @@ func (s *Service) UpdateBook(userID, workID uint32, in UpdateBookInput) (model.U
 		cleanedReadTranslator = &tr
 	}
 	var edID uint32
+	var selectedEd model.Edition
 	if in.EditionID != nil && *in.EditionID != 0 {
 		edID = *in.EditionID
-		if _, _, err := s.catalog(workID, edID); err != nil {
+		var err error
+		_, selectedEd, err = s.catalogForUser(userID, workID, edID)
+		if err != nil {
 			return model.UserBook{}, err
 		}
 	}
@@ -1094,6 +1198,7 @@ func (s *Service) UpdateBook(userID, workID uint32, in UpdateBookInput) (model.U
 		b.OwnedFormats, touchBook = *in.OwnedFormats, true
 	}
 	if edID != 0 {
+		clearFormatOverrideOnEditionSwitch(&b.FormatOverride, b.EditionID, edID, selectedEd.Format)
 		b.EditionID, touchBook = edID, true
 	}
 	if in.Rating != nil {
@@ -1199,6 +1304,7 @@ func (s *Service) UpdateBook(userID, workID uint32, in UpdateBookInput) (model.U
 			}
 			b.Status, touchBook = *in.Status, true
 			if edID != 0 && state.active.ID != 0 && state.active.EditionID != edID {
+				clearFormatOverrideOnEditionSwitch(&read.FormatOverride, read.EditionID, edID, selectedEd.Format)
 				read.EditionID = edID
 				readChanged = true
 			}
@@ -1217,6 +1323,7 @@ func (s *Service) UpdateBook(userID, workID uint32, in UpdateBookInput) (model.U
 		}
 	} else {
 		if edID != 0 && state.active.ID != 0 && state.active.EditionID != edID {
+			clearFormatOverrideOnEditionSwitch(&read.FormatOverride, read.EditionID, edID, selectedEd.Format)
 			read.EditionID = edID
 			readChanged = true
 		}
@@ -1296,7 +1403,12 @@ func (s *Service) SetOwnedFormats(userID, workID uint32, owned model.OwnedFormat
 
 // ChangeEdition switches the user's selected edition for a book already in
 // their library without overwriting rating, review, shelves, or read history.
-// If an in-progress read-through exists, its edition ID is updated as well.
+// When switching to a different edition whose concrete format is known
+// (editionID != prevEditionID && ed.Format != model.FormatUnknown), any stale
+// book-level FormatOverride is cleared; same-edition resubmissions and
+// formatless editions preserve the existing FormatOverride.
+// If an in-progress read-through exists, its edition ID is updated as well
+// using the same edition-switch rule (leaving historical reads untouched).
 func (s *Service) ChangeEdition(userID, workID, editionID uint32) (model.UserBook, error) {
 	defer s.lockUser(userID)()
 	if editionID == 0 {
@@ -1306,13 +1418,16 @@ func (s *Service) ChangeEdition(userID, workID, editionID uint32) (model.UserBoo
 	if err != nil {
 		return model.UserBook{}, err
 	}
-	if _, _, err := s.catalog(workID, editionID); err != nil {
+	_, ed, err := s.catalogForUser(userID, workID, editionID)
+	if err != nil {
 		return model.UserBook{}, err
 	}
 	b := state.book
+	clearFormatOverrideOnEditionSwitch(&b.FormatOverride, b.EditionID, editionID, ed.Format)
 	b.EditionID = editionID
 	if state.active.ID != 0 {
 		rt := state.active
+		clearFormatOverrideOnEditionSwitch(&rt.FormatOverride, rt.EditionID, editionID, ed.Format)
 		rt.EditionID = editionID
 		b.UpdatedAt = s.now().Unix()
 		b, _, err = s.st.CommitUserBookAndRead(userID, b, rt)
@@ -1536,8 +1651,11 @@ func (s *Service) UpdateReadThrough(userID, workID, readThroughID uint32, in Rea
 		}
 		cleanedTranslator = &tr
 	}
+	var selectedEd model.Edition
 	if in.EditionID != nil {
-		if _, _, err := s.catalog(workID, *in.EditionID); err != nil {
+		var err error
+		_, selectedEd, err = s.catalogForUser(userID, workID, *in.EditionID)
+		if err != nil {
 			return model.ReadThrough{}, err
 		}
 	}
@@ -1571,6 +1689,7 @@ func (s *Service) UpdateReadThrough(userID, workID, readThroughID uint32, in Rea
 	}
 	orig := rt
 	if in.EditionID != nil {
+		clearFormatOverrideOnEditionSwitch(&rt.FormatOverride, rt.EditionID, *in.EditionID, selectedEd.Format)
 		rt.EditionID = *in.EditionID
 	}
 	if in.DNFKind != nil {
@@ -1809,7 +1928,7 @@ func (s *Service) AddNote(userID uint32, in AddNoteInput) (NoteEntry, error) {
 	if err != nil {
 		return NoteEntry{}, err
 	}
-	work, _ := s.st.GetWork(in.WorkID)
+	work, _ := s.st.GetWorkForUser(in.WorkID, userID)
 	return NoteEntry{
 		LogID:         committed.Log.ID,
 		WorkID:        in.WorkID,
@@ -1922,8 +2041,8 @@ func (s *Service) ListNotes(userID uint32, f NotesFilter) (NotesPage, error) {
 				for _, tok := range tokens {
 					if strings.Contains(lowerText, tok) ||
 						strings.Contains(lowerLoc, tok) ||
-						cv.WorkTitleContainsFold(rn.workID, tok) ||
-						cv.WorkAnyAuthorContainsFold(rn.workID, tok) {
+						cv.WorkTitleContainsFoldForUser(rn.workID, userID, tok) ||
+						cv.WorkAnyAuthorContainsFoldForUser(rn.workID, userID, tok) {
 						continue
 					}
 					ok = false
@@ -1948,7 +2067,7 @@ func (s *Service) ListNotes(userID uint32, f NotesFilter) (NotesPage, error) {
 		start, end := pageBounds(total, f.Offset, limit)
 		notes = make([]NoteEntry, end-start)
 		for i, rn := range matched[start:end] {
-			w, _ := cv.GetWork(rn.workID)
+			w, _ := cv.GetWorkForUser(rn.workID, userID)
 			notes[i] = NoteEntry{
 				LogID:         rn.logID,
 				WorkID:        rn.workID,
@@ -2189,6 +2308,8 @@ type BookSummary struct {
 	LastFinished     model.Date
 	EffectiveProfile model.ReadingProfile
 	EffectiveTone    model.ToneMask
+	Format           model.Format
+	FormatOverride   model.Format
 }
 
 type BooksPage struct {
@@ -2199,6 +2320,7 @@ type BooksPage struct {
 type ReadThroughDetail struct {
 	model.ReadThrough
 	Edition      model.Edition    `json:"edition"`
+	Format       model.Format     `json:"format"`
 	DNFReason    string           `json:"dnf_reason"`
 	Translator   string           `json:"translator,omitempty"`
 	ProgressLogs []ProgressResult `json:"progress_logs"`
@@ -2233,6 +2355,8 @@ type BookDetail struct {
 	ReadThroughs     []ReadThroughDetail
 	EffectiveProfile model.ReadingProfile
 	EffectiveTone    model.ToneMask
+	Format           model.Format
+	FormatOverride   model.Format
 	Shelves          []model.UserShelf
 }
 
@@ -2296,12 +2420,18 @@ func (s *Service) librarySnapshot(userID uint32, reads, logs, text bool) ([]libr
 }
 
 func (s *Service) summary(b model.UserBook) BookSummary {
-	work, _ := s.st.GetWork(b.WorkID)
-	edition, _ := s.st.GetEdition(b.EditionID)
+	var work model.Work
+	var edition model.Edition
+	s.st.ViewCatalog(func(cv store.CatalogView) {
+		work, _ = cv.GetWorkForUser(b.WorkID, b.UserID)
+		edition, _ = cv.EffectiveEditionForUser(b.WorkID, b.EditionID, b.UserID)
+	})
 	return BookSummary{
 		Work: work, Edition: edition, UserBook: b,
 		EffectiveProfile: model.EffectiveProfile(work.ReadingProfile, b),
 		EffectiveTone:    model.EffectiveTone(work.ToneMask, b),
+		Format:           EffectiveBookFormat(b, edition.Format),
+		FormatOverride:   b.FormatOverride,
 	}
 }
 
@@ -2499,13 +2629,13 @@ func pickCoverEdition(eds []model.Edition) (model.Edition, bool) {
 	return best, true
 }
 
-func effectiveCoverSHA(cv store.CatalogView, workID uint32, ed model.Edition) [32]byte {
+func effectiveCoverSHAForUser(cv store.CatalogView, viewerID, workID uint32, ed model.Edition) [32]byte {
 	if ed.CoverSHA256 != [32]byte{} {
 		return ed.CoverSHA256
 	}
 	if ed.ID == 0 || (ed.Flags&model.EditionFlagDelta != 0 && ed.Flags&model.EditionFlagReference == 0) {
-		if refID := cv.ReferenceEditionID(workID); refID != 0 {
-			if refEd, ok := cv.GetEdition(refID); ok {
+		if refID := cv.ReferenceEditionIDForUser(workID, viewerID); refID != 0 {
+			if refEd, ok := cv.GetEditionForUser(refID, viewerID); ok {
 				return refEd.CoverSHA256
 			}
 		}
@@ -2513,6 +2643,14 @@ func effectiveCoverSHA(cv store.CatalogView, workID uint32, ed model.Edition) [3
 	return [32]byte{}
 }
 
+// effectiveCoverSHA resolves covers strictly against global L1 editions
+// (used by public/anonymous/share paths).
+func effectiveCoverSHA(cv store.CatalogView, workID uint32, ed model.Edition) [32]byte {
+	return effectiveCoverSHAForUser(cv, 0, workID, ed)
+}
+
+// shareCoverPair resolves cover pairs strictly against global L1 editions
+// (never exposing user-local private editions or pending covers).
 func shareCoverPair(cv store.CatalogView, workID uint32, ed model.Edition) (primary, fallback [32]byte) {
 	primary = effectiveCoverSHA(cv, workID, ed)
 	if ed.Flags&model.EditionFlagReference == 0 && ed.CoverSHA256 != [32]byte{} {
@@ -2525,22 +2663,24 @@ func shareCoverPair(cv store.CatalogView, workID uint32, ed model.Edition) (prim
 	return primary, fallback
 }
 
-func materializeSummary(cv store.CatalogView, cand shelfCandidate) BookSummary {
-	work, _ := cv.GetWork(cand.book.WorkID)
-	edition, _ := cv.GetEdition(cand.book.EditionID)
+func materializeSummary(cv store.CatalogView, userID uint32, cand shelfCandidate) BookSummary {
+	work, _ := cv.GetWorkForUser(cand.book.WorkID, userID)
+	edition, _ := cv.GetEditionForUser(cand.book.EditionID, userID)
 	coverEditionID := edition.ID
 	coverSHA := edition.CoverSHA256
+	effEdFormat := edition.Format
 	var eds []model.Edition
 	edsFetched := false
 	if coverEditionID == 0 {
-		if refID := cv.ReferenceEditionID(cand.book.WorkID); refID != 0 {
-			if refEd, ok := cv.GetEdition(refID); ok {
+		if refID := cv.ReferenceEditionIDForUser(cand.book.WorkID, userID); refID != 0 {
+			if refEd, ok := cv.GetEditionForUser(refID, userID); ok {
 				coverEditionID = refEd.ID
 				coverSHA = refEd.CoverSHA256
+				effEdFormat = refEd.Format
 			}
 		}
 		if coverEditionID == 0 {
-			eds = cv.ListEditions(cand.book.WorkID)
+			eds = cv.ListEditionsForUser(cand.book.WorkID, userID)
 			edsFetched = true
 			if coverEd, ok := pickCoverEdition(eds); ok {
 				coverEditionID = coverEd.ID
@@ -2548,8 +2688,8 @@ func materializeSummary(cv store.CatalogView, cand shelfCandidate) BookSummary {
 			}
 		}
 	} else if coverSHA == [32]byte{} && edition.Flags&model.EditionFlagDelta != 0 && edition.Flags&model.EditionFlagReference == 0 {
-		if refID := cv.ReferenceEditionID(cand.book.WorkID); refID != 0 {
-			if refEd, ok := cv.GetEdition(refID); ok {
+		if refID := cv.ReferenceEditionIDForUser(cand.book.WorkID, userID); refID != 0 {
+			if refEd, ok := cv.GetEditionForUser(refID, userID); ok {
 				coverSHA = refEd.CoverSHA256
 			}
 		}
@@ -2557,7 +2697,7 @@ func materializeSummary(cv store.CatalogView, cand shelfCandidate) BookSummary {
 	dispTitle := DisplayTitle(work.Title, edition)
 	if dispTitle == work.Title && (edition.ID == 0 || hasNonLatinScript(work.Title)) {
 		if !edsFetched {
-			eds = cv.ListEditions(cand.book.WorkID)
+			eds = cv.ListEditionsForUser(cand.book.WorkID, userID)
 		}
 		dispTitle = displayTitleFromEditions(work.Title, edition, eds)
 	}
@@ -2571,6 +2711,8 @@ func materializeSummary(cv store.CatalogView, cand shelfCandidate) BookSummary {
 		LastFinished:     cand.lastFinished,
 		EffectiveProfile: model.EffectiveProfile(work.ReadingProfile, cand.book),
 		EffectiveTone:    model.EffectiveTone(work.ToneMask, cand.book),
+		Format:           EffectiveBookFormat(cand.book, effEdFormat),
+		FormatOverride:   cand.book.FormatOverride,
 	}
 }
 
@@ -2747,24 +2889,27 @@ func (s *Service) ListBooks(userID uint32, f BooksFilter) (BooksPage, error) {
 	var rows []BookSummary
 	var total int
 	s.st.ViewCatalog(func(cv store.CatalogView) {
-		filterCand := func(b model.UserBook) (wn store.WorkNumericInfo, en store.EditionNumericInfo, seriesPos string, ok bool) {
+		filterCand := func(b model.UserBook) (wn store.WorkNumericInfo, en store.EffectiveEditionNumericInfo, seriesPos string, ok bool) {
 			if needWorkNum {
-				wn, _ = cv.WorkNumeric(b.WorkID)
+				wn, _ = cv.WorkNumericForUser(b.WorkID, userID)
 			}
 			if needEdNum {
-				en, _ = cv.EditionNumeric(b.EditionID)
+				en, _ = cv.EffectiveEditionNumericForUser(b.WorkID, b.EditionID, userID)
 			}
-			// Same-edition fidelity: Format, AbridgedFilter, Language, AudioSeconds
-			// all evaluate against b.EditionID. For EditionID == 0, en is zero so
-			// Format/AudioSeconds/Language/Unabridged/Abridged do not match while
-			// AbridgedFilterAny and AbridgedFilterUnknown match.
-			if f.Format != 0 && en.Format != f.Format {
+			// Effective format evaluates UserBook.FormatOverride first, falling back
+			// to the effective edition's Format. AbridgedFilter, Language, AudioSeconds,
+			// and Contributor evaluate against the effective edition visible to userID.
+			if f.Format != 0 && EffectiveBookFormat(b, en.Format) != f.Format {
 				return wn, en, "", false
 			}
 			if f.AbridgedFilter != model.AbridgedFilterAny && !f.AbridgedFilter.Matches(en.Abridged) {
 				return wn, en, "", false
 			}
-			if langFilter != "" && !cv.EditionLanguageEqualsFold(b.EditionID, langFilter) {
+			effEdID := b.EditionID
+			if effEdID == 0 && (langFilter != "" || contributorFilter != "" || len(tokens) != 0) {
+				effEdID = cv.ReferenceEditionIDForUser(b.WorkID, userID)
+			}
+			if langFilter != "" && !cv.EditionLanguageEqualsFoldForUser(effEdID, userID, langFilter) {
 				return wn, en, "", false
 			}
 			if f.MinAudioSeconds > 0 || f.MaxAudioSeconds > 0 {
@@ -2806,21 +2951,21 @@ func (s *Service) ListBooks(userID uint32, f BooksFilter) (BooksPage, error) {
 			if (f.MinPubYear != 0 || f.MaxPubYear != 0) && !model.MatchesYearRange(wn.Year, f.MinPubYear, f.MaxPubYear) {
 				return wn, en, "", false
 			}
-			if authorFilter != "" && !cv.WorkAnyAuthorContainsFold(b.WorkID, authorFilter) {
+			if authorFilter != "" && !cv.WorkAnyAuthorContainsFoldForUser(b.WorkID, userID, authorFilter) {
 				return wn, en, "", false
 			}
-			if contributorFilter != "" && !cv.EditionAnyContributorContainsFold(b.EditionID, contributorFilter) {
+			if contributorFilter != "" && !cv.EditionAnyContributorContainsFoldForUser(effEdID, userID, contributorFilter) {
 				return wn, en, "", false
 			}
 			if seriesFilter != "" {
 				var seriesName string
 				var metaOK bool
-				seriesName, seriesPos, metaOK = cv.WorkMetaSeries(b.WorkID)
+				seriesName, seriesPos, metaOK = cv.WorkMetaSeriesForUser(b.WorkID, userID)
 				if !metaOK || !strings.Contains(strings.ToLower(seriesName), seriesFilter) {
 					return wn, en, "", false
 				}
 			}
-			if len(tokens) != 0 && !matchesQueryCatalog(cv, b.WorkID, b.EditionID, tokens) {
+			if len(tokens) != 0 && !matchesQueryCatalogForUser(cv, userID, b.WorkID, effEdID, tokens) {
 				return wn, en, "", false
 			}
 			return wn, en, seriesPos, true
@@ -2843,7 +2988,7 @@ func (s *Service) ListBooks(userID uint32, f BooksFilter) (BooksPage, error) {
 					year:       wn.Year,
 					hasNum:     hasNum,
 					num:        num,
-					lowerTitle: cv.WorkTitleLowerIfNonASCII(b.WorkID),
+					lowerTitle: cv.WorkTitleLowerIfNonASCIIForUser(b.WorkID, userID),
 				})
 			}
 			if f.PickThree {
@@ -2863,7 +3008,7 @@ func (s *Service) ListBooks(userID uint32, f BooksFilter) (BooksPage, error) {
 						order = cmp.Compare(a.year, b.year)
 					}
 					if order == 0 {
-						order = cv.CompareWorkTitlePrelowered(a.workID, a.lowerTitle, b.workID, b.lowerTitle)
+						order = cv.CompareWorkTitlePreloweredForUser(a.workID, a.lowerTitle, b.workID, b.lowerTitle, userID)
 					}
 					if order == 0 {
 						order = cmp.Compare(a.bookID, b.bookID)
@@ -2879,7 +3024,7 @@ func (s *Service) ListBooks(userID uint32, f BooksFilter) (BooksPage, error) {
 			start, end := pageBounds(total, f.Offset, f.Limit)
 			rows = make([]BookSummary, end-start)
 			for i, e := range entries[start:end] {
-				rows[i] = materializeSummary(cv, cands[e.candIdx])
+				rows[i] = materializeSummary(cv, userID, cands[e.candIdx])
 			}
 		case f.Sort == "author_asc" || f.Sort == "author_desc":
 			desc := f.Sort == "author_desc"
@@ -2893,8 +3038,8 @@ func (s *Service) ListBooks(userID uint32, f BooksFilter) (BooksPage, error) {
 					candIdx:    uint32(i),
 					workID:     b.WorkID,
 					bookID:     b.ID,
-					hasAuthor:  cv.WorkHasAuthor(b.WorkID),
-					lowerTitle: cv.WorkTitleLowerIfNonASCII(b.WorkID),
+					hasAuthor:  cv.WorkHasPrimaryAuthorForUser(b.WorkID, userID),
+					lowerTitle: cv.WorkTitleLowerIfNonASCIIForUser(b.WorkID, userID),
 				})
 			}
 			if f.PickThree {
@@ -2909,13 +3054,13 @@ func (s *Service) ListBooks(userID uint32, f BooksFilter) (BooksPage, error) {
 					}
 					var order int
 					if a.hasAuthor {
-						order = cv.CompareWorkPrimaryAuthor(a.workID, b.workID)
+						order = cv.CompareWorkPrimaryAuthorForUser(a.workID, b.workID, userID)
 						if desc {
 							order = -order
 						}
 					}
 					if order == 0 {
-						order = cv.CompareWorkTitlePrelowered(a.workID, a.lowerTitle, b.workID, b.lowerTitle)
+						order = cv.CompareWorkTitlePreloweredForUser(a.workID, a.lowerTitle, b.workID, b.lowerTitle, userID)
 					}
 					if order != 0 {
 						return order
@@ -2931,7 +3076,7 @@ func (s *Service) ListBooks(userID uint32, f BooksFilter) (BooksPage, error) {
 			start, end := pageBounds(total, f.Offset, f.Limit)
 			rows = make([]BookSummary, end-start)
 			for i, e := range entries[start:end] {
-				rows[i] = materializeSummary(cv, cands[e.candIdx])
+				rows[i] = materializeSummary(cv, userID, cands[e.candIdx])
 			}
 		case f.Sort == "title_asc" || f.Sort == "title_desc":
 			desc := f.Sort == "title_desc"
@@ -2945,14 +3090,14 @@ func (s *Service) ListBooks(userID uint32, f BooksFilter) (BooksPage, error) {
 					candIdx:    uint32(i),
 					workID:     b.WorkID,
 					bookID:     b.ID,
-					lowerTitle: cv.WorkTitleLowerIfNonASCII(b.WorkID),
+					lowerTitle: cv.WorkTitleLowerIfNonASCIIForUser(b.WorkID, userID),
 				})
 			}
 			if f.PickThree {
 				entries = pickThreeInPlace(entries)
 			} else {
 				slices.SortFunc(entries, func(a, b titleSortEntry) int {
-					order := cv.CompareWorkTitlePrelowered(a.workID, a.lowerTitle, b.workID, b.lowerTitle)
+					order := cv.CompareWorkTitlePreloweredForUser(a.workID, a.lowerTitle, b.workID, b.lowerTitle, userID)
 					if desc {
 						order = -order
 					}
@@ -2970,7 +3115,7 @@ func (s *Service) ListBooks(userID uint32, f BooksFilter) (BooksPage, error) {
 			start, end := pageBounds(total, f.Offset, f.Limit)
 			rows = make([]BookSummary, end-start)
 			for i, e := range entries[start:end] {
-				rows[i] = materializeSummary(cv, cands[e.candIdx])
+				rows[i] = materializeSummary(cv, userID, cands[e.candIdx])
 			}
 		default:
 			entriesPtr := numSortPool.Get().(*[]numSortEntry)
@@ -3051,7 +3196,7 @@ func (s *Service) ListBooks(userID uint32, f BooksFilter) (BooksPage, error) {
 			start, end := pageBounds(total, f.Offset, f.Limit)
 			rows = make([]BookSummary, end-start)
 			for i, e := range entries[start:end] {
-				rows[i] = materializeSummary(cv, cands[e.candIdx])
+				rows[i] = materializeSummary(cv, userID, cands[e.candIdx])
 			}
 		}
 	})
@@ -3101,11 +3246,11 @@ func parseSeriesNumber(pos string) (float64, bool) {
 	return val, true
 }
 
-func matchesQueryCatalog(cv store.CatalogView, workID, editionID uint32, tokens []string) bool {
+func matchesQueryCatalogForUser(cv store.CatalogView, viewerID, workID, editionID uint32, tokens []string) bool {
 	for _, token := range tokens {
-		if cv.WorkTitleContainsFold(workID, token) ||
-			cv.EditionTitleContainsFold(editionID, token) ||
-			cv.WorkAnyAuthorContainsFold(workID, token) {
+		if cv.WorkTitleContainsFoldForUser(workID, viewerID, token) ||
+			cv.EditionTitleContainsFoldForUser(editionID, viewerID, token) ||
+			cv.WorkAnyAuthorContainsFoldForUser(workID, viewerID, token) {
 			continue
 		}
 		return false
@@ -3217,25 +3362,15 @@ func (s *Service) GetBookDetail(userID, workID uint32) (BookDetail, error) {
 	meta, _ := s.st.GetWorkMetaForUser(workID, userID)
 	editions := s.st.ListEditionsForUser(workID, userID)
 	b := entry.book
-	var currentEdition model.Edition
-	if b.EditionID != 0 {
-		for _, ed := range editions {
-			if ed.ID == b.EditionID {
-				currentEdition = ed
-				break
-			}
-		}
-		if currentEdition.ID == 0 {
-			currentEdition, _ = s.st.GetEditionForUser(b.EditionID, userID)
-		}
-	} else if len(editions) > 0 {
+	var effEdition model.Edition
+	if effEd, ok := s.effectiveEditionForUser(workID, b.EditionID, userID); ok {
+		effEdition = effEd
+	}
+	currentEdition := effEdition
+	if currentEdition.ID == 0 && b.EditionID == 0 && len(editions) > 0 {
+		// Display fallback only: keep BookDetail.Format strictly derived from
+		// effEdition (matching ListBooks, GetStats, and exports).
 		currentEdition = editions[0]
-		for _, ed := range editions {
-			if ed.Flags&model.EditionFlagReference != 0 {
-				currentEdition = ed
-				break
-			}
-		}
 	}
 
 	var overlappingReads []OverlappingRead
@@ -3243,20 +3378,20 @@ func (s *Service) GetBookDetail(userID, workID uint32) (BookDetail, error) {
 		overlappingReads = make([]OverlappingRead, 0, len(overlapsByWork))
 		s.st.ViewCatalog(func(cv store.CatalogView) {
 			for _, c := range overlapsByWork {
-				ow, ok := cv.GetWork(c.workID)
+				ow, ok := cv.GetWorkForUser(c.workID, userID)
 				if !ok {
 					continue
 				}
 				var ed model.Edition
 				if c.editionID != 0 {
-					ed, _ = cv.GetEdition(c.editionID)
+					ed, _ = cv.GetEditionForUser(c.editionID, userID)
 				}
 				overlappingReads = append(overlappingReads, OverlappingRead{
 					WorkID:             c.workID,
 					EditionID:          c.editionID,
-					Title:              displayTitleFromCatalog(cv, ow, ed),
+					Title:              displayTitleFromCatalogForUser(cv, userID, ow, ed),
 					Authors:            ow.Authors,
-					CoverSHA256:        effectiveCoverSHA(cv, c.workID, ed),
+					CoverSHA256:        effectiveCoverSHAForUser(cv, userID, c.workID, ed),
 					OpenLibraryCoverID: ed.OpenLibraryCoverID,
 					OverlapStart:       c.overlapStart,
 					OverlapEnd:         c.overlapEnd,
@@ -3280,31 +3415,45 @@ func (s *Service) GetBookDetail(userID, workID uint32) (BookDetail, error) {
 
 	return BookDetail{
 		Work: work, WorkMeta: meta, Editions: editions, CurrentEdition: currentEdition,
-		SimilarWorks: s.SimilarWorks(workID, 6), OverlappingReads: overlappingReads,
+		SimilarWorks: s.SimilarWorksForUser(userID, workID, 6), OverlappingReads: overlappingReads,
 		HasUserBook: b.ID != 0, UserBook: b, UserBookText: entry.text, Translator: entry.text.Translator,
-		ReadThroughs:     s.enrichReads(entry.reads, work),
+		ReadThroughs:     s.enrichReads(userID, b, effEdition.Format, entry.reads, work),
 		EffectiveProfile: model.EffectiveProfile(work.ReadingProfile, b),
 		EffectiveTone:    model.EffectiveTone(work.ToneMask, b),
+		Format:           EffectiveBookFormat(b, effEdition.Format),
+		FormatOverride:   b.FormatOverride,
 		Shelves:          bookShelves(shelves, b.Shelves),
 	}, nil
 }
 
-func (s *Service) enrichReads(reads []ReadThroughDetail, work model.Work) []ReadThroughDetail {
+func (s *Service) enrichReads(userID uint32, ub model.UserBook, effectiveEdFormat model.Format, reads []ReadThroughDetail, work model.Work) []ReadThroughDetail {
 	if reads == nil {
 		reads = []ReadThroughDetail{}
 	}
-	for i := range reads {
-		r := &reads[i]
-		r.Edition, _ = s.st.GetEdition(r.EditionID)
-		sortLogs(r.ProgressLogs)
-		for j, p := range r.ProgressLogs {
-			noteRec := model.ProgressNote{Kind: p.NoteKind, AnchorUnit: p.AnchorUnit, Location: p.Location, Text: p.Note}
-			r.ProgressLogs[j] = progressView(p.ProgressLog, noteRec, work, r.Edition)
-		}
-		if r.ProgressLogs == nil {
-			r.ProgressLogs = []ProgressResult{}
-		}
+	if len(reads) == 0 {
+		return reads
 	}
+	s.st.ViewCatalog(func(cv store.CatalogView) {
+		for i := range reads {
+			r := &reads[i]
+			var progressEd model.Edition
+			if r.EditionID != 0 {
+				r.Edition, _ = cv.EffectiveEditionForUser(work.ID, r.EditionID, userID)
+				progressEd = r.Edition
+			} else if refEd, ok := cv.EffectiveEditionForUser(work.ID, 0, userID); ok {
+				progressEd = refEd
+			}
+			r.Format = EffectiveReadFormat(ub, effectiveEdFormat, r.ReadThrough, r.Edition.Format)
+			sortLogs(r.ProgressLogs)
+			for j, p := range r.ProgressLogs {
+				noteRec := model.ProgressNote{Kind: p.NoteKind, AnchorUnit: p.AnchorUnit, Location: p.Location, Text: p.Note}
+				r.ProgressLogs[j] = progressView(p.ProgressLog, noteRec, work, progressEd)
+			}
+			if r.ProgressLogs == nil {
+				r.ProgressLogs = []ProgressResult{}
+			}
+		}
+	})
 	return reads
 }
 
@@ -3332,12 +3481,20 @@ type SimilarWork struct {
 	Score int
 }
 
+// SimilarWorks finds global L1 works similar to global L1 workID.
 func (s *Service) SimilarWorks(workID uint32, limit int) []SimilarWork {
-	work, ok := s.st.GetWork(workID)
+	return s.SimilarWorksForUser(0, workID, limit)
+}
+
+// SimilarWorksForUser finds global L1 works similar to workID visible to userID
+// (userID == 0 sees global L1 only). Candidate works are always global L1 so
+// private user-local works of other users are never exposed.
+func (s *Service) SimilarWorksForUser(userID, workID uint32, limit int) []SimilarWork {
+	work, ok := s.st.GetWorkForUser(workID, userID)
 	if !ok || limit <= 0 {
 		return nil
 	}
-	meta, _ := s.st.GetWorkMeta(workID)
+	meta, _ := s.st.GetWorkMetaForUser(workID, userID)
 	const (
 		perQuery   = 32
 		maxQueries = 12
@@ -3417,7 +3574,7 @@ func (s *Service) SimilarWorks(workID uint32, limit int) []SimilarWork {
 
 	var result []SimilarWork
 	s.st.ViewCatalog(func(cv store.CatalogView) {
-		base, baseOK := cv.WorkNumeric(workID)
+		base, baseOK := cv.WorkNumericForUser(workID, userID)
 		if !baseOK {
 			return
 		}
@@ -3434,7 +3591,7 @@ func (s *Service) SimilarWorks(workID uint32, limit int) []SimilarWork {
 					score += 2
 				}
 			}
-			if cv.WorksShareAuthorFold(workID, candID) {
+			if cv.WorksShareAuthorFoldForUser(workID, candID, userID) {
 				score += 2
 			}
 			return score, true

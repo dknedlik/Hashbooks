@@ -153,11 +153,17 @@ func displayTitleFromEditions(workTitle string, preferred model.Edition, eds []m
 	return cleanedWork
 }
 
+// displayTitleFromCatalog resolves the display title strictly against global L1
+// editions (used by public/anonymous/share paths).
 func displayTitleFromCatalog(cv store.CatalogView, work model.Work, ed model.Edition) string {
+	return displayTitleFromCatalogForUser(cv, 0, work, ed)
+}
+
+func displayTitleFromCatalogForUser(cv store.CatalogView, viewerID uint32, work model.Work, ed model.Edition) string {
 	title := DisplayTitle(work.Title, ed)
 	cleanedWork := cleanLatinWorkTitle(work.Title)
 	if (title == work.Title || title == cleanedWork) && (ed.ID == 0 || hasNonLatinScript(work.Title)) {
-		return displayTitleFromEditions(work.Title, ed, cv.ListEditions(work.ID))
+		return displayTitleFromEditions(work.Title, ed, cv.ListEditionsForUser(work.ID, viewerID))
 	}
 	return title
 }

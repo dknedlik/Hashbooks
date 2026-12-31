@@ -3776,7 +3776,7 @@ func (s *Server) handleBookEdition(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	edID := uint32(edID64)
-	ed, found := s.st.GetEdition(edID)
+	ed, found := s.st.GetEditionForUser(edID, user.ID)
 	if !found || ed.WorkID != workID {
 		s.setFlash(w, "err", "Edition does not belong to this book.")
 		http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
