@@ -296,6 +296,11 @@ func foldRune(r rune) (string, bool) {
 	}
 }
 
+// FoldMatch normalizes text for exact title/author alias indexing and matching.
+func FoldMatch(s string) string {
+	return foldMatch(s)
+}
+
 func foldMatch(s string) string {
 	var b strings.Builder
 	b.Grow(len(s))

@@ -202,22 +202,24 @@ func runParallelPartition(
 
 // Config configures an hb-seed build run.
 type Config struct {
-	AuthorsPath      string
-	WorksPath        string
-	EditionsPath     string
-	RatingsPath      string
-	ReadingLogPath   string
-	CoversMetaPath   string
-	OutArchive       string
-	OutL1Dir         string
-	GoldenPath       string
-	GoldenCoversRoot string
-	L1MaxWorks       int
-	TempDir          string
-	Buckets          int
-	Workers          int
-	NoColdIndex      bool
-	Progress         int
+	AuthorsPath            string
+	WorksPath              string
+	EditionsPath           string
+	RatingsPath            string
+	ReadingLogPath         string
+	CoversMetaPath         string
+	OutArchive             string
+	OutL1Dir               string
+	GoldenPath             string
+	GoldenV2Dir            string
+	GoldenV2ManifestSHA256 string
+	GoldenCoversRoot       string
+	L1MaxWorks             int
+	TempDir                string
+	Buckets                int
+	Workers                int
+	NoColdIndex            bool
+	Progress               int
 
 	// Internal override for tests exercising multi-bucket joins with small IDs.
 	bucketWorkSpan uint64
@@ -291,12 +293,16 @@ type L1ManifestStats struct {
 	Editions            uint32 `json:"editions"`
 	WorksWithoutEdition uint32 `json:"works_without_edition"`
 	WorkMetas           uint32 `json:"work_metas"`
+	ISBNAliases         uint32 `json:"isbn_aliases,omitempty"`
+	TitleAliases        uint32 `json:"title_aliases,omitempty"`
+	KeyOverrides        uint32 `json:"key_overrides,omitempty"`
 	SnapshotBytes       int64  `json:"snapshot_bytes"`
 	LSN                 uint64 `json:"lsn"`
 }
 
 // Manifest is emitted as seed-manifest.json in the L1 output directory.
 type Manifest struct {
+	SchemaVersion  string                   `json:"schema_version,omitempty"`
 	BuildTimestamp string                   `json:"build_timestamp"`
 	DurationMS     int64                    `json:"duration_ms"`
 	Inputs         map[string]InputFileInfo `json:"inputs"`
@@ -306,10 +312,11 @@ type Manifest struct {
 		L1MaxWorks int  `json:"l1_max_works"`
 		ColdIndex  bool `json:"cold_index"`
 	} `json:"config"`
-	ParseStats ParseStats            `json:"parse_stats"`
-	Archive    *ArchiveManifestStats `json:"archive,omitempty"`
-	L1         *L1ManifestStats      `json:"l1,omitempty"`
-	Golden     *GoldenManifestStats  `json:"golden,omitempty"`
+	ParseStats ParseStats             `json:"parse_stats"`
+	Archive    *ArchiveManifestStats  `json:"archive,omitempty"`
+	L1         *L1ManifestStats       `json:"l1,omitempty"`
+	Golden     *GoldenManifestStats   `json:"golden,omitempty"`
+	GoldenV2   *GoldenV2ManifestStats `json:"golden_v2,omitempty"`
 }
 
 func main() {
@@ -321,7 +328,9 @@ func main() {
 	flag.StringVar(&cfg.ReadingLogPath, "reading-log", "", "path to ol_dump_reading-log_latest.txt.gz (optional)")
 	flag.StringVar(&cfg.CoversMetaPath, "covers-meta", "", "path to Open Library covers metadata dump .txt or .txt.gz (optional)")
 	flag.StringVar(&cfg.GoldenPath, "golden", "", "path to golden_catalog_v1.jsonl (enables golden catalog import mode)")
-	flag.StringVar(&cfg.GoldenCoversRoot, "golden-covers-root", "", "base directory containing covers-l/ and covers-se-style-b/ for -golden mode")
+	flag.StringVar(&cfg.GoldenV2Dir, "golden-v2", "", "path to golden_catalog_v2 directory (enables golden v2 multi-file import mode)")
+	flag.StringVar(&cfg.GoldenV2ManifestSHA256, "golden-v2-manifest-sha256", "", "optional expected SHA-256 hex digest of manifest.json for -golden-v2 mode")
+	flag.StringVar(&cfg.GoldenCoversRoot, "golden-covers-root", "", "base directory containing covers-l/ and covers-se-style-b/ for -golden or -golden-v2 mode")
 	flag.StringVar(&cfg.OutArchive, "out-archive", "", "output path for L2 ol-archive.bin")
 	flag.StringVar(&cfg.OutL1Dir, "out-l1", "", "output directory for L1 snapshot.bin + wal.log + seed-manifest.json")
 	flag.IntVar(&cfg.L1MaxWorks, "l1-max-works", 1_000_000, "maximum works to include in L1 RAM seed")
@@ -338,6 +347,28 @@ func main() {
 }
 
 func validateConfig(cfg *Config) error {
+	if cfg.GoldenPath != "" && cfg.GoldenV2Dir != "" {
+		return errors.New("-golden and -golden-v2 are mutually exclusive")
+	}
+	if cfg.GoldenV2ManifestSHA256 != "" {
+		if cfg.GoldenV2Dir == "" {
+			return errors.New("-golden-v2-manifest-sha256 requires -golden-v2")
+		}
+		if _, err := normalizeSHA256Hex(cfg.GoldenV2ManifestSHA256); err != nil {
+			return fmt.Errorf("-golden-v2-manifest-sha256: %w", err)
+		}
+	}
+	if cfg.GoldenV2Dir != "" {
+		if cfg.OutL1Dir == "" {
+			return errors.New("-out-l1 is required when -golden-v2 is set")
+		}
+		if cfg.WorksPath != "" || cfg.EditionsPath != "" || cfg.AuthorsPath != "" ||
+			cfg.RatingsPath != "" || cfg.ReadingLogPath != "" || cfg.CoversMetaPath != "" ||
+			cfg.OutArchive != "" {
+			return errors.New("-golden-v2 cannot be combined with Open Library dump flags (-works, -editions, -authors, -ratings, -reading-log, -covers-meta, -out-archive)")
+		}
+		return nil
+	}
 	if cfg.GoldenPath != "" {
 		if cfg.OutL1Dir == "" {
 			return errors.New("-out-l1 is required when -golden is set")
@@ -350,7 +381,7 @@ func validateConfig(cfg *Config) error {
 		return nil
 	}
 	if cfg.GoldenCoversRoot != "" {
-		return errors.New("-golden-covers-root requires -golden")
+		return errors.New("-golden-covers-root requires -golden or -golden-v2")
 	}
 	if cfg.WorksPath == "" {
 		return errors.New("-works is required")
@@ -409,6 +440,9 @@ func run(cfg Config) (Manifest, error) {
 	}
 	if cfg.GoldenPath != "" {
 		return runGolden(cfg, start)
+	}
+	if cfg.GoldenV2Dir != "" {
+		return runGoldenV2(cfg, start)
 	}
 
 	// Fail fast before expensive dump passes if L1 target is already populated.
