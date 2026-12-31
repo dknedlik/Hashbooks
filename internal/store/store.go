@@ -191,17 +191,18 @@ type Store struct {
 	// queued catalog/account writers. Strict order: compactMu -> metaSnapMu -> walMu.
 	metaSnapMu sync.RWMutex
 
-	walMu    sync.Mutex
-	dir      string
-	wal      walFile
-	lock     *os.File
-	opts     Options
-	walEnd   int64
-	walBytes atomic.Int64
-	lsn      atomic.Uint64
-	failed   error
-	fault    func(point string) error // Test hook, configured under walMu.
-	scratch  []byte
+	walMu                   sync.Mutex
+	dir                     string
+	wal                     walFile
+	lock                    *os.File
+	opts                    Options
+	walEnd                  int64
+	walBytes                atomic.Int64
+	lsn                     atomic.Uint64
+	failed                  error
+	fault                   func(point string) error // Test hook, configured under walMu.
+	onSnapshotWriterRelease func(pooled bool)        // Test hook; nil in production.
+	scratch                 []byte
 
 	groupMu     sync.Mutex
 	groupActive bool

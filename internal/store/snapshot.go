@@ -921,8 +921,12 @@ func (s *Store) writeSnapshotV2WithState(f *os.File, now int64, snapLSN uint64, 
 	bw := getBufioWriter(f)
 	w := snapshotWriter{buf: bw, sum: crc32.NewIEEE()}
 	defer func() {
-		if !w.wrotePrivate {
+		pooled := !w.wrotePrivate
+		if pooled {
 			putBufioWriter(bw)
+		}
+		if s.onSnapshotWriterRelease != nil {
+			s.onSnapshotWriterRelease(pooled)
 		}
 	}()
 	var header [snapHeader]byte

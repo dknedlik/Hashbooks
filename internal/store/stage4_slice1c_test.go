@@ -6,11 +6,9 @@ import (
 	"encoding/binary"
 	"fmt"
 	"hash/crc32"
-	"io"
 	"math"
 	"os"
 	"path/filepath"
-	"runtime/debug"
 	"testing"
 
 	"hashbooks/internal/model"
@@ -1859,13 +1857,16 @@ func TestStage4Slice1cWALAndSnapshotScratchZeroed(t *testing.T) {
 			// Verify Compact() with private records does NOT return its bufio.Writer
 			// back to bufioWriterPool (positive control on a global-only store below).
 			{
-				prevGC := debug.SetGCPercent(-1)
-				sentinel := bufio.NewWriterSize(nil, 65537)
-				bufioWriterPool.Put(sentinel)
+				var calls int
+				var pooled bool
+				s.onSnapshotWriterRelease = func(p bool) {
+					calls++
+					pooled = p
+				}
 				check(t, s.Compact())
-				got := bufioWriterPool.Get().(*bufio.Writer)
-				debug.SetGCPercent(prevGC)
-				if got == sentinel {
+				s.onSnapshotWriterRelease = nil
+				equal(t, calls, 1)
+				if pooled {
 					t.Fatal("writeSnapshotV2WithState returned private bufio.Writer back to bufioWriterPool")
 				}
 			}
@@ -1921,19 +1922,22 @@ func TestStage4Slice1cWALAndSnapshotScratchZeroed(t *testing.T) {
 		check(t, sw.err)
 		assertSnapScratchClean("opCatalogSubmission", []byte("SNAP_PRIV_SUB"))
 
-		// Positive control: global-only Compact() DOES return the sentinel bufio.Writer to the pool.
+		// Positive control: global-only Compact() DOES return its bufio.Writer to bufioWriterPool.
 		gDir := t.TempDir()
 		gs := capture(Open(gDir, Options{DisableSync: true})).must(t)
 		defer func() { _ = gs.Close() }()
 		_ = capture(gs.PutWork(model.Work{Key: "global_only", Title: "Global Only"})).must(t)
 
-		prevGC := debug.SetGCPercent(-1)
-		sentinel := bufio.NewWriterSize(io.Discard, 65537)
-		bufioWriterPool.Put(sentinel)
+		var calls int
+		var pooled bool
+		gs.onSnapshotWriterRelease = func(p bool) {
+			calls++
+			pooled = p
+		}
 		check(t, gs.Compact())
-		got := bufioWriterPool.Get().(*bufio.Writer)
-		debug.SetGCPercent(prevGC)
-		if got != sentinel {
+		gs.onSnapshotWriterRelease = nil
+		equal(t, calls, 1)
+		if !pooled {
 			t.Fatal("global-only Compact() unexpectedly failed to return bufio.Writer to bufioWriterPool")
 		}
 	})
