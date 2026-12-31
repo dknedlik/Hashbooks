@@ -624,17 +624,23 @@ func composeShareCardJPEGTracked(cat *catalog.Catalog, proj service.ShareProject
 		fillRect(canvas, slotRect.Add(image.Pt(6, 6)), shadowCol)
 
 		drawn := false
-		if cat != nil && book.CoverSHA256 != ([32]byte{}) {
-			digestHex := hex.EncodeToString(book.CoverSHA256[:])
-			srcImg, err := cat.OpenCoverImage(digestHex, shareCoverMaxBytes, shareCoverMaxDim, shareCoverMaxPixels)
-			if err == nil && srcImg != nil {
-				scaled := catalog.ScaleImage(srcImg, coverW, coverH)
-				if !scaled.Bounds().Empty() {
-					draw.Draw(canvas, slotRect, scaled, image.Point{}, draw.Src)
-					drawn = true
+		if cat != nil {
+			for _, candidate := range [2][32]byte{book.CoverSHA256, book.FallbackCoverSHA256} {
+				if candidate == ([32]byte{}) {
+					continue
 				}
-			} else if errors.Is(err, store.ErrNotFound) {
-				missingCovers = append(missingCovers, book.CoverSHA256)
+				digestHex := hex.EncodeToString(candidate[:])
+				srcImg, err := cat.OpenCoverImage(digestHex, shareCoverMaxBytes, shareCoverMaxDim, shareCoverMaxPixels)
+				if err == nil && srcImg != nil {
+					scaled := catalog.ScaleImage(srcImg, coverW, coverH)
+					if !scaled.Bounds().Empty() {
+						draw.Draw(canvas, slotRect, scaled, image.Point{}, draw.Src)
+						drawn = true
+						break
+					}
+				} else if errors.Is(err, store.ErrNotFound) {
+					missingCovers = append(missingCovers, candidate)
+				}
 			}
 		}
 		if !drawn {
@@ -1111,11 +1117,15 @@ func (s *Server) servePublicSharePage(w http.ResponseWriter, r *http.Request, ra
 	books := make([]sharePageBookView, 0, len(proj.Books))
 	for _, b := range proj.Books {
 		var coverURL string
-		if b.CoverSHA256 != ([32]byte{}) {
-			hexDigest := hex.EncodeToString(b.CoverSHA256[:])
+		for _, candidate := range [2][32]byte{b.CoverSHA256, b.FallbackCoverSHA256} {
+			if candidate == ([32]byte{}) {
+				continue
+			}
+			hexDigest := hex.EncodeToString(candidate[:])
 			if f, _, found := s.cat.OpenCoverFile(hexDigest); found {
 				_ = f.Close()
 				coverURL = "/covers/" + hexDigest + ".jpg"
+				break
 			}
 		}
 		var yr string

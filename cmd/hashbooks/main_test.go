@@ -935,3 +935,43 @@ func TestGoogleBooksAPIKeyFlagAndEnvNeverLeak(t *testing.T) {
 		})
 	}
 }
+
+func TestServeQuietCoversDefaultAndOptInFlag(t *testing.T) {
+	cases := []struct {
+		name             string
+		envVal           string
+		extraArgs        []string
+		wantRemoteCovers string
+	}{
+		{name: "default_quiet", wantRemoteCovers: "remote_covers=false"},
+		{name: "opt_in_flag", extraArgs: []string{"-remote-covers"}, wantRemoteCovers: "remote_covers=true"},
+		{name: "opt_in_env", envVal: "1", wantRemoteCovers: "remote_covers=true"},
+		{name: "disable_remote_overrides_remote_covers", envVal: "1", extraArgs: []string{"-disable-remote", "-remote-covers"}, wantRemoteCovers: "remote_covers=false"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("HB_REMOTE_COVERS", tc.envVal)
+			t.Setenv("HB_DISABLE_REMOTE", "")
+			dataDir := t.TempDir()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var stdout, stderr bytes.Buffer
+			args := append([]string{
+				"-addr", "127.0.0.1:0",
+				"-data", dataDir,
+				"-admin-sock", "none",
+				"-insecure-http",
+			}, tc.extraArgs...)
+			code := runServeContext(ctx, args, &stdout, &stderr, func(_ string) {
+				cancel()
+			})
+			if code != 0 {
+				t.Fatalf("serve exit=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+			}
+			logs := stdout.String() + stderr.String()
+			if !strings.Contains(logs, tc.wantRemoteCovers) {
+				t.Fatalf("expected %q in startup log:\n%s", tc.wantRemoteCovers, logs)
+			}
+		})
+	}
+}

@@ -2478,6 +2478,11 @@ func pickCoverEdition(eds []model.Edition) (model.Edition, bool) {
 	if len(eds) == 0 {
 		return model.Edition{}, false
 	}
+	for _, ed := range eds {
+		if ed.Flags&model.EditionFlagReference != 0 {
+			return ed, true
+		}
+	}
 	best := eds[0]
 	for _, ed := range eds {
 		if ed.CoverSHA256 != [32]byte{} {
@@ -2490,6 +2495,32 @@ func pickCoverEdition(eds []model.Edition) (model.Edition, bool) {
 	return best, true
 }
 
+func effectiveCoverSHA(cv store.CatalogView, workID uint32, ed model.Edition) [32]byte {
+	if ed.CoverSHA256 != [32]byte{} {
+		return ed.CoverSHA256
+	}
+	if ed.ID == 0 || (ed.Flags&model.EditionFlagDelta != 0 && ed.Flags&model.EditionFlagReference == 0) {
+		if refID := cv.ReferenceEditionID(workID); refID != 0 {
+			if refEd, ok := cv.GetEdition(refID); ok {
+				return refEd.CoverSHA256
+			}
+		}
+	}
+	return [32]byte{}
+}
+
+func shareCoverPair(cv store.CatalogView, workID uint32, ed model.Edition) (primary, fallback [32]byte) {
+	primary = effectiveCoverSHA(cv, workID, ed)
+	if ed.Flags&model.EditionFlagReference == 0 && ed.CoverSHA256 != [32]byte{} {
+		if refID := cv.ReferenceEditionID(workID); refID != 0 {
+			if refEd, ok := cv.GetEdition(refID); ok && refEd.CoverSHA256 != [32]byte{} && refEd.CoverSHA256 != primary {
+				fallback = refEd.CoverSHA256
+			}
+		}
+	}
+	return primary, fallback
+}
+
 func materializeSummary(cv store.CatalogView, cand shelfCandidate) BookSummary {
 	work, _ := cv.GetWork(cand.book.WorkID)
 	edition, _ := cv.GetEdition(cand.book.EditionID)
@@ -2498,11 +2529,25 @@ func materializeSummary(cv store.CatalogView, cand shelfCandidate) BookSummary {
 	var eds []model.Edition
 	edsFetched := false
 	if coverEditionID == 0 {
-		eds = cv.ListEditions(cand.book.WorkID)
-		edsFetched = true
-		if coverEd, ok := pickCoverEdition(eds); ok {
-			coverEditionID = coverEd.ID
-			coverSHA = coverEd.CoverSHA256
+		if refID := cv.ReferenceEditionID(cand.book.WorkID); refID != 0 {
+			if refEd, ok := cv.GetEdition(refID); ok {
+				coverEditionID = refEd.ID
+				coverSHA = refEd.CoverSHA256
+			}
+		}
+		if coverEditionID == 0 {
+			eds = cv.ListEditions(cand.book.WorkID)
+			edsFetched = true
+			if coverEd, ok := pickCoverEdition(eds); ok {
+				coverEditionID = coverEd.ID
+				coverSHA = coverEd.CoverSHA256
+			}
+		}
+	} else if coverSHA == [32]byte{} && edition.Flags&model.EditionFlagDelta != 0 && edition.Flags&model.EditionFlagReference == 0 {
+		if refID := cv.ReferenceEditionID(cand.book.WorkID); refID != 0 {
+			if refEd, ok := cv.GetEdition(refID); ok {
+				coverSHA = refEd.CoverSHA256
+			}
 		}
 	}
 	dispTitle := DisplayTitle(work.Title, edition)
@@ -3181,6 +3226,12 @@ func (s *Service) GetBookDetail(userID, workID uint32) (BookDetail, error) {
 		}
 	} else if len(editions) > 0 {
 		currentEdition = editions[0]
+		for _, ed := range editions {
+			if ed.Flags&model.EditionFlagReference != 0 {
+				currentEdition = ed
+				break
+			}
+		}
 	}
 
 	var overlappingReads []OverlappingRead
@@ -3201,7 +3252,7 @@ func (s *Service) GetBookDetail(userID, workID uint32) (BookDetail, error) {
 					EditionID:          c.editionID,
 					Title:              displayTitleFromCatalog(cv, ow, ed),
 					Authors:            ow.Authors,
-					CoverSHA256:        ed.CoverSHA256,
+					CoverSHA256:        effectiveCoverSHA(cv, c.workID, ed),
 					OpenLibraryCoverID: ed.OpenLibraryCoverID,
 					OverlapStart:       c.overlapStart,
 					OverlapEnd:         c.overlapEnd,

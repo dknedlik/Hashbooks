@@ -12,6 +12,7 @@ import (
 	"image/jpeg"
 	_ "image/png" // Register PNG covers with image.Decode.
 	"io"
+	"log/slog"
 	"math"
 	"net/http"
 	"os"
@@ -57,7 +58,7 @@ func (c *Catalog) clearCoverNegative(path string) {
 }
 
 func coverErrorNegTTL(err error) (time.Duration, bool) {
-	if err == nil || errors.Is(err, errOffline) || errors.Is(err, context.Canceled) {
+	if err == nil || errors.Is(err, errOffline) || errors.Is(err, ErrRemoteCoversDisabled) || errors.Is(err, context.Canceled) {
 		return 0, false
 	}
 	var rw rateWaitError
@@ -113,6 +114,16 @@ func (c *Catalog) rememberPreview(coverID uint32, data []byte) {
 	c.previewCache[coverID] = c.previewLRU.PushFront(previewEntry{coverID: coverID, data: data})
 }
 
+// HasCachedPreview reports whether a preview thumbnail for coverID is already
+// cached locally in memory (zero network or disk I/O).
+func (c *Catalog) HasCachedPreview(coverID uint32) bool {
+	if c == nil || coverID == 0 {
+		return false
+	}
+	_, ok := c.cachedPreview(coverID)
+	return ok
+}
+
 // PreviewCoverByID fetches a small Open Library cover thumbnail (-S.jpg),
 // validates and re-encodes it to JPEG (max width 160px, quality 80), and
 // caches the bytes in a bounded in-memory LRU without writing to disk.
@@ -124,8 +135,8 @@ func (c *Catalog) PreviewCoverByID(ctx context.Context, coverID uint32) ([]byte,
 	if data, ok := c.cachedPreview(coverID); ok {
 		return data, nil
 	}
-	if c.opts.DisableRemote {
-		return nil, errOffline
+	if err := c.coverOfflineErr(); err != nil {
+		return nil, err
 	}
 	path := fmt.Sprintf("/b/id/%d-S.jpg?default=false", coverID)
 	if c.isCoverNegative(path) {
@@ -746,25 +757,123 @@ func (c *Catalog) cachedCover(digest [32]byte) (CoverResult, bool) {
 	return CoverResult{}, false
 }
 
-func (c *Catalog) ResolveCover(ctx context.Context, editionID uint32) (CoverResult, error) {
+func (c *Catalog) isEditionCoverLocked(ed model.Edition) bool {
+	if ed.Flags&model.EditionFlagReference == 0 || ed.WorkID == 0 {
+		return false
+	}
+	var locked bool
+	c.st.ViewCatalog(func(cv store.CatalogView) {
+		locked = cv.IsWorkCoverLocked(ed.WorkID)
+	})
+	return locked
+}
+
+func (c *Catalog) referenceEdition(workID uint32) (model.Edition, bool) {
+	if workID == 0 {
+		return model.Edition{}, false
+	}
+	var refEd model.Edition
+	var found bool
+	c.st.ViewCatalog(func(cv store.CatalogView) {
+		if refID := cv.ReferenceEditionID(workID); refID != 0 {
+			refEd, found = cv.GetEdition(refID)
+		}
+	})
+	return refEd, found
+}
+
+// LocalCoverResult describes the outcome of local-only cover resolution for an
+// edition, without performing any remote HTTP calls or store mutations.
+type LocalCoverResult struct {
+	CoverResult
+	// Inherited is true when FilePath was resolved from a parent work's
+	// ReferenceEdition or a legacy sibling rather than the target edition's own
+	// CoverSHA256.
+	Inherited bool
+	// AllowRemote reports whether ResolveCover may attempt remote cover fetching
+	// if no local cover file was found.
+	AllowRemote bool
+	// AllowLegacySiblings reports whether unflagged legacy sibling probing is
+	// permitted (unlocked work with no ReferenceEdition).
+	AllowLegacySiblings bool
+}
+
+// ResolveLocalCover resolves a cover strictly from local disk without making
+// any outbound HTTP requests or mutating the store. It is the single source of
+// truth for cover-lock, ReferenceEdition inheritance, and legacy sibling rules
+// shared by ResolveCover and HTTP local-only cover handlers.
+func (c *Catalog) ResolveLocalCover(editionID uint32) (LocalCoverResult, error) {
 	ed, ok := c.st.GetEdition(editionID)
 	if !ok {
-		return CoverResult{}, store.ErrNotFound
+		return LocalCoverResult{}, store.ErrNotFound
 	}
+	// Own local cached cover always wins first for any edition (reference, delta, or unflagged).
 	if result, ok := c.cachedCover(ed.CoverSHA256); ok {
-		return result, nil
+		return LocalCoverResult{CoverResult: result}, nil
 	}
-	// Check locally cached sibling covers on the same work before issuing any
-	// remote Apple Books, Google Books, or Open Library HTTP request.
-	if ed.WorkID != 0 {
+
+	work, _ := c.st.GetWork(ed.WorkID)
+	isRef := ed.Flags&model.EditionFlagReference != 0
+	isDelta := ed.Flags&model.EditionFlagDelta != 0 && !isRef
+	isWorkCoverLocked := work.Flags&model.WorkFlagCoverLocked != 0
+
+	// Locked ReferenceEdition: serve own local cover only; never substitute a
+	// sibling, never scrape remote providers, and never mutate the locked edition.
+	if isRef && isWorkCoverLocked {
+		if ed.CoverSHA256 != [32]byte{} {
+			slog.Warn("locked reference cover missing on disk",
+				"work_id", ed.WorkID,
+				"edition_id", ed.ID,
+				"sha256", hex.EncodeToString(ed.CoverSHA256[:]),
+			)
+		}
+		return LocalCoverResult{}, nil
+	}
+
+	// Non-reference editions inherit the parent work's ReferenceEdition cover FIRST.
+	var hasRef bool
+	if !isRef && ed.WorkID != 0 {
+		var refEd model.Edition
+		refEd, hasRef = c.referenceEdition(ed.WorkID)
+		if hasRef && refEd.ID != ed.ID {
+			if result, ok := c.cachedCover(refEd.CoverSHA256); ok {
+				return LocalCoverResult{CoverResult: result, Inherited: true}, nil
+			}
+		}
+	}
+
+	// Legacy unflagged works (no ReferenceEdition, unlocked): check locally cached
+	// sibling covers on the same work before issuing any remote HTTP request.
+	allowLegacySiblings := !isRef && !isDelta && !hasRef && !isWorkCoverLocked
+	if allowLegacySiblings && ed.WorkID != 0 {
 		for _, sibling := range c.st.ListEditions(ed.WorkID) {
 			if sibling.ID == ed.ID {
 				continue
 			}
 			if result, ok := c.cachedCover(sibling.CoverSHA256); ok {
-				return result, nil
+				return LocalCoverResult{CoverResult: result, Inherited: true}, nil
 			}
 		}
+	}
+
+	return LocalCoverResult{
+		AllowRemote:         !c.DisableRemoteCovers() && !isWorkCoverLocked,
+		AllowLegacySiblings: allowLegacySiblings,
+	}, nil
+}
+
+func (c *Catalog) ResolveCover(ctx context.Context, editionID uint32) (CoverResult, error) {
+	local, err := c.ResolveLocalCover(editionID)
+	if err != nil {
+		return CoverResult{}, err
+	}
+	if local.FilePath != "" {
+		return local.CoverResult, nil
+	}
+
+	ed, ok := c.st.GetEdition(editionID)
+	if !ok {
+		return CoverResult{}, store.ErrNotFound
 	}
 	work, _ := c.st.GetWork(ed.WorkID)
 	fallbackSVG := func(transient bool) CoverResult {
@@ -774,30 +883,27 @@ func (c *Catalog) ResolveCover(ctx context.Context, editionID uint32) (CoverResu
 			Transient:   transient,
 		}
 	}
+	if !local.AllowRemote {
+		return fallbackSVG(false), nil
+	}
+	allowLegacySiblings := local.AllowLegacySiblings
 
-	var (
-		resolveCtx      = ctx
-		resolveDeadline time.Time
-		transient       bool
-	)
-	if !c.opts.DisableRemote {
-		resolveDeadline = time.Now().Add(coverResolveTimeout)
-		var cancel context.CancelFunc
-		resolveCtx, cancel = context.WithDeadline(ctx, resolveDeadline)
-		defer cancel()
-		if result, found, appleTransient, err := c.resolveAppleBooksCover(ctx, resolveCtx, resolveDeadline, ed, work); err != nil {
-			return CoverResult{}, err
-		} else if found {
-			return result, nil
-		} else if appleTransient {
-			transient = true
-		}
+	resolveDeadline := time.Now().Add(coverResolveTimeout)
+	resolveCtx, cancel := context.WithDeadline(ctx, resolveDeadline)
+	defer cancel()
+	transient := false
+	if result, found, appleTransient, err := c.resolveAppleBooksCover(ctx, resolveCtx, resolveDeadline, ed, work); err != nil {
+		return CoverResult{}, err
+	} else if found {
+		return result, nil
+	} else if appleTransient {
+		transient = true
 	}
 
-	if !c.opts.DisableRemote && c.googleBooksEnabled() {
-		// If this edition has no edition-specific cover identifiers, reuse an
-		// already-cached sibling cover before issuing a remote Google Books lookup.
-		if ed.OpenLibraryCoverID == 0 && model.ValidISBN(ed.ISBN13) == "" && model.ValidISBN(ed.ISBN10) == "" {
+	if c.googleBooksEnabled() {
+		// If this legacy unflagged edition has no edition-specific cover identifiers,
+		// reuse an already-cached sibling cover before issuing a remote Google Books lookup.
+		if allowLegacySiblings && ed.OpenLibraryCoverID == 0 && model.ValidISBN(ed.ISBN13) == "" && model.ValidISBN(ed.ISBN10) == "" {
 			for _, sibling := range c.st.ListEditions(ed.WorkID) {
 				if sibling.ID == ed.ID {
 					continue
@@ -821,7 +927,7 @@ func (c *Catalog) ResolveCover(ctx context.Context, editionID uint32) (CoverResu
 
 	var tried []string
 	if ed.OpenLibraryCoverID != 0 {
-		if !c.opts.DisableRemote && resolveCtx.Err() == nil {
+		if resolveCtx.Err() == nil {
 			result, found, remTransient, err := c.resolveRemoteCover(ctx, resolveCtx, resolveDeadline, ed, &tried, nil)
 			if err != nil {
 				return CoverResult{}, err
@@ -833,20 +939,20 @@ func (c *Catalog) ResolveCover(ctx context.Context, editionID uint32) (CoverResu
 				transient = true
 			}
 		}
-		// Fall back to sibling editions when this edition's cover ID is missing or invalid.
-		var siblings []model.Edition
-		for _, sibling := range c.st.ListEditions(ed.WorkID) {
-			if sibling.ID == ed.ID {
-				continue
+		// Fall back to sibling editions only on legacy unflagged works when this edition's cover ID is missing or invalid.
+		if allowLegacySiblings {
+			var siblings []model.Edition
+			for _, sibling := range c.st.ListEditions(ed.WorkID) {
+				if sibling.ID == ed.ID || sibling.Flags&model.EditionFlagReference != 0 {
+					continue
+				}
+				if result, ok := c.cachedCover(sibling.CoverSHA256); ok {
+					return result, nil
+				}
+				if len(coverPaths(sibling)) > 0 {
+					siblings = append(siblings, sibling)
+				}
 			}
-			if result, ok := c.cachedCover(sibling.CoverSHA256); ok {
-				return result, nil
-			}
-			if len(coverPaths(sibling)) > 0 {
-				siblings = append(siblings, sibling)
-			}
-		}
-		if !c.opts.DisableRemote {
 			siblingBudget := maxSiblingCoverProbes
 			for _, sibling := range siblings {
 				if siblingBudget <= 0 || resolveCtx.Err() != nil {
@@ -866,30 +972,32 @@ func (c *Catalog) ResolveCover(ctx context.Context, editionID uint32) (CoverResu
 		}
 	} else {
 		var siblings []model.Edition
-		for _, sibling := range c.st.ListEditions(ed.WorkID) {
-			if sibling.ID == ed.ID {
-				continue
-			}
-			if result, ok := c.cachedCover(sibling.CoverSHA256); ok {
-				return result, nil
-			}
-			if len(coverPaths(sibling)) > 0 {
-				siblings = append(siblings, sibling)
-			}
-		}
-		if !c.opts.DisableRemote {
-			if resolveCtx.Err() == nil && len(coverPaths(ed)) > 0 {
-				result, found, remTransient, err := c.resolveRemoteCover(ctx, resolveCtx, resolveDeadline, ed, &tried, nil)
-				if err != nil {
-					return CoverResult{}, err
+		if allowLegacySiblings {
+			for _, sibling := range c.st.ListEditions(ed.WorkID) {
+				if sibling.ID == ed.ID || sibling.Flags&model.EditionFlagReference != 0 {
+					continue
 				}
-				if found {
+				if result, ok := c.cachedCover(sibling.CoverSHA256); ok {
 					return result, nil
 				}
-				if remTransient {
-					transient = true
+				if len(coverPaths(sibling)) > 0 {
+					siblings = append(siblings, sibling)
 				}
 			}
+		}
+		if resolveCtx.Err() == nil && len(coverPaths(ed)) > 0 {
+			result, found, remTransient, err := c.resolveRemoteCover(ctx, resolveCtx, resolveDeadline, ed, &tried, nil)
+			if err != nil {
+				return CoverResult{}, err
+			}
+			if found {
+				return result, nil
+			}
+			if remTransient {
+				transient = true
+			}
+		}
+		if allowLegacySiblings {
 			siblingBudget := maxSiblingCoverProbes
 			for _, sibling := range siblings {
 				if siblingBudget <= 0 || resolveCtx.Err() != nil {
@@ -906,33 +1014,33 @@ func (c *Catalog) ResolveCover(ctx context.Context, editionID uint32) (CoverResu
 					transient = true
 				}
 			}
-			if resolveCtx.Err() == nil && primaryOLWorkKey(work) != "" {
-				coverID, err := c.lazyWorkCoverID(resolveCtx, work)
-				if err != nil {
-					if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+		}
+		if resolveCtx.Err() == nil && primaryOLWorkKey(work) != "" {
+			coverID, err := c.lazyWorkCoverID(resolveCtx, work)
+			if err != nil {
+				if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+					return CoverResult{}, err
+				}
+				transient = true
+			} else if coverID > 0 {
+				c.persistCoverID(ed.ID, coverID)
+				ed.OpenLibraryCoverID = coverID
+				if resolveCtx.Err() == nil {
+					result, found, remTransient, err := c.resolveRemoteCover(ctx, resolveCtx, resolveDeadline, ed, &tried, nil)
+					if err != nil {
 						return CoverResult{}, err
 					}
-					transient = true
-				} else if coverID > 0 {
-					c.persistCoverID(ed.ID, coverID)
-					ed.OpenLibraryCoverID = coverID
-					if resolveCtx.Err() == nil {
-						result, found, remTransient, err := c.resolveRemoteCover(ctx, resolveCtx, resolveDeadline, ed, &tried, nil)
-						if err != nil {
-							return CoverResult{}, err
-						}
-						if found {
-							return result, nil
-						}
-						if remTransient {
-							transient = true
-						}
+					if found {
+						return result, nil
+					}
+					if remTransient {
+						transient = true
 					}
 				}
 			}
 		}
 	}
-	if !c.opts.DisableRemote && resolveCtx.Err() != nil {
+	if resolveCtx.Err() != nil {
 		if ctx.Err() != nil {
 			return CoverResult{}, ctx.Err()
 		}
@@ -1014,7 +1122,7 @@ func (c *Catalog) persistCoverID(editionID, coverID uint32) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	current, ok := c.st.GetEdition(editionID)
-	if !ok || current.OpenLibraryCoverID != 0 {
+	if !ok || current.OpenLibraryCoverID != 0 || c.isEditionCoverLocked(current) {
 		return
 	}
 	current.OpenLibraryCoverID = coverID
@@ -1115,8 +1223,17 @@ func (c *Catalog) recordCover(editionID uint32, path string, digest [32]byte) ([
 		if _, cached := c.cachedCover(current.CoverSHA256); cached {
 			return current.CoverSHA256, nil
 		}
+		if c.isEditionCoverLocked(current) {
+			return current.CoverSHA256, nil
+		}
 		current.CoverSHA256 = digest
 		_, err := c.st.PutEdition(current)
+		if errors.Is(err, store.ErrCoverLocked) {
+			if latest, ok := c.st.GetEdition(editionID); ok {
+				return latest.CoverSHA256, nil
+			}
+			return [32]byte{}, nil
+		}
 		if err == nil {
 			c.coverAvailRev.Add(1)
 		}
@@ -1132,6 +1249,12 @@ func (c *Catalog) recordCoverDigest(editionID uint32, digest [32]byte, force boo
 	if !found {
 		return digest, nil
 	}
+	if c.isEditionCoverLocked(current) {
+		if force {
+			return [32]byte{}, store.ErrCoverLocked
+		}
+		return current.CoverSHA256, nil
+	}
 	if !force {
 		if _, cached := c.cachedCover(current.CoverSHA256); cached {
 			return current.CoverSHA256, nil
@@ -1142,6 +1265,12 @@ func (c *Catalog) recordCoverDigest(editionID uint32, digest [32]byte, force boo
 	}
 	current.CoverSHA256 = digest
 	_, err := c.st.PutEdition(current)
+	if !force && errors.Is(err, store.ErrCoverLocked) {
+		if latest, ok := c.st.GetEdition(editionID); ok {
+			return latest.CoverSHA256, nil
+		}
+		return [32]byte{}, nil
+	}
 	if err == nil {
 		c.coverAvailRev.Add(1)
 	}

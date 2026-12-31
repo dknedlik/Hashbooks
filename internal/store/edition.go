@@ -168,8 +168,7 @@ func (s *Store) putEdition(op byte, e *model.Edition, m mutation) error {
 		}
 		if slot.flags&model.EditionFlagReference != 0 && s.works[e.WorkID].coverLocked() {
 			oldCover := s.editionCovers[e.ID]
-			if (oldCover != [32]byte{} || slot.openLibraryCoverID != 0) &&
-				(e.CoverSHA256 != oldCover || e.OpenLibraryCoverID != slot.openLibraryCoverID) {
+			if e.CoverSHA256 != oldCover || e.OpenLibraryCoverID != slot.openLibraryCoverID {
 				return ErrCoverLocked
 			}
 		}

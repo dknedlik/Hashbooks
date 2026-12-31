@@ -514,7 +514,7 @@ func cloneValues(v url.Values) url.Values {
 }
 
 func googleErrorNegTTL(err error) (time.Duration, bool) {
-	if err == nil || errors.Is(err, errOffline) || errors.Is(err, context.Canceled) {
+	if err == nil || errors.Is(err, errOffline) || errors.Is(err, ErrRemoteCoversDisabled) || errors.Is(err, context.Canceled) {
 		return 0, false
 	}
 	var rw rateWaitError
@@ -555,8 +555,8 @@ func isGoogleTransientErr(err error) bool {
 }
 
 func (c *Catalog) fetchGoogleBooksVolumes(ctx context.Context, query string) ([]googleBookVolume, error) {
-	if c.opts.DisableRemote {
-		return nil, errOffline
+	if err := c.coverOfflineErr(); err != nil {
+		return nil, err
 	}
 	if !c.googleBooksEnabled() {
 		return nil, nil
@@ -618,8 +618,8 @@ func (c *Catalog) fetchGoogleBooksVolumes(ctx context.Context, query string) ([]
 }
 
 func (c *Catalog) fetchGoogleCover(ctx context.Context, rawURL string) ([]byte, error) {
-	if c.opts.DisableRemote {
-		return nil, errOffline
+	if err := c.coverOfflineErr(); err != nil {
+		return nil, err
 	}
 	queueCtx, cancelQueue := context.WithTimeout(ctx, c.googleQueueWaitTimeout())
 	defer cancelQueue()
@@ -759,7 +759,7 @@ func (c *Catalog) resolveGoogleBooksCover(
 	ed model.Edition,
 	work model.Work,
 ) (CoverResult, bool, bool, error) {
-	if c.opts.DisableRemote || !c.googleBooksEnabled() {
+	if c.DisableRemoteCovers() || !c.googleBooksEnabled() {
 		return CoverResult{}, false, false, nil
 	}
 	queries := googleBooksQueries(ed, work)
@@ -849,15 +849,18 @@ func (c *Catalog) resolveGoogleBooksCover(
 // ed.CoverSHA256 if a valid cover is downloaded and cached. If no provider
 // succeeds and at least one failed transiently, it returns ErrCoverTransient.
 func (c *Catalog) RefetchCover(ctx context.Context, ed model.Edition) (string, error) {
-	if c.opts.DisableRemote {
-		return "", errOffline
-	}
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
 	current, ok := c.st.GetEdition(ed.ID)
 	if !ok {
 		return "", store.ErrNotFound
+	}
+	if c.isEditionCoverLocked(current) {
+		return "", store.ErrCoverLocked
+	}
+	if err := c.coverOfflineErr(); err != nil {
+		return "", err
 	}
 
 	timeout := coverRefetchTimeout
@@ -889,6 +892,12 @@ func (c *Catalog) refetchCoverOnce(ctx context.Context, editionID uint32) (strin
 	current, ok := c.st.GetEdition(editionID)
 	if !ok {
 		return "", store.ErrNotFound
+	}
+	if c.isEditionCoverLocked(current) {
+		return "", store.ErrCoverLocked
+	}
+	if err := c.coverOfflineErr(); err != nil {
+		return "", err
 	}
 	work, _ := c.st.GetWork(current.WorkID)
 	targetTitle := first(current.Title, work.Title)

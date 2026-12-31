@@ -1034,27 +1034,24 @@ func (s *Server) fallbackCoverTitle(work model.Work, ed model.Edition) string {
 
 func (s *Server) serveEditionCover(w http.ResponseWriter, r *http.Request, editionID uint32, localOnly bool) {
 	if localOnly {
+		local, err := s.cat.ResolveLocalCover(editionID)
+		if err != nil {
+			s.renderError(w, r, http.StatusNotFound, "Cover not found.")
+			return
+		}
+		if local.SHA256Hex != "" {
+			if local.Inherited {
+				if s.serveCoverJPEGNoStore(w, r, local.SHA256Hex) {
+					return
+				}
+			} else if s.serveCoverJPEGNoCache(w, r, local.SHA256Hex) {
+				return
+			}
+		}
 		ed, edOK := s.st.GetEdition(editionID)
 		if !edOK {
 			s.renderError(w, r, http.StatusNotFound, "Cover not found.")
 			return
-		}
-		if ed.CoverSHA256 != [32]byte{} {
-			h := hex.EncodeToString(ed.CoverSHA256[:])
-			if s.serveCoverJPEGNoCache(w, r, h) {
-				return
-			}
-		}
-		if ed.WorkID != 0 {
-			for _, sib := range s.st.ListEditions(ed.WorkID) {
-				if sib.ID == ed.ID || sib.CoverSHA256 == [32]byte{} || sib.CoverSHA256 == ed.CoverSHA256 {
-					continue
-				}
-				h := hex.EncodeToString(sib.CoverSHA256[:])
-				if s.serveCoverJPEGNoStore(w, r, h) {
-					return
-				}
-			}
 		}
 		work, _ := s.st.GetWork(ed.WorkID)
 		svg := catalog.RenderFallbackSVG(s.fallbackCoverTitle(work, ed), work.Authors, work.ID, ed.Format)
@@ -2628,7 +2625,37 @@ func (s *Server) workCoverURL(workID uint32, localOnly bool) string {
 	return u
 }
 
+// defaultWorkEdition returns a deterministic default edition for work-level
+// form submissions: the work's ReferenceEdition if present, otherwise the
+// lowest-ID global edition, never depending on cover cache presence on disk.
+func (s *Server) defaultWorkEdition(workID uint32) (model.Edition, bool) {
+	var refEd model.Edition
+	var hasRef bool
+	s.st.ViewCatalog(func(cv store.CatalogView) {
+		if refID := cv.ReferenceEditionID(workID); refID != 0 {
+			refEd, hasRef = cv.GetEdition(refID)
+		}
+	})
+	if hasRef {
+		return refEd, true
+	}
+	if eds := s.st.ListEditions(workID); len(eds) > 0 {
+		return eds[0], true
+	}
+	return model.Edition{}, false
+}
+
 func (s *Server) bestWorkCoverEdition(workID uint32) (model.Edition, bool) {
+	var refEd model.Edition
+	var hasRef bool
+	s.st.ViewCatalog(func(cv store.CatalogView) {
+		if refID := cv.ReferenceEditionID(workID); refID != 0 {
+			refEd, hasRef = cv.GetEdition(refID)
+		}
+	})
+	if hasRef {
+		return refEd, true
+	}
 	eds := s.st.ListEditions(workID)
 	if len(eds) == 0 {
 		return model.Edition{}, false
@@ -2771,6 +2798,16 @@ func (s *Server) handleBookGet(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			remoteEditionsErr = "Could not load Open Library editions right now."
 		} else {
+			if s.remoteCoversDisabled() && len(eds) > 0 {
+				filtered := make([]catalog.RemoteEdition, len(eds))
+				copy(filtered, eds)
+				for i := range filtered {
+					if !s.previewCoverAvailable(filtered[i].OpenLibraryCoverID) {
+						filtered[i].OpenLibraryCoverID = 0
+					}
+				}
+				eds = filtered
+			}
 			remoteEditions = eds
 		}
 	}
@@ -2794,6 +2831,12 @@ func (s *Server) handleBookGet(w http.ResponseWriter, r *http.Request) {
 	}
 	if currentEd.ID == 0 && len(detail.Editions) > 0 {
 		currentEd = detail.Editions[0]
+		for _, ed := range detail.Editions {
+			if ed.Flags&model.EditionFlagReference != 0 {
+				currentEd = ed
+				break
+			}
+		}
 	}
 	bookDisplayTitle := service.DisplayTitleForWork(detail.Work.Title, selectedEd, detail.Editions)
 
@@ -2849,7 +2892,8 @@ func (s *Server) handleBookGet(w http.ResponseWriter, r *http.Request) {
 		csrfOverrides = service.SignCSRF(sess.CSRFSecret, prefix+"overrides")
 		csrfTranslator = service.SignCSRF(sess.CSRFSecret, prefix+"translator")
 		csrfShelves = service.SignCSRF(sess.CSRFSecret, prefix+"shelves")
-		if !s.remoteCatalogDisabled() {
+		refetchTarget := s.bookCoverRefetchTarget(workID, detail)
+		if !s.remoteCoversDisabled() && !isCoverLockedEdition(detail.Work, refetchTarget) {
 			csrfCoverRefetch = service.SignCSRF(sess.CSRFSecret, prefix+"cover:refetch")
 		}
 		csrfFavorite = service.SignCSRF(sess.CSRFSecret, prefix+"favorite")
@@ -3748,17 +3792,38 @@ func (s *Server) handleBookEdition(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) remoteCatalogDisabled() bool {
-	if s.cat == nil {
+	return s.cat == nil || s.cat.DisableRemote()
+}
+
+func (s *Server) remoteCoversDisabled() bool {
+	return s.cat == nil || s.cat.DisableRemoteCovers()
+}
+
+func (s *Server) previewCoverAvailable(coverID uint32) bool {
+	if coverID == 0 {
+		return false
+	}
+	if !s.remoteCoversDisabled() {
 		return true
 	}
-	// Optional interface check until catalog.Catalog exports DisableRemote() bool.
-	type remoteDisabler interface {
-		DisableRemote() bool
+	return s.cat != nil && s.cat.HasCachedPreview(coverID)
+}
+
+func (s *Server) bookCoverRefetchTarget(workID uint32, detail service.BookDetail) model.Edition {
+	if detail.UserBook.EditionID != 0 {
+		if detail.CurrentEdition.ID == detail.UserBook.EditionID && detail.CurrentEdition.WorkID == workID {
+			return detail.CurrentEdition
+		}
+		if ed, found := s.st.GetEdition(detail.UserBook.EditionID); found && ed.WorkID == workID {
+			return ed
+		}
 	}
-	if d, ok := any(s.cat).(remoteDisabler); ok {
-		return d.DisableRemote()
-	}
-	return false
+	ed, _ := s.bestWorkCoverEdition(workID)
+	return ed
+}
+
+func isCoverLockedEdition(work model.Work, ed model.Edition) bool {
+	return work.Flags&model.WorkFlagCoverLocked != 0 && ed.Flags&model.EditionFlagReference != 0
 }
 
 func isTransientCoverRefetchError(err error) bool {
@@ -3820,21 +3885,19 @@ func (s *Server) handleBookCoverRefetch(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	redirectURL := fmt.Sprintf("/book/%d", workID)
-	if s.remoteCatalogDisabled() {
-		s.setFlash(w, "err", "Cover refresh is unavailable while remote lookups are disabled.")
-		http.Redirect(w, r, redirectURL, http.StatusSeeOther)
+	targetEd := s.bookCoverRefetchTarget(workID, detail)
+	if isCoverLockedEdition(detail.Work, targetEd) {
+		s.renderError(w, r, http.StatusForbidden, "This edition's cover is locked and cannot be refreshed.")
 		return
 	}
-	var targetEd model.Edition
-	if detail.UserBook.EditionID != 0 {
-		if detail.CurrentEdition.ID == detail.UserBook.EditionID && detail.CurrentEdition.WorkID == workID {
-			targetEd = detail.CurrentEdition
-		} else if ed, found := s.st.GetEdition(detail.UserBook.EditionID); found && ed.WorkID == workID {
-			targetEd = ed
+	if s.remoteCoversDisabled() {
+		if s.remoteCatalogDisabled() {
+			s.setFlash(w, "err", "Cover refresh is unavailable while remote lookups are disabled.")
+		} else {
+			s.setFlash(w, "err", "Cover refresh is unavailable while remote cover fetching is disabled.")
 		}
-	}
-	if targetEd.ID == 0 {
-		targetEd, _ = s.bestWorkCoverEdition(workID)
+		http.Redirect(w, r, redirectURL, http.StatusSeeOther)
+		return
 	}
 	if targetEd.ID == 0 {
 		s.setFlash(w, "err", "This book has no edition metadata to refresh a cover for.")
@@ -3849,8 +3912,13 @@ func (s *Server) handleBookCoverRefetch(w http.ResponseWriter, r *http.Request) 
 	digest, err := s.cat.RefetchCover(r.Context(), targetEd)
 	if err != nil {
 		switch {
+		case errors.Is(err, store.ErrCoverLocked):
+			s.renderError(w, r, http.StatusForbidden, "This edition's cover is locked and cannot be refreshed.")
+			return
 		case errors.Is(err, store.ErrNotFound):
 			s.setFlash(w, "err", "No replacement cover was found. Your existing cover was kept.")
+		case errors.Is(err, catalog.ErrRemoteCoversDisabled):
+			s.setFlash(w, "err", "Cover refresh is unavailable while remote cover fetching is disabled.")
 		case err.Error() == "remote catalog is disabled":
 			s.setFlash(w, "err", "Cover refresh is unavailable while remote lookups are disabled.")
 		case isTransientCoverRefetchError(err):
@@ -4066,15 +4134,13 @@ func (s *Server) handleAddGet(w http.ResponseWriter, r *http.Request) {
 					}
 					hits = make([]addHitView, len(works))
 					for i, work := range works {
-						var ed model.Edition
-						if eds := s.st.ListEditions(work.ID); len(eds) > 0 {
-							ed = eds[0]
-						}
-						hits[i] = makeAddHitView(work, ed, inLib[i], statuses[i], false)
+						formEd, _ := s.defaultWorkEdition(work.ID)
+						coverEd, _ := s.bestWorkCoverEdition(work.ID)
+						hits[i] = makeAddHitView(work, formEd, inLib[i], statuses[i], false)
 						if isLive {
-							hits[i].CoverURL = s.coverURLLocalOnly(ed)
+							hits[i].CoverURL = s.coverURLLocalOnly(coverEd)
 						} else {
-							hits[i].CoverURL = s.coverURL(ed)
+							hits[i].CoverURL = s.coverURL(coverEd)
 						}
 					}
 				}
@@ -4134,15 +4200,19 @@ func (s *Server) toAddHitViews(raw []catalog.SearchHit, localOnly, editionsResol
 		ed := h.Edition
 		var coverURL string
 		if h.Work.ID != 0 && !hasRemoteEd {
+			coverEd := ed
 			if ed.ID == 0 && !editionsResolved {
-				if eds := s.st.ListEditions(h.Work.ID); len(eds) > 0 {
-					ed = eds[0]
+				if defEd, ok := s.defaultWorkEdition(h.Work.ID); ok {
+					ed = defEd
+				}
+				if best, ok := s.bestWorkCoverEdition(h.Work.ID); ok {
+					coverEd = best
 				}
 			}
 			if localOnly {
-				coverURL = s.coverURLLocalOnly(ed)
+				coverURL = s.coverURLLocalOnly(coverEd)
 			} else {
-				coverURL = s.coverURL(ed)
+				coverURL = s.coverURL(coverEd)
 			}
 		}
 		v := makeAddHitView(h.Work, ed, h.InLibrary, h.UserStatus, hasRemoteEd)
@@ -4819,6 +4889,16 @@ func (s *Server) handleImportDetail(w http.ResponseWriter, r *http.Request) {
 				if err != nil {
 					reviewRows[i].LookupErr = "Could not look up candidates on Open Library right now."
 				} else {
+					if s.remoteCoversDisabled() && len(hits) > 0 {
+						filtered := make([]catalog.SearchHit, len(hits))
+						copy(filtered, hits)
+						for j := range filtered {
+							if !s.previewCoverAvailable(filtered[j].Edition.OpenLibraryCoverID) {
+								filtered[j].Edition.OpenLibraryCoverID = 0
+							}
+						}
+						hits = filtered
+					}
 					reviewRows[i].RemoteCandidates = hits
 				}
 			}

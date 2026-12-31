@@ -1402,7 +1402,7 @@ func rankAppleCandidates(targetTitle string, workAuthors []string, workSeries []
 }
 
 func appleErrorNegTTL(err error) (time.Duration, bool) {
-	if err == nil || errors.Is(err, errOffline) || errors.Is(err, context.Canceled) || errors.Is(err, errAppleCooldown) {
+	if err == nil || errors.Is(err, errOffline) || errors.Is(err, ErrRemoteCoversDisabled) || errors.Is(err, context.Canceled) || errors.Is(err, errAppleCooldown) {
 		return 0, false
 	}
 	var rw rateWaitError
@@ -1457,8 +1457,8 @@ func isAppleTransientErr(err error) bool {
 }
 
 func (c *Catalog) fetchAppleBooksEntries(ctx context.Context, term string) ([]appleEntry, error) {
-	if c.opts.DisableRemote {
-		return nil, errOffline
+	if err := c.coverOfflineErr(); err != nil {
+		return nil, err
 	}
 	st := c.appleState()
 	cfg, apiHTTP, _ := st.snapshot()
@@ -1536,8 +1536,8 @@ func (c *Catalog) fetchAppleBooksEntries(ctx context.Context, term string) ([]ap
 }
 
 func (c *Catalog) fetchAppleArtwork(ctx context.Context, rawURL string) ([]byte, error) {
-	if c.opts.DisableRemote {
-		return nil, errOffline
+	if err := c.coverOfflineErr(); err != nil {
+		return nil, err
 	}
 	st := c.appleState()
 	cfg, _, artHTTP := st.snapshot()
@@ -1619,8 +1619,8 @@ type appleQueryOutcome struct {
 }
 
 func (c *Catalog) executeAppleCoverQuery(ctx context.Context, q appleCoverQuery, targetTitle string, workAuthors []string, workSeries []normalizedSeriesPair, edISBN13 string) (appleQueryOutcome, error) {
-	if c.opts.DisableRemote {
-		return appleQueryOutcome{}, errOffline
+	if err := c.coverOfflineErr(); err != nil {
+		return appleQueryOutcome{}, err
 	}
 	st := c.appleState()
 	cfg, _, _ := st.snapshot()
@@ -1693,7 +1693,7 @@ func (c *Catalog) resolveAppleBooksCover(
 	ed model.Edition,
 	work model.Work,
 ) (CoverResult, bool, bool, error) {
-	if c.opts.DisableRemote {
+	if c.DisableRemoteCovers() {
 		return CoverResult{}, false, false, nil
 	}
 	targetTitle := first(ed.Title, work.Title)
@@ -1780,8 +1780,8 @@ func (c *Catalog) resolveAppleBooksCover(
 // refetchAppleBooksCover bypasses local and negative caches to fetch a fresh
 // cover from Apple Books for RefetchCover wire-up in Stage 4B.
 func (c *Catalog) refetchAppleBooksCover(ctx context.Context, ed model.Edition, work model.Work) (string, bool, error) {
-	if c.opts.DisableRemote {
-		return "", false, errOffline
+	if err := c.coverOfflineErr(); err != nil {
+		return "", false, err
 	}
 	targetTitle := first(ed.Title, work.Title)
 	edISBN13 := canonicalISBN13(first(ed.ISBN13, ed.ISBN10))

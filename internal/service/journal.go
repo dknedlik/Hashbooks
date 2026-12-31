@@ -402,7 +402,7 @@ func (s *Service) buildJournalPeriod(books []journalBookSnap, availableYears []i
 					Title:              displayTitleFromCatalog(cv, work, ed),
 					Authors:            slices.Clone(work.Authors),
 					WorkYear:           work.Year,
-					CoverSHA256:        ed.CoverSHA256,
+					CoverSHA256:        effectiveCoverSHA(cv, work.ID, ed),
 					OpenLibraryCoverID: ed.OpenLibraryCoverID,
 					Format:             ed.Format,
 					Rating:             entry.book.Rating,

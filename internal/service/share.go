@@ -59,18 +59,19 @@ type ShareTarget struct {
 // and OpenGraph cards. It never contains reviews, private notes, content
 // warnings, DNF reasons, progress logs, or user PII.
 type ShareBook struct {
-	WorkID       uint32       `json:"work_id"`
-	EditionID    uint32       `json:"edition_id,omitempty"`
-	Title        string       `json:"title"`
-	Authors      []string     `json:"authors,omitempty"`
-	WorkYear     int16        `json:"work_year,omitempty"`
-	CoverSHA256  [32]byte     `json:"-"`
-	Format       model.Format `json:"format,omitempty"`
-	Rating       model.Rating `json:"rating,omitempty"`
-	Pages        uint64       `json:"pages,omitempty"`
-	AudioMinutes uint64       `json:"audio_minutes,omitempty"`
-	EndedDate    model.Date   `json:"ended_date,omitempty"`
-	FavoriteRank uint8        `json:"favorite_rank,omitempty"`
+	WorkID              uint32       `json:"work_id"`
+	EditionID           uint32       `json:"edition_id,omitempty"`
+	Title               string       `json:"title"`
+	Authors             []string     `json:"authors,omitempty"`
+	WorkYear            int16        `json:"work_year,omitempty"`
+	CoverSHA256         [32]byte     `json:"-"`
+	FallbackCoverSHA256 [32]byte     `json:"-"`
+	Format              model.Format `json:"format,omitempty"`
+	Rating              model.Rating `json:"rating,omitempty"`
+	Pages               uint64       `json:"pages,omitempty"`
+	AudioMinutes        uint64       `json:"audio_minutes,omitempty"`
+	EndedDate           model.Date   `json:"ended_date,omitempty"`
+	FavoriteRank        uint8        `json:"favorite_rank,omitempty"`
 }
 
 // ShareCenturyStat is an explicitly allowlisted publication-century breakdown.
@@ -406,19 +407,21 @@ func (s *Service) buildWrapShareProjection(userID uint32, link ShareLinkView, ow
 				if !finished {
 					continue
 				}
+				primaryCover, fallbackCover := shareCoverPair(cv, work.ID, ed)
 				sb := ShareBook{
-					WorkID:       entry.book.WorkID,
-					EditionID:    firstID(rs.read.EditionID, entry.book.EditionID),
-					Title:        displayTitleFromCatalog(cv, work, ed),
-					Authors:      slices.Clone(work.Authors),
-					WorkYear:     work.Year,
-					CoverSHA256:  ed.CoverSHA256,
-					Format:       ed.Format,
-					Rating:       entry.book.Rating,
-					Pages:        uint64(pages),
-					AudioMinutes: whole(float64(seconds) / 60),
-					EndedDate:    rs.read.EndedDate,
-					FavoriteRank: entry.book.FavoriteRank,
+					WorkID:              entry.book.WorkID,
+					EditionID:           firstID(rs.read.EditionID, entry.book.EditionID),
+					Title:               displayTitleFromCatalog(cv, work, ed),
+					Authors:             slices.Clone(work.Authors),
+					WorkYear:            work.Year,
+					CoverSHA256:         primaryCover,
+					FallbackCoverSHA256: fallbackCover,
+					Format:              ed.Format,
+					Rating:              entry.book.Rating,
+					Pages:               uint64(pages),
+					AudioMinutes:        whole(float64(seconds) / 60),
+					EndedDate:           rs.read.EndedDate,
+					FavoriteRank:        entry.book.FavoriteRank,
 				}
 				finishedEntries = append(finishedEntries, finishedEntry{
 					book:          sb,
@@ -599,18 +602,20 @@ func (s *Service) buildFavoritesShareProjection(userID uint32, link ShareLinkVie
 			work, _ := cv.GetWork(b.WorkID)
 			ed, _ := cv.GetEdition(b.EditionID)
 			pages, seconds := readingSize(work, ed)
+			primaryCover, fallbackCover := shareCoverPair(cv, work.ID, ed)
 			htmlBooks = append(htmlBooks, ShareBook{
-				WorkID:       b.WorkID,
-				EditionID:    b.EditionID,
-				Title:        displayTitleFromCatalog(cv, work, ed),
-				Authors:      slices.Clone(work.Authors),
-				WorkYear:     work.Year,
-				CoverSHA256:  ed.CoverSHA256,
-				Format:       ed.Format,
-				Rating:       b.Rating,
-				Pages:        uint64(pages),
-				AudioMinutes: whole(float64(seconds) / 60),
-				FavoriteRank: b.FavoriteRank,
+				WorkID:              b.WorkID,
+				EditionID:           b.EditionID,
+				Title:               displayTitleFromCatalog(cv, work, ed),
+				Authors:             slices.Clone(work.Authors),
+				WorkYear:            work.Year,
+				CoverSHA256:         primaryCover,
+				FallbackCoverSHA256: fallbackCover,
+				Format:              ed.Format,
+				Rating:              b.Rating,
+				Pages:               uint64(pages),
+				AudioMinutes:        whole(float64(seconds) / 60),
+				FavoriteRank:        b.FavoriteRank,
 			})
 		}
 	})

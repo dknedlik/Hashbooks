@@ -22,20 +22,21 @@ import (
 )
 
 type Options struct {
-	CoverDir              string
-	OpenLibraryBaseURL    string
-	CoversBaseURL         string
-	AllowedHosts          []string
-	HTTPClient            *http.Client
-	UserAgent             string
-	SearchTimeout         time.Duration
-	CoverTimeout          time.Duration
-	RemoteRatePerSec      float64
-	GoogleBooksAPIKey     string
-	GoogleBooksRatePerSec float64
-	DisableRemote         bool
-	OLArchive             *olarchive.Reader
-	Now                   func() time.Time
+	CoverDir                string
+	OpenLibraryBaseURL      string
+	CoversBaseURL           string
+	AllowedHosts            []string
+	HTTPClient              *http.Client
+	UserAgent               string
+	SearchTimeout           time.Duration
+	CoverTimeout            time.Duration
+	RemoteRatePerSec        float64
+	GoogleBooksAPIKey       string
+	GoogleBooksRatePerSec   float64
+	DisableRemote           bool
+	DisableRemoteCoverFetch bool
+	OLArchive               *olarchive.Reader
+	Now                     func() time.Time
 
 	// Unexported test-only overrides; production stays strictly pinned to
 	// https://www.googleapis.com and https://books.google.com / https://books.googleusercontent.com.
@@ -105,7 +106,10 @@ type Catalog struct {
 	imports sync.Map // job IDs active in this process
 }
 
-var errOffline = errors.New("remote catalog is disabled")
+var (
+	errOffline              = errors.New("remote catalog is disabled")
+	ErrRemoteCoversDisabled = errors.New("remote cover fetching is disabled")
+)
 
 const (
 	defaultOpenLibrary           = "https://openlibrary.org"
@@ -341,6 +345,9 @@ func (c *Catalog) fetch(ctx context.Context, base, path string, timeout time.Dur
 }
 
 func (c *Catalog) fetchCover(ctx, queueCtx context.Context, cancelQueue context.CancelFunc, path string, timeout time.Duration, limit int64) ([]byte, error) {
+	if err := c.coverOfflineErr(); err != nil {
+		return nil, err
+	}
 	return c.fetchWithLimiter(ctx, func(_ context.Context) error {
 		defer cancelQueue()
 		return c.waitCoverRemote(queueCtx)
@@ -727,6 +734,22 @@ func (tc *ttlCache[K]) delete(key K) {
 
 // DisableRemote reports whether remote catalog and cover HTTP requests are disabled.
 func (c *Catalog) DisableRemote() bool { return c == nil || c.opts.DisableRemote }
+
+// DisableRemoteCovers reports whether runtime remote cover HTTP fetches
+// (Apple Books, Google Books, Open Library covers) are disabled.
+func (c *Catalog) DisableRemoteCovers() bool {
+	return c == nil || c.opts.DisableRemote || c.opts.DisableRemoteCoverFetch
+}
+
+func (c *Catalog) coverOfflineErr() error {
+	if c == nil || c.opts.DisableRemote {
+		return errOffline
+	}
+	if c.opts.DisableRemoteCoverFetch {
+		return ErrRemoteCoversDisabled
+	}
+	return nil
+}
 
 // Close stops background catalog workers (such as ScheduleEnsureWorkMeta) and
 // drains in-flight singleflight goroutines. It is safe to call multiple times.

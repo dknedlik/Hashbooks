@@ -203,6 +203,7 @@ func runServeContext(ctx context.Context, args []string, stdout, stderr io.Write
 	baseURL := fs.String("base-url", envString("HB_BASE_URL", "PZ_BASE_URL", ""), "Public base URL for OAuth callbacks and Origin checks")
 	insecureHTTP := fs.Bool("insecure-http", envBool("HB_INSECURE_HTTP", "PZ_INSECURE_HTTP"), "Allow plain HTTP cookies (local development only)")
 	disableRemote := fs.Bool("disable-remote", envBool("HB_DISABLE_REMOTE", "PZ_DISABLE_REMOTE"), "Disable remote Open Library lookups and cover fetches")
+	remoteCovers := fs.Bool("remote-covers", envBool("HB_REMOTE_COVERS", ""), "Enable runtime remote cover fetching (Apple Books, Google Books, Open Library); off by default")
 	googleBooksAPIKey := fs.String("google-books-api-key", "", "Google Books API key for cover lookup (default: $HB_GOOGLE_BOOKS_API_KEY)")
 	olArchiveFlag := fs.String("ol-archive", envString("HB_OL_ARCHIVE", "", ""), "Path to read-only Open Library L2 archive (default auto-detect <data>/ol-archive.bin)")
 	trustProxy := fs.Bool("trust-proxy", envBool("HB_TRUST_PROXY", ""), "Trust CF-Connecting-IP / X-Forwarded-For from loopback or private proxy peers")
@@ -366,12 +367,15 @@ func runServeContext(ctx context.Context, args []string, stdout, stderr io.Write
 		resolvedGoogleBooksAPIKey = envString("HB_GOOGLE_BOOKS_API_KEY", "", "")
 	}
 
+	disableRemoteCoverFetch := *disableRemote || !*remoteCovers
+
 	svc := service.New(st, service.Options{})
 	cat := catalog.New(st, svc, catalog.Options{
-		CoverDir:          resolvedCovers,
-		DisableRemote:     *disableRemote,
-		GoogleBooksAPIKey: resolvedGoogleBooksAPIKey,
-		OLArchive:         arch,
+		CoverDir:                resolvedCovers,
+		DisableRemote:           *disableRemote,
+		DisableRemoteCoverFetch: disableRemoteCoverFetch,
+		GoogleBooksAPIKey:       resolvedGoogleBooksAPIKey,
+		OLArchive:               arch,
 	})
 	defer func() {
 		if cerr := cat.Close(); cerr != nil {
@@ -450,6 +454,7 @@ func runServeContext(ctx context.Context, args []string, stdout, stderr io.Write
 		"mem_limit_bytes", memLimitBytes,
 		"insecure_http", *insecureHTTP,
 		"disable_remote", *disableRemote,
+		"remote_covers", !disableRemoteCoverFetch,
 		"google_books_covers", resolvedGoogleBooksAPIKey != "",
 		"trust_proxy", *trustProxy,
 		"disable_local_auth", *disableLocalAuth,

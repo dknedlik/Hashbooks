@@ -472,19 +472,37 @@ func TestStage4Slice1aWorkCoverLockInvariant(t *testing.T) {
 	gotWork, _ = s.GetWork(wLocked.ID)
 	equal(t, gotWork.Flags, model.WorkFlagCoverLocked)
 
-	// Initial ReferenceEdition without cover can be created, then receive its initial cover once.
+	// Initial creation of ReferenceEdition WITH its curated cover on a locked work succeeds.
+	curatedSHA := [32]byte{1, 2, 3, 4}
 	refEd := capture(s.PutEdition(model.Edition{
-		WorkID:    wLocked.ID,
-		Title:     "Pride and Prejudice",
-		Format:    model.FormatHardcover,
-		PageCount: 320,
-		Flags:     model.EditionFlagReference,
+		WorkID:             wLocked.ID,
+		Title:              "Pride and Prejudice",
+		Format:             model.FormatHardcover,
+		PageCount:          320,
+		CoverSHA256:        curatedSHA,
+		OpenLibraryCoverID: 9001,
+		Flags:              model.EditionFlagReference,
 	})).must(t)
 
-	curatedSHA := [32]byte{1, 2, 3, 4}
-	refEd.CoverSHA256 = curatedSHA
-	refEd.OpenLibraryCoverID = 9001
-	refEd = capture(s.PutEdition(refEd)).must(t)
+	// Even when a ReferenceEdition on a locked work starts with empty cover fields,
+	// any subsequent update mutating CoverSHA256 or OpenLibraryCoverID MUST fail with ErrCoverLocked.
+	wLockedEmpty := capture(s.PutWork(model.Work{
+		Key:   "/works/OL3001EMPTYW",
+		Title: "Empty Locked Reference",
+		Flags: model.WorkFlagCoverLocked,
+	})).must(t)
+	emptyRefEd := capture(s.PutEdition(model.Edition{
+		WorkID: wLockedEmpty.ID,
+		Title:  "Empty Locked Reference",
+		Format: model.FormatHardcover,
+		Flags:  model.EditionFlagReference,
+	})).must(t)
+	fillEmptySHA := emptyRefEd
+	fillEmptySHA.CoverSHA256 = [32]byte{7, 7, 7}
+	expect(t, capture(s.PutEdition(fillEmptySHA)).err, ErrCoverLocked)
+	fillEmptyOL := emptyRefEd
+	fillEmptyOL.OpenLibraryCoverID = 7777
+	expect(t, capture(s.PutEdition(fillEmptyOL)).err, ErrCoverLocked)
 
 	// Mutating CoverSHA256 or OpenLibraryCoverID on locked work's ReferenceEdition MUST fail with ErrCoverLocked.
 	changeSHA := refEd
