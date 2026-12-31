@@ -625,6 +625,58 @@ func (s *Store) FindWorkByKeyOrAlias(key string) (model.Work, bool) {
 	return model.Work{}, false
 }
 
+// FindUserWorkByKey returns the private user-local work owned by userID with
+// canonical work key (O(user's private works), retry-safe even before any
+// UserBook references the work). Returns false when userID == 0 or key == "".
+func (s *Store) FindUserWorkByKey(userID uint32, key string) (model.Work, bool) {
+	if userID == 0 || key == "" {
+		return model.Work{}, false
+	}
+	key = model.CanonicalWorkKey(key)
+	s.catalogMu.RLock()
+	defer s.catalogMu.RUnlock()
+	for _, wid := range s.userOwnedWorks[userID] {
+		if !exists(wid, len(s.works)) || s.works[wid].isScrubbed() || s.workOwners[wid] != userID {
+			continue
+		}
+		if string(s.workKeyBytes(wid)) == key {
+			return s.getWorkLocked(wid)
+		}
+	}
+	return model.Work{}, false
+}
+
+// FindUserEditionsByIdentifier returns all private user-local editions owned by
+// userID matching any supplied non-empty identifier (O(user's private editions)).
+func (s *Store) FindUserEditionsByIdentifier(userID uint32, isbn13, isbn10, asin, goodreadsID string) []model.Edition {
+	if userID == 0 || (isbn13 == "" && isbn10 == "" && asin == "" && goodreadsID == "") {
+		return nil
+	}
+	s.catalogMu.RLock()
+	defer s.catalogMu.RUnlock()
+	eids := s.userOwnedEditions[userID]
+	if len(eids) == 0 {
+		return nil
+	}
+	var out []model.Edition
+	for _, eid := range eids {
+		if !exists(eid, len(s.editions)) || s.editions[eid].isScrubbed() || s.editionOwners[eid] != userID {
+			continue
+		}
+		hit := (isbn13 != "" && string(s.editionBytes(eid, edISBN13)) == isbn13) ||
+			(isbn10 != "" && string(s.editionBytes(eid, edISBN10)) == isbn10) ||
+			(asin != "" && string(s.editionBytes(eid, edASIN)) == asin) ||
+			(goodreadsID != "" && string(s.editionBytes(eid, edGoodreads)) == goodreadsID)
+		if !hit {
+			continue
+		}
+		if ed, ok := s.getEditionLocked(eid); ok {
+			out = append(out, ed)
+		}
+	}
+	return out
+}
+
 func (s *Store) getWorkForUserLocked(id, viewerID uint32) (model.Work, bool) {
 	if !exists(id, len(s.works)) || s.works[id].isScrubbed() {
 		return model.Work{}, false

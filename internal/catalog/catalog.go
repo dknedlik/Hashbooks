@@ -43,7 +43,6 @@ type Options struct {
 	googleBooksBaseURL    string
 	googleCoverAllowHosts []string
 	googleQueueTimeout    time.Duration
-	importRowTimeout      time.Duration
 }
 
 type Catalog struct {

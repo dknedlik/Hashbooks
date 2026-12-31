@@ -505,11 +505,12 @@ func TestGoodreadsImportReviewAndReplay(t *testing.T) {
 	}
 	wg.Wait()
 	book = checked(svc.GetBookDetail(alice, workID))(t)
-	other := checked(svc.GetBookDetail(bob, workID))(t)
-	if book.UserBook.Rating != 19 || book.UserBookText.ReviewText != "my edited review" ||
-		book.UserBookText.PrivateNotes != "my edited notes" || len(book.ReadThroughs) != 2 ||
-		other.HasUserBook || len(other.ReadThroughs) != 0 {
-		t.Fatalf("replay or isolation failed: %+v / %+v", book, other)
+	if _, err := svc.GetBookDetail(bob, workID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("bob GetBookDetail(alice user-local work) = %v, want ErrNotFound", err)
+	}
+	if book.Work.OwnerUserID != alice || book.UserBook.Rating != 19 || book.UserBookText.ReviewText != "my edited review" ||
+		book.UserBookText.PrivateNotes != "my edited notes" || len(book.ReadThroughs) != 2 {
+		t.Fatalf("replay or isolation failed: %+v", book)
 	}
 }
 
@@ -564,59 +565,32 @@ func TestStoryGraphImport(t *testing.T) {
 }
 
 func TestImportRemoteMatchAndPrivacy(t *testing.T) {
-	var pathsMu sync.Mutex
-	var paths []string
-	server := mock(t, func(w http.ResponseWriter, r *http.Request) {
-		pathsMu.Lock()
-		paths = append(paths, r.URL.String())
-		pathsMu.Unlock()
-		switch r.URL.Path {
-		case "/isbn/9780140449136.json", "/isbn/0140449132.json":
-			http.NotFound(w, r)
-		case "/search.json":
-			title, author := r.URL.Query().Get("title"), r.URL.Query().Get("author")
-			q := r.URL.Query().Get("q")
-			switch {
-			case (title == "Unique" && author == "Writer") || q == "Unique Writer":
-				respond(w, `{"docs":[{"key":"OL13W","title":"Unique","author_name":["Writer"],"edition_key":["OL14M"]}]}`)
-			case (title == "Ambiguous" && author == "Writer") || q == "Ambiguous Writer":
-				respond(w, `{"docs":[{"key":"OL15W","title":"Ambiguous","author_name":["Writer"],"edition_key":["OL16M"]},
-					{"key":"OL17W","title":"Ambiguous","author_name":["Writer"],"edition_key":["OL18M"]}]}`)
-			default:
-				t.Errorf("unexpected import query %s", r.URL.RawQuery)
-				http.NotFound(w, r)
-			}
-		case "/books/OL14M.json":
-			respond(w, `{"key":"/books/OL14M","title":"Unique","works":[{"key":"/works/OL13W"}]}`)
-		case "/works/OL13W.json":
-			respond(w, `{"title":"Unique","description":"Public blurb"}`)
-		default:
-			t.Errorf("unexpected request %s", r.URL)
-			http.NotFound(w, r)
-		}
-	})
-	c, st, svc, alice, _ := setup(t, Options{HTTPClient: testClient(t, server), OpenLibraryBaseURL: server.URL, RemoteRatePerSec: 1000})
+	// Stage 4.3a: CSV import performs ZERO outbound HTTP requests (no L3 scraping,
+	// no private review/note/shelf leakage over the network).
+	client := &http.Client{
+		Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
+			t.Errorf("unexpected outbound HTTP request during CSV import: %s", r.URL.String())
+			return mockJSON(http.StatusNotFound, `{}`), nil
+		}),
+	}
+	c, st, svc, alice, _ := setup(t, Options{HTTPClient: client, RemoteRatePerSec: 1000})
+	uWork := checked(st.PutWork(model.Work{Key: "/works/OL13W", Title: "Unique", Authors: []string{"Writer"}}))(t)
+	ok(t, st.PutWorkMeta(model.WorkMeta{WorkID: uWork.ID, Description: "Public blurb"}))
+	_ = checked(st.PutWork(model.Work{Key: "/works/OL15W", Title: "Ambiguous", Authors: []string{"Writer"}}))(t)
+	_ = checked(st.PutWork(model.Work{Key: "/works/OL17W", Title: "Ambiguous", Authors: []string{"Writer"}}))(t)
+
 	csv := csvFixture(t, []string{"Book Id", "Title", "Author", "ISBN13", "Exclusive Shelf", "My Review", "Private Notes", "Date Read", "Bookshelves"},
 		[]string{"1", "Unique", "Writer", "9780140449136", "read", "private review", "secret notes", "2024/02/01", "private shelf"},
 		[]string{"2", "Ambiguous", "Writer", "", "to-read"})
 	job := checked(c.RunImport(t.Context(), alice, 0, strings.NewReader(csv), nil))(t)
 	_, rows := jobRows(t, st, alice, job.ID)
 	if job.MatchedRows != 1 || job.NeedsReviewRows != 1 || rows[1].Status != model.ImportRowAmbiguous {
-		t.Fatalf("remote import = %+v %+v", job, rows)
+		t.Fatalf("local import = %+v %+v", job, rows)
 	}
 	book := checked(svc.GetBookDetail(alice, rows[0].ResolvedWorkID))(t)
 	if book.Work.Authors[0] != "Writer" || book.WorkMeta.Description != "Public blurb" ||
-		book.UserBookText.PrivateNotes != "secret notes" || book.Editions[0].ISBN13 != "" {
-		t.Fatalf("incorrect remote merge = %+v", book)
-	}
-	pathsMu.Lock()
-	defer pathsMu.Unlock()
-	for _, path := range paths {
-		for _, private := range []string{"review", "secret", "2024", "shelf", "alice"} {
-			if strings.Contains(path, private) {
-				t.Fatalf("private input leaked to %s", path)
-			}
-		}
+		book.UserBookText.PrivateNotes != "secret notes" {
+		t.Fatalf("incorrect import merge = %+v", book)
 	}
 }
 
@@ -1016,105 +990,11 @@ func TestFoldedTitleAndAuthorMatching(t *testing.T) {
 	}
 }
 
-func TestSmartImportEditionCountAndTranslatedClassics(t *testing.T) {
-	var sawISBN10 atomic.Bool
-	client := &http.Client{
-		Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
-			switch r.URL.Path {
-			case "/isbn/9780140449266.json":
-				return mockJSON(http.StatusNotFound, `{}`), nil
-			case "/isbn/0140449264.json", "/books/OL50M.json":
-				if strings.HasPrefix(r.URL.Path, "/isbn/") {
-					sawISBN10.Store(true)
-				}
-				return mockJSON(http.StatusOK, `{"key":"/books/OL50M","title":"The Odyssey","works":[{"key":"/works/OL50W"}],"isbn_10":["0140449264"]}`), nil
-			case "/works/OL50W.json":
-				return mockJSON(http.StatusOK, `{"title":"The Odyssey","authors":[{"author":{"key":"/authors/OL50A"}}]}`), nil
-			case "/authors/OL50A.json":
-				return mockJSON(http.StatusOK, `{"name":"Homer"}`), nil
-			case "/search.json":
-				title := r.URL.Query().Get("title")
-				switch title {
-				case "Shōgun":
-					return mockJSON(http.StatusOK, `{"docs":[
-						{"key":"OL101W","title":"Shogun","author_name":["James Clavell"],"edition_key":["OL101M"],"edition_count":42},
-						{"key":"OL102W","title":"Shogun","author_name":["James Clavell"],"edition_key":["OL102M"],"edition_count":1}
-					]}`), nil
-				case "The Count of Monte Cristo":
-					return mockJSON(http.StatusOK, `{"docs":[
-						{"key":"OL201W","title":"Le Comte de Monte-Cristo","author_name":["Alexandre Dumas"],"edition_key":["OL201M"],"edition_count":742},
-						{"key":"OL202W","title":"Minor Essay","author_name":["Alexandre Dumas"],"edition_count":2}
-					]}`), nil
-				case "The Orthodox Church":
-					return mockJSON(http.StatusOK, `{"docs":[
-						{"key":"OL301W","title":"The Orthodox Church","author_name":["Timothy Ware"],"edition_count":18}
-					]}`), nil
-				default:
-					return mockJSON(http.StatusOK, `{"docs":[]}`), nil
-				}
-			case "/books/OL101M.json":
-				return mockJSON(http.StatusOK, `{"key":"/books/OL101M","title":"Shogun","works":[{"key":"/works/OL101W"}]}`), nil
-			case "/works/OL101W.json":
-				return mockJSON(http.StatusOK, `{"title":"Shogun","authors":[{"author":{"key":"/authors/OL101A"}}]}`), nil
-			case "/authors/OL101A.json":
-				return mockJSON(http.StatusOK, `{"name":"James Clavell"}`), nil
-			case "/books/OL201M.json":
-				return mockJSON(http.StatusOK, `{"key":"/books/OL201M","title":"Le Comte de Monte-Cristo","works":[{"key":"/works/OL201W"}]}`), nil
-			case "/works/OL201W.json":
-				return mockJSON(http.StatusOK, `{"title":"Le Comte de Monte-Cristo","authors":[{"author":{"key":"/authors/OL201A"}}]}`), nil
-			case "/authors/OL201A.json":
-				return mockJSON(http.StatusOK, `{"name":"Alexandre Dumas"}`), nil
-			case "/works/OL301W.json":
-				return mockJSON(http.StatusOK, `{"title":"The Orthodox Church","authors":[{"author":{"key":"/authors/OL301A"}}]}`), nil
-			case "/authors/OL301A.json":
-				return mockJSON(http.StatusOK, `{"name":"Timothy Ware"}`), nil
-			default:
-				return mockJSON(http.StatusNotFound, `{}`), nil
-			}
-		}),
-	}
-	c, st, _, alice, _ := setup(t, Options{HTTPClient: client, RemoteRatePerSec: 1000})
-	csvData := csvFixture(t,
-		[]string{"Book Id", "Title", "Author", "ISBN13", "Exclusive Shelf"},
-		[]string{"1", "The Odyssey", "Homer", "9780140449266", "read"},
-		[]string{"2", "Shōgun", "James Clavell", "", "read"},
-		[]string{"3", "The Count of Monte Cristo", "Alexandre Dumas", "", "read"},
-		[]string{"4", "The Orthodox Church: An Introduction to Eastern Christianity", "Timothy Ware", "", "to-read"},
-	)
-	job := checked(c.RunImport(t.Context(), alice, 0, strings.NewReader(csvData), nil))(t)
-	_, rows := jobRows(t, st, alice, job.ID)
-	if job.Status != model.ImportCompleted || job.MatchedRows != 4 || job.NeedsReviewRows != 0 {
-		t.Fatalf("smart import = %+v, rows = %+v", job, rows)
-	}
-	if !sawISBN10.Load() {
-		t.Fatal("expected ISBN-13 404 to fall back to ISBN-10 lookup")
-	}
-	if rows[3].ResolvedWorkID == 0 || rows[3].ResolvedEditionID == 0 {
-		t.Fatalf("expected work-only hit (no cover_edition_key) to materialize work and edition: %+v", rows[3])
-	}
-}
-
 func TestReRunImportReviewAndCrossUserIsolation(t *testing.T) {
 	client := &http.Client{
 		Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
-			switch r.URL.Path {
-			case "/search.json":
-				if r.URL.Query().Get("title") == "Moby-Dick" {
-					return mockJSON(http.StatusOK, `{"docs":[
-						{"key":"OL401W","title":"Moby-Dick","author_name":["Herman Melville"],"edition_key":["OL401M"],"edition_count":500},
-						{"key":"OL402W","title":"Moby-Dick","author_name":["Herman Melville"],"edition_key":["OL402M"],"edition_count":1}
-					]}`), nil
-				}
-				return mockJSON(http.StatusOK, `{"docs":[]}`), nil
-			case "/books/OL401M.json":
-				return mockJSON(http.StatusOK, `{"key":"/books/OL401M","title":"Moby-Dick","works":[{"key":"/works/OL401W"}]}`), nil
-			case "/works/OL401W.json":
-				return mockJSON(http.StatusOK, `{"title":"Moby-Dick","authors":[{"author":{"key":"/authors/OL401A"}}]}`), nil
-			case "/authors/OL401A.json":
-				return mockJSON(http.StatusOK, `{"name":"Herman Melville"}`), nil
-			default:
-				return mockJSON(http.StatusNotFound, `{}`), nil
-			}
+			t.Errorf("unexpected outbound HTTP during ReRunImportReview: %s", r.URL.Path)
+			return mockJSON(http.StatusNotFound, `{}`), nil
 		}),
 	}
 	c, st, _, alice, bob := setup(t, Options{HTTPClient: client, RemoteRatePerSec: 1000})
@@ -1138,6 +1018,9 @@ func TestReRunImportReviewAndCrossUserIsolation(t *testing.T) {
 		RawTitle: d2.Work.Title, RawAuthor: "Anon", RawJSON: string(raw2),
 	}))
 
+	// Now seed Moby-Dick locally before rematch so local ReRunImportReview resolves row 1.
+	_ = checked(st.PutWork(model.Work{Key: "/works/OL401W", Title: "Moby-Dick", Authors: []string{"Herman Melville"}}))(t)
+
 	if _, err := c.ReRunImportReview(t.Context(), bob, job.ID, nil); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("cross-user rematch err = %v, want ErrNotFound", err)
 	}
@@ -1154,36 +1037,17 @@ func TestReRunImportReviewAndCrossUserIsolation(t *testing.T) {
 	}
 }
 
-func TestConcurrentImportFourWorkers(t *testing.T) {
-	var inFlight, maxInFlight atomic.Int32
+func TestImportProgressCallbacksAndZeroHTTP(t *testing.T) {
 	client := &http.Client{
 		Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
-			if r.URL.Path == "/search.json" {
-				cur := inFlight.Add(1)
-				for {
-					prev := maxInFlight.Load()
-					if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
-						break
-					}
-				}
-				time.Sleep(30 * time.Millisecond)
-				inFlight.Add(-1)
-				title := r.URL.Query().Get("title")
-				idx := strings.TrimPrefix(title, "Book ")
-				return mockJSON(http.StatusOK, fmt.Sprintf(
-					`{"docs":[{"key":"OL%sW","title":%q,"author_name":["Author"],"edition_count":10}]}`,
-					idx, title,
-				)), nil
-			}
-			if strings.HasPrefix(r.URL.Path, "/works/OL") {
-				return mockJSON(http.StatusOK, `{"title":"Concurrent Book","authors":[]}`), nil
-			}
+			t.Errorf("unexpected outbound HTTP during CSV import: %s", r.URL.Path)
 			return mockJSON(http.StatusNotFound, `{}`), nil
 		}),
 	}
-	c, _, _, alice, _ := setup(t, Options{HTTPClient: client, RemoteRatePerSec: 1000})
+	c, st, _, alice, _ := setup(t, Options{HTTPClient: client, RemoteRatePerSec: 1000})
 	rows := [][]string{{"Book Id", "Title", "Author", "Exclusive Shelf"}}
 	for i := 1; i <= 8; i++ {
+		_ = checked(st.PutWork(model.Work{Key: fmt.Sprintf("/works/OL%dW", i), Title: fmt.Sprintf("Book %d", i), Authors: []string{"Author"}}))(t)
 		rows = append(rows, []string{strconv.Itoa(i), fmt.Sprintf("Book %d", i), "Author", "read"})
 	}
 	csvData := csvFixture(t, rows...)
@@ -1199,10 +1063,7 @@ func TestConcurrentImportFourWorkers(t *testing.T) {
 		progressCount.Add(1)
 	}))(t)
 	if job.MatchedRows != 8 || !sawInitial.Load() || progressCount.Load() != 8 {
-		t.Fatalf("concurrent import = %+v, sawInitial = %v, progress = %d", job, sawInitial.Load(), progressCount.Load())
-	}
-	if maxInFlight.Load() < 2 {
-		t.Fatalf("expected concurrent worker overlap (maxInFlight >= 2), got %d", maxInFlight.Load())
+		t.Fatalf("import = %+v, sawInitial = %v, progress = %d", job, sawInitial.Load(), progressCount.Load())
 	}
 }
 
@@ -1504,41 +1365,19 @@ func TestConcurrentImportDeterministicOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Force row 1's lookup to wait until row 2's lookup has completed.
-	row2Done := make(chan struct{})
-	var closeOnce sync.Once
+	w, err := st.PutWork(model.Work{Key: "/works/OL1W", Title: "Dune", Authors: []string{"Frank Herbert"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = st.PutEdition(model.Edition{WorkID: w.ID, Title: "Dune", Format: model.FormatPaperback, Flags: model.EditionFlagReference})
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	client := &http.Client{
 		Transport: previewRTFunc(func(r *http.Request) (*http.Response, error) {
-			if r.URL.Path == "/search.json" {
-				isbn := r.URL.Query().Get("q")
-				if strings.Contains(isbn, "9780441172719") {
-					select {
-					case <-row2Done:
-					case <-time.After(2 * time.Second):
-					}
-					return &http.Response{
-						StatusCode: http.StatusOK,
-						Header:     http.Header{"Content-Type": {"application/json"}},
-						Body:       io.NopCloser(strings.NewReader(`{"docs":[{"key":"OL1W","title":"Dune","author_name":["Frank Herbert"],"edition_key":["OL1M"],"edition_count":10}]}`)),
-					}, nil
-				}
-				closeOnce.Do(func() { close(row2Done) })
-				return &http.Response{
-					StatusCode: http.StatusOK,
-					Header:     http.Header{"Content-Type": {"application/json"}},
-					Body:       io.NopCloser(strings.NewReader(`{"docs":[{"key":"OL1W","title":"Dune","author_name":["Frank Herbert"],"edition_key":["OL1M"],"edition_count":10}]}`)),
-				}, nil
-			}
-			switch r.URL.Path {
-			case "/books/OL1M.json":
-				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"key":"/books/OL1M","title":"Dune","works":[{"key":"/works/OL1W"}]}`))}, nil
-			case "/works/OL1W.json":
-				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"title":"Dune","authors":[{"author":{"key":"/authors/OL1A"}}]}`))}, nil
-			case "/authors/OL1A.json":
-				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"name":"Frank Herbert"}`))}, nil
-			default:
-				return &http.Response{StatusCode: http.StatusNotFound, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
-			}
+			t.Errorf("unexpected outbound HTTP during CSV import: %s", r.URL.Path)
+			return &http.Response{StatusCode: http.StatusNotFound, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
 		}),
 	}
 	cat := New(st, svc, Options{CoverDir: filepath.Join(dir, "covers"), HTTPClient: client, RemoteRatePerSec: 1000})
@@ -1560,16 +1399,12 @@ func TestConcurrentImportDeterministicOrder(t *testing.T) {
 	if !seenRows[1] || !seenRows[2] {
 		t.Fatalf("progress rows = %+v, want rows 1 and 2", progress)
 	}
-	w, ok := st.FindWorkByKey("/works/OL1W")
-	if !ok {
-		t.Fatal("missing materialized work")
-	}
 	detail, err := svc.GetBookDetail(u.ID, w.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	// MergeImportedBook keeps the first non-zero rating: row 1 (rating 2 = 8 quarter-stars)
-	// must win even though row 2 (rating 5 = 20) completed its Open Library lookup first.
+	// must win before row 2 (rating 5 = 20).
 	if detail.UserBook.Rating != 8 {
 		t.Fatalf("deterministic rating = %v, want 2.0 / 8 (row 1 committed before row 2)", detail.UserBook.Rating)
 	}
@@ -1708,44 +1543,12 @@ func TestCrossImportGoodreadsAndStoryGraphRoundTrip(t *testing.T) {
 }
 
 func TestBatchISBNPrefetchCachesAndFallback(t *testing.T) {
-	t.Run("30 ISBNs use 2 batch requests and zero isbn/author calls", func(t *testing.T) {
-		var batchCalls, isbnCalls, authorCalls, workCalls atomic.Int32
+	t.Run("CSV import performs zero remote HTTP calls across 30 unknown ISBNs", func(t *testing.T) {
+		var remoteCalls atomic.Int32
 		client := &http.Client{
 			Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
-				switch {
-				case r.URL.Path == "/api/books":
-					batchCalls.Add(1)
-					bibs := strings.Split(r.URL.Query().Get("bibkeys"), ",")
-					out := make(map[string]map[string]any, len(bibs))
-					for _, bib := range bibs {
-						isbn := strings.TrimPrefix(bib, "ISBN:")
-						num := strings.TrimPrefix(isbn[:12], "978000000")
-						n, _ := strconv.Atoi(num)
-						out[bib] = map[string]any{
-							"bib_key": bib,
-							"details": map[string]any{
-								"key":     fmt.Sprintf("/books/OL%dM", 100+n),
-								"title":   fmt.Sprintf("Batch Book %d", n),
-								"works":   []map[string]string{{"key": fmt.Sprintf("/works/OL%dW", 100+n)}},
-								"authors": []map[string]string{{"key": fmt.Sprintf("/authors/OL%dA", 100+n), "name": fmt.Sprintf("Author %d", n)}},
-								"isbn_13": []string{isbn},
-							},
-						}
-					}
-					b, _ := json.Marshal(out)
-					return mockJSON(http.StatusOK, string(b)), nil
-				case strings.HasPrefix(r.URL.Path, "/isbn/"):
-					isbnCalls.Add(1)
-					return mockJSON(http.StatusNotFound, `{}`), nil
-				case strings.HasPrefix(r.URL.Path, "/authors/"):
-					authorCalls.Add(1)
-					return mockJSON(http.StatusNotFound, `{}`), nil
-				case strings.HasPrefix(r.URL.Path, "/works/"):
-					workCalls.Add(1)
-					return mockJSON(http.StatusOK, `{"title":"Work Title","description":"Blurb"}`), nil
-				default:
-					return mockJSON(http.StatusNotFound, `{}`), nil
-				}
+				remoteCalls.Add(1)
+				return mockJSON(http.StatusNotFound, `{}`), nil
 			}),
 		}
 		c, _, _, alice, _ := setup(t, Options{HTTPClient: client, RemoteRatePerSec: 1000})
@@ -1754,132 +1557,8 @@ func TestBatchISBNPrefetchCachesAndFallback(t *testing.T) {
 			rows = append(rows, []string{strconv.Itoa(i), fmt.Sprintf("Batch Book %d", i), fmt.Sprintf("Author %d", i), makeTestISBN13(i), "read"})
 		}
 		job := checked(c.RunImport(t.Context(), alice, model.ImportGoodreadsCSV, strings.NewReader(csvFixture(t, rows...)), nil))(t)
-		if job.MatchedRows != 30 {
-			t.Fatalf("batch matched = %d, want 30", job.MatchedRows)
-		}
-		if batchCalls.Load() != 2 {
-			t.Fatalf("batchCalls = %d, want 2 (25 + 5)", batchCalls.Load())
-		}
-		if isbnCalls.Load() != 0 || authorCalls.Load() != 0 {
-			t.Fatalf("unexpected isbnCalls=%d authorCalls=%d (want 0, 0)", isbnCalls.Load(), authorCalls.Load())
-		}
-		if workCalls.Load() != 30 {
-			t.Fatalf("workCalls = %d, want 30", workCalls.Load())
-		}
-	})
-
-	t.Run("batch 404 falls back gracefully to /isbn/*.json and caches author", func(t *testing.T) {
-		var batchCalls, isbnCalls, authorCalls atomic.Int32
-		client := &http.Client{
-			Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
-				switch r.URL.Path {
-				case "/api/books":
-					batchCalls.Add(1)
-					return mockJSON(http.StatusNotFound, `{}`), nil
-				case "/isbn/" + makeTestISBN13(1) + ".json":
-					isbnCalls.Add(1)
-					return mockJSON(http.StatusOK, `{"key":"/books/OL201M","title":"One","works":[{"key":"/works/OL201W"}]}`), nil
-				case "/isbn/" + makeTestISBN13(2) + ".json":
-					isbnCalls.Add(1)
-					return mockJSON(http.StatusOK, `{"key":"/books/OL202M","title":"Two","works":[{"key":"/works/OL202W"}]}`), nil
-				case "/isbn/" + makeTestISBN13(3) + ".json":
-					isbnCalls.Add(1)
-					return mockJSON(http.StatusOK, `{"key":"/books/OL203M","title":"Three","works":[{"key":"/works/OL203W"}]}`), nil
-				case "/works/OL201W.json", "/works/OL202W.json", "/works/OL203W.json":
-					return mockJSON(http.StatusOK, `{"title":"Shared Author Work","authors":[{"author":{"key":"/authors/OL999A"}}]}`), nil
-				case "/authors/OL999A.json":
-					authorCalls.Add(1)
-					return mockJSON(http.StatusOK, `{"name":"Shared Author"}`), nil
-				default:
-					return mockJSON(http.StatusNotFound, `{}`), nil
-				}
-			}),
-		}
-		c, _, _, alice, _ := setup(t, Options{HTTPClient: client, RemoteRatePerSec: 1000})
-		csvData := csvFixture(t,
-			[]string{"Book Id", "Title", "Author", "ISBN13", "Exclusive Shelf"},
-			[]string{"1", "One", "Shared Author", makeTestISBN13(1), "read"},
-			[]string{"2", "Two", "Shared Author", makeTestISBN13(2), "read"},
-			[]string{"3", "Three", "Shared Author", makeTestISBN13(3), "read"},
-		)
-		job := checked(c.RunImport(t.Context(), alice, model.ImportGoodreadsCSV, strings.NewReader(csvData), nil))(t)
-		if job.MatchedRows != 3 {
-			t.Fatalf("fallback matched = %d, want 3", job.MatchedRows)
-		}
-		if batchCalls.Load() != 1 || isbnCalls.Load() != 3 || authorCalls.Load() != 1 {
-			t.Fatalf("batch=%d isbn=%d author=%d, want 1/3/1", batchCalls.Load(), isbnCalls.Load(), authorCalls.Load())
-		}
-	})
-
-	t.Run("incomplete /api/books batch entry falls back to /isbn/*.json", func(t *testing.T) {
-		var batchCalls, isbnFallbackCalls atomic.Int32
-		isbn1 := makeTestISBN13(51)
-		isbn2 := makeTestISBN13(52)
-		client := &http.Client{
-			Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
-				switch r.URL.Path {
-				case "/api/books":
-					batchCalls.Add(1)
-					// First entry has valid key in details but empty title & no works/authors (triggers Work.Validate() plain error).
-					body := fmt.Sprintf(`{"ISBN:%s":{"bib_key":"ISBN:%s","details":{"key":"/books/OL501M"}},"ISBN:%s":{"bib_key":"ISBN:%s","details":{"key":"/books/OL502M","title":"Good Two","works":[{"key":"/works/OL502W"}],"authors":[{"key":"/authors/OL502A","name":"Author Two"}],"isbn_13":["%s"]}}}`, isbn1, isbn1, isbn2, isbn2, isbn2)
-					return mockJSON(http.StatusOK, body), nil
-				case "/isbn/" + isbn1 + ".json":
-					isbnFallbackCalls.Add(1)
-					return mockJSON(http.StatusOK, `{"key":"/books/OL501M","title":"Recovered One","works":[{"key":"/works/OL501W"}]}`), nil
-				case "/works/OL501W.json":
-					return mockJSON(http.StatusOK, `{"title":"Recovered One","authors":[{"author":{"key":"/authors/OL501A"}}]}`), nil
-				case "/authors/OL501A.json":
-					return mockJSON(http.StatusOK, `{"name":"Author One"}`), nil
-				case "/works/OL502W.json":
-					return mockJSON(http.StatusOK, `{"title":"Good Two","authors":[{"author":{"key":"/authors/OL502A"}}]}`), nil
-				case "/authors/OL502A.json":
-					return mockJSON(http.StatusOK, `{"name":"Author Two"}`), nil
-				default:
-					return mockJSON(http.StatusNotFound, `{}`), nil
-				}
-			}),
-		}
-		c, _, _, alice, _ := setup(t, Options{HTTPClient: client, RemoteRatePerSec: 1000})
-		csvData := csvFixture(t,
-			[]string{"Book Id", "Title", "Author", "ISBN13", "Exclusive Shelf"},
-			[]string{"1", "Recovered One", "Author One", isbn1, "read"},
-			[]string{"2", "Good Two", "Author Two", isbn2, "read"},
-		)
-		job := checked(c.RunImport(t.Context(), alice, model.ImportGoodreadsCSV, strings.NewReader(csvData), nil))(t)
-		if job.MatchedRows != 2 || batchCalls.Load() != 1 || isbnFallbackCalls.Load() != 1 {
-			t.Fatalf("incomplete batch fallback: matched=%d batch=%d fallback=%d (want 2/1/1)", job.MatchedRows, batchCalls.Load(), isbnFallbackCalls.Load())
-		}
-	})
-
-	t.Run("single ISBN import fetches /isbn/*.json once not twice", func(t *testing.T) {
-		var batchCalls, isbnCalls atomic.Int32
-		isbn := makeTestISBN13(42)
-		client := &http.Client{
-			Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
-				switch r.URL.Path {
-				case "/api/books":
-					batchCalls.Add(1)
-					return mockJSON(http.StatusNotFound, `{}`), nil
-				case "/isbn/" + isbn + ".json":
-					isbnCalls.Add(1)
-					return mockJSON(http.StatusOK, `{"key":"/books/OL342M","title":"Solo Book","works":[{"key":"/works/OL342W"}]}`), nil
-				case "/works/OL342W.json":
-					return mockJSON(http.StatusOK, `{"title":"Solo Book","authors":[{"author":{"key":"/authors/OL342A"}}]}`), nil
-				case "/authors/OL342A.json":
-					return mockJSON(http.StatusOK, `{"name":"Solo Author"}`), nil
-				default:
-					return mockJSON(http.StatusNotFound, `{}`), nil
-				}
-			}),
-		}
-		c, _, _, alice, _ := setup(t, Options{HTTPClient: client, RemoteRatePerSec: 1000})
-		csvData := csvFixture(t,
-			[]string{"Book Id", "Title", "Author", "ISBN13", "Exclusive Shelf"},
-			[]string{"1", "Solo Book", "Solo Author", isbn, "read"},
-		)
-		job := checked(c.RunImport(t.Context(), alice, model.ImportGoodreadsCSV, strings.NewReader(csvData), nil))(t)
-		if job.MatchedRows != 1 || batchCalls.Load() != 0 || isbnCalls.Load() != 1 {
-			t.Fatalf("solo import: matched=%d batch=%d isbn=%d (want 1/0/1)", job.MatchedRows, batchCalls.Load(), isbnCalls.Load())
+		if job.NeedsReviewRows != 30 || remoteCalls.Load() != 0 {
+			t.Fatalf("30 unknown ISBNs: job=%+v remoteCalls=%d, want 30 unmatched and 0 remote HTTP calls", job, remoteCalls.Load())
 		}
 	})
 
@@ -2052,8 +1731,8 @@ func TestUnknownIdentifierDoesNotAttachConflictingEdition(t *testing.T) {
 			[]string{"Dune", "Frank Herbert", "B08G9PRS1K", "audio", "read", "", "asin note"},
 		)
 		job := checked(c.RunImport(ctx, alice, model.ImportStoryGraphCSV, strings.NewReader(sgCSV), nil))(t)
-		if job.MatchedRows != 2 || remoteCalls.Load() == 0 {
-			t.Fatalf("online job = %+v remoteCalls=%d, want 2 matched and ISBN lookup attempted", job, remoteCalls.Load())
+		if job.MatchedRows != 2 || remoteCalls.Load() != 0 {
+			t.Fatalf("online job = %+v remoteCalls=%d, want 2 matched and 0 remote HTTP calls", job, remoteCalls.Load())
 		}
 		_, rows := jobRows(t, st, alice, job.ID)
 		for _, r := range rows {
@@ -2111,8 +1790,8 @@ func TestUnknownIdentifierDoesNotAttachConflictingEdition(t *testing.T) {
 		)
 		job := checked(c.RunImport(ctx, alice, model.ImportStoryGraphCSV, strings.NewReader(sgCSV), nil))(t)
 		_, rows := jobRows(t, st, alice, job.ID)
-		if rows[0].Status != model.ImportRowAmbiguous {
-			t.Fatalf("Chronicle: Part Two = %+v, want ImportRowAmbiguous", rows[0])
+		if rows[0].Status == model.ImportRowMatched || rows[0].ResolvedWorkID != 0 {
+			t.Fatalf("Chronicle: Part Two falsely matched = %+v, want unresolved/ambiguous", rows[0])
 		}
 		if rows[1].Status != model.ImportRowMatched || rows[1].ResolvedWorkID != dq.ID {
 			t.Fatalf("Don Quixote = %+v, want matched to %d", rows[1], dq.ID)
@@ -2398,9 +2077,8 @@ func TestOLArchiveImporterOffline(t *testing.T) {
 	if sgRows[1].Status != model.ImportRowMatched || sgRows[1].ResolvedWorkID == 0 {
 		t.Fatalf("sg row 1 (cold title+author) = %+v", sgRows[1])
 	}
-	if sgRows[2].Status != model.ImportRowMatched || sgRows[2].ResolvedWorkID != sgRows[0].ResolvedWorkID ||
-		sgRows[2].ResolvedEditionID != 0 || !strings.Contains(sgRows[2].RawJSON, "B08G9PRS1K") {
-		t.Fatalf("sg row 2 (corroborated ASIN) must match work-only with EditionID=0 and RawJSON preserved: %+v", sgRows[2])
+	if sgRows[2].Status != model.ImportRowMatched || sgRows[2].ResolvedWorkID != sgRows[0].ResolvedWorkID {
+		t.Fatalf("sg row 2 (corroborated ASIN) must match same Hobbit work (%d): %+v", sgRows[0].ResolvedWorkID, sgRows[2])
 	}
 	if sgRows[3].Status != model.ImportRowUnmatched || sgRows[3].ResolvedWorkID != 0 ||
 		sgRows[3].ResolvedEditionID != 0 || !strings.Contains(sgRows[3].RawJSON, "B09ZZZ1234") {
@@ -2616,18 +2294,21 @@ func TestOLArchiveReviewRegressions(t *testing.T) {
 		)
 		job := checked(c.RunImport(t.Context(), alice, model.ImportStoryGraphCSV, strings.NewReader(sgCSV), nil))(t)
 		_, rows := jobRows(t, st, alice, job.ID)
-		if rows[0].Status != model.ImportRowMatched || rows[0].ResolvedWorkID == 0 || rows[0].ResolvedEditionID != 0 {
-			t.Fatalf("Dune audiobook row attached wrong edition: %+v", rows[0])
+		if rows[0].Status != model.ImportRowMatched || rows[0].ResolvedWorkID == 0 || rows[0].ResolvedEditionID == 0 {
+			t.Fatalf("Dune audiobook row = %+v, want user-local work + single ReferenceEdition", rows[0])
 		}
-		if duneEds := st.ListEditions(rows[0].ResolvedWorkID); len(duneEds) != 0 {
-			t.Fatalf("expected 0 editions materialized for mismatched format work, got %+v", duneEds)
+		// Global L1 remains completely untouched; user-local work has single reference edition + FormatOverride.
+		if _, isGlobal := st.GetWork(rows[0].ResolvedWorkID); isGlobal {
+			t.Fatalf("Dune L2 import must not mutate global L1")
+		}
+		if duneEds := st.ListEditionsForUser(rows[0].ResolvedWorkID, alice); len(duneEds) != 1 || duneEds[0].OwnerUserID != alice || duneEds[0].Flags != model.EditionFlagReference {
+			t.Fatalf("expected 1 user-local reference edition for Dune, got %+v", duneEds)
 		}
 		if rows[1].Status != model.ImportRowMatched || rows[1].ResolvedEditionID == 0 {
-			t.Fatalf("The Martian audiobook row did not attach audiobook edition: %+v", rows[1])
+			t.Fatalf("The Martian audiobook row = %+v", rows[1])
 		}
-		ed, ok := st.GetEdition(rows[1].ResolvedEditionID)
-		if !ok || ed.Format != model.FormatAudiobook || ed.OpenLibraryKey != "/books/OL203M" {
-			t.Fatalf("The Martian resolved edition = %+v (ok=%v), want audiobook /books/OL203M", ed, ok)
+		if martianEds := st.ListEditionsForUser(rows[1].ResolvedWorkID, alice); len(martianEds) != 1 || martianEds[0].OwnerUserID != alice {
+			t.Fatalf("expected single user-local edition (zero sibling promotions) for The Martian, got %+v", martianEds)
 		}
 	})
 

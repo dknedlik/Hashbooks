@@ -7,10 +7,8 @@ import (
 	"io"
 	"net/http"
 	"reflect"
-	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -183,24 +181,18 @@ func TestImportCancellationPass1AndPass3(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 
-		var reqCount atomic.Int32
-		client := &http.Client{
-			Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
-				if reqCount.Add(1) >= 2 {
-					cancel()
-					return nil, context.Canceled
-				}
-				return mockJSON(http.StatusNotFound, `{}`), nil
-			}),
-		}
-		c, st, _, alice, _ := setup(t, Options{HTTPClient: client, RemoteRatePerSec: 1000})
+		c, st, _, alice, _ := setup(t, Options{DisableRemote: true})
 
 		var csvBuf strings.Builder
 		csvBuf.WriteString("Book Id,Title,Author,Exclusive Shelf\n")
 		for i := 1; i <= 12; i++ {
-			fmt.Fprintf(&csvBuf, "%d,Remote Book %d,Remote Author %d,to-read\n", i, i, i)
+			fmt.Fprintf(&csvBuf, "%d,Book %d,Author %d,to-read\n", i, i, i)
 		}
-		job, err := c.RunImport(ctx, alice, model.ImportGoodreadsCSV, strings.NewReader(csvBuf.String()), nil)
+		job, err := c.RunImport(ctx, alice, model.ImportGoodreadsCSV, strings.NewReader(csvBuf.String()), func(p ImportProgress) {
+			if p.RowIndex == 2 {
+				cancel()
+			}
+		})
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("Pass 3 cancel err = %v, want context.Canceled", err)
 		}
@@ -444,42 +436,20 @@ func TestImportProgressPanicPropagatesCleanly(t *testing.T) {
 }
 
 func TestImportLiveProgressHeadOfLineAndZeroPrefix(t *testing.T) {
-	t.Run("head-of-line: rows 1-3 local, row 4 gated remote, rows 5-10 local", func(t *testing.T) {
-		row4Entered := make(chan struct{})
-		unblockRow4 := make(chan struct{})
-		var enterOnce sync.Once
-
+	t.Run("mixed matched and unmatched rows report initial TotalRows and monotonic per-row progress with zero HTTP", func(t *testing.T) {
 		client := &http.Client{
 			Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
-				if r.URL.Path == "/search.json" {
-					enterOnce.Do(func() { close(row4Entered) })
-					select {
-					case <-unblockRow4:
-					case <-r.Context().Done():
-						return nil, r.Context().Err()
-					}
-					return mockJSON(http.StatusOK, `{"docs":[{"key":"/works/OL404W","title":"Remote Row 4","author_name":["Remote Author 4"],"edition_key":["OL404M"],"edition_count":10}]}`), nil
-				}
-				switch r.URL.Path {
-				case "/books/OL404M.json":
-					return mockJSON(http.StatusOK, `{"key":"/books/OL404M","title":"Remote Row 4","works":[{"key":"/works/OL404W"}]}`), nil
-				case "/works/OL404W.json":
-					return mockJSON(http.StatusOK, `{"title":"Remote Row 4","authors":[{"author":{"key":"/authors/OL404A"}}]}`), nil
-				case "/authors/OL404A.json":
-					return mockJSON(http.StatusOK, `{"name":"Remote Author 4"}`), nil
-				default:
-					return mockJSON(http.StatusNotFound, `{}`), nil
-				}
+				t.Errorf("unexpected outbound HTTP during CSV import: %s", r.URL.Path)
+				return mockJSON(http.StatusNotFound, `{}`), nil
 			}),
 		}
-
 		c, st, svc, alice, _ := setup(t, Options{HTTPClient: client, RemoteRatePerSec: 1000})
 
 		var csvBuf strings.Builder
 		csvBuf.WriteString("Book Id,Title,Author,ISBN,ISBN13,Exclusive Shelf\n")
 		for i := 1; i <= 10; i++ {
-			if i == 4 {
-				csvBuf.WriteString("4,Remote Row 4,Remote Author 4,,,read\n")
+			if i == 1 || i == 4 {
+				fmt.Fprintf(&csvBuf, "%d,Unknown Row %d,Unknown Author %d,,,read\n", i, i, i)
 				continue
 			}
 			isbn := makeTestISBN13(700 + i)
@@ -498,17 +468,11 @@ func TestImportLiveProgressHeadOfLineAndZeroPrefix(t *testing.T) {
 		}
 
 		var (
-			progMu       sync.Mutex
-			lastProc     uint32
-			sawInitial   bool
-			seenRows     = make(map[uint32]bool)
-			past3Ch      = make(chan struct{})
-			past3Once    sync.Once
-			lastSnapshot ImportProgress
+			lastProc   uint32
+			sawInitial bool
+			seenRows   = make(map[uint32]bool)
 		)
-		onProgress := func(p ImportProgress) {
-			progMu.Lock()
-			defer progMu.Unlock()
+		job, err := c.RunImport(t.Context(), alice, model.ImportGoodreadsCSV, strings.NewReader(csvBuf.String()), func(p ImportProgress) {
 			if p.TotalRows != 10 {
 				t.Errorf("progress TotalRows = %d, want 10 (event=%+v)", p.TotalRows, p)
 			}
@@ -517,7 +481,6 @@ func TestImportLiveProgressHeadOfLineAndZeroPrefix(t *testing.T) {
 				t.Errorf("progress regressed from %d to %d (%+v)", lastProc, proc, p)
 			}
 			lastProc = proc
-			lastSnapshot = p
 			if p.RowIndex == 0 {
 				sawInitial = true
 				return
@@ -526,349 +489,98 @@ func TestImportLiveProgressHeadOfLineAndZeroPrefix(t *testing.T) {
 				t.Errorf("duplicate progress for row %d", p.RowIndex)
 			}
 			seenRows[p.RowIndex] = true
-			if proc > 3 {
-				past3Once.Do(func() { close(past3Ch) })
-			}
+		})
+		ok(t, err)
+		if !sawInitial || lastProc != 10 || len(seenRows) != 10 {
+			t.Fatalf("progress init=%v lastProc=%d seenRows=%d, want true/10/10", sawInitial, lastProc, len(seenRows))
 		}
-
-		type importResult struct {
-			job model.ImportJob
-			err error
+		if job.Status != model.ImportNeedsReview || job.TotalRows != 10 || job.MatchedRows != 8 || job.NeedsReviewRows != 2 {
+			t.Fatalf("final job = %+v, want NeedsReview 8 matched / 2 review", job)
 		}
-		doneCh := make(chan importResult, 1)
-		go func() {
-			job, err := c.RunImport(t.Context(), alice, model.ImportGoodreadsCSV, strings.NewReader(csvBuf.String()), onProgress)
-			doneCh <- importResult{job: job, err: err}
-		}()
-
-		select {
-		case <-row4Entered:
-		case <-time.After(5 * time.Second):
-			t.Fatal("timed out waiting for row 4 remote lookup to start")
-		}
-		select {
-		case <-past3Ch:
-		case <-time.After(5 * time.Second):
-			t.Fatal("expected onProgress to advance past 3 / 10 BEFORE row 4 unblocks")
-		}
-
-		progMu.Lock()
-		procBeforeUnblock := lastProc
-		snapBeforeUnblock := lastSnapshot
-		initBeforeUnblock := sawInitial
-		progMu.Unlock()
-		if !initBeforeUnblock || procBeforeUnblock != 9 || snapBeforeUnblock.TotalRows != 10 {
-			t.Fatalf("before row 4 unblock: init=%v processed=%d snapshot=%+v, want init=true processed=9/10",
-				initBeforeUnblock, procBeforeUnblock, snapBeforeUnblock)
-		}
-
-		close(unblockRow4)
-		res := <-doneCh
-		ok(t, res.err)
-		if res.job.Status != model.ImportCompleted || res.job.TotalRows != 10 || res.job.MatchedRows != 10 || res.job.NeedsReviewRows != 0 {
-			t.Fatalf("final job = %+v, want Completed 10/10 matched", res.job)
-		}
-		if len(seenRows) != 10 {
-			t.Fatalf("seenRows = %d, want 10", len(seenRows))
-		}
-		_, rows := jobRows(t, st, alice, res.job.ID)
-		if len(rows) != 10 {
-			t.Fatalf("stored rows = %d, want 10", len(rows))
-		}
-		for i, r := range rows {
-			if r.RowIndex != uint32(i+1) || r.Status != model.ImportRowMatched || r.ResolvedWorkID == 0 {
-				t.Fatalf("row[%d] = %+v, want deterministic ascending RowIndex=%d Matched", i, r, i+1)
-			}
+		_, rows := jobRows(t, st, alice, job.ID)
+		if len(rows) != 10 || rows[0].Status != model.ImportRowUnmatched || rows[3].Status != model.ImportRowUnmatched {
+			t.Fatalf("rows = %+v", rows)
 		}
 		page := checked(svc.ListBooks(alice, service.BooksFilter{ShelfSlot: -1, Limit: 20}))(t)
-		if page.Total != 10 {
-			t.Fatalf("library books = %d, want 10", page.Total)
-		}
-	})
-
-	t.Run("zero-prefix: row 1 misses locally, rows 2-5 match locally", func(t *testing.T) {
-		row1Entered := make(chan struct{})
-		unblockRow1 := make(chan struct{})
-		var enterOnce sync.Once
-
-		client := &http.Client{
-			Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
-				enterOnce.Do(func() { close(row1Entered) })
-				select {
-				case <-unblockRow1:
-				case <-r.Context().Done():
-					return nil, r.Context().Err()
-				}
-				return mockJSON(http.StatusOK, `{"docs":[]}`), nil
-			}),
-		}
-
-		c, st, _, alice, _ := setup(t, Options{HTTPClient: client, RemoteRatePerSec: 1000})
-
-		var csvBuf strings.Builder
-		csvBuf.WriteString("Book Id,Title,Author,ISBN,ISBN13,Exclusive Shelf\n")
-		csvBuf.WriteString("1,Unknown First Book,Unknown Author,,,read\n")
-		for i := 2; i <= 5; i++ {
-			isbn := makeTestISBN13(800 + i)
-			w := checked(st.PutWork(model.Work{
-				Key:     fmt.Sprintf("/works/OL%dW", 2000+i),
-				Title:   fmt.Sprintf("Known Book %d", i),
-				Authors: []string{fmt.Sprintf("Known Author %d", i)},
-			}))(t)
-			_ = checked(st.PutEdition(model.Edition{
-				WorkID: w.ID,
-				Title:  w.Title,
-				ISBN13: isbn,
-				Format: model.FormatPaperback,
-			}))(t)
-			fmt.Fprintf(&csvBuf, "%d,Known Book %d,Known Author %d,,%s,read\n", i, i, i, isbn)
-		}
-
-		var (
-			progMu sync.Mutex
-			events []ImportProgress
-		)
-		onProgress := func(p ImportProgress) {
-			progMu.Lock()
-			events = append(events, p)
-			progMu.Unlock()
-		}
-
-		type importResult struct {
-			job model.ImportJob
-			err error
-		}
-		doneCh := make(chan importResult, 1)
-		go func() {
-			job, err := c.RunImport(t.Context(), alice, model.ImportGoodreadsCSV, strings.NewReader(csvBuf.String()), onProgress)
-			doneCh <- importResult{job: job, err: err}
-		}()
-
-		select {
-		case <-row1Entered:
-		case <-time.After(5 * time.Second):
-			t.Fatal("timed out waiting for row 1 remote lookup to enter")
-		}
-
-		progMu.Lock()
-		snapCount := len(events)
-		var firstEv, lastEv ImportProgress
-		if snapCount > 0 {
-			firstEv = events[0]
-			lastEv = events[snapCount-1]
-		}
-		progMu.Unlock()
-
-		if snapCount < 5 || firstEv.RowIndex != 0 || firstEv.TotalRows != 5 || firstEv.MatchedRows != 0 {
-			t.Fatalf("before row 1 unblock: count=%d first=%+v, want initial TotalRows=5 plus 4 local matches", snapCount, firstEv)
-		}
-		if lastEv.TotalRows != 5 || lastEv.MatchedRows != 4 || lastEv.NeedsReviewRows != 0 {
-			t.Fatalf("before row 1 unblock: last=%+v, want TotalRows=5 MatchedRows=4", lastEv)
-		}
-
-		close(unblockRow1)
-		res := <-doneCh
-		ok(t, res.err)
-		if res.job.Status != model.ImportNeedsReview || res.job.TotalRows != 5 || res.job.MatchedRows != 4 || res.job.NeedsReviewRows != 1 {
-			t.Fatalf("final job = %+v, want NeedsReview 4 matched / 1 review", res.job)
+		if page.Total != 8 {
+			t.Fatalf("library books = %d, want 8", page.Total)
 		}
 	})
 }
 
-func TestImportDrainReadyConcurrentCompletionRace(t *testing.T) {
-	// Exercise concurrent worker completions racing with drainReady exit across
-	// several rounds under -race, verifying no lost wakeups and deterministic
-	// ascending-index WAL commits (row 1's rating wins over row 32's rating on a shared work).
+func TestImportDeterministicOrderAndZeroRemoteHTTP(t *testing.T) {
+	// Verify deterministic ascending-index WAL commits (row 1's rating wins over
+	// row 32's rating on a shared work) and zero outbound HTTP requests.
 	const numRows = 32
-	for round := range 4 {
-		var releaseGate sync.WaitGroup
-		releaseGate.Add(1)
-		var arrived atomic.Int32
-
-		client := &http.Client{
-			Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
-				if r.URL.Path == "/search.json" {
-					title := r.URL.Query().Get("title")
-					// Make worker batch arrive together and finish in reverse order to
-					// maximize contention on drainReady() handoff.
-					if arrived.Add(1) <= importWorkers {
-						if arrived.Load() == importWorkers {
-							releaseGate.Done()
-						}
-					}
-					if strings.HasPrefix(title, "Race Book ") {
-						n, _ := strconv.Atoi(strings.TrimPrefix(title, "Race Book "))
-						if n <= importWorkers {
-							// Stagger slightly in reverse order so later indices complete first.
-							time.Sleep(time.Duration(importWorkers-n+1) * time.Millisecond)
-						}
-						workKey := fmt.Sprintf("/works/OL%dW", 5000+n)
-						if n == 1 || n == numRows {
-							workKey = "/works/OL5999W"
-						}
-						return mockJSON(http.StatusOK, fmt.Sprintf(
-							`{"docs":[{"key":%q,"title":%q,"author_name":["Race Author"],"edition_count":10}]}`,
-							workKey, title,
-						)), nil
-					}
-				}
-				if strings.HasPrefix(r.URL.Path, "/works/OL") {
-					return mockJSON(http.StatusOK, `{"title":"Race Book","authors":[]}`), nil
-				}
-				return mockJSON(http.StatusNotFound, `{}`), nil
-			}),
-		}
-
-		c, st, svc, alice, _ := setup(t, Options{HTTPClient: client, RemoteRatePerSec: 10000})
-		var csvBuf strings.Builder
-		csvBuf.WriteString("Book Id,Title,Author,My Rating,Exclusive Shelf\n")
-		for i := 1; i <= numRows; i++ {
-			rating := 3
-			switch i {
-			case 1:
-				rating = 2
-			case numRows:
-				rating = 5
-			}
-			fmt.Fprintf(&csvBuf, "%d,Race Book %d,Race Author,%d,read\n", i, i, rating)
-		}
-
-		var (
-			lastProc uint32
-			seen     = make(map[uint32]bool)
-		)
-		job := checked(c.RunImport(t.Context(), alice, model.ImportGoodreadsCSV, strings.NewReader(csvBuf.String()), func(p ImportProgress) {
-			proc := p.MatchedRows + p.NeedsReviewRows + p.SkippedRows
-			if proc < lastProc {
-				t.Errorf("round %d: progress regressed from %d to %d", round, lastProc, proc)
-			}
-			lastProc = proc
-			if p.RowIndex != 0 {
-				if seen[p.RowIndex] {
-					t.Errorf("round %d: duplicate progress row %d", round, p.RowIndex)
-				}
-				seen[p.RowIndex] = true
-			}
+	client := &http.Client{
+		Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
+			t.Errorf("unexpected outbound HTTP during CSV import: %s", r.URL.Path)
+			return mockJSON(http.StatusNotFound, `{}`), nil
+		}),
+	}
+	c, st, svc, alice, _ := setup(t, Options{HTTPClient: client})
+	sharedWork := checked(st.PutWork(model.Work{Key: "/works/OL5999W", Title: "Shared Race Book", Authors: []string{"Race Author"}}))(t)
+	for i := 2; i < numRows; i++ {
+		_ = checked(st.PutWork(model.Work{
+			Key:     fmt.Sprintf("/works/OL%dW", 5000+i),
+			Title:   fmt.Sprintf("Race Book %d", i),
+			Authors: []string{"Race Author"},
 		}))(t)
+	}
 
-		if job.Status != model.ImportCompleted || job.TotalRows != numRows || job.MatchedRows != numRows {
-			t.Fatalf("round %d: job = %+v, want Completed %d/%d", round, job, numRows, numRows)
+	var csvBuf strings.Builder
+	csvBuf.WriteString("Book Id,Title,Author,My Rating,Exclusive Shelf\n")
+	for i := 1; i <= numRows; i++ {
+		rating := 3
+		title := fmt.Sprintf("Race Book %d", i)
+		switch i {
+		case 1:
+			rating = 2
+			title = "Shared Race Book"
+		case numRows:
+			rating = 5
+			title = "Shared Race Book"
 		}
-		if len(seen) != numRows || lastProc != numRows {
-			t.Fatalf("round %d: seen=%d lastProc=%d, want %d", round, len(seen), lastProc, numRows)
+		fmt.Fprintf(&csvBuf, "%d,%s,Race Author,%d,read\n", i, title, rating)
+	}
+
+	var (
+		lastProc uint32
+		seen     = make(map[uint32]bool)
+	)
+	job := checked(c.RunImport(t.Context(), alice, model.ImportGoodreadsCSV, strings.NewReader(csvBuf.String()), func(p ImportProgress) {
+		proc := p.MatchedRows + p.NeedsReviewRows + p.SkippedRows
+		if proc < lastProc {
+			t.Errorf("progress regressed from %d to %d", lastProc, proc)
 		}
-		_, rows := jobRows(t, st, alice, job.ID)
-		if len(rows) != numRows {
-			t.Fatalf("round %d: stored rows = %d, want %d", round, len(rows), numRows)
-		}
-		for i, r := range rows {
-			if r.RowIndex != uint32(i+1) || r.Status != model.ImportRowMatched {
-				t.Fatalf("round %d: row[%d] = %+v", round, i, r)
+		lastProc = proc
+		if p.RowIndex != 0 {
+			if seen[p.RowIndex] {
+				t.Errorf("duplicate progress row %d", p.RowIndex)
 			}
+			seen[p.RowIndex] = true
 		}
-		sharedWork, found := st.FindWorkByKey("/works/OL5999W")
-		if !found {
-			t.Fatalf("round %d: missing shared work /works/OL5999W", round)
-		}
-		detail := checked(svc.GetBookDetail(alice, sharedWork.ID))(t)
-		if detail.UserBook.Rating != 8 {
-			t.Fatalf("round %d: shared work rating = %d, want 8 (row 1 committed before row %d)", round, detail.UserBook.Rating, numRows)
+	}))(t)
+
+	if job.Status != model.ImportCompleted || job.TotalRows != numRows || job.MatchedRows != numRows {
+		t.Fatalf("job = %+v, want Completed %d/%d", job, numRows, numRows)
+	}
+	if len(seen) != numRows || lastProc != numRows {
+		t.Fatalf("seen=%d lastProc=%d, want %d", len(seen), lastProc, numRows)
+	}
+	_, rows := jobRows(t, st, alice, job.ID)
+	if len(rows) != numRows {
+		t.Fatalf("stored rows = %d, want %d", len(rows), numRows)
+	}
+	for i, r := range rows {
+		if r.RowIndex != uint32(i+1) || r.Status != model.ImportRowMatched {
+			t.Fatalf("row[%d] = %+v", i, r)
 		}
 	}
-}
-
-func TestImportPerRowRemoteTimeoutDegradesCleanly(t *testing.T) {
-	t.Run("slow row times out per-row and degrades to unmatched without aborting import", func(t *testing.T) {
-		testDone := make(chan struct{})
-		t.Cleanup(func() { close(testDone) })
-
-		client := &http.Client{
-			Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
-				if r.URL.Path == "/search.json" {
-					title := r.URL.Query().Get("title")
-					if title == "Hung Book" {
-						select {
-						case <-r.Context().Done():
-							return nil, r.Context().Err()
-						case <-testDone:
-							return nil, context.Canceled
-						}
-					}
-					return mockJSON(http.StatusOK, fmt.Sprintf(
-						`{"docs":[{"key":"/works/OL%dW","title":%q,"author_name":["Fast Author"],"edition_count":10}]}`,
-						len(title), title,
-					)), nil
-				}
-				if strings.HasPrefix(r.URL.Path, "/works/OL") {
-					return mockJSON(http.StatusOK, `{"title":"Fast Book","authors":[]}`), nil
-				}
-				return mockJSON(http.StatusNotFound, `{}`), nil
-			}),
-		}
-
-		c, st, _, alice, _ := setup(t, Options{
-			HTTPClient:       client,
-			RemoteRatePerSec: 1000,
-			SearchTimeout:    5 * time.Second,
-			importRowTimeout: 80 * time.Millisecond,
-		})
-
-		csvData := csvFixture(t,
-			[]string{"Book Id", "Title", "Author", "Exclusive Shelf"},
-			[]string{"1", "Fast Book One", "Fast Author", "read"},
-			[]string{"2", "Hung Book", "Slow Author", "read"},
-			[]string{"3", "Fast Book Two", "Fast Author", "read"},
-		)
-		start := time.Now()
-		job, err := c.RunImport(t.Context(), alice, model.ImportGoodreadsCSV, strings.NewReader(csvData), nil)
-		elapsed := time.Since(start)
-		ok(t, err)
-		if elapsed > 3*time.Second {
-			t.Fatalf("import took %v; expected per-row timeout to bound slow row", elapsed)
-		}
-		if job.Status != model.ImportNeedsReview || job.MatchedRows != 2 || job.NeedsReviewRows != 1 {
-			t.Fatalf("job = %+v, want NeedsReview (2 matched, 1 needs review)", job)
-		}
-		_, rows := jobRows(t, st, alice, job.ID)
-		if rows[0].Status != model.ImportRowMatched || rows[1].Status != model.ImportRowUnmatched || rows[2].Status != model.ImportRowMatched {
-			t.Fatalf("rows = %+v, want [Matched, Unmatched, Matched]", rows)
-		}
-	})
-
-	t.Run("parent context cancellation still aborts import cleanly", func(t *testing.T) {
-		testDone := make(chan struct{})
-		t.Cleanup(func() { close(testDone) })
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-
-		client := &http.Client{
-			Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
-				cancel()
-				select {
-				case <-r.Context().Done():
-					return nil, r.Context().Err()
-				case <-testDone:
-					return nil, context.Canceled
-				}
-			}),
-		}
-		c, _, _, alice, _ := setup(t, Options{
-			HTTPClient:       client,
-			RemoteRatePerSec: 1000,
-			importRowTimeout: 5 * time.Second,
-		})
-		csvData := csvFixture(t,
-			[]string{"Book Id", "Title", "Author", "Exclusive Shelf"},
-			[]string{"1", "Canceled Book", "Some Author", "read"},
-		)
-		job, err := c.RunImport(ctx, alice, model.ImportGoodreadsCSV, strings.NewReader(csvData), nil)
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("err = %v, want context.Canceled", err)
-		}
-		if job.Status != model.ImportFailed {
-			t.Fatalf("job.Status = %v, want ImportFailed", job.Status)
-		}
-	})
+	detail := checked(svc.GetBookDetail(alice, sharedWork.ID))(t)
+	if detail.UserBook.Rating != 8 {
+		t.Fatalf("shared work rating = %d, want 8 (row 1 committed before row %d)", detail.UserBook.Rating, numRows)
+	}
 }
 
 func TestRateLimiterFIFOWaitAndCanceledWaiter(t *testing.T) {

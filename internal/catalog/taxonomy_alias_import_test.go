@@ -147,6 +147,7 @@ func TestL2MergedOLKeyResolvesToCanonicalGoldenWork(t *testing.T) {
 		Title:              "Patriot Games",
 		OpenLibraryCoverID: 991001,
 		Format:             model.FormatHardcover,
+		Flags:              model.EditionFlagReference,
 	}))(t)
 
 	barchesterGolden := checked(st.PutWork(model.Work{
@@ -163,6 +164,7 @@ func TestL2MergedOLKeyResolvesToCanonicalGoldenWork(t *testing.T) {
 		Title:              "Barchester Towers",
 		OpenLibraryCoverID: 991002,
 		Format:             model.FormatPaperback,
+		Flags:              model.EditionFlagReference,
 	}))(t)
 
 	// Import CSV rows carrying L2 ISBNs under the merged duplicate work keys.

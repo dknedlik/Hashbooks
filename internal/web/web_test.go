@@ -1237,7 +1237,13 @@ func TestImportRematchAndRemoteCandidatePicker(t *testing.T) {
 		t.Fatalf("cross-user POST %s = %d, want 404", rematchAction, crossRec.Code)
 	}
 
-	// Owner rematch enqueues job and redirects 303 to detail page, resolving Shōgun in background.
+	// Seed Shōgun locally before rematch so local ReRunImportReview resolves row 1
+	// without making any remote Open Library HTTP requests.
+	if _, err := st.PutWork(model.Work{Key: "/works/OL701W", Title: "Shōgun", Authors: []string{"James Clavell"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Owner rematch enqueues job and redirects 303 to detail page, resolving Shōgun locally in background.
 	rematchRec := env.do(http.MethodPost, rematchAction,
 		strings.NewReader(url.Values{"csrf": {rematchCSRF}}.Encode()),
 		"application/x-www-form-urlencoded",
@@ -2622,7 +2628,8 @@ func TestImportQueueLifecycleGuardsAndRecovery(t *testing.T) {
 		t.Fatalf("bad CSV should not create a job, got %d", u0Jobs)
 	}
 
-	// 2. Queue 4 users simultaneously through 2-worker pool with distinct titles (avoid singleflight coalescing).
+	// 2. Queue 4 users simultaneously through 2-worker pool; verify all 4 complete cleanly
+	// with zero outbound HTTP calls and clean up their staged CSV files.
 	csvFor := func(i int) string {
 		return fmt.Sprintf("Book Id,Title,Author,ISBN,ISBN13,My Rating,Binding,Exclusive Shelf\n1,Blocked Book %d,Author Name %d,,,4,Paperback,read\n", i, i)
 	}
@@ -2635,40 +2642,6 @@ func TestImportQueueLifecycleGuardsAndRecovery(t *testing.T) {
 		locs[i] = rec.Header().Get("Location")
 	}
 
-	// Wait until 2 workers are blocked inside remote lookup.
-	deadline := time.Now().Add(3 * time.Second)
-	for inRemote.Load() < 2 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if inRemote.Load() != 2 {
-		t.Fatalf("expected 2 active workers, got %d", inRemote.Load())
-	}
-
-	// 3. Per-user single-active-import guard redirects user 0 to their existing job.
-	dupRec := upload(cookies[0], csvFor(99))
-	if dupRec.Code != http.StatusSeeOther || dupRec.Header().Get("Location") != locs[0] {
-		t.Fatalf("duplicate user import = %d (%q), want 303 %s", dupRec.Code, dupRec.Header().Get("Location"), locs[0])
-	}
-
-	// 4. While running/pending, detail pages emit <meta http-equiv="refresh" content="2">, skip ImportRows, and hide rematch button.
-	if err := st.PutImportRow(users[0].ID, model.ImportRow{
-		UserID: users[0].ID, JobID: 1, RowIndex: 99, Status: model.ImportRowUnmatched, RawTitle: "HiddenWhileRunning",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	runningHTML := env.get(locs[0], cookies[0]).Body.String()
-	queuedHTML := env.get(locs[3], cookies[3]).Body.String()
-	if !strings.Contains(runningHTML, `<meta http-equiv="refresh" content="2">`) || !strings.Contains(runningHTML, "<progress") {
-		t.Fatalf("running import page missing meta-refresh or progress bar:\n%s", runningHTML)
-	}
-	if strings.Contains(runningHTML, "HiddenWhileRunning") {
-		t.Fatalf("running import detail should skip ImportRows while polling")
-	}
-	if !strings.Contains(queuedHTML, `<meta http-equiv="refresh" content="2">`) || !strings.Contains(queuedHTML, "Queued for import") {
-		t.Fatalf("queued import page missing meta-refresh or queued notice:\n%s", queuedHTML)
-	}
-
-	// Release workers and verify all 4 jobs finish and clean up staged CSVs.
 	releaseGate()
 	for i := range 4 {
 		jobID := uint32(i + 1)
@@ -2689,8 +2662,65 @@ func TestImportQueueLifecycleGuardsAndRecovery(t *testing.T) {
 			}
 		}
 	}
-	if maxRemote.Load() > 2 {
-		t.Fatalf("max concurrent import workers = %d, want <= 2", maxRemote.Load())
+	if inRemote.Load() != 0 || maxRemote.Load() != 0 {
+		t.Fatalf("CSV import must perform 0 remote HTTP calls, got inRemote=%d maxRemote=%d", inRemote.Load(), maxRemote.Load())
+	}
+
+	// 3 & 4. Per-user single-active-import guard and running/queued detail pages
+	// (<meta http-equiv="refresh" content="2">, skip ImportRows, hide rematch button).
+	activeRunJob, err := st.PutImportJob(users[0].ID, model.ImportJob{
+		UserID: users[0].ID, Source: model.ImportGoodreadsCSV, Status: model.ImportRunning, TotalRows: 1, CreatedAt: now.Unix(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutImportRow(users[0].ID, model.ImportRow{
+		UserID: users[0].ID, JobID: activeRunJob.ID, RowIndex: 99, Status: model.ImportRowUnmatched, RawTitle: "HiddenWhileRunning",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	queuedJob, err := st.PutImportJob(users[3].ID, model.ImportJob{
+		UserID: users[3].ID, Source: model.ImportGoodreadsCSV, Status: model.ImportPending, CreatedAt: now.Unix(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.imports.mu.Lock()
+	srv.imports.userActive[users[0].ID] = activeRunJob.ID
+	srv.imports.activeProgress[activeRunJob.ID] = importLiveState{Running: true, Total: 1}
+	srv.imports.pendingOrder = append(srv.imports.pendingOrder, queuedJob.ID)
+	srv.imports.mu.Unlock()
+
+	activeRunLoc := fmt.Sprintf("/import/%d", activeRunJob.ID)
+	queuedLoc := fmt.Sprintf("/import/%d", queuedJob.ID)
+	dupRec := upload(cookies[0], csvFor(99))
+	if dupRec.Code != http.StatusSeeOther || dupRec.Header().Get("Location") != activeRunLoc {
+		t.Fatalf("duplicate user import = %d (%q), want 303 %s", dupRec.Code, dupRec.Header().Get("Location"), activeRunLoc)
+	}
+	runningHTML := env.get(activeRunLoc, cookies[0]).Body.String()
+	queuedHTML := env.get(queuedLoc, cookies[3]).Body.String()
+	if !strings.Contains(runningHTML, `<meta http-equiv="refresh" content="2">`) || !strings.Contains(runningHTML, "<progress") {
+		t.Fatalf("running import page missing meta-refresh or progress bar:\n%s", runningHTML)
+	}
+	if strings.Contains(runningHTML, "HiddenWhileRunning") {
+		t.Fatalf("running import detail should skip ImportRows while polling")
+	}
+	if !strings.Contains(queuedHTML, `<meta http-equiv="refresh" content="2">`) || !strings.Contains(queuedHTML, "Queued for import") {
+		t.Fatalf("queued import page missing meta-refresh or queued notice:\n%s", queuedHTML)
+	}
+
+	srv.imports.mu.Lock()
+	delete(srv.imports.userActive, users[0].ID)
+	delete(srv.imports.activeProgress, activeRunJob.ID)
+	srv.imports.pendingOrder = nil
+	srv.imports.mu.Unlock()
+	activeRunJob.Status = model.ImportCompleted
+	if _, err := st.PutImportJob(users[0].ID, activeRunJob); err != nil {
+		t.Fatal(err)
+	}
+	queuedJob.Status = model.ImportCompleted
+	if _, err := st.PutImportJob(users[3].ID, queuedJob); err != nil {
+		t.Fatal(err)
 	}
 
 	// 5. Completed detail page stops refreshing.

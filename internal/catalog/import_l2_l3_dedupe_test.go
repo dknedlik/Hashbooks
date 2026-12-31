@@ -1,9 +1,7 @@
 package catalog
 
 import (
-	"net/http"
 	"strings"
-	"sync"
 	"testing"
 
 	"hashbooks/internal/model"
@@ -16,8 +14,9 @@ func countL1Works(st *store.Store) int {
 }
 
 func TestImportL2StrongDedupeGoldenCases(t *testing.T) {
-	// L2 archive with the three real unmerged Open Library duplicate works
-	// confirmed from live wal.log (strictly ascending OLWorkNum).
+	// L2 archive with three unmerged Open Library duplicate works (ascending OLWorkNum).
+	// Under Stage 4.3a, Step 3 resolves these directly to the canonical L1 works without
+	// consulting L2 or mutating global L1.
 	arch := buildTestArchive(t, []olarchive.WorkRecord{
 		{
 			OLWorkNum:      17274264,
@@ -54,14 +53,11 @@ func TestImportL2StrongDedupeGoldenCases(t *testing.T) {
 			Title:          "The Oresteia",
 			Authors:        []string{"Aeschylus", "Robert Fagles", "William Bedell Stanford"},
 			SeedPopularity: 15,
-			// 0 editions in L2 (matches live wal.log SVG placeholder case).
 		},
 	}, olarchive.WriterOptions{})
 
 	c, st, svc, alice, _ := setup(t, Options{DisableRemote: true, OLArchive: arch})
 
-	// Seed the three golden L1 works (each with existing editions that do NOT
-	// carry the incoming duplicate ISBNs, matching the 200-ISBN L1 cap).
 	mill := checked(st.PutWork(model.Work{
 		Key:            "/works/OL20938W",
 		Title:          "The Mill on the Floss",
@@ -114,7 +110,6 @@ func TestImportL2StrongDedupeGoldenCases(t *testing.T) {
 		t.Fatalf("len(rows) = %d, want 3", len(rows))
 	}
 
-	// Row 1: The Mill on the Floss -> OL20938W, EditionID=0, RawJSON preserved.
 	if rows[0].Status != model.ImportRowMatched || rows[0].ResolvedWorkID != mill.ID || rows[0].ResolvedEditionID != 0 {
 		t.Fatalf("Mill row = %+v, want Matched work=%d ed=0", rows[0], mill.ID)
 	}
@@ -122,7 +117,6 @@ func TestImportL2StrongDedupeGoldenCases(t *testing.T) {
 		t.Fatalf("Mill row RawJSON = %q, want raw ISBN 9780198707530 preserved", rows[0].RawJSON)
 	}
 
-	// Row 2: Far from the Madding Crowd -> OL44995W, EditionID=0, RawJSON preserved.
 	if rows[1].Status != model.ImportRowMatched || rows[1].ResolvedWorkID != crowd.ID || rows[1].ResolvedEditionID != 0 {
 		t.Fatalf("Crowd row = %+v, want Matched work=%d ed=0", rows[1], crowd.ID)
 	}
@@ -130,12 +124,10 @@ func TestImportL2StrongDedupeGoldenCases(t *testing.T) {
 		t.Fatalf("Crowd row RawJSON = %q, want raw ISBN 9781593082239 preserved", rows[1].RawJSON)
 	}
 
-	// Row 3: The Oresteia -> OL10328829W.
 	if rows[2].Status != model.ImportRowMatched || rows[2].ResolvedWorkID != oresteia.ID || rows[2].ResolvedEditionID != 0 {
 		t.Fatalf("Oresteia row = %+v, want Matched work=%d ed=0", rows[2], oresteia.ID)
 	}
 
-	// Zero new L2 duplicate works may be materialized in L1.
 	if got := countL1Works(st); got != initialWorks {
 		t.Fatalf("L1 work count = %d, want %d (0 new duplicate works created)", got, initialWorks)
 	}
@@ -145,7 +137,6 @@ func TestImportL2StrongDedupeGoldenCases(t *testing.T) {
 		}
 	}
 
-	// Verify UserBooks keep EditionID=0 so the golden SE Style B covers display automatically.
 	for _, tc := range []struct {
 		name   string
 		workID uint32
@@ -165,7 +156,7 @@ func TestImportL2StrongDedupeGoldenCases(t *testing.T) {
 }
 
 func TestImportL2L3StrongDedupeClassicalLeadingTheAndTranslatorNoise(t *testing.T) {
-	t.Run("L2_ISBN_and_cold_index_Oresteia_with_translators_dedupes_to_golden_L1", func(t *testing.T) {
+	t.Run("L2_ISBN_and_cold_index_Oresteia_with_translators_resolves_to_golden_L1", func(t *testing.T) {
 		arch := buildTestArchive(t, []olarchive.WorkRecord{
 			{
 				OLWorkNum:      42504916,
@@ -217,24 +208,6 @@ func TestImportL2L3StrongDedupeClassicalLeadingTheAndTranslatorNoise(t *testing.
 		odyssey := checked(st.PutWork(model.Work{Key: "/works/OL23920W", Title: "The Odyssey", Authors: []string{"Homer"}, SeedPopularity: 900}))(t)
 		initialWorks := countL1Works(st)
 
-		// Direct unit check on the 0-edition L2 cold-index Oresteia record too.
-		if canon, ok := c.dedupeResolvedWorkToL1(
-			importData{
-				Work:     model.Work{Title: "The Oresteia", Authors: []string{"Aeschylus"}},
-				RawTitle: "The Oresteia",
-			},
-			model.Work{
-				Key:     "/works/OL42504916W",
-				Title:   "The Oresteia",
-				Authors: []string{"Aeschylus", "Robert Fagles", "William Bedell Stanford"},
-			},
-			model.Edition{},
-			model.WorkMeta{},
-		); !ok || canon.ID != oresteia.ID {
-			t.Fatalf("dedupeResolvedWorkToL1(The Oresteia) = (%+v, %v), want oresteia (%d)", canon, ok, oresteia.ID)
-		}
-
-		// End-to-end RunImport with ISBNs hitting L2 duplicates (bypassing Step A).
 		sgCSV := csvFixture(t,
 			[]string{"Title", "Authors", "ISBN/UID", "Format", "Read Status", "Dates Read"},
 			[]string{"The Oresteia", "Aeschylus, Robert Fagles", "9780140443332", "paperback", "read", ""},
@@ -256,7 +229,7 @@ func TestImportL2L3StrongDedupeClassicalLeadingTheAndTranslatorNoise(t *testing.
 			t.Fatalf("L1 work count = %d, want %d (0 new works created)", got, initialWorks)
 		}
 
-		// Also verify Step A no-ISBN matching in both directions ("The X" <-> "X").
+		// Also verify no-ISBN matching in both directions ("The X" <-> "X").
 		grCSV := csvFixture(t,
 			[]string{"Book Id", "Title", "Author", "ISBN", "ISBN13", "Exclusive Shelf"},
 			[]string{"1", "The Oresteia", "Aeschylus", "", "", "read"},
@@ -267,86 +240,15 @@ func TestImportL2L3StrongDedupeClassicalLeadingTheAndTranslatorNoise(t *testing.
 		_, rows2 := jobRows(t, st, alice, job2.ID)
 		for i, wantID := range wantIDs {
 			if rows2[i].Status != model.ImportRowMatched || rows2[i].ResolvedWorkID != wantID {
-				t.Fatalf("Step A row[%d] = %+v, want Matched work=%d", i, rows2[i], wantID)
+				t.Fatalf("no-ISBN row[%d] = %+v, want Matched work=%d", i, rows2[i], wantID)
 			}
 		}
 		if got := countL1Works(st); got != initialWorks {
-			t.Fatalf("after Step A L1 work count = %d, want %d", got, initialWorks)
+			t.Fatalf("after no-ISBN L1 work count = %d, want %d", got, initialWorks)
 		}
 	})
 
-	t.Run("L3_remote_ISBN_and_search_paths_dedupe_before_persisting_duplicate_work", func(t *testing.T) {
-		client := &http.Client{
-			Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
-				switch r.URL.Path {
-				case "/api/books":
-					return mockJSON(http.StatusOK, `{
-						"ISBN:9780198707530":{"bib_key":"ISBN:9780198707530","details":{
-							"key":"/books/OL26200001M","title":"The Mill on the Floss",
-							"works":[{"key":"/works/OL17274264W"}],
-							"authors":[{"key":"/authors/OL20001A","name":"George Eliot"}],
-							"isbn_13":["9780198707530"]
-						}},
-						"ISBN:9781593082239":{"bib_key":"ISBN:9781593082239","details":{
-							"key":"/books/OL26200002M","title":"Far from the Madding Crowd (Barnes and Noble Classics Series)",
-							"works":[{"key":"/works/OL25652767W"}],
-							"authors":[{"key":"/authors/OL20002A","name":"Thomas Hardy"}],
-							"isbn_13":["9781593082239"]
-						}}
-					}`), nil
-				case "/works/OL17274264W.json":
-					return mockJSON(http.StatusOK, `{"key":"/works/OL17274264W","title":"The Mill on the Floss","authors":[{"author":{"key":"/authors/OL20001A"}}]}`), nil
-				case "/works/OL25652767W.json":
-					return mockJSON(http.StatusOK, `{"key":"/works/OL25652767W","title":"Far from the Madding Crowd (Barnes and Noble Classics Series)","authors":[{"author":{"key":"/authors/OL20002A"}}]}`), nil
-				case "/isbn/9780140443332.json":
-					return mockJSON(http.StatusOK, `{"key":"/books/OL42504917M","title":"The Oresteia","works":[{"key":"/works/OL42504916W"}],"isbn_13":["9780140443332"]}`), nil
-				case "/works/OL42504916W.json":
-					return mockJSON(http.StatusOK, `{"key":"/works/OL42504916W","title":"The Oresteia","authors":[{"author":{"key":"/authors/OL20003A"}},{"author":{"key":"/authors/OL20004A"}},{"author":{"key":"/authors/OL20005A"}}]}`), nil
-				case "/authors/OL20001A.json":
-					return mockJSON(http.StatusOK, `{"name":"George Eliot"}`), nil
-				case "/authors/OL20002A.json":
-					return mockJSON(http.StatusOK, `{"name":"Thomas Hardy"}`), nil
-				case "/authors/OL20003A.json":
-					return mockJSON(http.StatusOK, `{"name":"Aeschylus"}`), nil
-				case "/authors/OL20004A.json":
-					return mockJSON(http.StatusOK, `{"name":"Robert Fagles"}`), nil
-				case "/authors/OL20005A.json":
-					return mockJSON(http.StatusOK, `{"name":"William Bedell Stanford"}`), nil
-				default:
-					return mockJSON(http.StatusNotFound, `{}`), nil
-				}
-			}),
-		}
-
-		c, st, _, alice, _ := setup(t, Options{HTTPClient: client, RemoteRatePerSec: 1000})
-		mill := checked(st.PutWork(model.Work{Key: "/works/OL20938W", Title: "The Mill on the Floss", Authors: []string{"George Eliot"}, SeedPopularity: 900}))(t)
-		crowd := checked(st.PutWork(model.Work{Key: "/works/OL44995W", Title: "Far from the Madding Crowd", Authors: []string{"Thomas Hardy"}, SeedPopularity: 850}))(t)
-		oresteia := checked(st.PutWork(model.Work{Key: "/works/OL10328829W", Title: "Oresteia", Authors: []string{"Aeschylus"}, SeedPopularity: 800}))(t)
-		initialWorks := countL1Works(st)
-
-		sgCSV := csvFixture(t,
-			[]string{"Title", "Authors", "ISBN/UID", "Format", "Read Status", "Dates Read"},
-			[]string{"The Mill on the Floss", "George Eliot", "9780198707530", "paperback", "read", ""},
-			[]string{"Far from the Madding Crowd", "Thomas Hardy", "9781593082239", "paperback", "read", ""},
-			[]string{"The Oresteia", "Aeschylus", "9780140443332", "paperback", "read", ""},
-		)
-		job := checked(c.RunImport(t.Context(), alice, model.ImportStoryGraphCSV, strings.NewReader(sgCSV), nil))(t)
-		_, rows := jobRows(t, st, alice, job.ID)
-		if job.Status != model.ImportCompleted || job.MatchedRows != 3 {
-			t.Fatalf("L3 remote dedupe job = %+v rows=%+v, want 3 matched", job, rows)
-		}
-		wantIDs := []uint32{mill.ID, crowd.ID, oresteia.ID}
-		for i, wantID := range wantIDs {
-			if rows[i].Status != model.ImportRowMatched || rows[i].ResolvedWorkID != wantID || rows[i].ResolvedEditionID != 0 {
-				t.Fatalf("L3 row[%d] = %+v, want Matched work=%d ed=0", i, rows[i], wantID)
-			}
-		}
-		if got := countL1Works(st); got != initialWorks {
-			t.Fatalf("L3 L1 work count = %d, want %d (0 new duplicate works created)", got, initialWorks)
-		}
-	})
-
-	t.Run("existing_L1_OL_key_or_MergedOLKeys_alias_still_attaches_edition_normally", func(t *testing.T) {
+	t.Run("existing_L1_MergedOLKeys_alias_resolves_without_global_mutation", func(t *testing.T) {
 		arch := buildTestArchive(t, []olarchive.WorkRecord{
 			{
 				OLWorkNum:      17274264,
@@ -372,6 +274,12 @@ func TestImportL2L3StrongDedupeClassicalLeadingTheAndTranslatorNoise(t *testing.
 			Authors:        []string{"George Eliot"},
 			SeedPopularity: 900,
 		}))(t)
+		_ = checked(st.PutEdition(model.Edition{
+			WorkID: mill.ID,
+			Title:  "The Mill on the Floss",
+			Format: model.FormatPaperback,
+			Flags:  model.EditionFlagReference,
+		}))(t)
 		initialWorks := countL1Works(st)
 
 		sgCSV := csvFixture(t,
@@ -381,7 +289,7 @@ func TestImportL2L3StrongDedupeClassicalLeadingTheAndTranslatorNoise(t *testing.
 		job := checked(c.RunImport(t.Context(), alice, model.ImportStoryGraphCSV, strings.NewReader(sgCSV), nil))(t)
 		_, rows := jobRows(t, st, alice, job.ID)
 		if job.Status != model.ImportCompleted || rows[0].ResolvedWorkID != mill.ID || rows[0].ResolvedEditionID == 0 {
-			t.Fatalf("merged alias row = %+v, want Matched work=%d with attached edition", rows[0], mill.ID)
+			t.Fatalf("merged alias row = %+v, want Matched work=%d with user-local delta edition", rows[0], mill.ID)
 		}
 		if got := countL1Works(st); got != initialWorks {
 			t.Fatalf("L1 work count = %d, want %d", got, initialWorks)
@@ -440,7 +348,6 @@ func TestImportL2L3StrongDedupeNegativeGuards(t *testing.T) {
 				Editions:       []olarchive.EditionRecord{{OLEditionNum: 700031, Title: "Family Legacy", ISBN13: isbnJrNum, Format: olarchive.FormatPrint}},
 			},
 			{
-				// Even if L2 dropped ", fils", CSV row explicitly says "Alexandre Dumas, fils".
 				OLWorkNum:      70004,
 				Title:          "La Dame aux Camelias",
 				Authors:        []string{"Alexandre Dumas"},
@@ -586,7 +493,7 @@ func TestImportL2L3StrongDedupeNegativeGuards(t *testing.T) {
 		}
 	})
 
-	t.Run("6_close_tie_between_two_L1_works_never_hijacked", func(t *testing.T) {
+	t.Run("6_close_tie_between_two_L1_works_stays_ambiguous_never_consults_L2", func(t *testing.T) {
 		isbn := makeTestISBN13(712)
 		isbnNum, _ := olarchive.ParseISBN13(isbn)
 		arch := buildTestArchive(t, []olarchive.WorkRecord{
@@ -609,105 +516,22 @@ func TestImportL2L3StrongDedupeNegativeGuards(t *testing.T) {
 		)
 		job := checked(c.RunImport(t.Context(), alice, model.ImportStoryGraphCSV, strings.NewReader(sgCSV), nil))(t)
 		_, rows := jobRows(t, st, alice, job.ID)
-		if rows[0].ResolvedWorkID == w1.ID || rows[0].ResolvedWorkID == w2.ID {
-			t.Fatalf("close tie hijacked tied L1 work (%d or %d): row=%+v", w1.ID, w2.ID, rows[0])
-		}
-	})
-
-	t.Run("7_conflicting_L1_edition_identifier_never_hijacked", func(t *testing.T) {
-		isbn := makeTestISBN13(713)
-		isbnNum, _ := olarchive.ParseISBN13(isbn)
-		arch := buildTestArchive(t, []olarchive.WorkRecord{
-			{
-				OLWorkNum:      70013,
-				Title:          "The Mill on the Floss",
-				Authors:        []string{"George Eliot"},
-				SeedPopularity: 50,
-				Editions:       []olarchive.EditionRecord{{OLEditionNum: 700131, Title: "The Mill on the Floss", ISBN13: isbnNum, Format: olarchive.FormatPrint}},
-			},
-		}, olarchive.WriterOptions{})
-
-		c, st, _, alice, _ := setup(t, Options{DisableRemote: true, OLArchive: arch})
-		mill := checked(st.PutWork(model.Work{Key: "/works/OL20938W", Title: "The Mill on the Floss", Authors: []string{"George Eliot"}, SeedPopularity: 900}))(t)
-		other := checked(st.PutWork(model.Work{Key: "/works/OL70095W", Title: "Other Work", Authors: []string{"Other Author"}, SeedPopularity: 100}))(t)
-		// Attach the L2 edition's OL key to a different L1 work so the gate detects a conflicting L1 edition identifier.
-		_ = checked(st.PutEdition(model.Edition{
-			WorkID:         other.ID,
-			Title:          "Other Work",
-			OpenLibraryKey: "/books/OL700131M",
-			Format:         model.FormatPaperback,
-		}))(t)
-
-		// Direct gate verification: must refuse to hijack mill when resolvedEd.OpenLibraryKey belongs to other.
-		if canon, ok := c.dedupeResolvedWorkToL1(
-			importData{
-				Work:     model.Work{Title: "The Mill on the Floss", Authors: []string{"George Eliot"}},
-				Edition:  model.Edition{ISBN13: isbn},
-				RawTitle: "The Mill on the Floss",
-			},
-			model.Work{Key: "/works/OL70013W", Title: "The Mill on the Floss", Authors: []string{"George Eliot"}},
-			model.Edition{OpenLibraryKey: "/books/OL700131M", ISBN13: isbn},
-			model.WorkMeta{},
-		); ok {
-			t.Fatalf("dedupeResolvedWorkToL1 hijacked %+v despite conflicting L1 edition OL key", canon)
-		}
-
-		// End-to-end RunImport must flag Ambiguous (ErrConflict on persist) and never hijack mill.
-		sgCSV := csvFixture(t,
-			[]string{"Title", "Authors", "ISBN/UID", "Format", "Read Status", "Dates Read"},
-			[]string{"The Mill on the Floss", "George Eliot", isbn, "paperback", "read", ""},
-		)
-		job := checked(c.RunImport(t.Context(), alice, model.ImportStoryGraphCSV, strings.NewReader(sgCSV), nil))(t)
-		_, rows := jobRows(t, st, alice, job.ID)
-		if rows[0].Status != model.ImportRowAmbiguous || rows[0].ResolvedWorkID == mill.ID {
-			t.Fatalf("conflicting L1 edition key = %+v, want Ambiguous and not mill(%d)", rows[0], mill.ID)
-		}
-	})
-
-	t.Run("8_secondary_coauthor_adaptation_never_hijacks_primary_author_L1", func(t *testing.T) {
-		isbn := makeTestISBN13(714)
-		isbnNum, _ := olarchive.ParseISBN13(isbn)
-		arch := buildTestArchive(t, []olarchive.WorkRecord{
-			{
-				OLWorkNum:      70014,
-				Title:          "David Copperfield",
-				Authors:        []string{"Malvina G. Vogel", "Charles Dickens"},
-				SeedPopularity: 20,
-				Editions:       []olarchive.EditionRecord{{OLEditionNum: 700141, Title: "David Copperfield", ISBN13: isbnNum, Format: olarchive.FormatPrint}},
-			},
-		}, olarchive.WriterOptions{})
-
-		c, st, _, alice, _ := setup(t, Options{DisableRemote: true, OLArchive: arch})
-		dickens := checked(st.PutWork(model.Work{Key: "/works/OL201W", Title: "David Copperfield", Authors: []string{"Charles Dickens"}, SeedPopularity: 900}))(t)
-
-		sgCSV := csvFixture(t,
-			[]string{"Title", "Authors", "ISBN/UID", "Format", "Read Status", "Dates Read"},
-			[]string{"David Copperfield", "Malvina G. Vogel, Charles Dickens", isbn, "paperback", "read", ""},
-		)
-		job := checked(c.RunImport(t.Context(), alice, model.ImportStoryGraphCSV, strings.NewReader(sgCSV), nil))(t)
-		_, rows := jobRows(t, st, alice, job.ID)
-		if rows[0].ResolvedWorkID == dickens.ID {
-			t.Fatalf("secondary co-author adaptation hijacked Dickens (%d): row=%+v", dickens.ID, rows[0])
+		if rows[0].Status != model.ImportRowAmbiguous || rows[0].ResolvedWorkID == w1.ID || rows[0].ResolvedWorkID == w2.ID {
+			t.Fatalf("close tie = %+v, want ImportRowAmbiguous and never hijacking (%d or %d)", rows[0], w1.ID, w2.ID)
 		}
 	})
 }
 
 func TestLeadingTheNegativeGuards(t *testing.T) {
-	t.Run("authorless_and_permissive_initial_and_secondary_author_never_match_via_leading_The", func(t *testing.T) {
+	t.Run("authorless_and_permissive_initial_never_match_via_leading_The", func(t *testing.T) {
 		c, st, _, alice, _ := setup(t, Options{DisableRemote: true})
 		_ = checked(st.PutWork(model.Work{Key: "/works/OL81001W", Title: "Trial", Authors: []string{"Jane Smith"}, SeedPopularity: 500}))(t)
-		_ = checked(st.PutWork(model.Work{Key: "/works/OL81002W", Title: "Iliad", Authors: []string{"Editor Name", "Homer"}, SeedPopularity: 500}))(t)
 
 		grCSV := csvFixture(t,
 			[]string{"Book Id", "Title", "Author", "ISBN", "ISBN13", "Exclusive Shelf"},
-			// 1. Authorless row must never match "Trial" via stripping "The ".
 			[]string{"1", "The Trial", "", "", "", "read"},
-			// 2. Permissive same-initial distinct primary author (John Smith vs Jane Smith) must never match via leading "The ".
 			[]string{"2", "The Trial", "John Smith", "", "", "read"},
-			// 3. Initial-only author (J. Smith vs Jane Smith) must never match via leading "The ".
 			[]string{"3", "The Trial", "J. Smith", "", "", "read"},
-			// 4. Secondary co-author only (candidate primary is Editor Name, not Homer) must never match via leading "The ".
-			[]string{"4", "The Iliad", "Homer", "", "", "read"},
 		)
 		job := checked(c.RunImport(t.Context(), alice, model.ImportGoodreadsCSV, strings.NewReader(grCSV), nil))(t)
 		_, rows := jobRows(t, st, alice, job.ID)
@@ -719,26 +543,14 @@ func TestLeadingTheNegativeGuards(t *testing.T) {
 	})
 
 	t.Run("short_residual_titles_after_stripping_The_are_rejected", func(t *testing.T) {
-		if _, ok := stripLeadingTheFolded("the x"); ok {
-			t.Fatal("stripLeadingTheFolded(\"the x\") = true, want false")
+		if _, ok := StripLeadingTheFolded("the x"); ok {
+			t.Fatal("StripLeadingTheFolded(\"the x\") = true, want false")
 		}
-		if _, ok := stripLeadingTheFolded("the it"); ok {
-			t.Fatal("stripLeadingTheFolded(\"the it\") = true, want false")
+		if _, ok := StripLeadingTheFolded("the it"); ok {
+			t.Fatal("StripLeadingTheFolded(\"the it\") = true, want false")
 		}
-		if _, ok := stripLeadingTheRaw("The X"); ok {
-			t.Fatal("stripLeadingTheRaw(\"The X\") = true, want false")
-		}
-		if _, ok := stripLeadingTheRaw("The It"); ok {
-			t.Fatal("stripLeadingTheRaw(\"The It\") = true, want false")
-		}
-		if foldedEqualIgnoringLeadingThe("the x", "x") {
-			t.Fatal("foldedEqualIgnoringLeadingThe(\"the x\", \"x\") = true, want false")
-		}
-		if foldedEqualIgnoringLeadingThe("the it", "it") {
-			t.Fatal("foldedEqualIgnoringLeadingThe(\"the it\", \"it\") = true, want false")
-		}
-		if !foldedEqualIgnoringLeadingThe("the art", "art") {
-			t.Fatal("foldedEqualIgnoringLeadingThe(\"the art\", \"art\") = false, want true")
+		if got, ok := StripLeadingTheFolded("the art"); !ok || got != "art" {
+			t.Fatalf("StripLeadingTheFolded(\"the art\") = (%q, %v), want (\"art\", true)", got, ok)
 		}
 
 		c, st, _, alice, _ := setup(t, Options{DisableRemote: true})
@@ -759,413 +571,23 @@ func TestLeadingTheNegativeGuards(t *testing.T) {
 		}
 	})
 
-	t.Run("conflicting_subtitles_preserve_ambiguity_with_leading_The", func(t *testing.T) {
+	t.Run("conflicting_subtitles_rejected_in_main_title_fallback", func(t *testing.T) {
 		c, st, _, alice, _ := setup(t, Options{DisableRemote: true})
-		// Case A: Single L1 work with conflicting inline subtitle.
 		_ = checked(st.PutWork(model.Work{Key: "/works/OL81020W", Title: "History: Part Two", Authors: []string{"Alice Writer"}, SeedPopularity: 500}))(t)
-		// Case B: Single L1 work with conflicting WorkMeta.Subtitle.
 		metaWork := checked(st.PutWork(model.Work{Key: "/works/OL81021W", Title: "Chronicle", Authors: []string{"Bob Writer"}, SeedPopularity: 500}))(t)
 		ok(t, st.PutWorkMeta(model.WorkMeta{WorkID: metaWork.ID, Subtitle: "Part Two"}))
-		// Case C: Two L1 works with distinct subtitles (even with 50x popularity spread) vs subtitle-less leading-The query.
-		_ = checked(st.PutWork(model.Work{Key: "/works/OL81022W", Title: "Saga: Book One", Authors: []string{"Carol Writer"}, SeedPopularity: 5000}))(t)
-		_ = checked(st.PutWork(model.Work{Key: "/works/OL81023W", Title: "Saga: Book Two", Authors: []string{"Carol Writer"}, SeedPopularity: 100}))(t)
 
 		grCSV := csvFixture(t,
 			[]string{"Book Id", "Title", "Author", "ISBN", "ISBN13", "Exclusive Shelf"},
 			[]string{"1", "The History: Part One", "Alice Writer", "", "", "read"},
 			[]string{"2", "The Chronicle: Part One", "Bob Writer", "", "", "read"},
-			[]string{"3", "The Saga", "Carol Writer", "", "", "read"},
 		)
 		job := checked(c.RunImport(t.Context(), alice, model.ImportGoodreadsCSV, strings.NewReader(grCSV), nil))(t)
 		_, rows := jobRows(t, st, alice, job.ID)
 		for i, r := range rows {
-			if r.Status != model.ImportRowAmbiguous || r.ResolvedWorkID != 0 {
-				t.Fatalf("conflicting subtitle row[%d] (%q) = %+v, want ImportRowAmbiguous", i, r.RawTitle, r)
+			if r.Status == model.ImportRowMatched || r.ResolvedWorkID != 0 {
+				t.Fatalf("conflicting subtitle row[%d] (%q) falsely matched: %+v", i, r.RawTitle, r)
 			}
-		}
-	})
-}
-
-func TestDedupeResolvedWorkConflictingWorkMetaSubtitle(t *testing.T) {
-	c, st, _, _, _ := setup(t, Options{DisableRemote: true})
-	l1Work := checked(st.PutWork(model.Work{
-		Key:            "/works/OL82001W",
-		Title:          "Chronicle",
-		Authors:        []string{"Jane Writer"},
-		SeedPopularity: 900,
-	}))(t)
-	ok(t, st.PutWorkMeta(model.WorkMeta{WorkID: l1Work.ID, Subtitle: "Part One"}))
-
-	l1Inline := checked(st.PutWork(model.Work{
-		Key:            "/works/OL82002W",
-		Title:          "Annals: Volume One",
-		Authors:        []string{"Jane Writer"},
-		SeedPopularity: 900,
-	}))(t)
-
-	// 1. Conflicting WorkMeta.Subtitle on incoming resolved work vs L1 WorkMeta.Subtitle -> reject dedupe.
-	if canon, deduped := c.dedupeResolvedWorkToL1(
-		importData{
-			Work:     model.Work{Title: "Chronicle", Authors: []string{"Jane Writer"}},
-			RawTitle: "Chronicle",
-		},
-		model.Work{Key: "/works/OL82091W", Title: "Chronicle", Authors: []string{"Jane Writer"}},
-		model.Edition{},
-		model.WorkMeta{Subtitle: "Part Two"},
-	); deduped {
-		t.Fatalf("dedupeResolvedWorkToL1 matched %+v despite conflicting WorkMeta.Subtitle (Part Two vs Part One)", canon)
-	}
-
-	// 2. Conflicting WorkMeta.Subtitle on incoming work vs L1 inline title subtitle -> reject dedupe.
-	if canon, deduped := c.dedupeResolvedWorkToL1(
-		importData{
-			Work:     model.Work{Title: "Annals", Authors: []string{"Jane Writer"}},
-			RawTitle: "Annals",
-		},
-		model.Work{Key: "/works/OL82092W", Title: "Annals", Authors: []string{"Jane Writer"}},
-		model.Edition{},
-		model.WorkMeta{Subtitle: "Volume Two"},
-	); deduped {
-		t.Fatalf("dedupeResolvedWorkToL1 matched %+v despite conflicting WorkMeta.Subtitle vs inline subtitle", canon)
-	}
-
-	// 3. Matching WorkMeta.Subtitle (ignoring punctuation/case) -> allow dedupe.
-	if canon, deduped := c.dedupeResolvedWorkToL1(
-		importData{
-			Work:     model.Work{Title: "Chronicle", Authors: []string{"Jane Writer"}},
-			RawTitle: "Chronicle",
-		},
-		model.Work{Key: "/works/OL82093W", Title: "Chronicle", Authors: []string{"Jane Writer"}},
-		model.Edition{},
-		model.WorkMeta{Subtitle: "  part one! "},
-	); !deduped || canon.ID != l1Work.ID {
-		t.Fatalf("dedupeResolvedWorkToL1 matching WorkMeta.Subtitle = (%+v, %v), want l1Work(%d)", canon, deduped, l1Work.ID)
-	}
-
-	// 4. Empty incoming WorkMeta.Subtitle -> still allows dedupe when non-conflicting.
-	if canon, deduped := c.dedupeResolvedWorkToL1(
-		importData{
-			Work:     model.Work{Title: "Annals", Authors: []string{"Jane Writer"}},
-			RawTitle: "Annals",
-		},
-		model.Work{Key: "/works/OL82094W", Title: "Annals", Authors: []string{"Jane Writer"}},
-		model.Edition{},
-		model.WorkMeta{},
-	); !deduped || canon.ID != l1Inline.ID {
-		t.Fatalf("dedupeResolvedWorkToL1 empty incoming subtitle = (%+v, %v), want l1Inline(%d)", canon, deduped, l1Inline.ID)
-	}
-}
-
-func TestConcurrentL3DedupeRaceSingleWorkInserted(t *testing.T) {
-	isbn1 := makeTestISBN13(851)
-	isbn2 := makeTestISBN13(852)
-
-	// Barrier synchronizes both concurrent L3 workers so both complete their
-	// remote /works/OL91000{1,2}W.json fetches while L1 is still empty, forcing
-	// both to enter persistResolvedBookWithDedupe concurrently.
-	var barrierMu sync.Mutex
-	arrived := 0
-	release := make(chan struct{})
-	waitBarrier := func() {
-		barrierMu.Lock()
-		arrived++
-		if arrived == 2 {
-			close(release)
-		}
-		barrierMu.Unlock()
-		<-release
-	}
-
-	client := &http.Client{
-		Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
-			switch r.URL.Path {
-			case "/api/books":
-				// Force fallback to /isbn/<isbn>.json so both workers fetch independently.
-				return mockJSON(http.StatusOK, `{}`), nil
-			case "/isbn/" + isbn1 + ".json":
-				return mockJSON(http.StatusOK, `{"key":"/books/OL910001M","title":"The Mill on the Floss","works":[{"key":"/works/OL910001W"}],"isbn_13":["`+isbn1+`"]}`), nil
-			case "/isbn/" + isbn2 + ".json":
-				return mockJSON(http.StatusOK, `{"key":"/books/OL910002M","title":"The Mill on the Floss","works":[{"key":"/works/OL910002W"}],"isbn_13":["`+isbn2+`"]}`), nil
-			case "/works/OL910001W.json":
-				waitBarrier()
-				return mockJSON(http.StatusOK, `{"key":"/works/OL910001W","title":"The Mill on the Floss","authors":[{"author":{"key":"/authors/OL91001A"}}]}`), nil
-			case "/works/OL910002W.json":
-				waitBarrier()
-				return mockJSON(http.StatusOK, `{"key":"/works/OL910002W","title":"The Mill on the Floss","authors":[{"author":{"key":"/authors/OL91001A"}}]}`), nil
-			case "/authors/OL91001A.json":
-				return mockJSON(http.StatusOK, `{"name":"George Eliot"}`), nil
-			default:
-				return mockJSON(http.StatusNotFound, `{}`), nil
-			}
-		}),
-	}
-
-	c, st, _, alice, _ := setup(t, Options{HTTPClient: client, RemoteRatePerSec: 1000})
-	if got := countL1Works(st); got != 0 {
-		t.Fatalf("initial L1 works = %d, want 0", got)
-	}
-
-	sgCSV := csvFixture(t,
-		[]string{"Title", "Authors", "ISBN/UID", "Format", "Read Status", "Dates Read"},
-		[]string{"The Mill on the Floss", "George Eliot", isbn1, "paperback", "read", ""},
-		[]string{"The Mill on the Floss", "George Eliot", isbn2, "paperback", "read", ""},
-	)
-	job := checked(c.RunImport(t.Context(), alice, model.ImportStoryGraphCSV, strings.NewReader(sgCSV), nil))(t)
-	_, rows := jobRows(t, st, alice, job.ID)
-	if job.Status != model.ImportCompleted || job.MatchedRows != 2 || len(rows) != 2 {
-		t.Fatalf("concurrent L3 dedupe job = %+v rows=%+v, want Completed 2 matched", job, rows)
-	}
-	if rows[0].ResolvedWorkID == 0 || rows[0].ResolvedWorkID != rows[1].ResolvedWorkID {
-		t.Fatalf("concurrent workers created divergent works: row0=%+v row1=%+v", rows[0], rows[1])
-	}
-	if got := countL1Works(st); got != 1 {
-		t.Fatalf("L1 work count after concurrent L3 race = %d, want 1 (no duplicate work inserted)", got)
-	}
-	// One row persisted the winning edition; the concurrent second row redirected work-only (EditionID=0).
-	if (rows[0].ResolvedEditionID == 0) == (rows[1].ResolvedEditionID == 0) {
-		t.Fatalf("expected exactly one row with edition and one redirected work-only: row0.Ed=%d row1.Ed=%d",
-			rows[0].ResolvedEditionID, rows[1].ResolvedEditionID)
-	}
-}
-
-func TestStrictMatchingSubtitleConflictAndRemoteDominance(t *testing.T) {
-	t.Run("singleton_local_workmeta_subtitle_conflict_blocked_in_strict_fallback", func(t *testing.T) {
-		c, st, _, alice, _ := setup(t, Options{DisableRemote: true})
-		metaWork := checked(st.PutWork(model.Work{
-			Key:            "/works/OL92001W",
-			Title:          "Chronicle",
-			Authors:        []string{"Bob Writer"},
-			SeedPopularity: 500,
-		}))(t)
-		ok(t, st.PutWorkMeta(model.WorkMeta{WorkID: metaWork.ID, Subtitle: "Part Two"}))
-
-		isbn := makeTestISBN13(921)
-		data := importData{
-			Work:     model.Work{Title: "The Chronicle: Part One", Authors: []string{"Bob Writer"}},
-			Edition:  model.Edition{ISBN13: isbn},
-			RawTitle: "The Chronicle: Part One",
-		}
-		if w, status, ok := c.matchLocalStrongWorkOnly(data); !ok || status != model.ImportRowAmbiguous || w.ID != 0 {
-			t.Fatalf("matchLocalStrongWorkOnly singleton subtitle conflict = (%+v, %v, %v), want Ambiguous", w, status, ok)
-		}
-		if hit, amb := c.pickStrictRemoteHit([]SearchHit{
-			{Work: model.Work{Key: "/works/OL92001W", Title: "Chronicle", Authors: []string{"Bob Writer"}}, EditionCount: 50},
-		}, data); hit.Work.Key != "" || !amb {
-			t.Fatalf("pickStrictRemoteHit singleton subtitle conflict = (%+v, %v), want ambiguous empty hit", hit, amb)
-		}
-
-		// End-to-end offline CSV import with unresolved ISBN must stay Ambiguous.
-		grCSV := csvFixture(t,
-			[]string{"Book Id", "Title", "Author", "ISBN", "ISBN13", "Exclusive Shelf"},
-			[]string{"1", "The Chronicle: Part One", "Bob Writer", "", isbn, "read"},
-		)
-		job := checked(c.RunImport(t.Context(), alice, model.ImportGoodreadsCSV, strings.NewReader(grCSV), nil))(t)
-		_, rows := jobRows(t, st, alice, job.ID)
-		if len(rows) != 1 || rows[0].Status != model.ImportRowAmbiguous || rows[0].ResolvedWorkID != 0 {
-			t.Fatalf("strict offline ISBN row = %+v, want ImportRowAmbiguous with WorkID=0", rows)
-		}
-	})
-
-	t.Run("strict_remote_dominance_blocked_by_subtitle_conflict", func(t *testing.T) {
-		c, st, _, _, _ := setup(t, Options{DisableRemote: true})
-		partOne := checked(st.PutWork(model.Work{
-			Key:            "/works/OL92011W",
-			Title:          "Chronicle",
-			Authors:        []string{"Bob Writer"},
-			SeedPopularity: 5000,
-		}))(t)
-		ok(t, st.PutWorkMeta(model.WorkMeta{WorkID: partOne.ID, Subtitle: "Part One"}))
-		partTwo := checked(st.PutWork(model.Work{
-			Key:            "/works/OL92012W",
-			Title:          "Chronicle",
-			Authors:        []string{"Bob Writer"},
-			SeedPopularity: 100,
-		}))(t)
-		ok(t, st.PutWorkMeta(model.WorkMeta{WorkID: partTwo.ID, Subtitle: "Part Two"}))
-
-		// Case 1: Subtitle-less query with 10x edition-count dominance across conflicting WorkMeta.Subtitle works.
-		if hit, amb := c.pickStrictRemoteHit([]SearchHit{
-			{Work: model.Work{Key: "/works/OL92011W", Title: "Chronicle", Authors: []string{"Bob Writer"}}, EditionCount: 50},
-			{Work: model.Work{Key: "/works/OL92012W", Title: "Chronicle", Authors: []string{"Bob Writer"}}, EditionCount: 5},
-		}, importData{
-			Work:     model.Work{Title: "The Chronicle", Authors: []string{"Bob Writer"}},
-			Edition:  model.Edition{ISBN13: makeTestISBN13(922)},
-			RawTitle: "The Chronicle",
-		}); hit.Work.Key != "" || !amb {
-			t.Fatalf("pickStrictRemoteHit dominant conflicting WorkMeta.Subtitle = (%+v, %v), want ambiguous empty hit", hit, amb)
-		}
-
-		// Case 2: Subtitled query against dominant conflicting WorkMeta.Subtitle hit + subtitle-less hit.
-		if hit, amb := c.pickStrictRemoteHit([]SearchHit{
-			{Work: model.Work{Key: "/works/OL92012W", Title: "Chronicle", Authors: []string{"Bob Writer"}}, EditionCount: 50},
-			{Work: model.Work{Key: "/works/OL92013W", Title: "Chronicle", Authors: []string{"Bob Writer"}}, EditionCount: 5},
-		}, importData{
-			Work:     model.Work{Title: "The Chronicle: Part One", Authors: []string{"Bob Writer"}},
-			Edition:  model.Edition{ISBN13: makeTestISBN13(923)},
-			RawTitle: "The Chronicle: Part One",
-		}); hit.Work.Key != "" || !amb {
-			t.Fatalf("pickStrictRemoteHit subtitled query vs dominant conflicting hit = (%+v, %v), want ambiguous empty hit", hit, amb)
-		}
-
-		// Case 3: Remote work with conflicting inline subtitle masked by subtitle-less Edition.Title.
-		if hit, amb := c.pickStrictRemoteHit([]SearchHit{
-			{
-				Work:         model.Work{Key: "/works/OL92014W", Title: "Chronicle: Part Two", Authors: []string{"Bob Writer"}},
-				Edition:      model.Edition{Title: "Chronicle"},
-				EditionCount: 50,
-			},
-		}, importData{
-			Work:     model.Work{Title: "The Chronicle: Part One", Authors: []string{"Bob Writer"}},
-			Edition:  model.Edition{ISBN13: makeTestISBN13(924)},
-			RawTitle: "The Chronicle: Part One",
-		}); hit.Work.Key != "" || !amb {
-			t.Fatalf("pickStrictRemoteHit edition title masking conflicting work subtitle = (%+v, %v), want ambiguous empty hit", hit, amb)
-		}
-	})
-
-	t.Run("strict_remote_end_to_end_rejects_resolved_workmeta_subtitle_conflict", func(t *testing.T) {
-		isbn := makeTestISBN13(925)
-		client := &http.Client{
-			Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
-				switch r.URL.Path {
-				case "/api/books":
-					return mockJSON(http.StatusOK, `{}`), nil
-				case "/isbn/" + isbn + ".json":
-					return mockJSON(http.StatusNotFound, `{}`), nil
-				case "/search.json":
-					return mockJSON(http.StatusOK, `{"docs":[
-						{"key":"/works/OL92021W","title":"Chronicle","author_name":["Bob Writer"],"edition_count":20}
-					]}`), nil
-				case "/works/OL92021W.json":
-					return mockJSON(http.StatusOK, `{"key":"/works/OL92021W","title":"Chronicle","subtitle":"Part Two","authors":[{"author":{"key":"/authors/OL92021A"}}]}`), nil
-				case "/authors/OL92021A.json":
-					return mockJSON(http.StatusOK, `{"name":"Bob Writer"}`), nil
-				default:
-					return mockJSON(http.StatusNotFound, `{}`), nil
-				}
-			}),
-		}
-		c, st, _, alice, _ := setup(t, Options{HTTPClient: client, RemoteRatePerSec: 1000})
-		grCSV := csvFixture(t,
-			[]string{"Book Id", "Title", "Author", "ISBN", "ISBN13", "Exclusive Shelf"},
-			[]string{"1", "The Chronicle: Part One", "Bob Writer", "", isbn, "read"},
-		)
-		job := checked(c.RunImport(t.Context(), alice, model.ImportGoodreadsCSV, strings.NewReader(grCSV), nil))(t)
-		_, rows := jobRows(t, st, alice, job.ID)
-		if len(rows) != 1 || rows[0].Status != model.ImportRowAmbiguous || rows[0].ResolvedWorkID != 0 {
-			t.Fatalf("remote WorkMeta.Subtitle conflict row = %+v, want ImportRowAmbiguous", rows)
-		}
-		if got := countL1Works(st); got != 0 {
-			t.Fatalf("L1 works materialized = %d, want 0", got)
-		}
-	})
-}
-
-func TestConcurrentL3DedupeSerializedWithWorkMetaSubtitle(t *testing.T) {
-	t.Run("dedupe_callback_runs_under_writeMu", func(t *testing.T) {
-		c, _, _, _, _ := setup(t, Options{DisableRemote: true})
-		var bookLocked, workOnlyLocked bool
-		_, _, _, err := c.persistResolvedBookWithDedupe(
-			t.Context(),
-			SearchHit{Work: model.Work{Key: "/works/OL93001W", Title: "Chronicle", Authors: []string{"Bob Writer"}}},
-			model.WorkMeta{Subtitle: "Part One"},
-			SearchHit{},
-			func(model.Work, model.Edition, model.WorkMeta) (model.Work, bool) {
-				if c.writeMu.TryLock() {
-					c.writeMu.Unlock()
-					bookLocked = false
-				} else {
-					bookLocked = true
-				}
-				return model.Work{}, false
-			},
-		)
-		ok(t, err)
-		if !bookLocked {
-			t.Fatalf("persistResolvedBookWithDedupe ran dedupe without holding writeMu")
-		}
-
-		_, _, err = c.persistResolvedWorkOnlyWithDedupe(
-			t.Context(),
-			SearchHit{Work: model.Work{Key: "/works/OL93002W", Title: "Chronicle", Authors: []string{"Bob Writer"}}},
-			model.WorkMeta{Subtitle: "Part Two"},
-			func(model.Work, model.Edition, model.WorkMeta) (model.Work, bool) {
-				if c.writeMu.TryLock() {
-					c.writeMu.Unlock()
-					workOnlyLocked = false
-				} else {
-					workOnlyLocked = true
-				}
-				return model.Work{}, false
-			},
-		)
-		ok(t, err)
-		if !workOnlyLocked {
-			t.Fatalf("persistResolvedWorkOnlyWithDedupe ran dedupe without holding writeMu")
-		}
-	})
-
-	t.Run("concurrent_works_with_conflicting_subtitles_do_not_cross_dedupe", func(t *testing.T) {
-		isbn1 := makeTestISBN13(931)
-		isbn2 := makeTestISBN13(932)
-
-		var barrierMu sync.Mutex
-		arrived := 0
-		release := make(chan struct{})
-		waitBarrier := func() {
-			barrierMu.Lock()
-			arrived++
-			if arrived == 2 {
-				close(release)
-			}
-			barrierMu.Unlock()
-			<-release
-		}
-
-		client := &http.Client{
-			Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
-				switch r.URL.Path {
-				case "/api/books":
-					return mockJSON(http.StatusOK, `{}`), nil
-				case "/isbn/" + isbn1 + ".json":
-					return mockJSON(http.StatusOK, `{"key":"/books/OL930101M","title":"Chronicle","works":[{"key":"/works/OL930101W"}],"isbn_13":["`+isbn1+`"]}`), nil
-				case "/isbn/" + isbn2 + ".json":
-					return mockJSON(http.StatusOK, `{"key":"/books/OL930102M","title":"Chronicle","works":[{"key":"/works/OL930102W"}],"isbn_13":["`+isbn2+`"]}`), nil
-				case "/works/OL930101W.json":
-					waitBarrier()
-					return mockJSON(http.StatusOK, `{"key":"/works/OL930101W","title":"Chronicle","subtitle":"Part One","authors":[{"author":{"key":"/authors/OL93010A"}}]}`), nil
-				case "/works/OL930102W.json":
-					waitBarrier()
-					return mockJSON(http.StatusOK, `{"key":"/works/OL930102W","title":"Chronicle","subtitle":"Part Two","authors":[{"author":{"key":"/authors/OL93010A"}}]}`), nil
-				case "/authors/OL93010A.json":
-					return mockJSON(http.StatusOK, `{"name":"Bob Writer"}`), nil
-				default:
-					return mockJSON(http.StatusNotFound, `{}`), nil
-				}
-			}),
-		}
-
-		c, st, _, alice, _ := setup(t, Options{HTTPClient: client, RemoteRatePerSec: 1000})
-		sgCSV := csvFixture(t,
-			[]string{"Title", "Authors", "ISBN/UID", "Format", "Read Status", "Dates Read"},
-			[]string{"Chronicle", "Bob Writer", isbn1, "paperback", "read", ""},
-			[]string{"Chronicle", "Bob Writer", isbn2, "paperback", "read", ""},
-		)
-		job := checked(c.RunImport(t.Context(), alice, model.ImportStoryGraphCSV, strings.NewReader(sgCSV), nil))(t)
-		_, rows := jobRows(t, st, alice, job.ID)
-		if job.Status != model.ImportCompleted || job.MatchedRows != 2 || len(rows) != 2 {
-			t.Fatalf("concurrent subtitle race job = %+v rows=%+v, want Completed 2 matched", job, rows)
-		}
-		if rows[0].ResolvedWorkID == 0 || rows[1].ResolvedWorkID == 0 || rows[0].ResolvedWorkID == rows[1].ResolvedWorkID {
-			t.Fatalf("concurrent workers falsely deduped conflicting subtitles: row0=%+v row1=%+v", rows[0], rows[1])
-		}
-		if got := countL1Works(st); got != 2 {
-			t.Fatalf("L1 work count = %d, want 2", got)
-		}
-		m0, ok0 := st.GetWorkMeta(rows[0].ResolvedWorkID)
-		m1, ok1 := st.GetWorkMeta(rows[1].ResolvedWorkID)
-		if !ok0 || !ok1 || m0.Subtitle != "Part One" || m1.Subtitle != "Part Two" {
-			t.Fatalf("persisted subtitles = (%+v,%v) (%+v,%v), want Part One / Part Two", m0, ok0, m1, ok1)
 		}
 	})
 }

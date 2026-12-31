@@ -129,26 +129,6 @@ func archiveEditionScore(ed olarchive.EditionRecord) int {
 	return score
 }
 
-func pickArchiveEditionForFormat(rec olarchive.WorkRecord, format model.Format) (olarchive.EditionRecord, bool) {
-	if format == model.FormatUnknown {
-		return olarchive.EditionRecord{}, false
-	}
-	var best olarchive.EditionRecord
-	bestScore := -1
-	found := false
-	for _, ed := range rec.Editions {
-		if archiveFormat(ed.Format) != format {
-			continue
-		}
-		if s := archiveEditionScore(ed); !found || s > bestScore {
-			best = ed
-			bestScore = s
-			found = true
-		}
-	}
-	return best, found
-}
-
 func archiveEditionMatchesISBN(ed olarchive.EditionRecord, isbn string) bool {
 	if isbn == "" {
 		return true
@@ -267,6 +247,119 @@ func (c *Catalog) archiveLookupISBN(isbn string) (SearchHit, model.WorkMeta, boo
 		}
 	}
 	return hit, meta, true, nil
+}
+
+// archiveLookupISBNRaw performs a raw L2 archive ISBN-13 lookup and returns the
+// unmodified WorkRecord and matched edition number without rewriting keys or
+// consulting/mutating L1 state.
+func (c *Catalog) archiveLookupISBNRaw(isbn string) (olarchive.WorkRecord, uint32, bool, error) {
+	if c.opts.OLArchive == nil || isbn == "" {
+		return olarchive.WorkRecord{}, 0, false, nil
+	}
+	isbnNum, ok := olarchive.ParseISBN13(isbn)
+	if !ok {
+		return olarchive.WorkRecord{}, 0, false, nil
+	}
+	return c.opts.OLArchive.LookupISBN13(isbnNum)
+}
+
+// archiveSearchColdRaw executes a raw L2 cold-index search without rewriting
+// keys or consulting/mutating L1 state.
+func (c *Catalog) archiveSearchColdRaw(query string, limit int) ([]olarchive.WorkRecord, error) {
+	if c.opts.OLArchive == nil || query == "" || !c.opts.OLArchive.Header().HasColdIndex() {
+		return nil, nil
+	}
+	return c.opts.OLArchive.SearchCold(query, limit)
+}
+
+func pickArchiveReferenceEdition(rec olarchive.WorkRecord, matchedEdNum uint32) (olarchive.EditionRecord, bool) {
+	if len(rec.Editions) == 0 {
+		return olarchive.EditionRecord{}, false
+	}
+	if matchedEdNum != 0 {
+		for _, ed := range rec.Editions {
+			if ed.OLEditionNum == matchedEdNum {
+				return ed, true
+			}
+		}
+	}
+	var chosen olarchive.EditionRecord
+	bestScore := -1
+	found := false
+	for _, ed := range rec.Editions {
+		s := 0
+		if ed.ISBN13 != 0 {
+			s += 2
+		}
+		if ed.Pages > 0 {
+			s++
+		}
+		if ed.PublishYear > 0 {
+			s++
+		}
+		if strings.TrimSpace(ed.Publisher) != "" {
+			s++
+		}
+		if strings.TrimSpace(ed.Language) != "" {
+			s++
+		}
+		if !found || s > bestScore || (s == bestScore && ed.OLEditionNum < chosen.OLEditionNum) {
+			chosen = ed
+			bestScore = s
+			found = true
+		}
+	}
+	return chosen, found
+}
+
+// archiveWorkToUserLocal builds a private user-local Work and single user-local
+// ReferenceEdition (empty CoverSHA256 and zero OpenLibraryCoverID, zero sibling
+// promotions) from a raw L2 archive WorkRecord.
+func archiveWorkToUserLocal(userID uint32, rec olarchive.WorkRecord, matchedEdNum uint32, fallbackData importData) (model.Work, model.Edition, model.WorkMeta) {
+	workKey := archiveWorkKey(rec.OLWorkNum)
+	meta := archiveMetaFromWork(rec)
+	var ed model.Edition
+	if chosen, ok := pickArchiveReferenceEdition(rec, matchedEdNum); ok {
+		ed = archiveEditionToModel(chosen, 0)
+	} else {
+		ed = model.Edition{
+			Title:       model.NormalizeWhitespace(rec.Title),
+			Format:      fallbackData.Edition.Format,
+			Abridged:    fallbackData.Edition.Abridged,
+			PublishYear: fallbackData.Edition.PublishYear,
+			Publisher:   fallbackData.Edition.Publisher,
+			PageCount:   fallbackData.Edition.PageCount,
+		}
+		if ed.Format == model.FormatAudiobook {
+			ed.PageCount = 0
+		}
+	}
+	// Strictly user-local reference edition with zero remote artwork scraping.
+	ed.OwnerUserID = userID
+	ed.Flags = model.EditionFlagReference
+	ed.CoverSHA256 = [32]byte{}
+	ed.OpenLibraryCoverID = 0
+	if ed.ISBN13 != "" && ed.ISBN10 == "" {
+		ed.ISBN10, _ = model.ISBN13To10(ed.ISBN13)
+	}
+
+	w := model.Work{
+		OwnerUserID:    userID,
+		Key:            workKey,
+		Title:          model.NormalizeWhitespace(rec.Title),
+		Authors:        cleanStrings(rec.Authors),
+		Year:           rec.FirstPublishYear,
+		MedianPages:    archiveMedianPages(rec.Editions),
+		GenreThemes:    MapSubjectsToGenres(meta.Subjects),
+		SeedPopularity: rec.SeedPopularity,
+	}
+	if w.Year == 0 {
+		w.Year = ed.PublishYear
+	}
+	if len(w.Authors) == 0 && len(fallbackData.Work.Authors) > 0 {
+		w.Authors = cleanStrings(fallbackData.Work.Authors)
+	}
+	return w, ed, meta
 }
 
 func (c *Catalog) archiveLookupBook(workKey, editionKey, isbn string) (SearchHit, model.WorkMeta, bool, error) {

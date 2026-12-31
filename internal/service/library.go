@@ -196,14 +196,18 @@ func (s *Service) readingState(userID, workID uint32) (bookState, error) {
 }
 
 func (s *Service) catalog(workID, editionID uint32) (model.Work, model.Edition, error) {
-	work, ok := s.st.GetWork(workID)
+	return s.catalogForUser(0, workID, editionID)
+}
+
+func (s *Service) catalogForUser(userID, workID, editionID uint32) (model.Work, model.Edition, error) {
+	work, ok := s.st.GetWorkForUser(workID, userID)
 	if !ok {
 		return model.Work{}, model.Edition{}, ErrNotFound
 	}
 	if editionID == 0 {
 		return work, model.Edition{}, nil
 	}
-	edition, ok := s.st.GetEdition(editionID)
+	edition, ok := s.st.GetEditionForUser(editionID, userID)
 	if !ok {
 		return work, model.Edition{}, ErrNotFound
 	}
@@ -3206,12 +3210,12 @@ func (s *Service) GetBookDetail(userID, workID uint32) (BookDetail, error) {
 	if err != nil {
 		return BookDetail{}, err
 	}
-	work, ok := s.st.GetWork(workID)
+	work, ok := s.st.GetWorkForUser(workID, userID)
 	if !ok {
 		return BookDetail{}, ErrNotFound
 	}
-	meta, _ := s.st.GetWorkMeta(workID)
-	editions := s.st.ListEditions(workID)
+	meta, _ := s.st.GetWorkMetaForUser(workID, userID)
+	editions := s.st.ListEditionsForUser(workID, userID)
 	b := entry.book
 	var currentEdition model.Edition
 	if b.EditionID != 0 {
@@ -3222,7 +3226,7 @@ func (s *Service) GetBookDetail(userID, workID uint32) (BookDetail, error) {
 			}
 		}
 		if currentEdition.ID == 0 {
-			currentEdition, _ = s.st.GetEdition(b.EditionID)
+			currentEdition, _ = s.st.GetEditionForUser(b.EditionID, userID)
 		}
 	} else if len(editions) > 0 {
 		currentEdition = editions[0]
@@ -3616,6 +3620,9 @@ func planImportedBookMerge(
 	if b.EditionID == 0 {
 		b.EditionID = in.Book.EditionID
 	}
+	if b.FormatOverride == model.FormatUnknown && in.Book.FormatOverride != model.FormatUnknown {
+		b.FormatOverride = in.Book.FormatOverride
+	}
 	if b.ID == 0 || importStatusRank(in.Book.Status) > importStatusRank(b.Status) {
 		b.Status = in.Book.Status
 	}
@@ -3962,7 +3969,7 @@ func (s *Service) MergeImportedBook(ctx context.Context, userID uint32, in Impor
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if _, _, err := s.catalog(in.Book.WorkID, in.Book.EditionID); err != nil {
+	if _, _, err := s.catalogForUser(userID, in.Book.WorkID, in.Book.EditionID); err != nil {
 		return err
 	}
 	var snap importBookSnapshot
@@ -4103,7 +4110,7 @@ func (s *Service) CommitImportedChunk(ctx context.Context, userID uint32, items 
 				}
 				return 0, ErrInvalid
 			}
-			if _, _, err := s.catalog(item.Merge.Book.WorkID, item.Merge.Book.EditionID); err != nil {
+			if _, _, err := s.catalogForUser(userID, item.Merge.Book.WorkID, item.Merge.Book.EditionID); err != nil {
 				if committed > 0 {
 					break
 				}
