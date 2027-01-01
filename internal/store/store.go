@@ -929,6 +929,14 @@ func (s *Store) setMaxJobID(id uint32) {
 	s.maxJobIDAtomic.Store(id)
 }
 
+// Dir returns the store's backing data directory path.
+func (s *Store) Dir() string {
+	if s == nil {
+		return ""
+	}
+	return s.dir
+}
+
 func saveValue[T any](values *[]T, id uint32, value T) {
 	if uint64(id) == uint64(len(*values)) {
 		*values = append(*values, value)

@@ -3,6 +3,8 @@ package service
 
 import (
 	"errors"
+	"fmt"
+	"path/filepath"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -17,6 +19,9 @@ var (
 	ErrConflict            = store.ErrConflict
 	ErrInvalid             = store.ErrInvalid
 	ErrForbidden           = store.ErrForbidden
+	ErrSubmissionLimit     = store.ErrSubmissionLimit
+	ErrCoverTooLarge       = fmt.Errorf("%w: cover exceeds size limit", ErrInvalid)
+	ErrInvalidCover        = fmt.Errorf("%w: invalid cover image", ErrInvalid)
 	ErrUnauthorized        = errors.New("unauthorized")
 	ErrScopeDenied         = errors.New("token scope denied")
 	ErrAccountLinkRequired = errors.New("account linking required")
@@ -28,17 +33,19 @@ type Options struct {
 	PBKDF2Iterations  int
 	SessionTTL        time.Duration
 	MaxConcurrentHash int
+	PendingCoversDir  string
 }
 
 type Service struct {
-	st        *store.Store
-	opts      Options
-	totpKey   func() ([32]byte, error)
-	dummyHash []byte
-	hashSem   chan struct{}
-	totpMu    sync.Mutex
-	totpSteps map[uint32]int64
-	handleRev atomic.Uint64
+	st             *store.Store
+	opts           Options
+	totpKey        func() ([32]byte, error)
+	dummyHash      []byte
+	hashSem        chan struct{}
+	coverDecodeSem chan struct{}
+	totpMu         sync.Mutex
+	totpSteps      map[uint32]int64
+	handleRev      atomic.Uint64
 	// Serialize service-level read/modify/write sequences independently of store locks.
 	users  [512]sync.Mutex
 	signup sync.Mutex
@@ -57,14 +64,18 @@ func New(st *store.Store, opts Options) *Service {
 	if opts.MaxConcurrentHash <= 0 {
 		opts.MaxConcurrentHash = max(2, runtime.NumCPU())
 	}
+	if opts.PendingCoversDir == "" && st != nil && st.Dir() != "" {
+		opts.PendingCoversDir = filepath.Join(st.Dir(), "pending_covers")
+	}
 	dummy, _ := hashPassword("hashbooks-dummy-password", opts.PBKDF2Iterations)
 	return &Service{
-		st:        st,
-		opts:      opts,
-		totpKey:   sync.OnceValues(st.TOTPKey),
-		dummyHash: dummy,
-		hashSem:   make(chan struct{}, opts.MaxConcurrentHash),
-		totpSteps: make(map[uint32]int64),
+		st:             st,
+		opts:           opts,
+		totpKey:        sync.OnceValues(st.TOTPKey),
+		dummyHash:      dummy,
+		hashSem:        make(chan struct{}, opts.MaxConcurrentHash),
+		coverDecodeSem: make(chan struct{}, 4),
+		totpSteps:      make(map[uint32]int64),
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"encoding/base32"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"html/template"
@@ -123,6 +124,16 @@ var (
 		{"finished", "Finished"},
 		{"paused", "Paused"},
 		{"dnf", "DNF"},
+	}
+	allSubmissionCategoryOptions = []optionItem{
+		{"wrong_cover", "Wrong or missing cover"},
+		{"wrong_isbn", "Wrong ISBN"},
+		{"wrong_title_author", "Wrong title or author"},
+		{"duplicate_work", "Duplicate book"},
+		{"wrong_pages_year", "Wrong page count or publication year"},
+		{"wrong_taxonomy", "Wrong genre, tone, or reading profile"},
+		{"missing_series", "Missing or wrong series"},
+		{"other", "Other"},
 	}
 	allSortOptions = []optionItem{
 		{"added_desc", "Recently Added"},
@@ -964,6 +975,31 @@ func (s *Server) handleCoverFile(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "image/jpeg")
 	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 	http.ServeContent(w, r, file, fi.ModTime(), f)
+}
+
+func (s *Server) handlePendingCover(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	_, user, ok := s.currentSession(r)
+	if !ok {
+		s.renderError(w, r, http.StatusNotFound, "Cover not found.")
+		return
+	}
+	sha := r.PathValue("sha")
+	f, fi, found := s.svc.OpenPendingCoverFile(user.ID, sha)
+	if !found {
+		s.renderError(w, r, http.StatusNotFound, "Cover not found.")
+		return
+	}
+	defer func() { _ = f.Close() }()
+	w.Header().Set("Content-Type", "image/jpeg")
+	w.Header().Set("Content-Length", strconv.FormatInt(fi.Size(), 10))
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = io.Copy(w, f)
+	}
 }
 
 func (s *Server) serveCoverJPEGNoCache(w http.ResponseWriter, r *http.Request, digest string) bool {
@@ -2111,9 +2147,15 @@ func (s *Server) handleShelf(w http.ResponseWriter, r *http.Request) {
 	}
 
 	isLive := r.Header.Get("X-HB-Live") == "1"
+	pendingCovers := s.svc.UserPendingCoverMap(user.ID)
 	cards := make([]shelfCard, 0, len(visibleBooks))
 	for _, bs := range visibleBooks {
-		cover := s.coverURLWithWorkFallback(bs.Work.ID, bs.CoverEditionID, bs.CoverSHA256, isLive)
+		var cover string
+		if sha, ok := pendingCovers[bs.Work.ID]; ok {
+			cover = "/covers/pending/" + sha
+		} else {
+			cover = s.coverURLWithWorkFallback(bs.Work.ID, bs.CoverEditionID, bs.CoverSHA256, isLive)
+		}
 		card := shelfCard{
 			BookSummary: bs,
 			CoverURL:    cover,
@@ -2768,10 +2810,6 @@ func (s *Server) coverURLWithWorkFallback(workID, editionID uint32, sha [32]byte
 	return s.workCoverURL(workID, localOnly)
 }
 
-func (s *Server) coverURLForWorkOrEdition(workID, editionID uint32, sha [32]byte) string {
-	return s.coverURLForWorkOrEditionForUser(workID, editionID, sha, 0)
-}
-
 func (s *Server) coverURLForWorkOrEditionForUser(workID, editionID uint32, sha [32]byte, viewerID uint32) string {
 	if editionID != 0 {
 		return s.coverURL(model.Edition{ID: editionID, CoverSHA256: sha})
@@ -2924,13 +2962,21 @@ func (s *Server) handleBookGet(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	pendingCovers := s.svc.UserPendingCoverMap(user.ID)
+	workCoverURL := func(wid, eid uint32, sha [32]byte) string {
+		if psha, ok := pendingCovers[wid]; ok {
+			return "/covers/pending/" + psha
+		}
+		return s.coverURLForWorkOrEditionForUser(wid, eid, sha, user.ID)
+	}
+
 	simCards := make([]similarCard, 0, len(detail.SimilarWorks))
 	for _, sw := range detail.SimilarWorks {
 		simCards = append(simCards, similarCard{
 			WorkID:      sw.Work.ID,
 			Title:       sw.Work.Title,
 			AuthorsText: strings.Join(sw.Work.Authors, ", "),
-			CoverURL:    s.coverURLForWorkOrEditionForUser(sw.Work.ID, 0, [32]byte{}, user.ID),
+			CoverURL:    workCoverURL(sw.Work.ID, 0, [32]byte{}),
 			Score:       sw.Score,
 		})
 	}
@@ -2955,10 +3001,15 @@ func (s *Server) handleBookGet(w http.ResponseWriter, r *http.Request) {
 		csrfRemove       string
 		csrfRestore      string
 		csrfNote         string
+		csrfSuggest      string
+		csrfSubmitCover  string
 		readCSRFs        map[uint32]string
 	)
+	workPrefix := "book:" + strconv.FormatUint(uint64(workID), 10) + ":"
+	csrfSuggest = service.SignCSRF(sess.CSRFSecret, workPrefix+"suggest")
+	csrfSubmitCover = service.SignCSRF(sess.CSRFSecret, workPrefix+"submit-cover")
 	if detail.HasUserBook {
-		prefix := "book:" + strconv.FormatUint(uint64(workID), 10) + ":"
+		prefix := workPrefix
 		csrfStatus = service.SignCSRF(sess.CSRFSecret, prefix+"status")
 		csrfProgress = service.SignCSRF(sess.CSRFSecret, prefix+"progress")
 		if hasActiveRead {
@@ -3003,6 +3054,27 @@ func (s *Server) handleBookGet(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	type workSubmissionView struct {
+		ID           uint32
+		KindLabel    string
+		CategoryText string
+		Summary      string
+		CreatedAt    int64
+		WithdrawCSRF string
+	}
+	openSubs := s.svc.ListUserWorkSubmissions(user.ID, workID)
+	subViews := make([]workSubmissionView, 0, len(openSubs))
+	for _, sub := range openSubs {
+		subViews = append(subViews, workSubmissionView{
+			ID:           sub.ID,
+			KindLabel:    submissionKindLabel(sub.Kind),
+			CategoryText: submissionCategoryLabel(sub.Category),
+			Summary:      submissionSummaryText(sub),
+			CreatedAt:    sub.CreatedAt,
+			WithdrawCSRF: service.SignCSRF(sess.CSRFSecret, workPrefix+"sub:"+strconv.FormatUint(uint64(sub.ID), 10)+":withdraw"),
+		})
+	}
+
 	type overlappingReadView struct {
 		WorkID       uint32
 		Title        string
@@ -3018,7 +3090,7 @@ func (s *Server) handleBookGet(w http.ResponseWriter, r *http.Request) {
 			WorkID:       ov.WorkID,
 			Title:        ov.Title,
 			AuthorsText:  strings.Join(ov.Authors, ", "),
-			CoverURL:     s.coverURLForWorkOrEditionForUser(ov.WorkID, ov.EditionID, ov.CoverSHA256, user.ID),
+			CoverURL:     workCoverURL(ov.WorkID, ov.EditionID, ov.CoverSHA256),
 			OverlapStart: ov.OverlapStart,
 			OverlapEnd:   ov.OverlapEnd,
 			Ongoing:      ov.Ongoing,
@@ -3027,76 +3099,82 @@ func (s *Server) handleBookGet(w http.ResponseWriter, r *http.Request) {
 
 	data := struct {
 		pageBase
-		Detail              service.BookDetail
-		DisplayTitle        string
-		CurrentEdition      model.Edition
-		CoverURL            string
-		StatusKey           string
-		FormatOverrideKey   string
-		HasActiveRead       bool
-		HasReadThroughs     bool
-		IsRemoved           bool
-		AllShelves          []model.UserShelf
-		Statuses            []optionItem
-		Formats             []optionItem
-		ProfileBadges       []profileBadgeView
-		ProfileAxisControls [4]profileAxisControl
-		Tones               []optionItem
-		ToneCheckboxMask    model.ToneMask
-		RatingSteps         []ratingStep
-		Today               string
-		Similar             []similarCard
-		Overlapping         []overlappingReadView
-		IsOLWork            bool
-		ShowRemoteEditions  bool
-		RemoteEditions      []catalog.RemoteEdition
-		RemoteEditionsErr   string
-		OwnedOptions        [5]ownedOptionView
-		CSRFAdd             string
-		CSRFStatus          string
-		CSRFProgress        string
-		CSRFReread          string
-		CSRFFinish          string
-		CSRFDNF             string
-		CSRFReview          string
-		CSRFOverrides       string
-		CSRFTranslator      string
-		CSRFShelves         string
-		CSRFEdition         string
-		CSRFEditionNew      string
-		CSRFFormat          string
-		CSRFCoverRefetch    string
-		CSRFFavorite        string
-		CSRFRemove          string
-		CSRFRestore         string
-		CSRFNote            string
-		ReadCSRFs           map[uint32]string
+		Detail               service.BookDetail
+		DisplayTitle         string
+		CurrentEdition       model.Edition
+		CoverURL             string
+		StatusKey            string
+		FormatOverrideKey    string
+		HasActiveRead        bool
+		HasReadThroughs      bool
+		IsRemoved            bool
+		AllShelves           []model.UserShelf
+		Statuses             []optionItem
+		Formats              []optionItem
+		SubmissionCategories []optionItem
+		WorkSubmissions      []workSubmissionView
+		ProfileBadges        []profileBadgeView
+		ProfileAxisControls  [4]profileAxisControl
+		Tones                []optionItem
+		ToneCheckboxMask     model.ToneMask
+		RatingSteps          []ratingStep
+		Today                string
+		Similar              []similarCard
+		Overlapping          []overlappingReadView
+		IsOLWork             bool
+		ShowRemoteEditions   bool
+		RemoteEditions       []catalog.RemoteEdition
+		RemoteEditionsErr    string
+		OwnedOptions         [5]ownedOptionView
+		CSRFAdd              string
+		CSRFStatus           string
+		CSRFProgress         string
+		CSRFReread           string
+		CSRFFinish           string
+		CSRFDNF              string
+		CSRFReview           string
+		CSRFOverrides        string
+		CSRFTranslator       string
+		CSRFShelves          string
+		CSRFEdition          string
+		CSRFEditionNew       string
+		CSRFFormat           string
+		CSRFCoverRefetch     string
+		CSRFFavorite         string
+		CSRFRemove           string
+		CSRFRestore          string
+		CSRFNote             string
+		CSRFSuggest          string
+		CSRFSubmitCover      string
+		ReadCSRFs            map[uint32]string
 	}{
-		pageBase:            s.baseData(w, r, bookDisplayTitle+" — HashBooks", "shelf", &user, &sess, "logout"),
-		Detail:              detail,
-		DisplayTitle:        bookDisplayTitle,
-		CurrentEdition:      currentEd,
-		CoverURL:            s.coverURLForWorkOrEditionForUser(detail.Work.ID, currentEd.ID, currentEd.CoverSHA256, user.ID),
-		StatusKey:           statusKey(detail.UserBook.Status),
-		FormatOverrideKey:   formatKey(detail.FormatOverride),
-		HasActiveRead:       hasActiveRead,
-		HasReadThroughs:     len(detail.ReadThroughs) > 0,
-		IsRemoved:           isRemoved,
-		AllShelves:          allShelves,
-		Statuses:            allStatusOptions,
-		Formats:             allFormatOptions,
-		ProfileBadges:       profileBadges(detail.EffectiveProfile, detail.UserBook.ProfileOverrideMask),
-		ProfileAxisControls: buildProfileAxisControls(detail.UserBook),
-		Tones:               allToneOptions,
-		ToneCheckboxMask:    detail.EffectiveTone,
-		RatingSteps:         ratingStepsFor(detail.UserBook.Rating),
-		Today:               s.now().Format("2006-01-02"),
-		Similar:             simCards,
-		Overlapping:         overlappingViews,
-		IsOLWork:            isOLWork,
-		ShowRemoteEditions:  showRemoteEditions,
-		RemoteEditions:      remoteEditions,
-		RemoteEditionsErr:   remoteEditionsErr,
+		pageBase:             s.baseData(w, r, bookDisplayTitle+" — HashBooks", "shelf", &user, &sess, "logout"),
+		Detail:               detail,
+		DisplayTitle:         bookDisplayTitle,
+		CurrentEdition:       currentEd,
+		CoverURL:             workCoverURL(detail.Work.ID, currentEd.ID, currentEd.CoverSHA256),
+		StatusKey:            statusKey(detail.UserBook.Status),
+		FormatOverrideKey:    formatKey(detail.FormatOverride),
+		HasActiveRead:        hasActiveRead,
+		HasReadThroughs:      len(detail.ReadThroughs) > 0,
+		IsRemoved:            isRemoved,
+		AllShelves:           allShelves,
+		Statuses:             allStatusOptions,
+		Formats:              allFormatOptions,
+		SubmissionCategories: allSubmissionCategoryOptions,
+		WorkSubmissions:      subViews,
+		ProfileBadges:        profileBadges(detail.EffectiveProfile, detail.UserBook.ProfileOverrideMask),
+		ProfileAxisControls:  buildProfileAxisControls(detail.UserBook),
+		Tones:                allToneOptions,
+		ToneCheckboxMask:     detail.EffectiveTone,
+		RatingSteps:          ratingStepsFor(detail.UserBook.Rating),
+		Today:                s.now().Format("2006-01-02"),
+		Similar:              simCards,
+		Overlapping:          overlappingViews,
+		IsOLWork:             isOLWork,
+		ShowRemoteEditions:   showRemoteEditions,
+		RemoteEditions:       remoteEditions,
+		RemoteEditionsErr:    remoteEditionsErr,
 		OwnedOptions: [5]ownedOptionView{
 			{Name: "print", Label: "Print", Checked: detail.UserBook.OwnedFormats&model.OwnPrint != 0},
 			{Name: "hardcover", Label: "Hardcover", Checked: detail.UserBook.OwnedFormats&model.OwnHardcover != 0},
@@ -3122,6 +3200,8 @@ func (s *Server) handleBookGet(w http.ResponseWriter, r *http.Request) {
 		CSRFRemove:       csrfRemove,
 		CSRFRestore:      csrfRestore,
 		CSRFNote:         csrfNote,
+		CSRFSuggest:      csrfSuggest,
+		CSRFSubmitCover:  csrfSubmitCover,
 		ReadCSRFs:        readCSRFs,
 	}
 	s.render(w, "book.html", http.StatusOK, data)
@@ -4305,6 +4385,255 @@ func (s *Server) handleBookCoverRefetch(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	s.setFlash(w, "msg", "Cover refreshed.")
+	http.Redirect(w, r, redirectURL, http.StatusSeeOther)
+}
+
+func parseSubmissionCategory(raw string) (model.SubmissionCategory, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "wrong_cover":
+		return model.SubmissionCatWrongCover, true
+	case "wrong_isbn":
+		return model.SubmissionCatWrongISBN, true
+	case "wrong_title_author":
+		return model.SubmissionCatWrongTitleAuthor, true
+	case "duplicate_work":
+		return model.SubmissionCatDuplicateWork, true
+	case "wrong_pages_year":
+		return model.SubmissionCatWrongPagesYear, true
+	case "wrong_taxonomy":
+		return model.SubmissionCatWrongTaxonomy, true
+	case "missing_series":
+		return model.SubmissionCatMissingSeries, true
+	case "other":
+		return model.SubmissionCatOther, true
+	default:
+		return model.SubmissionCatNone, false
+	}
+}
+
+func submissionKindLabel(k model.SubmissionKind) string {
+	switch k {
+	case model.SubmissionSuggestUpdate:
+		return "Metadata suggestion"
+	case model.SubmissionSubmitCover:
+		return "Cover upload"
+	case model.SubmissionNewWork:
+		return "New book"
+	case model.SubmissionNewEdition:
+		return "New edition"
+	case model.SubmissionUnverifiedISBNAlias:
+		return "ISBN link"
+	default:
+		return "Submission"
+	}
+}
+
+func submissionCategoryLabel(c model.SubmissionCategory) string {
+	for _, opt := range allSubmissionCategoryOptions {
+		if opt.Value == c.String() {
+			return opt.Label
+		}
+	}
+	return ""
+}
+
+func submissionSummaryText(sub model.CatalogSubmission) string {
+	if sub.PayloadJSON != "" {
+		var parsed struct {
+			ProposedValue string `json:"proposed_value"`
+			Note          string `json:"note"`
+			Title         string `json:"title"`
+		}
+		if err := json.Unmarshal([]byte(sub.PayloadJSON), &parsed); err == nil {
+			switch {
+			case parsed.ProposedValue != "" && parsed.Note != "":
+				return parsed.ProposedValue + " — " + parsed.Note
+			case parsed.ProposedValue != "":
+				return parsed.ProposedValue
+			case parsed.Note != "":
+				return parsed.Note
+			case parsed.Title != "":
+				return parsed.Title
+			}
+		}
+	}
+	if sub.Kind == model.SubmissionSubmitCover {
+		return "Pending cover preview (visible only to you)"
+	}
+	return ""
+}
+
+func (s *Server) handleBookSuggestFix(w http.ResponseWriter, r *http.Request) {
+	sess, user, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	workID, ok := parseUint32Path(r, "id")
+	if !ok {
+		s.renderError(w, r, http.StatusNotFound, "Book not found.")
+		return
+	}
+	if !s.requireCSRF(w, r, sess, fmt.Sprintf("book:%d:suggest", workID)) {
+		return
+	}
+	if _, visible := s.st.GetWorkForUser(workID, user.ID); !visible {
+		s.renderError(w, r, http.StatusNotFound, "Book not found.")
+		return
+	}
+	redirectURL := fmt.Sprintf("/book/%d", workID)
+	cat, validCat := parseSubmissionCategory(r.FormValue("category"))
+	if !validCat {
+		s.setFlash(w, "err", "Choose a valid issue category.")
+		http.Redirect(w, r, redirectURL, http.StatusSeeOther)
+		return
+	}
+	proposedValue := strings.TrimSpace(r.FormValue("proposed_value"))
+	note := strings.TrimSpace(r.FormValue("note"))
+	if proposedValue == "" && note == "" {
+		s.setFlash(w, "err", "Enter a proposed fix or a note.")
+		http.Redirect(w, r, redirectURL, http.StatusSeeOther)
+		return
+	}
+	if _, err := s.svc.SubmitCatalogUpdate(user.ID, workID, cat, proposedValue, note); err != nil {
+		switch {
+		case errors.Is(err, service.ErrNotFound):
+			s.renderError(w, r, http.StatusNotFound, "Book not found.")
+			return
+		case errors.Is(err, store.ErrSubmissionLimit):
+			s.setFlash(w, "err", "You have reached the open submission limit (50). Withdraw an older submission to add a new one.")
+		case errors.Is(err, service.ErrInvalid):
+			s.setFlash(w, "err", "Invalid catalog suggestion. Please check your input.")
+		default:
+			s.setFlash(w, "err", "Could not save your suggestion right now.")
+		}
+		http.Redirect(w, r, redirectURL, http.StatusSeeOther)
+		return
+	}
+	s.setFlash(w, "msg", "Thanks! Your suggestion has been queued for catalog review.")
+	http.Redirect(w, r, redirectURL, http.StatusSeeOther)
+}
+
+func (s *Server) handleBookSubmitCover(w http.ResponseWriter, r *http.Request) {
+	sess, user, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	workID, ok := parseUint32Path(r, "id")
+	if !ok {
+		s.renderError(w, r, http.StatusNotFound, "Book not found.")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxCoverUploadBody)
+	if !s.requireCSRF(w, r, sess, fmt.Sprintf("book:%d:submit-cover", workID)) {
+		return
+	}
+	defer func() {
+		if r.MultipartForm != nil {
+			_ = r.MultipartForm.RemoveAll()
+		}
+	}()
+	if _, visible := s.st.GetWorkForUser(workID, user.ID); !visible {
+		s.renderError(w, r, http.StatusNotFound, "Book not found.")
+		return
+	}
+	redirectURL := fmt.Sprintf("/book/%d", workID)
+
+	file, _, err := r.FormFile("cover")
+	if err != nil {
+		s.setFlash(w, "err", "Choose a JPEG or PNG cover image to upload.")
+		http.Redirect(w, r, redirectURL, http.StatusSeeOther)
+		return
+	}
+	defer func() { _ = file.Close() }()
+
+	raw, err := io.ReadAll(io.LimitReader(file, service.MaxPendingCoverUploadBytes+1))
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			s.renderError(w, r, http.StatusRequestEntityTooLarge, "Cover upload exceeds the 2 MiB size limit.")
+			return
+		}
+		s.setFlash(w, "err", "Could not read uploaded cover image.")
+		http.Redirect(w, r, redirectURL, http.StatusSeeOther)
+		return
+	}
+	if len(raw) > service.MaxPendingCoverUploadBytes {
+		s.renderError(w, r, http.StatusRequestEntityTooLarge, "Cover upload exceeds the 2 MiB size limit.")
+		return
+	}
+
+	var editionID uint32
+	if rawEd := strings.TrimSpace(r.FormValue("edition_id")); rawEd != "" {
+		if parsed, err := strconv.ParseUint(rawEd, 10, 32); err == nil {
+			editionID = uint32(parsed)
+		}
+	}
+	note := strings.TrimSpace(r.FormValue("note"))
+
+	if _, err := s.svc.SubmitPendingCover(user.ID, workID, editionID, raw, note); err != nil {
+		switch {
+		case errors.Is(err, service.ErrNotFound):
+			s.renderError(w, r, http.StatusNotFound, "Book not found.")
+			return
+		case errors.Is(err, service.ErrCoverTooLarge):
+			s.renderError(w, r, http.StatusRequestEntityTooLarge, "Cover upload exceeds the 2 MiB size limit.")
+			return
+		case errors.Is(err, store.ErrSubmissionLimit):
+			s.setFlash(w, "err", "You have reached the open submission limit (50). Withdraw an older submission to upload a new cover.")
+		case errors.Is(err, service.ErrInvalidCover):
+			s.setFlash(w, "err", "Invalid cover image. Upload a JPEG or PNG between 32×32 and 4096×4096 pixels (max 2 MiB).")
+		case errors.Is(err, service.ErrInvalid):
+			s.setFlash(w, "err", "Invalid cover submission.")
+		default:
+			s.setFlash(w, "err", "Could not save cover upload right now.")
+		}
+		http.Redirect(w, r, redirectURL, http.StatusSeeOther)
+		return
+	}
+	s.setFlash(w, "msg", "Cover uploaded! Only you can see this preview while it awaits review.")
+	http.Redirect(w, r, redirectURL, http.StatusSeeOther)
+}
+
+func (s *Server) handleBookSubmissionWithdraw(w http.ResponseWriter, r *http.Request) {
+	sess, user, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	workID, ok := parseUint32Path(r, "id")
+	if !ok {
+		s.renderError(w, r, http.StatusNotFound, "Book not found.")
+		return
+	}
+	subID, ok := parseUint32Path(r, "subID")
+	if !ok {
+		s.renderError(w, r, http.StatusNotFound, "Submission not found.")
+		return
+	}
+	if !s.requireCSRF(w, r, sess, fmt.Sprintf("book:%d:sub:%d:withdraw", workID, subID)) {
+		return
+	}
+	ownedForWork := false
+	for _, sub := range s.svc.ListUserWorkSubmissions(user.ID, workID) {
+		if sub.ID == subID {
+			ownedForWork = true
+			break
+		}
+	}
+	if !ownedForWork {
+		s.renderError(w, r, http.StatusNotFound, "Submission not found.")
+		return
+	}
+	redirectURL := fmt.Sprintf("/book/%d", workID)
+	if err := s.svc.WithdrawSubmission(user.ID, subID); err != nil {
+		if errors.Is(err, service.ErrNotFound) || errors.Is(err, service.ErrForbidden) {
+			s.renderError(w, r, http.StatusNotFound, "Submission not found.")
+			return
+		}
+		s.setFlash(w, "err", "Could not withdraw submission.")
+		http.Redirect(w, r, redirectURL, http.StatusSeeOther)
+		return
+	}
+	s.setFlash(w, "msg", "Submission withdrawn.")
 	http.Redirect(w, r, redirectURL, http.StatusSeeOther)
 }
 

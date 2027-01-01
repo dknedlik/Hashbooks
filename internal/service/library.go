@@ -1105,6 +1105,7 @@ func (s *Service) PatchRateReviewAndOverrides(userID, workID uint32, in PatchBoo
 type UpdateBookInput struct {
 	Status              *model.Status
 	EditionID           *uint32
+	FormatOverride      *model.Format
 	Shelves             *uint64
 	OwnedFormats        *model.OwnedFormats
 	StartedDate         *model.Date
@@ -1137,6 +1138,7 @@ type UpdateBookInput struct {
 // ErrNotFound if the work is missing or soft-deleted.
 func (s *Service) UpdateBook(userID, workID uint32, in UpdateBookInput) (model.UserBook, error) {
 	if (in.Status != nil && !in.Status.Valid()) ||
+		(in.FormatOverride != nil && !in.FormatOverride.Valid()) ||
 		(in.OwnedFormats != nil && !in.OwnedFormats.Valid()) ||
 		(in.StartedDate != nil && !in.StartedDate.Valid()) ||
 		(in.EndedDate != nil && !in.EndedDate.Valid()) ||
@@ -1200,6 +1202,9 @@ func (s *Service) UpdateBook(userID, workID uint32, in UpdateBookInput) (model.U
 	if edID != 0 {
 		clearFormatOverrideOnEditionSwitch(&b.FormatOverride, b.EditionID, edID, selectedEd.Format)
 		b.EditionID, touchBook = edID, true
+	}
+	if in.FormatOverride != nil {
+		b.FormatOverride, touchBook = *in.FormatOverride, true
 	}
 	if in.Rating != nil {
 		b.Rating, touchBook = *in.Rating, true

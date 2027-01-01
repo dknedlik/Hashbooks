@@ -3,14 +3,18 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -973,5 +977,382 @@ func TestServeQuietCoversDefaultAndOptInFlag(t *testing.T) {
 				t.Fatalf("expected %q in startup log:\n%s", tc.wantRemoteCovers, logs)
 			}
 		})
+	}
+}
+
+func snapshotDirInventory(t *testing.T, root string) []string {
+	t.Helper()
+	var inv []string
+	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(root, p)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		inv = append(inv, fmt.Sprintf("%s|%t|%d|%d", filepath.ToSlash(rel), d.IsDir(), info.Size(), info.ModTime().UnixNano()))
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("WalkDir(%q): %v", root, err)
+	}
+	slices.Sort(inv)
+	return inv
+}
+
+func TestCLIExportSubmissionsReadOnly(t *testing.T) {
+	base := t.TempDir()
+	dataDir := filepath.Join(base, "data")
+
+	st, err := store.Open(dataDir, store.Options{})
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	alice, err := st.CreateUser(model.User{Key: "u:alice", Handle: "alice", Email: "alice@example.com"})
+	if err != nil {
+		t.Fatalf("CreateUser alice: %v", err)
+	}
+	eve, err := st.CreateUser(model.User{Key: "u:eve", Handle: "eve", Email: "eve@example.com"})
+	if err != nil {
+		t.Fatalf("CreateUser eve: %v", err)
+	}
+	globalWork, err := st.PutWork(model.Work{
+		Key:     "/works/OL88001W",
+		Title:   "Dune",
+		Authors: []string{"Frank Herbert"},
+		Year:    1965,
+	})
+	if err != nil {
+		t.Fatalf("PutWork global: %v", err)
+	}
+	globalEd, err := st.PutEdition(model.Edition{
+		WorkID: globalWork.ID,
+		Title:  "Dune HC",
+		Format: model.FormatHardcover,
+		Flags:  model.EditionFlagReference,
+	})
+	if err != nil {
+		t.Fatalf("PutEdition global: %v", err)
+	}
+	privWork, err := st.PutWork(model.Work{
+		OwnerUserID: alice.ID,
+		Key:         "manual:alice-private-1",
+		Title:       "Alice Zine",
+		Authors:     []string{"Alice"},
+	})
+	if err != nil {
+		t.Fatalf("PutWork private: %v", err)
+	}
+	privEd, err := st.PutEdition(model.Edition{
+		OwnerUserID: alice.ID,
+		WorkID:      privWork.ID,
+		Title:       "Alice Zine #1",
+		Format:      model.FormatPaperback,
+		Flags:       model.EditionFlagReference,
+	})
+	if err != nil {
+		t.Fatalf("PutEdition private: %v", err)
+	}
+
+	coverSHA := sha256.Sum256([]byte("sanitized-jpeg-bytes"))
+	coverHex := hex.EncodeToString(coverSHA[:])
+
+	// Seed all 5 submission kinds across open + terminal statuses + an erased user.
+	subSuggest, err := st.CreateCatalogSubmission(model.CatalogSubmission{
+		UserID:      alice.ID,
+		Kind:        model.SubmissionSuggestUpdate,
+		Status:      model.SubmissionOpen,
+		Category:    model.SubmissionCatWrongPagesYear,
+		WorkID:      globalWork.ID,
+		PayloadJSON: `{"proposed_value":"412","note":"first edition page count"}`,
+		CreatedAt:   1000,
+		UpdatedAt:   1000,
+	})
+	if err != nil {
+		t.Fatalf("create suggest: %v", err)
+	}
+	subCover, err := st.CreateCatalogSubmission(model.CatalogSubmission{
+		UserID:             alice.ID,
+		Kind:               model.SubmissionSubmitCover,
+		Status:             model.SubmissionOpen,
+		WorkID:             globalWork.ID,
+		EditionID:          globalEd.ID,
+		PendingCoverSHA256: coverSHA,
+		PayloadJSON:        `{"note":"clean scan","width":600,"height":800}`,
+		CreatedAt:          1001,
+		UpdatedAt:          1001,
+	})
+	if err != nil {
+		t.Fatalf("create cover: %v", err)
+	}
+	subNewWork, err := st.CreateCatalogSubmission(model.CatalogSubmission{
+		UserID:      alice.ID,
+		Kind:        model.SubmissionNewWork,
+		Status:      model.SubmissionOpen,
+		WorkID:      privWork.ID,
+		EditionID:   privEd.ID,
+		PayloadJSON: `{"title":"Alice Zine"}`,
+		CreatedAt:   1002,
+		UpdatedAt:   1002,
+	})
+	if err != nil {
+		t.Fatalf("create new_work: %v", err)
+	}
+	subNewEd, err := st.CreateCatalogSubmission(model.CatalogSubmission{
+		UserID:      alice.ID,
+		Kind:        model.SubmissionNewEdition,
+		Status:      model.SubmissionOpen,
+		WorkID:      globalWork.ID,
+		PayloadJSON: `{"format":"audiobook"}`,
+		CreatedAt:   1003,
+		UpdatedAt:   1003,
+	})
+	if err != nil {
+		t.Fatalf("create new_edition: %v", err)
+	}
+	if err := st.UpdateCatalogSubmissionStatus(subNewEd.ID, model.SubmissionApproved, 1004); err != nil {
+		t.Fatalf("approve new_edition: %v", err)
+	}
+	subAlias, err := st.CreateCatalogSubmission(model.CatalogSubmission{
+		UserID:      alice.ID,
+		Kind:        model.SubmissionUnverifiedISBNAlias,
+		Status:      model.SubmissionOpen,
+		WorkID:      globalWork.ID,
+		PayloadJSON: `{"isbn13":"9780441172719"}`,
+		CreatedAt:   1005,
+		UpdatedAt:   1005,
+	})
+	if err != nil {
+		t.Fatalf("create alias: %v", err)
+	}
+	if err := st.WithdrawCatalogSubmission(alice.ID, subAlias.ID, 1006); err != nil {
+		t.Fatalf("withdraw alias: %v", err)
+	}
+	// Eve's submission must vanish after EraseUser.
+	if _, err := st.CreateCatalogSubmission(model.CatalogSubmission{
+		UserID:      eve.ID,
+		Kind:        model.SubmissionSuggestUpdate,
+		Status:      model.SubmissionOpen,
+		Category:    model.SubmissionCatOther,
+		WorkID:      globalWork.ID,
+		PayloadJSON: `{"note":"eve secret"}`,
+		CreatedAt:   1007,
+		UpdatedAt:   1007,
+	}); err != nil {
+		t.Fatalf("create eve sub: %v", err)
+	}
+	if err := st.EraseUser(eve.ID, 1008); err != nil {
+		t.Fatalf("EraseUser eve: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("st.Close: %v", err)
+	}
+
+	beforeInv := snapshotDirInventory(t, dataDir)
+
+	// 1. Default (-status open) to stdout.
+	var out, errBuf bytes.Buffer
+	if code := run([]string{"export-submissions", "-data", dataDir}, &out, &errBuf); code != 0 {
+		t.Fatalf("export-submissions default exit=%d stderr=%s", code, errBuf.String())
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("open JSONL lines = %d, want 3:\n%s", len(lines), out.String())
+	}
+	var gotOpen []map[string]any
+	for i, line := range lines {
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(line), &obj); err != nil {
+			t.Fatalf("line %d invalid JSON: %v\n%s", i, err, line)
+		}
+		gotOpen = append(gotOpen, obj)
+	}
+	if uint32(gotOpen[0]["id"].(float64)) != subSuggest.ID ||
+		gotOpen[0]["kind"] != "suggest_update" ||
+		gotOpen[0]["status"] != "open" ||
+		gotOpen[0]["category"] != "wrong_pages_year" ||
+		gotOpen[0]["work_key"] != "/works/OL88001W" ||
+		gotOpen[0]["work_title"] != "Dune" {
+		t.Fatalf("unexpected open[0]: %+v", gotOpen[0])
+	}
+	payload0, ok := gotOpen[0]["payload"].(map[string]any)
+	if !ok || payload0["proposed_value"] != "412" {
+		t.Fatalf("expected parsed JSON payload object, got %#v", gotOpen[0]["payload"])
+	}
+	wantRelPath := fmt.Sprintf("pending_covers/%d/%s.jpg", alice.ID, coverHex)
+	if uint32(gotOpen[1]["id"].(float64)) != subCover.ID ||
+		gotOpen[1]["kind"] != "submit_cover" ||
+		gotOpen[1]["pending_cover_sha256"] != coverHex ||
+		gotOpen[1]["pending_cover_relpath"] != wantRelPath {
+		t.Fatalf("unexpected open[1]: %+v", gotOpen[1])
+	}
+	if uint32(gotOpen[2]["id"].(float64)) != subNewWork.ID ||
+		gotOpen[2]["kind"] != "new_work" ||
+		gotOpen[2]["work_key"] != "manual:alice-private-1" ||
+		gotOpen[2]["work_title"] != "Alice Zine" {
+		t.Fatalf("unexpected open[2] (private work resolution): %+v", gotOpen[2])
+	}
+
+	// 2. -status all -out <file> includes all 5 non-erased submissions (never Eve's).
+	outFile := filepath.Join(base, "submissions.jsonl")
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"export-submissions", "-data", dataDir, "-status", "all", "-out", outFile}, &out, &errBuf); code != 0 {
+		t.Fatalf("export-submissions -status all exit=%d stderr=%s", code, errBuf.String())
+	}
+	rawFile, err := os.ReadFile(outFile)
+	if err != nil {
+		t.Fatalf("ReadFile(%q): %v", outFile, err)
+	}
+	if strings.Contains(string(rawFile), "eve secret") {
+		t.Fatal("export-submissions leaked erased user's submission")
+	}
+	allLines := strings.Split(strings.TrimSpace(string(rawFile)), "\n")
+	if len(allLines) != 5 {
+		t.Fatalf("-status all JSONL lines = %d, want 5:\n%s", len(allLines), string(rawFile))
+	}
+
+	// 3. Invalid -status returns exit code 2.
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"export-submissions", "-data", dataDir, "-status", "bogus"}, &out, &errBuf); code != 2 {
+		t.Fatalf("export-submissions invalid status exit=%d, want 2", code)
+	}
+
+	// 4. Safe -out handling: reject -out inside -data (direct, nested, and via symlink)
+	//    and reject overwriting an existing file or symlink!
+	dataSymlink := filepath.Join(base, "link-to-data")
+	if err := os.Symlink(dataDir, dataSymlink); err != nil {
+		t.Fatalf("Symlink dataDir: %v", err)
+	}
+	for _, badOut := range []string{
+		filepath.Join(dataDir, "dump.jsonl"),
+		filepath.Join(dataDir, "nested", "dump.jsonl"),
+		filepath.Join(dataSymlink, "escaped.jsonl"),
+	} {
+		out.Reset()
+		errBuf.Reset()
+		if code := run([]string{"export-submissions", "-data", dataDir, "-out", badOut}, &out, &errBuf); code != 2 {
+			t.Fatalf("export-submissions -out %q exit=%d, want 2 (stderr=%s)", badOut, code, errBuf.String())
+		}
+	}
+	existingOut := filepath.Join(base, "existing.jsonl")
+	if err := os.WriteFile(existingOut, []byte("DO_NOT_OVERWRITE\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile existingOut: %v", err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"export-submissions", "-data", dataDir, "-out", existingOut}, &out, &errBuf); code == 0 {
+		t.Fatalf("export-submissions overwrote existing -out file %q", existingOut)
+	}
+	gotExisting, err := os.ReadFile(existingOut)
+	if err != nil || string(gotExisting) != "DO_NOT_OVERWRITE\n" {
+		t.Fatalf("existing -out file was modified: %q (err=%v)", string(gotExisting), err)
+	}
+
+	// 5. Strictly read-only: dataDir inventory before and after MUST be 100% identical!
+	afterInv := snapshotDirInventory(t, dataDir)
+	if !slices.Equal(beforeInv, afterInv) {
+		t.Fatalf("export-submissions mutated dataDir!\nbefore: %v\nafter:  %v", beforeInv, afterInv)
+	}
+
+	// 6. Compacted v2 snapshot + post-compaction WAL status update + erased user.
+	st2, err := store.Open(dataDir, store.Options{})
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	if err := st2.Compact(); err != nil {
+		t.Fatalf("Compact: %v", err)
+	}
+	// Post-compaction WAL mutation: reject subSuggest, and add + erase another user.
+	if err := st2.UpdateCatalogSubmissionStatus(subSuggest.ID, model.SubmissionRejected, 2000); err != nil {
+		t.Fatalf("post-compact reject: %v", err)
+	}
+	frank, err := st2.CreateUser(model.User{Key: "u:frank", Handle: "frank", Email: "frank@example.com"})
+	if err != nil {
+		t.Fatalf("CreateUser frank: %v", err)
+	}
+	if _, err := st2.CreateCatalogSubmission(model.CatalogSubmission{
+		UserID:      frank.ID,
+		Kind:        model.SubmissionSuggestUpdate,
+		Status:      model.SubmissionOpen,
+		Category:    model.SubmissionCatOther,
+		WorkID:      globalWork.ID,
+		PayloadJSON: `{"note":"frank erased after compact"}`,
+		CreatedAt:   2001,
+		UpdatedAt:   2001,
+	}); err != nil {
+		t.Fatalf("create frank sub: %v", err)
+	}
+	if err := st2.EraseUser(frank.ID, 2002); err != nil {
+		t.Fatalf("EraseUser frank: %v", err)
+	}
+	if err := st2.Close(); err != nil {
+		t.Fatalf("st2.Close: %v", err)
+	}
+
+	beforeCompactInv := snapshotDirInventory(t, dataDir)
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"export-submissions", "-data", dataDir, "-status", "open"}, &out, &errBuf); code != 0 {
+		t.Fatalf("post-compact export-submissions open exit=%d stderr=%s", code, errBuf.String())
+	}
+	if strings.Contains(out.String(), "frank erased") {
+		t.Fatal("post-compact export leaked erased user Frank")
+	}
+	openAfterCompact := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(openAfterCompact) != 2 {
+		t.Fatalf("post-compact open count = %d, want 2:\n%s", len(openAfterCompact), out.String())
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"export-submissions", "-data", dataDir, "-status", "rejected"}, &out, &errBuf); code != 0 {
+		t.Fatalf("post-compact export-submissions rejected exit=%d stderr=%s", code, errBuf.String())
+	}
+	rejectedLines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(rejectedLines) != 1 || !strings.Contains(rejectedLines[0], `"status":"rejected"`) {
+		t.Fatalf("expected 1 rejected submission after WAL update, got:\n%s", out.String())
+	}
+	afterCompactInv := snapshotDirInventory(t, dataDir)
+	if !slices.Equal(beforeCompactInv, afterCompactInv) {
+		t.Fatalf("post-compact export-submissions mutated dataDir!\nbefore: %v\nafter:  %v", beforeCompactInv, afterCompactInv)
+	}
+}
+
+func TestServeRejectsOverlappingCoversAndPendingCoversDir(t *testing.T) {
+	base := t.TempDir()
+	dataDir := filepath.Join(base, "data")
+	for _, coversArg := range []string{
+		filepath.Join(dataDir, "pending_covers"),
+		filepath.Join(dataDir, "pending_covers", "nested"),
+		dataDir,
+	} {
+		var stdout, stderr bytes.Buffer
+		ctx, cancel := context.WithCancel(t.Context())
+		code := runServeContext(ctx, []string{
+			"-addr", "127.0.0.1:0",
+			"-data", dataDir,
+			"-covers", coversArg,
+			"-admin-sock", "none",
+			"-insecure-http",
+			"-disable-remote",
+		}, &stdout, &stderr, func(_ string) {
+			cancel()
+		})
+		cancel()
+		if code != 2 {
+			t.Fatalf("serve -covers %q exit=%d, want 2 (stderr=%s)", coversArg, code, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "must not overlap") {
+			t.Fatalf("serve -covers %q missing overlap error message: %s", coversArg, stderr.String())
+		}
 	}
 }

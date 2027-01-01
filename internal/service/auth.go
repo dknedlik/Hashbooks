@@ -753,8 +753,9 @@ func (s *Service) EraseAccount(userID uint32) error {
 	s.totpMu.Lock()
 	delete(s.totpSteps, userID)
 	s.totpMu.Unlock()
+	coverErr := s.removeUserPendingCovers(userID)
 	s.handleRev.Add(1)
-	if err != nil {
+	if err = errors.Join(err, coverErr); err != nil {
 		return fmt.Errorf("erase account %d: %w", userID, err)
 	}
 	return nil

@@ -1,8 +1,15 @@
 package store
 
 import (
+	"bytes"
 	"cmp"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"math"
+	"os"
+	"path/filepath"
 	"slices"
 	"time"
 
@@ -426,4 +433,169 @@ func (s *Store) deleteUserCatalogSubmissionsLocked(userID uint32) {
 		delete(s.submissions, id)
 	}
 	delete(s.submissionsByUser, userID)
+}
+
+// ExportedSubmission is the JSONL record shape emitted by
+// ExportCatalogSubmissionsReadOnly and `hashbooks export-submissions`.
+type ExportedSubmission struct {
+	ID                  uint32 `json:"id"`
+	UserID              uint32 `json:"user_id"`
+	Kind                string `json:"kind"`
+	Status              string `json:"status"`
+	Category            string `json:"category"`
+	WorkID              uint32 `json:"work_id"`
+	WorkKey             string `json:"work_key"`
+	WorkTitle           string `json:"work_title"`
+	EditionID           uint32 `json:"edition_id"`
+	PendingCoverSHA256  string `json:"pending_cover_sha256"`
+	PendingCoverRelPath string `json:"pending_cover_relpath"`
+	Payload             any    `json:"payload"`
+	CreatedAt           int64  `json:"created_at"`
+	UpdatedAt           int64  `json:"updated_at"`
+}
+
+type readOnlyFileStamp struct {
+	exists bool
+	info   os.FileInfo
+	size   int64
+	mtime  int64
+}
+
+type readOnlyDirStamp struct {
+	snap    readOnlyFileStamp
+	wal     readOnlyFileStamp
+	barrier readOnlyFileStamp
+}
+
+func statReadOnlyFile(path string) (readOnlyFileStamp, error) {
+	fi, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return readOnlyFileStamp{}, nil
+	}
+	if err != nil {
+		return readOnlyFileStamp{}, err
+	}
+	return readOnlyFileStamp{
+		exists: true,
+		info:   fi,
+		size:   fi.Size(),
+		mtime:  fi.ModTime().UnixNano(),
+	}, nil
+}
+
+func captureReadOnlyDirStamp(dir string) (readOnlyDirStamp, error) {
+	snap, err := statReadOnlyFile(filepath.Join(dir, "snapshot.bin"))
+	if err != nil {
+		return readOnlyDirStamp{}, err
+	}
+	wal, err := statReadOnlyFile(filepath.Join(dir, "wal.log"))
+	if err != nil {
+		return readOnlyDirStamp{}, err
+	}
+	barrier, err := statReadOnlyFile(filepath.Join(dir, erasureBarrierFile))
+	if err != nil {
+		return readOnlyDirStamp{}, err
+	}
+	return readOnlyDirStamp{snap: snap, wal: wal, barrier: barrier}, nil
+}
+
+func sameReadOnlyFileStamp(a, b readOnlyFileStamp) bool {
+	if a.exists != b.exists {
+		return false
+	}
+	if !a.exists {
+		return true
+	}
+	return os.SameFile(a.info, b.info) && a.size == b.size && a.mtime == b.mtime
+}
+
+func sameReadOnlyDirStamp(a, b readOnlyDirStamp) bool {
+	return sameReadOnlyFileStamp(a.snap, b.snap) &&
+		sameReadOnlyFileStamp(a.wal, b.wal) &&
+		sameReadOnlyFileStamp(a.barrier, b.barrier)
+}
+
+// ExportCatalogSubmissionsReadOnly loads snapshot.bin and wal.log strictly
+// read-only into an ephemeral in-memory Store (without acquiring locks or
+// mutating any file in dir) and returns all matching catalog submissions in
+// deterministic ascending ID order. Pass statusFilter == 0 for all statuses.
+// Before/after file identity stamps guard against concurrent compaction or
+// erasure races with bounded retries.
+func ExportCatalogSubmissionsReadOnly(dir string, statusFilter model.SubmissionStatus) ([]ExportedSubmission, error) {
+	if statusFilter != 0 && !statusFilter.Valid() {
+		return nil, ErrInvalid
+	}
+	if err := checkDirectory(dir); err != nil {
+		return nil, err
+	}
+
+	const maxAttempts = 4
+	var s *Store
+	for attempt := range maxAttempts {
+		before, err := captureReadOnlyDirStamp(dir)
+		if err != nil {
+			return nil, err
+		}
+		loaded, loadErr := loadReadOnlySnapshotAndWAL(dir)
+		after, afterErr := captureReadOnlyDirStamp(dir)
+		if afterErr != nil {
+			if loadErr != nil {
+				return nil, loadErr
+			}
+			return nil, afterErr
+		}
+		if sameReadOnlyDirStamp(before, after) {
+			if loadErr != nil {
+				return nil, loadErr
+			}
+			s = loaded
+			break
+		}
+		if attempt == maxAttempts-1 {
+			return nil, fmt.Errorf("%w: store directory changed concurrently during read-only export", ErrConflict)
+		}
+	}
+
+	subs := s.ListAllCatalogSubmissions(statusFilter)
+	out := make([]ExportedSubmission, 0, len(subs))
+	for _, sub := range subs {
+		var workKey, workTitle string
+		if sub.WorkID != 0 {
+			if w, ok := s.GetWorkForUser(sub.WorkID, sub.UserID); ok {
+				workKey = w.Key
+				workTitle = w.Title
+			}
+		}
+		var coverHex, coverRelPath string
+		if sub.PendingCoverSHA256 != [32]byte{} {
+			coverHex = hex.EncodeToString(sub.PendingCoverSHA256[:])
+			coverRelPath = fmt.Sprintf("pending_covers/%d/%s.jpg", sub.UserID, coverHex)
+		}
+		var payload any
+		if sub.PayloadJSON != "" {
+			var compact bytes.Buffer
+			if err := json.Compact(&compact, []byte(sub.PayloadJSON)); err == nil {
+				payload = json.RawMessage(compact.Bytes())
+			} else {
+				payload = sub.PayloadJSON
+			}
+		}
+		out = append(out, ExportedSubmission{
+			ID:                  sub.ID,
+			UserID:              sub.UserID,
+			Kind:                sub.Kind.String(),
+			Status:              sub.Status.String(),
+			Category:            sub.Category.String(),
+			WorkID:              sub.WorkID,
+			WorkKey:             workKey,
+			WorkTitle:           workTitle,
+			EditionID:           sub.EditionID,
+			PendingCoverSHA256:  coverHex,
+			PendingCoverRelPath: coverRelPath,
+			Payload:             payload,
+			CreatedAt:           sub.CreatedAt,
+			UpdatedAt:           sub.UpdatedAt,
+		})
+	}
+	return out, nil
 }

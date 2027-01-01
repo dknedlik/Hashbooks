@@ -626,21 +626,21 @@ func (s *Store) verifyUsersDirCoveredByStore(dir string) error {
 	}
 }
 
-// VerifyBackup checks a snapshot, referenced PZU1 user generations, and WAL
-// strictly read-only without locking or modifying the target directory.
-func VerifyBackup(dir string) (uint64, error) {
+// loadReadOnlySnapshotAndWAL loads snapshot.bin (v1 or v2) and wal.log strictly
+// read-only into an ephemeral in-memory Store without locking or modifying dir.
+func loadReadOnlySnapshotAndWAL(dir string) (*Store, error) {
 	if err := checkDirectory(dir); err != nil {
-		return 0, err
+		return nil, err
 	}
 	if err := checkBackupIncompleteMarkers(dir); err != nil {
-		return 0, err
+		return nil, err
 	}
 	if _, err := checkRealDir(filepath.Join(dir, "users")); err != nil {
-		return 0, err
+		return nil, err
 	}
 	barrierLSN, hasBarrier, err := readErasureBarrier(dir)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	s := newStore(dir)
 	s.legacyReadOwner = make([]uint32, 1)
@@ -649,37 +649,47 @@ func VerifyBackup(dir string) (uint64, error) {
 	snapMeta, err := s.readCurrentSnapshotMeta()
 	if errors.Is(err, os.ErrNotExist) && !errors.Is(err, ErrCorrupt) {
 		if _, err := os.Stat(filepath.Join(dir, "wal.log")); errors.Is(err, os.ErrNotExist) {
-			return 0, fmt.Errorf("%w: snapshot.bin and wal.log are missing", ErrCorrupt)
+			return nil, fmt.Errorf("%w: snapshot.bin and wal.log are missing", ErrCorrupt)
 		} else if err != nil {
-			return 0, err
+			return nil, err
 		}
 		hasUsers, err := hasUsersDirFiles(dir)
 		if err != nil {
-			return 0, err
+			return nil, err
 		}
 		if hasUsers {
-			return 0, fmt.Errorf("%w: users/ files present without v2 snapshot.bin", ErrCorrupt)
+			return nil, fmt.Errorf("%w: users/ files present without v2 snapshot.bin", ErrCorrupt)
 		}
 	} else if err != nil {
-		return 0, err
+		return nil, err
 	} else if snapMeta.version == snapVersionV2 {
 		s.legacyReadOwner = nil
 	} else {
 		hasUsers, err := hasUsersDirFiles(dir)
 		if err != nil {
-			return 0, err
+			return nil, err
 		}
 		if hasUsers {
-			return 0, fmt.Errorf("%w: users/ files present with v1 snapshot.bin", ErrCorrupt)
+			return nil, fmt.Errorf("%w: users/ files present with v1 snapshot.bin", ErrCorrupt)
 		}
 	}
 
 	if _, err := readDirectoryWAL(dir, s.LSN(), s); err != nil {
-		return 0, err
+		return nil, err
 	}
 	s.legacyReadOwner = nil
 	if hasBarrier && s.LSN() < barrierLSN {
-		return 0, fmt.Errorf("%w: store LSN %d predates erasure barrier LSN %d", ErrCorrupt, s.LSN(), barrierLSN)
+		return nil, fmt.Errorf("%w: store LSN %d predates erasure barrier LSN %d", ErrCorrupt, s.LSN(), barrierLSN)
+	}
+	return s, nil
+}
+
+// VerifyBackup checks a snapshot, referenced PZU1 user generations, and WAL
+// strictly read-only without locking or modifying the target directory.
+func VerifyBackup(dir string) (uint64, error) {
+	s, err := loadReadOnlySnapshotAndWAL(dir)
+	if err != nil {
+		return 0, err
 	}
 	if err := s.rebuildSearch(); err != nil {
 		return 0, err

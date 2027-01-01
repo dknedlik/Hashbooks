@@ -425,7 +425,7 @@ func TestDiscoveryFilterQueryParsingAndGuardrails(t *testing.T) {
 }
 
 // "Correct this" override + Translator CSRF/PRG + review doesn't wipe translator +
-// control-char & >256B rejection + per-read-through translator + no "Help us" UI on book page.
+// control-char & >256B rejection + per-read-through translator on book page.
 func TestBookCorrectThisAndTranslatorFlow(t *testing.T) {
 	env := newTestEnv(t, Options{InsecureHTTP: true})
 	reg := env.postAnonForm(t, "/register", url.Values{
@@ -458,7 +458,7 @@ func TestBookCorrectThisAndTranslatorFlow(t *testing.T) {
 	assertStrictZeroJSAndCSP(t, "book detail", page, true)
 	body := page.Body.String()
 	// Neither (ContinuityNeither) must NEVER display as Medium/Balanced/Normal.
-	for _, bad := range []string{"Medium", "Balanced", "Normal", "Help us", "help us"} {
+	for _, bad := range []string{"Medium", "Balanced", "Normal"} {
 		if strings.Contains(body, bad) {
 			t.Errorf("book page unexpectedly contained %q", bad)
 		}

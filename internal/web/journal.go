@@ -142,12 +142,19 @@ func (s *Server) renderJournal(w http.ResponseWriter, r *http.Request, year, mon
 		})
 	}
 
+	pendingCovers := s.svc.UserPendingCoverMap(user.ID)
 	books := make([]journalBookCard, 0, len(j.FinishedBooks))
 	for _, b := range j.FinishedBooks {
+		var cover string
+		if sha, ok := pendingCovers[b.WorkID]; ok {
+			cover = "/covers/pending/" + sha
+		} else {
+			cover = s.coverURLForWorkOrEditionForUser(b.WorkID, b.EditionID, b.CoverSHA256, user.ID)
+		}
 		books = append(books, journalBookCard{
 			JournalBook: b,
 			AuthorsText: strings.Join(b.Authors, ", "),
-			CoverURL:    s.coverURLForWorkOrEdition(b.WorkID, b.EditionID, b.CoverSHA256),
+			CoverURL:    cover,
 		})
 	}
 

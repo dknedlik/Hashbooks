@@ -154,7 +154,8 @@ var tools = []toolSpec{
 	}), model.ScopeWrite, (*Server).handleAddBook},
 	{def("update_book", "Non-destructively update selected fields on an existing library book.", map[string]any{
 		"work_id": pInt("Catalog work ID."), "status": pEnum(statusNames[:]), "edition_id": pInt("Edition ID."),
-		"shelves_mask": pInt("Shelf bitmask."), "shelf_slots": pArr("integer", "Shelf slots (0-63)."),
+		"format_override": pStr("Personal format override (print, ebook, audiobook, hardcover, paperback; pass '' or 'unknown' to clear and inherit edition format)."),
+		"shelves_mask":    pInt("Shelf bitmask."), "shelf_slots": pArr("integer", "Shelf slots (0-63)."),
 		"owned_formats": pArr("string", "Owned formats."),
 		"started_date":  pStr("Start date (YYYY-MM-DD)."), "ended_date": pStr("End date (YYYY-MM-DD)."),
 		"dnf_kind":    pEnum(dnfKindNames[:]),
@@ -948,7 +949,8 @@ func (s *Server) handleListBooks(_ context.Context, user model.User, raw json.Ra
 			"work_id": b.Work.ID, "work_key": b.Work.Key, "title": b.Work.Title, "authors": orEmpty(b.Work.Authors),
 			"year": b.Work.Year, "median_pages": b.Work.MedianPages, "edition_id": b.Edition.ID,
 			"edition_title": b.Edition.Title, "format": formatNames[b.Format],
-			"abridged": b.Edition.Abridged.String(), "language": b.Edition.Language,
+			"format_override": formatNames[b.FormatOverride],
+			"abridged":        b.Edition.Abridged.String(), "language": b.Edition.Language,
 			"page_count": b.Edition.PageCount, "audio_seconds": b.Edition.AudioSeconds,
 			"status": statusNames[b.UserBook.Status],
 			"rating": b.UserBook.Rating.String(), "rating_value": b.UserBook.Rating,
@@ -985,7 +987,7 @@ func (s *Server) handleGetBook(_ context.Context, user model.User, raw json.RawM
 	if err != nil {
 		return nil, err
 	}
-	if s.cat != nil {
+	if s.cat != nil && d.Work.OwnerUserID == 0 {
 		d.WorkMeta = s.cat.OverlayWorkMeta(d.Work, d.WorkMeta)
 	}
 	editions := make([]map[string]any, 0, len(d.Editions))
@@ -1385,6 +1387,7 @@ func (s *Server) handleUpdateBook(_ context.Context, user model.User, raw json.R
 		WorkID              uint32          `json:"work_id"`
 		Status              *string         `json:"status"`
 		EditionID           *uint32         `json:"edition_id"`
+		FormatOverride      *string         `json:"format_override"`
 		ShelvesMask         *uint64         `json:"shelves_mask"`
 		ShelfSlots          *[]int          `json:"shelf_slots"`
 		OwnedFormats        *[]string       `json:"owned_formats"`
@@ -1430,6 +1433,20 @@ func (s *Server) handleUpdateBook(_ context.Context, user model.User, raw json.R
 		in.Status = &st
 	}
 	in.EditionID = args.EditionID
+	if args.FormatOverride != nil {
+		rawFmt := strings.ToLower(strings.TrimSpace(*args.FormatOverride))
+		if rawFmt == "" || rawFmt == "unknown" {
+			f := model.FormatUnknown
+			in.FormatOverride = &f
+		} else {
+			idx, err := parseEnum(rawFmt, formatNames[:], 1, "format_override")
+			if err != nil {
+				return nil, err
+			}
+			f := model.Format(idx)
+			in.FormatOverride = &f
+		}
+	}
 	if args.ShelvesMask != nil {
 		mask := *args.ShelvesMask
 		in.Shelves = &mask
@@ -1554,6 +1571,9 @@ func (s *Server) handleUpdateBook(_ context.Context, user model.User, raw json.R
 	}
 	if args.Status != nil {
 		ack["status"] = statusNames[*in.Status]
+	}
+	if args.FormatOverride != nil {
+		ack["format_override"] = formatNames[b.FormatOverride]
 	}
 	return ack, nil
 }
@@ -2753,7 +2773,8 @@ func profileFilterOut(mask uint16) []string {
 func userBookOut(b model.UserBook) map[string]any {
 	return map[string]any{
 		"id": b.ID, "work_id": b.WorkID, "edition_id": b.EditionID, "status": statusNames[b.Status],
-		"rating": b.Rating.String(), "rating_value": b.Rating, "shelves": b.Shelves, "shelf_slots": maskSlots(b.Shelves),
+		"format_override": formatNames[b.FormatOverride],
+		"rating":          b.Rating.String(), "rating_value": b.Rating, "shelves": b.Shelves, "shelf_slots": maskSlots(b.Shelves),
 		"owned_formats":         ownedStrings(b.OwnedFormats),
 		"profile_override_mask": b.ProfileOverrideMask,
 		"profile_override":      readingProfileOut(b.ProfileOverride),

@@ -596,6 +596,69 @@
   </section>
   {{end}}
 
+  <section class="card stack">
+    <details>
+      <summary class="small muted">Help us improve this book</summary>
+      <form method="post" action="/book/{{.Detail.Work.ID}}/suggest-fix" class="stack">
+        <input type="hidden" name="csrf" value="{{.CSRFSuggest}}">
+        <p class="tiny muted">Suggest a catalog fix for offline review. Never modifies the shared catalog directly.</p>
+        <div class="field">
+          <label for="suggest-category">Issue category</label>
+          <select id="suggest-category" name="category">
+            {{range .SubmissionCategories}}<option value="{{.Value}}">{{.Label}}</option>{{end}}
+          </select>
+        </div>
+        <div class="field">
+          <label for="suggest-proposed">Proposed value (optional)</label>
+          <input id="suggest-proposed" name="proposed_value" type="text" placeholder="e.g. Correct ISBN, page count, year, or series">
+        </div>
+        <div class="field">
+          <label for="suggest-note">Note (optional)</label>
+          <textarea id="suggest-note" name="note" placeholder="Tell us what looks wrong or what should be updated..."></textarea>
+        </div>
+        <button class="btn btn-sm" type="submit">Submit suggestion</button>
+      </form>
+    </details>
+
+    <details>
+      <summary class="small muted">Submit a cover</summary>
+      <form method="post" action="/book/{{.Detail.Work.ID}}/submit-cover" enctype="multipart/form-data" class="stack">
+        <input type="hidden" name="csrf" value="{{.CSRFSubmitCover}}">
+        {{if .CurrentEdition.ID}}<input type="hidden" name="edition_id" value="{{.CurrentEdition.ID}}">{{end}}
+        <p class="tiny muted">Upload a JPEG or PNG (max 2 MiB, 32&ndash;4096 px). Shown privately only to you while queued for review.</p>
+        <div class="field">
+          <label for="submit-cover-file">Cover image (JPEG or PNG)</label>
+          <input id="submit-cover-file" name="cover" type="file" accept="image/jpeg,image/png" required>
+        </div>
+        <div class="field">
+          <label for="submit-cover-note">Note (optional)</label>
+          <input id="submit-cover-note" name="note" type="text" placeholder="e.g. 2024 UK paperback cover">
+        </div>
+        <button class="btn btn-sm" type="submit">Upload cover</button>
+      </form>
+    </details>
+
+    {{if .WorkSubmissions}}
+      <div class="stack">
+        <h3 class="small muted">Your open submissions for this book</h3>
+        <ul class="log-list small">
+          {{range .WorkSubmissions}}
+            <li class="row-between">
+              <div>
+                <strong>{{.KindLabel}}</strong>{{if .CategoryText}} &middot; {{.CategoryText}}{{end}}{{if .Summary}} &mdash; {{.Summary}}{{end}}
+                {{if .CreatedAt}}<span class="tiny muted">({{timeStr .CreatedAt}})</span>{{end}}
+              </div>
+              <form method="post" action="/book/{{$.Detail.Work.ID}}/submission/{{.ID}}/withdraw">
+                <input type="hidden" name="csrf" value="{{.WithdrawCSRF}}">
+                <button class="btn btn-sm" type="submit">Withdraw</button>
+              </form>
+            </li>
+          {{end}}
+        </ul>
+      </div>
+    {{end}}
+  </section>
+
   {{if .Overlapping}}
   <section class="card">
     <h2>Also reading at the same time</h2>

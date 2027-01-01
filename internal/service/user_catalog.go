@@ -144,7 +144,7 @@ func truncateUTF8Bytes(s string, maxBytes int) string {
 // shrinking field budgets, dropping optional fields, and falling back to minimal.
 func marshalSubmissionPayloadBounded(build func(maxBytes int, includeOptional bool) any, minimal any) string {
 	for _, includeOpt := range []bool{true, false} {
-		for _, limit := range []int{256, 128, 64, 32, 16} {
+		for _, limit := range []int{768, 512, 256, 128, 64, 32, 16} {
 			if raw, err := json.Marshal(build(limit, includeOpt)); err == nil && len(raw) <= model.MaxSubmissionPayloadBytes {
 				return string(raw)
 			}
@@ -381,8 +381,9 @@ func (s *Service) CreateUserWorkAndAdd(userID uint32, in CreateUserWorkAndAddInp
 	}
 	payloadJSON := marshalSubmissionPayloadBounded(
 		func(maxBytes int, includeOptional bool) any {
+			titleLimit := min(maxBytes, 256)
 			p := newWorkPayload{
-				Title:     truncateUTF8Bytes(title, maxBytes),
+				Title:     truncateUTF8Bytes(title, titleLimit),
 				ISBN13:    isbn13,
 				Format:    FormatKey(in.Format),
 				L2WorkKey: truncateUTF8Bytes(l2WorkKey, 64),
@@ -532,8 +533,9 @@ func (s *Service) CreateUserEdition(userID, workID uint32, in CreateUserEditionI
 	}
 	payloadJSON := marshalSubmissionPayloadBounded(
 		func(maxBytes int, includeOptional bool) any {
+			titleLimit := min(maxBytes, 256)
 			p := newEditionPayload{
-				Title:          truncateUTF8Bytes(ed.Title, maxBytes),
+				Title:          truncateUTF8Bytes(ed.Title, titleLimit),
 				Format:         FormatKey(ed.Format),
 				ISBN13:         ed.ISBN13,
 				ASIN:           ed.ASIN,
@@ -577,4 +579,139 @@ func (s *Service) CreateUserEdition(userID, workID uint32, in CreateUserEditionI
 	}
 
 	return savedEd, nil
+}
+
+// SubmitCatalogUpdate enqueues a user-submitted metadata fix suggestion
+// (SubmissionSuggestUpdate) for a Work visible to userID. Global catalog
+// records are never mutated; store.ErrSubmissionLimit is returned directly so
+// callers can present a friendly quota message.
+func (s *Service) SubmitCatalogUpdate(userID, workID uint32, category model.SubmissionCategory, proposedValue, note string) (model.CatalogSubmission, error) {
+	if userID == 0 {
+		return model.CatalogSubmission{}, ErrInvalid
+	}
+	if workID == 0 {
+		return model.CatalogSubmission{}, ErrNotFound
+	}
+	if _, ok := s.st.GetWorkForUser(workID, userID); !ok {
+		return model.CatalogSubmission{}, ErrNotFound
+	}
+	if !category.Valid() || category == model.SubmissionCatNone {
+		return model.CatalogSubmission{}, ErrInvalid
+	}
+	proposedValue = strings.TrimSpace(proposedValue)
+	note = strings.TrimSpace(note)
+	if !utf8.ValidString(proposedValue) || !utf8.ValidString(note) {
+		return model.CatalogSubmission{}, ErrInvalid
+	}
+	if proposedValue == "" && note == "" {
+		return model.CatalogSubmission{}, ErrInvalid
+	}
+
+	type suggestUpdatePayload struct {
+		ProposedValue string `json:"proposed_value,omitempty"`
+		Note          string `json:"note,omitempty"`
+	}
+	payloadJSON := marshalSubmissionPayloadBounded(
+		func(maxBytes int, includeOptional bool) any {
+			p := suggestUpdatePayload{
+				ProposedValue: truncateUTF8Bytes(proposedValue, maxBytes),
+			}
+			if includeOptional || proposedValue == "" {
+				p.Note = truncateUTF8Bytes(note, maxBytes)
+			}
+			return p
+		},
+		suggestUpdatePayload{
+			ProposedValue: truncateUTF8Bytes(proposedValue, 64),
+			Note:          truncateUTF8Bytes(note, 64),
+		},
+	)
+	now := s.now().Unix()
+	return s.st.CreateCatalogSubmission(model.CatalogSubmission{
+		UserID:      userID,
+		Kind:        model.SubmissionSuggestUpdate,
+		Status:      model.SubmissionOpen,
+		Category:    category,
+		WorkID:      workID,
+		PayloadJSON: payloadJSON,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	})
+}
+
+// ListUserWorkSubmissions returns ONLY userID's open catalog submissions for
+// workID in deterministic ascending ID order (strictly tenant-isolated).
+func (s *Service) ListUserWorkSubmissions(userID, workID uint32) []model.CatalogSubmission {
+	if userID == 0 || workID == 0 {
+		return nil
+	}
+	if _, ok := s.st.GetWorkForUser(workID, userID); !ok {
+		return nil
+	}
+	subs := s.st.ListUserCatalogSubmissions(userID)
+	if len(subs) == 0 {
+		return nil
+	}
+	var out []model.CatalogSubmission
+	for _, sub := range subs {
+		if sub.Status == model.SubmissionOpen && sub.WorkID == workID {
+			out = append(out, sub)
+		}
+	}
+	return out
+}
+
+// UserPendingCoverMap returns a per-user map of workID -> 64-char lowercase hex
+// SHA-256 for userID's open SubmissionSubmitCover submissions (newest open
+// submission wins per work). Returns nil with zero allocations when the user
+// has no open cover submissions.
+func (s *Service) UserPendingCoverMap(userID uint32) map[uint32]string {
+	if userID == 0 {
+		return nil
+	}
+	subs := s.st.ListUserCatalogSubmissions(userID)
+	if len(subs) == 0 {
+		return nil
+	}
+	var out map[uint32]string
+	for _, sub := range subs {
+		if sub.Status != model.SubmissionOpen || sub.Kind != model.SubmissionSubmitCover || sub.WorkID == 0 || sub.PendingCoverSHA256 == [32]byte{} {
+			continue
+		}
+		if out == nil {
+			out = make(map[uint32]string)
+		}
+		out[sub.WorkID] = hex.EncodeToString(sub.PendingCoverSHA256[:])
+	}
+	return out
+}
+
+// WithdrawSubmission transitions an open submission owned by userID to
+// SubmissionWithdrawn. If the withdrawn submission referenced a pending cover
+// file that is no longer referenced by any remaining open submission of userID,
+// the quarantined file is unlinked cleanly from disk.
+func (s *Service) WithdrawSubmission(userID, submissionID uint32) error {
+	if userID == 0 {
+		return ErrNotFound
+	}
+	if submissionID == 0 {
+		return ErrInvalid
+	}
+	defer s.lockUser(userID)()
+
+	var pendingSHA [32]byte
+	for _, sub := range s.st.ListUserCatalogSubmissions(userID) {
+		if sub.ID == submissionID {
+			pendingSHA = sub.PendingCoverSHA256
+			break
+		}
+	}
+
+	if err := s.st.WithdrawCatalogSubmission(userID, submissionID, s.now().Unix()); err != nil {
+		return err
+	}
+	if pendingSHA != [32]byte{} && !s.st.UserOwnsPendingCover(userID, pendingSHA) {
+		s.removePendingCoverFile(userID, pendingSHA)
+	}
+	return nil
 }

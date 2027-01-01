@@ -3,7 +3,9 @@
 package main
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -23,6 +25,7 @@ import (
 
 	"hashbooks/internal/catalog"
 	"hashbooks/internal/mcp"
+	"hashbooks/internal/model"
 	"hashbooks/internal/olarchive"
 	"hashbooks/internal/service"
 	"hashbooks/internal/store"
@@ -52,6 +55,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runInspect(rest, stdout, stderr)
 	case "salvage":
 		return runSalvage(rest, stdout, stderr)
+	case "export-submissions":
+		return runExportSubmissions(rest, stdout, stderr)
 	case "-h", "--help", "help":
 		printUsage(stdout)
 		return 0
@@ -70,8 +75,9 @@ Commands:
   backup   Create and verify a point-in-time store backup (live or offline)
   compact  Compact snapshot and truncate WAL (live or offline)
   verify   Verify snapshot, WAL, invariants, and TOTP key in a store directory
-  inspect  Print a diagnostic report for a store directory
-  salvage  Recover a snapshot and valid WAL prefix into a clean directory`)
+  inspect             Print a diagnostic report for a store directory
+  salvage             Recover a snapshot and valid WAL prefix into a clean directory
+  export-submissions  Export catalog submissions read-only as JSONL`)
 }
 
 func envString(primary, legacy, fallback string) string {
@@ -264,6 +270,14 @@ func runServeContext(ctx context.Context, args []string, stdout, stderr io.Write
 	if resolvedCovers == "" {
 		resolvedCovers = filepath.Join(*dataDir, "covers")
 	}
+	pendingCoversDir := filepath.Join(*dataDir, "pending_covers")
+	if overlap, err := pathsOverlap(resolvedCovers, pendingCoversDir); err != nil {
+		_, _ = fmt.Fprintf(stderr, "error validating covers directories: %v\n", err)
+		return 2
+	} else if overlap {
+		_, _ = fmt.Fprintf(stderr, "error: public covers directory %q must not overlap quarantined pending covers directory %q\n", resolvedCovers, pendingCoversDir)
+		return 2
+	}
 
 	appleKeyPath := envString("HB_APPLE_PRIVATE_KEY_PATH", "PZ_APPLE_PRIVATE_KEY_PATH", "")
 	var applePEM string
@@ -369,7 +383,9 @@ func runServeContext(ctx context.Context, args []string, stdout, stderr io.Write
 
 	disableRemoteCoverFetch := *disableRemote || !*remoteCovers
 
-	svc := service.New(st, service.Options{})
+	svc := service.New(st, service.Options{
+		PendingCoversDir: pendingCoversDir,
+	})
 	cat := catalog.New(st, svc, catalog.Options{
 		CoverDir:                resolvedCovers,
 		DisableRemote:           *disableRemote,
@@ -709,5 +725,173 @@ func runSalvage(args []string, stdout, stderr io.Writer) int {
 		rep.StoppedAtOffset,
 		rep.DroppedBytes,
 	)
+	return 0
+}
+
+func parseSubmissionStatusFlag(raw string) (model.SubmissionStatus, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "open":
+		return model.SubmissionOpen, nil
+	case "approved":
+		return model.SubmissionApproved, nil
+	case "rejected":
+		return model.SubmissionRejected, nil
+	case "withdrawn":
+		return model.SubmissionWithdrawn, nil
+	case "all":
+		return 0, nil
+	default:
+		return 0, fmt.Errorf("invalid -status %q (expected open, approved, rejected, withdrawn, or all)", raw)
+	}
+}
+
+func resolvePathWithAncestors(path string) (string, error) {
+	realPath, err := filepath.EvalSymlinks(path)
+	if !errors.Is(err, os.ErrNotExist) {
+		return realPath, err
+	}
+	parent := filepath.Dir(path)
+	if parent == path {
+		return path, nil
+	}
+	resolvedParent, err := resolvePathWithAncestors(parent)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(resolvedParent, filepath.Base(path)), nil
+}
+
+func pathInsideOrEqual(candidate, container string) (bool, error) {
+	absCand, err := filepath.Abs(candidate)
+	if err != nil {
+		return false, err
+	}
+	absCont, err := filepath.Abs(container)
+	if err != nil {
+		return false, err
+	}
+	realCand, err := resolvePathWithAncestors(absCand)
+	if err != nil {
+		return false, err
+	}
+	realCont, err := resolvePathWithAncestors(absCont)
+	if err != nil {
+		return false, err
+	}
+	if rel, err := filepath.Rel(realCont, realCand); err == nil {
+		if rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))) {
+			return true, nil
+		}
+	}
+	contInfo, err := os.Stat(realCont)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	for p := realCand; ; p = filepath.Dir(p) {
+		info, statErr := os.Stat(p)
+		if statErr == nil && os.SameFile(contInfo, info) {
+			return true, nil
+		}
+		if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+			return false, statErr
+		}
+		if p == filepath.Dir(p) {
+			break
+		}
+	}
+	return false, nil
+}
+
+func pathsOverlap(a, b string) (bool, error) {
+	inAB, err := pathInsideOrEqual(a, b)
+	if err != nil || inAB {
+		return inAB, err
+	}
+	return pathInsideOrEqual(b, a)
+}
+
+func runExportSubmissions(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("export-submissions", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	dataDir := fs.String("data", envString("HB_DATA", "PZ_DATA", "./data"), "Source store directory (opened strictly read-only)")
+	statusFlag := fs.String("status", "open", "Filter by status: open, approved, rejected, withdrawn, or all")
+	outPath := fs.String("out", "", "Output JSONL file path (default stdout; must not exist or be inside -data)")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	statusFilter, err := parseSubmissionStatusFlag(*statusFlag)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
+		return 2
+	}
+
+	trimmedOut := strings.TrimSpace(*outPath)
+	if trimmedOut != "" {
+		inside, err := pathInsideOrEqual(trimmedOut, *dataDir)
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "error resolving -out %q: %v\n", trimmedOut, err)
+			return 2
+		}
+		if inside {
+			_, _ = fmt.Fprintf(stderr, "error: -out %q must not be inside -data %q\n", trimmedOut, *dataDir)
+			return 2
+		}
+		if _, err := os.Lstat(trimmedOut); err == nil {
+			_, _ = fmt.Fprintf(stderr, "error: output file %q already exists\n", trimmedOut)
+			return 1
+		} else if !errors.Is(err, os.ErrNotExist) {
+			_, _ = fmt.Fprintf(stderr, "error checking output file %q: %v\n", trimmedOut, err)
+			return 1
+		}
+	}
+
+	records, err := store.ExportCatalogSubmissionsReadOnly(*dataDir, statusFilter)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "export-submissions failed: %v\n", err)
+		return 1
+	}
+
+	dst := stdout
+	var outFile *os.File
+	if trimmedOut != "" {
+		f, err := os.OpenFile(trimmedOut, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "error creating output file %q: %v\n", trimmedOut, err)
+			return 1
+		}
+		outFile = f
+		dst = f
+	}
+	cleanupOut := func() {
+		if outFile != nil {
+			_ = outFile.Close()
+			_ = os.Remove(trimmedOut)
+		}
+	}
+	bw := bufio.NewWriter(dst)
+	enc := json.NewEncoder(bw)
+	enc.SetEscapeHTML(false)
+	for _, rec := range records {
+		if err := enc.Encode(rec); err != nil {
+			cleanupOut()
+			_, _ = fmt.Fprintf(stderr, "error writing submission %d: %v\n", rec.ID, err)
+			return 1
+		}
+	}
+	if err := bw.Flush(); err != nil {
+		cleanupOut()
+		_, _ = fmt.Fprintf(stderr, "error flushing output: %v\n", err)
+		return 1
+	}
+	if outFile != nil {
+		if err := outFile.Close(); err != nil {
+			_ = os.Remove(trimmedOut)
+			_, _ = fmt.Fprintf(stderr, "error closing output file: %v\n", err)
+			return 1
+		}
+	}
 	return 0
 }

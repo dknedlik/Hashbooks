@@ -42,8 +42,9 @@ const (
 	strictZeroJSCSPPrefix = "default-src 'self'; script-src 'none'; style-src 'self'; img-src 'self'; form-action "
 	baseCSPSuffix         = "; frame-ancestors 'none'; base-uri 'none'"
 
-	defaultMaxBody = 1 << 20  // 1 MiB
-	maxImportBody  = 26 << 20 // 26 MiB (25 MiB CSV + multipart overhead)
+	defaultMaxBody     = 1 << 20                // 1 MiB
+	maxCoverUploadBody = (2 << 20) + (64 << 10) // 2 MiB cover image + multipart form overhead
+	maxImportBody      = 26 << 20               // 26 MiB (25 MiB CSV + multipart overhead)
 
 	totpPendingTTL           = 10 * time.Minute
 	maxPendingTOTP           = 2048
@@ -604,6 +605,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /covers/edition/{id}", s.handleEditionCover)
 	s.mux.HandleFunc("GET /covers/work/{id}", s.handleWorkCover)
 	s.mux.HandleFunc("GET /covers/preview/{id}", s.handleCoverPreview)
+	s.mux.HandleFunc("GET /covers/pending/{sha}", s.handlePendingCover)
 	s.mux.HandleFunc("GET /covers/{file}", s.handleCoverFile)
 
 	// Auth & Landing
@@ -637,6 +639,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /book/{id}/edition/new", s.handleBookEditionNew)
 	s.mux.HandleFunc("POST /book/{id}/format", s.handleBookFormat)
 	s.mux.HandleFunc("POST /book/{id}/cover/refetch", s.handleBookCoverRefetch)
+	s.mux.HandleFunc("POST /book/{id}/suggest-fix", s.handleBookSuggestFix)
+	s.mux.HandleFunc("POST /book/{id}/submit-cover", s.handleBookSubmitCover)
+	s.mux.HandleFunc("POST /book/{id}/submission/{subID}/withdraw", s.handleBookSubmissionWithdraw)
 	s.mux.HandleFunc("POST /book/{id}/favorite", s.handleBookFavorite)
 	s.mux.HandleFunc("POST /book/{id}/remove", s.handleBookRemove)
 	s.mux.HandleFunc("POST /book/{id}/restore", s.handleBookRestore)
@@ -731,6 +736,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		limit := int64(defaultMaxBody)
 		if r.URL.Path == "/import" {
 			limit = maxImportBody
+		} else if strings.HasPrefix(r.URL.Path, "/book/") && strings.HasSuffix(r.URL.Path, "/submit-cover") {
+			limit = maxCoverUploadBody
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, limit)
 	}
