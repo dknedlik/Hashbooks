@@ -105,6 +105,7 @@ type SearchHit struct {
 	EditionCount int
 	InLibrary    bool
 	UserStatus   model.Status
+	FromArchive  bool
 }
 
 type SearchResults struct {

@@ -2,10 +2,12 @@ package web
 
 import (
 	"fmt"
+	"html"
 	"net/http"
 	"net/url"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -19,7 +21,7 @@ import (
 	"hashbooks/internal/store"
 )
 
-var reHiddenInput = regexp.MustCompile(`<input[^>]*name="([^"]+)"[^>]*value="([^"]*)"`)
+var rePrefillHref = regexp.MustCompile(`href="(/add\?[^"]*prefill_l2=[^"]*)"`)
 
 func buildMiniL2Archive(t *testing.T) *olarchive.Reader {
 	t.Helper()
@@ -138,21 +140,17 @@ func newL2TestEnv(t *testing.T, arch *olarchive.Reader, disableRemote bool, http
 	return env, sid, user.ID
 }
 
-func extractAddFormValues(t *testing.T, htmlBody string) url.Values {
+func extractPrefillHref(t *testing.T, htmlBody string) string {
 	t.Helper()
-	for _, m := range reActionForm.FindAllStringSubmatch(htmlBody, -1) {
-		if m[1] != "/add" {
-			continue
-		}
-		vals := url.Values{}
-		for _, inp := range reHiddenInput.FindAllStringSubmatch(m[2], -1) {
-			vals.Set(inp[1], inp[2])
-		}
-		vals.Set("status", "tbr")
-		return vals
+	m := rePrefillHref.FindStringSubmatch(htmlBody)
+	if len(m) < 2 {
+		t.Fatalf("no prefill_l2 link found in HTML:\n%s", htmlBody)
 	}
-	t.Fatalf("no POST /add form found in HTML:\n%s", htmlBody)
-	return nil
+	u := html.UnescapeString(m[1])
+	if idx := strings.IndexByte(u, '#'); idx >= 0 {
+		u = u[:idx]
+	}
+	return u
 }
 
 func TestAddL2Search(t *testing.T) {
@@ -176,16 +174,19 @@ func TestAddL2Search(t *testing.T) {
 				t.Fatal("expected /works/OL501W to be absent from L1 initially")
 			}
 
-			// 1. Live type-ahead title search.
+			// 1. Live type-ahead title search renders Zero-JS prefill link (no auto-materialize form).
 			liveTitle := env.do(http.MethodGet, "/add?q=Shadow+Wind", nil, "", []*http.Cookie{sid}, map[string]string{"X-HB-Live": "1"})
 			if liveTitle.Code != http.StatusOK {
 				t.Fatalf("live title search status = %d", liveTitle.Code)
 			}
 			liveTitleBody := liveTitle.Body.String()
-			for _, want := range []string{"The Shadow of the Wind", "Carlos Ruiz Zafón", "/works/OL501W", "/books/OL601M", "9780143034902"} {
+			for _, want := range []string{"The Shadow of the Wind", "Carlos Ruiz Zafón", "prefill_l2=%2Fworks%2FOL501W", "prefill_ed=%2Fbooks%2FOL601M", "prefill_isbn=9780143034902"} {
 				if !strings.Contains(liveTitleBody, want) {
 					t.Fatalf("live title search missing %q:\n%s", want, liveTitleBody)
 				}
+			}
+			if strings.Contains(liveTitleBody, `action="/add"`) {
+				t.Fatalf("L2 hit unexpectedly rendered direct POST /add auto-materialize form:\n%s", liveTitleBody)
 			}
 
 			// 2. Normal submit title search (no remote=1).
@@ -215,22 +216,65 @@ func TestAddL2Search(t *testing.T) {
 				t.Fatalf("submit ISBN search missing L2 title:\n%s", submitISBN.Body.String())
 			}
 
-			// 5. Adding the L2 hit via POST /add materializes into L1 and adds to shelf with zero network calls.
-			formVals := extractAddFormValues(t, liveTitleBody)
-			if formVals.Get("work_key") != "/works/OL501W" || formVals.Get("edition_key") != "/books/OL601M" {
-				t.Fatalf("unexpected add form hidden fields: %v", formVals)
+			// 5. Following the Zero-JS prefill_l2 link populates the editable manual form without mutating global L1.
+			prefillURL := extractPrefillHref(t, liveTitleBody)
+			prefillRec := env.get(prefillURL, sid)
+			if prefillRec.Code != http.StatusOK {
+				t.Fatalf("GET %s status = %d, want 200", prefillURL, prefillRec.Code)
 			}
-			addRec := env.postForm("/add", formVals, sid)
+			prefillBody := prefillRec.Body.String()
+			for _, want := range []string{
+				`name="l2_work_key" value="/works/OL501W"`,
+				`value="The Shadow of the Wind"`,
+				`value="Carlos Ruiz Zafón"`,
+				`value="9780143034902"`,
+				`value="487"`,
+				`value="2001"`,
+			} {
+				if !strings.Contains(prefillBody, want) {
+					t.Fatalf("prefill form missing %q:\n%s", want, prefillBody)
+				}
+			}
+			if _, ok := env.st.FindWorkByKey("/works/OL501W"); ok {
+				t.Fatal("prefill GET unexpectedly mutated global L1")
+			}
+
+			// 6. Submitting the pre-filled manual form creates a user-local work + SubmissionNewWork with zero L1 mutation.
+			manualCSRF := extractCSRFForAction(t, prefillBody, "/add/manual")
+			addRec := env.postForm("/add/manual", url.Values{
+				"csrf":        {manualCSRF},
+				"title":       {"The Shadow of the Wind"},
+				"authors":     {"Carlos Ruiz Zafón"},
+				"isbn":        {"9780143034902"},
+				"year":        {"2001"},
+				"pages":       {"487"},
+				"format":      {"print"},
+				"status":      {"tbr"},
+				"l2_work_key": {"/works/OL501W"},
+			}, sid)
 			if addRec.Code != http.StatusSeeOther {
-				t.Fatalf("POST /add status = %d, want 303", addRec.Code)
+				t.Fatalf("POST /add/manual status = %d, want 303", addRec.Code)
 			}
 			loc := addRec.Header().Get("Location")
 			if !strings.HasPrefix(loc, "/book/") {
-				t.Fatalf("POST /add redirect = %q, want /book/<id>", loc)
+				t.Fatalf("POST /add/manual redirect = %q, want /book/<id>", loc)
 			}
-			work, ok := env.st.FindWorkByKey("/works/OL501W")
-			if !ok {
-				t.Fatal("expected /works/OL501W to be materialized into L1 after POST /add")
+			wid64, err := strconv.ParseUint(strings.TrimPrefix(loc, "/book/"), 10, 32)
+			if err != nil || wid64 == 0 {
+				t.Fatalf("invalid work ID in redirect %q", loc)
+			}
+			workID := uint32(wid64)
+
+			// Global L1 must remain completely untouched.
+			if _, ok := env.st.FindWorkByKey("/works/OL501W"); ok {
+				t.Fatal("expected /works/OL501W to remain absent from global L1")
+			}
+			if _, ok := env.st.GetWork(workID); ok {
+				t.Fatalf("user-local work %d leaked into global L1 GetWork", workID)
+			}
+			work, ok := env.st.GetWorkForUser(workID, userID)
+			if !ok || work.OwnerUserID != userID {
+				t.Fatalf("GetWorkForUser(%d, %d) = (%+v, %v), want OwnerUserID=%d", workID, userID, work, ok, userID)
 			}
 			var inShelf bool
 			var shelfStatus model.Status
@@ -245,6 +289,24 @@ func TestAddL2Search(t *testing.T) {
 			}
 			if !inShelf || shelfStatus != model.StatusTBR {
 				t.Fatalf("book shelf state = (inShelf=%v, status=%v), want (true, tbr)", inShelf, shelfStatus)
+			}
+
+			// 7. Even a direct POST /add for an L2 work_key creates a user-local work + SubmissionNewWork without mutating global L1.
+			sess, _, err := env.svc.AuthenticateSession(sid.Value)
+			if err != nil {
+				t.Fatalf("AuthenticateSession: %v", err)
+			}
+			directAddCSRF := service.SignCSRF(sess.CSRFSecret, "add")
+			directRec := env.postForm("/add", url.Values{
+				"csrf":     {directAddCSRF},
+				"work_key": {"/works/OL502W"},
+				"status":   {"tbr"},
+			}, sid)
+			if directRec.Code != http.StatusSeeOther || !strings.HasPrefix(directRec.Header().Get("Location"), "/book/") {
+				t.Fatalf("direct POST /add for L2 work_key = %d loc=%q, want 303 /book/<id>", directRec.Code, directRec.Header().Get("Location"))
+			}
+			if _, ok := env.st.FindWorkByKey("/works/OL502W"); ok {
+				t.Fatal("direct POST /add mutated global L1 for /works/OL502W")
 			}
 
 			if got := httpCalls.Load(); got != 0 {

@@ -15,8 +15,11 @@
   {{template "add_results" .}}
 </section>
 
-<section class="card stack">
+<section id="manual-add" class="card stack">
   <h2>Add manually</h2>
+  {{if .Manual.L2WorkKey}}
+    <p class="small muted">Pre-filled from Open Library archive ({{.Manual.L2WorkKey}}). Review or edit the details below before saving to your private library.</p>
+  {{end}}
   {{if .DupWarning}}
     <div class="flash flash-err stack" role="alert">
       {{if .DupWarning.ISBNConflict}}
@@ -32,6 +35,7 @@
   {{end}}
   <form method="post" action="/add/manual" class="stack">
     <input type="hidden" name="csrf" value="{{index .CSRF "add_manual"}}">
+    {{if .Manual.L2WorkKey}}<input type="hidden" name="l2_work_key" value="{{.Manual.L2WorkKey}}">{{end}}
     {{if and .DupWarning (not .DupWarning.ISBNConflict)}}<input type="hidden" name="allow_duplicate" value="1">{{end}}
     <div class="grid-2">
       <div class="field">
@@ -113,13 +117,15 @@
             <div>
               <strong>{{if .WorkID}}<a href="/book/{{.WorkID}}">{{.Title}}</a>{{else}}{{.Title}}{{end}}</strong>
               <div class="small muted">
-                {{if .AuthorsText}}{{.AuthorsText}}{{end}}{{if .YearText}} &middot; {{.YearText}}{{end}}{{if .IsRemote}} &middot; Open Library{{end}}
+                {{if .AuthorsText}}{{.AuthorsText}}{{end}}{{if .YearText}} &middot; {{.YearText}}{{end}}{{if .IsL2}} &middot; Open Library archive{{else if .IsRemote}} &middot; Open Library{{end}}
               </div>
               {{if .InLibrary}}<span class="badge badge-{{.StatusKey}}">In library &mdash; {{.StatusLabel}}</span>{{end}}
             </div>
             <div>
               {{if .InLibrary}}
                 <a class="btn btn-sm" href="/book/{{.WorkID}}">View</a>
+              {{else if .IsL2}}
+                <a class="btn btn-primary btn-sm" href="{{.PrefillURL}}">Use &amp; edit</a>
               {{else}}
                 <form method="post" action="/add">
                   <input type="hidden" name="csrf" value="{{$.AddCSRF}}">

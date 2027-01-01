@@ -3,7 +3,6 @@ package web
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"crypto/subtle"
 	"encoding/base32"
 	"encoding/hex"
@@ -225,6 +224,10 @@ func formatLabel(f model.Format) string {
 	default:
 		return "Unknown"
 	}
+}
+
+func formatKey(f model.Format) string {
+	return service.FormatKey(f)
 }
 
 func statusLabel(s model.Status) string {
@@ -988,48 +991,113 @@ func (s *Server) serveCoverJPEGNoStore(w http.ResponseWriter, r *http.Request, d
 	return true
 }
 
+func (s *Server) serveCoverJPEGPrivateNoStore(w http.ResponseWriter, r *http.Request, digest string) bool {
+	f, _, found := s.cat.OpenCoverFile(digest)
+	if !found {
+		return false
+	}
+	defer func() { _ = f.Close() }()
+	w.Header().Set("Content-Type", "image/jpeg")
+	w.Header().Set("Cache-Control", "private, no-store")
+	http.ServeContent(w, r, digest+".jpg", time.Time{}, f)
+	return true
+}
+
 func (s *Server) handleEditionCover(w http.ResponseWriter, r *http.Request) {
 	editionID, ok := parseUint32Path(r, "id")
 	if !ok {
+		w.Header().Set("Cache-Control", "private, no-store")
 		s.renderError(w, r, http.StatusNotFound, "Cover not found.")
 		return
 	}
-	s.serveEditionCover(w, r, editionID, r.URL.Query().Get("local") == "1")
+	var viewerID uint32
+	if _, u, authed := s.currentSession(r); authed {
+		viewerID = u.ID
+	}
+	s.serveEditionCoverForUser(w, r, editionID, viewerID, r.URL.Query().Get("local") == "1")
 }
 
 func (s *Server) handleWorkCover(w http.ResponseWriter, r *http.Request) {
-	if _, _, ok := s.currentSession(r); !ok {
+	_, user, ok := s.currentSession(r)
+	if !ok {
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusNotFound)
 		return
 	}
 	workID, ok := parseUint32Path(r, "id")
 	if !ok {
+		w.Header().Set("Cache-Control", "private, no-store")
 		s.renderError(w, r, http.StatusNotFound, "Cover not found.")
 		return
 	}
-	work, workOK := s.st.GetWork(workID)
+	work, workOK := s.st.GetWorkForUser(workID, user.ID)
 	if !workOK {
+		w.Header().Set("Cache-Control", "private, no-store")
 		s.renderError(w, r, http.StatusNotFound, "Cover not found.")
 		return
 	}
-	if ed, hasEd := s.bestWorkCoverEdition(workID); hasEd {
-		s.serveEditionCover(w, r, ed.ID, r.URL.Query().Get("local") == "1")
+	if ed, hasEd := s.bestWorkCoverEditionForUser(workID, user.ID); hasEd {
+		s.serveEditionCoverForUser(w, r, ed.ID, user.ID, r.URL.Query().Get("local") == "1")
 		return
 	}
 	svg := catalog.RenderFallbackSVG(work.Title, work.Authors, work.ID, model.FormatUnknown)
 	w.Header().Set("Content-Type", "image/svg+xml; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
+	if work.OwnerUserID != 0 {
+		w.Header().Set("Cache-Control", "private, no-store")
+	} else {
+		w.Header().Set("Cache-Control", "no-store")
+	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(svg)
 }
 
-func (s *Server) fallbackCoverTitle(work model.Work, ed model.Edition) string {
+func (s *Server) fallbackCoverTitleForUser(work model.Work, ed model.Edition, viewerID uint32) string {
 	title := service.DisplayTitle(work.Title, ed)
 	if title == work.Title || title == service.StripEditionNoise(work.Title) {
-		return service.DisplayTitleForWork(work.Title, ed, s.st.ListEditions(work.ID))
+		return service.DisplayTitleForWork(work.Title, ed, s.st.ListEditionsForUser(work.ID, viewerID))
 	}
 	return title
+}
+
+func (s *Server) fallbackCoverTitle(work model.Work, ed model.Edition) string {
+	return s.fallbackCoverTitleForUser(work, ed, 0)
+}
+
+func (s *Server) servePrivateEditionCover(w http.ResponseWriter, r *http.Request, ed model.Edition, viewerID uint32) {
+	if ed.CoverSHA256 != [32]byte{} && s.cat.HasCover(ed.CoverSHA256) {
+		if s.serveCoverJPEGPrivateNoStore(w, r, hex.EncodeToString(ed.CoverSHA256[:])) {
+			return
+		}
+	}
+	if ed.Flags&model.EditionFlagReference == 0 && ed.WorkID != 0 {
+		if refEd, hasRef := s.referenceEditionForUser(ed.WorkID, viewerID); hasRef && refEd.ID != ed.ID {
+			if refEd.CoverSHA256 != [32]byte{} && s.cat.HasCover(refEd.CoverSHA256) {
+				if s.serveCoverJPEGPrivateNoStore(w, r, hex.EncodeToString(refEd.CoverSHA256[:])) {
+					return
+				}
+			}
+		}
+	}
+	work, _ := s.st.GetWorkForUser(ed.WorkID, viewerID)
+	svg := catalog.RenderFallbackSVG(s.fallbackCoverTitleForUser(work, ed, viewerID), work.Authors, work.ID, ed.Format)
+	w.Header().Set("Content-Type", "image/svg+xml; charset=utf-8")
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(svg)
+}
+
+func (s *Server) serveEditionCoverForUser(w http.ResponseWriter, r *http.Request, editionID, viewerID uint32, localOnly bool) {
+	ed, edOK := s.st.GetEditionForUser(editionID, viewerID)
+	if !edOK {
+		w.Header().Set("Cache-Control", "private, no-store")
+		s.renderError(w, r, http.StatusNotFound, "Cover not found.")
+		return
+	}
+	if ed.OwnerUserID != 0 {
+		s.servePrivateEditionCover(w, r, ed, viewerID)
+		return
+	}
+	s.serveEditionCover(w, r, editionID, localOnly)
 }
 
 func (s *Server) serveEditionCover(w http.ResponseWriter, r *http.Request, editionID uint32, localOnly bool) {
@@ -1984,7 +2052,7 @@ func (s *Server) handleShelf(w http.ResponseWriter, r *http.Request) {
 			edAudio := vis.Edition.AudioSeconds
 			if snap.editionID != 0 && snap.editionID != vis.UserBook.EditionID {
 				edPages, edAudio = 0, 0
-				if ed, ok := s.st.GetEdition(snap.editionID); ok {
+				if ed, ok := s.st.GetEditionForUser(snap.editionID, user.ID); ok {
 					edPages = ed.PageCount
 					edAudio = ed.AudioSeconds
 				}
@@ -2625,38 +2693,43 @@ func (s *Server) workCoverURL(workID uint32, localOnly bool) string {
 	return u
 }
 
+func (s *Server) referenceEditionForUser(workID, viewerID uint32) (model.Edition, bool) {
+	var refEd model.Edition
+	var hasRef bool
+	s.st.ViewCatalog(func(cv store.CatalogView) {
+		if refID := cv.ReferenceEditionIDForUser(workID, viewerID); refID != 0 {
+			refEd, hasRef = cv.GetEditionForUser(refID, viewerID)
+		}
+	})
+	return refEd, hasRef
+}
+
 // defaultWorkEdition returns a deterministic default edition for work-level
 // form submissions: the work's ReferenceEdition if present, otherwise the
 // lowest-ID global edition, never depending on cover cache presence on disk.
 func (s *Server) defaultWorkEdition(workID uint32) (model.Edition, bool) {
-	var refEd model.Edition
-	var hasRef bool
-	s.st.ViewCatalog(func(cv store.CatalogView) {
-		if refID := cv.ReferenceEditionID(workID); refID != 0 {
-			refEd, hasRef = cv.GetEdition(refID)
-		}
-	})
-	if hasRef {
+	return s.defaultWorkEditionForUser(workID, 0)
+}
+
+func (s *Server) defaultWorkEditionForUser(workID, viewerID uint32) (model.Edition, bool) {
+	if refEd, hasRef := s.referenceEditionForUser(workID, viewerID); hasRef {
 		return refEd, true
 	}
-	if eds := s.st.ListEditions(workID); len(eds) > 0 {
+	if eds := s.st.ListEditionsForUser(workID, viewerID); len(eds) > 0 {
 		return eds[0], true
 	}
 	return model.Edition{}, false
 }
 
 func (s *Server) bestWorkCoverEdition(workID uint32) (model.Edition, bool) {
-	var refEd model.Edition
-	var hasRef bool
-	s.st.ViewCatalog(func(cv store.CatalogView) {
-		if refID := cv.ReferenceEditionID(workID); refID != 0 {
-			refEd, hasRef = cv.GetEdition(refID)
-		}
-	})
-	if hasRef {
+	return s.bestWorkCoverEditionForUser(workID, 0)
+}
+
+func (s *Server) bestWorkCoverEditionForUser(workID, viewerID uint32) (model.Edition, bool) {
+	if refEd, hasRef := s.referenceEditionForUser(workID, viewerID); hasRef {
 		return refEd, true
 	}
-	eds := s.st.ListEditions(workID)
+	eds := s.st.ListEditionsForUser(workID, viewerID)
 	if len(eds) == 0 {
 		return model.Edition{}, false
 	}
@@ -2696,10 +2769,14 @@ func (s *Server) coverURLWithWorkFallback(workID, editionID uint32, sha [32]byte
 }
 
 func (s *Server) coverURLForWorkOrEdition(workID, editionID uint32, sha [32]byte) string {
+	return s.coverURLForWorkOrEditionForUser(workID, editionID, sha, 0)
+}
+
+func (s *Server) coverURLForWorkOrEditionForUser(workID, editionID uint32, sha [32]byte, viewerID uint32) string {
 	if editionID != 0 {
 		return s.coverURL(model.Edition{ID: editionID, CoverSHA256: sha})
 	}
-	if ed, ok := s.bestWorkCoverEdition(workID); ok {
+	if ed, ok := s.bestWorkCoverEditionForUser(workID, viewerID); ok {
 		return s.coverURL(ed)
 	}
 	return s.workCoverURL(workID, false)
@@ -2777,7 +2854,7 @@ func (s *Server) handleBookGet(w http.ResponseWriter, r *http.Request) {
 		s.renderError(w, r, http.StatusInternalServerError, "Unable to load book.")
 		return
 	}
-	if s.cat != nil {
+	if s.cat != nil && detail.Work.OwnerUserID == 0 {
 		detail.WorkMeta = s.cat.OverlayWorkMeta(detail.Work, detail.WorkMeta)
 		if (detail.WorkMeta.Description == "" || len(detail.Work.Authors) == 0) && isOLWorkKey(detail.Work.Key) {
 			s.cat.ScheduleEnsureWorkMeta(detail.Work.ID)
@@ -2789,7 +2866,7 @@ func (s *Server) handleBookGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	isOLWork := primaryOLWorkKeyForWork(detail.Work) != ""
+	isOLWork := detail.Work.OwnerUserID == 0 && primaryOLWorkKeyForWork(detail.Work) != ""
 	showRemoteEditions := isOLWork && detail.HasUserBook && r.URL.Query().Get("editions") == "1"
 	var remoteEditions []catalog.RemoteEdition
 	var remoteEditionsErr string
@@ -2853,7 +2930,7 @@ func (s *Server) handleBookGet(w http.ResponseWriter, r *http.Request) {
 			WorkID:      sw.Work.ID,
 			Title:       sw.Work.Title,
 			AuthorsText: strings.Join(sw.Work.Authors, ", "),
-			CoverURL:    s.coverURLForWorkOrEdition(sw.Work.ID, 0, [32]byte{}),
+			CoverURL:    s.coverURLForWorkOrEditionForUser(sw.Work.ID, 0, [32]byte{}, user.ID),
 			Score:       sw.Score,
 		})
 	}
@@ -2871,6 +2948,8 @@ func (s *Server) handleBookGet(w http.ResponseWriter, r *http.Request) {
 		csrfTranslator   string
 		csrfShelves      string
 		csrfEdition      string
+		csrfEditionNew   string
+		csrfFormat       string
 		csrfCoverRefetch string
 		csrfFavorite     string
 		csrfRemove       string
@@ -2892,8 +2971,10 @@ func (s *Server) handleBookGet(w http.ResponseWriter, r *http.Request) {
 		csrfOverrides = service.SignCSRF(sess.CSRFSecret, prefix+"overrides")
 		csrfTranslator = service.SignCSRF(sess.CSRFSecret, prefix+"translator")
 		csrfShelves = service.SignCSRF(sess.CSRFSecret, prefix+"shelves")
-		refetchTarget := s.bookCoverRefetchTarget(workID, detail)
-		if !s.remoteCoversDisabled() && !isCoverLockedEdition(detail.Work, refetchTarget) {
+		csrfEditionNew = service.SignCSRF(sess.CSRFSecret, prefix+"edition:new")
+		csrfFormat = service.SignCSRF(sess.CSRFSecret, prefix+"format")
+		refetchTarget := s.bookCoverRefetchTarget(workID, user.ID, detail)
+		if !s.remoteCoversDisabled() && detail.Work.OwnerUserID == 0 && refetchTarget.OwnerUserID == 0 && !isCoverLockedEdition(detail.Work, refetchTarget) {
 			csrfCoverRefetch = service.SignCSRF(sess.CSRFSecret, prefix+"cover:refetch")
 		}
 		csrfFavorite = service.SignCSRF(sess.CSRFSecret, prefix+"favorite")
@@ -2937,7 +3018,7 @@ func (s *Server) handleBookGet(w http.ResponseWriter, r *http.Request) {
 			WorkID:       ov.WorkID,
 			Title:        ov.Title,
 			AuthorsText:  strings.Join(ov.Authors, ", "),
-			CoverURL:     s.coverURLForWorkOrEdition(ov.WorkID, ov.EditionID, ov.CoverSHA256),
+			CoverURL:     s.coverURLForWorkOrEditionForUser(ov.WorkID, ov.EditionID, ov.CoverSHA256, user.ID),
 			OverlapStart: ov.OverlapStart,
 			OverlapEnd:   ov.OverlapEnd,
 			Ongoing:      ov.Ongoing,
@@ -2951,11 +3032,13 @@ func (s *Server) handleBookGet(w http.ResponseWriter, r *http.Request) {
 		CurrentEdition      model.Edition
 		CoverURL            string
 		StatusKey           string
+		FormatOverrideKey   string
 		HasActiveRead       bool
 		HasReadThroughs     bool
 		IsRemoved           bool
 		AllShelves          []model.UserShelf
 		Statuses            []optionItem
+		Formats             []optionItem
 		ProfileBadges       []profileBadgeView
 		ProfileAxisControls [4]profileAxisControl
 		Tones               []optionItem
@@ -2980,6 +3063,8 @@ func (s *Server) handleBookGet(w http.ResponseWriter, r *http.Request) {
 		CSRFTranslator      string
 		CSRFShelves         string
 		CSRFEdition         string
+		CSRFEditionNew      string
+		CSRFFormat          string
 		CSRFCoverRefetch    string
 		CSRFFavorite        string
 		CSRFRemove          string
@@ -2991,13 +3076,15 @@ func (s *Server) handleBookGet(w http.ResponseWriter, r *http.Request) {
 		Detail:              detail,
 		DisplayTitle:        bookDisplayTitle,
 		CurrentEdition:      currentEd,
-		CoverURL:            s.coverURLForWorkOrEdition(detail.Work.ID, currentEd.ID, currentEd.CoverSHA256),
+		CoverURL:            s.coverURLForWorkOrEditionForUser(detail.Work.ID, currentEd.ID, currentEd.CoverSHA256, user.ID),
 		StatusKey:           statusKey(detail.UserBook.Status),
+		FormatOverrideKey:   formatKey(detail.FormatOverride),
 		HasActiveRead:       hasActiveRead,
 		HasReadThroughs:     len(detail.ReadThroughs) > 0,
 		IsRemoved:           isRemoved,
 		AllShelves:          allShelves,
 		Statuses:            allStatusOptions,
+		Formats:             allFormatOptions,
 		ProfileBadges:       profileBadges(detail.EffectiveProfile, detail.UserBook.ProfileOverrideMask),
 		ProfileAxisControls: buildProfileAxisControls(detail.UserBook),
 		Tones:               allToneOptions,
@@ -3028,6 +3115,8 @@ func (s *Server) handleBookGet(w http.ResponseWriter, r *http.Request) {
 		CSRFTranslator:   csrfTranslator,
 		CSRFShelves:      csrfShelves,
 		CSRFEdition:      csrfEdition,
+		CSRFEditionNew:   csrfEditionNew,
+		CSRFFormat:       csrfFormat,
 		CSRFCoverRefetch: csrfCoverRefetch,
 		CSRFFavorite:     csrfFavorite,
 		CSRFRemove:       csrfRemove,
@@ -3748,18 +3837,53 @@ func (s *Server) handleBookEdition(w http.ResponseWriter, r *http.Request) {
 
 	if editionKey := strings.TrimSpace(r.FormValue("edition_key")); editionKey != "" {
 		olWorkKey := primaryOLWorkKeyForWork(detail.Work)
-		if !isOLEditionKey(editionKey) || olWorkKey == "" {
+		if detail.Work.OwnerUserID != 0 || !isOLEditionKey(editionKey) || olWorkKey == "" {
 			s.setFlash(w, "err", "Invalid Open Library edition key.")
 			http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
 			return
 		}
-		_, ed, err := s.cat.MaterializeOpenLibrary(r.Context(), olWorkKey, editionKey, "")
-		if err != nil || ed.ID == 0 || ed.WorkID != workID {
+		// Reuse any existing edition visible to this user that already matches editionKey.
+		for _, existing := range s.st.ListEditionsForUser(workID, user.ID) {
+			if existing.OpenLibraryKey == editionKey {
+				if _, err := s.svc.ChangeEdition(user.ID, workID, existing.ID); err != nil {
+					s.setFlash(w, "err", "Could not switch edition.")
+					http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+					return
+				}
+				s.setFlash(w, "msg", "Switched to selected edition.")
+				http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+				return
+			}
+		}
+		// Strictly read-only Open Library lookup -> user-local EditionDelta (never mutates global L1).
+		lw, led, _, err := s.cat.LookupRemoteBookReadOnly(r.Context(), olWorkKey, editionKey, "")
+		if err != nil {
 			s.setFlash(w, "err", "Could not switch to that Open Library edition.")
 			http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
 			return
 		}
-		if _, err := s.svc.ChangeEdition(user.ID, workID, ed.ID); err != nil {
+		if lw.Key != "" {
+			if resolvedID, found := s.svc.ResolveWorkByKey(lw.Key); !found || resolvedID != workID {
+				s.setFlash(w, "err", "Could not switch to that Open Library edition.")
+				http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+				return
+			}
+		}
+		if _, err := s.svc.CreateUserEdition(user.ID, workID, service.CreateUserEditionInput{
+			Title:          led.Title,
+			Format:         led.Format,
+			ISBN13:         led.ISBN13,
+			ISBN10:         led.ISBN10,
+			ASIN:           led.ASIN,
+			OpenLibraryKey: firstNonEmpty(led.OpenLibraryKey, editionKey),
+			PageCount:      led.PageCount,
+			AudioSeconds:   led.AudioSeconds,
+			Publisher:      led.Publisher,
+			PublishYear:    led.PublishYear,
+			Abridged:       led.Abridged,
+			Language:       led.Language,
+			Contributors:   led.Contributors,
+		}); err != nil {
 			s.setFlash(w, "err", "Could not switch edition.")
 			http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
 			return
@@ -3791,6 +3915,247 @@ func (s *Server) handleBookEdition(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
 }
 
+func (s *Server) handleBookFormat(w http.ResponseWriter, r *http.Request) {
+	sess, user, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	workID, ok := parseUint32Path(r, "id")
+	if !ok {
+		s.renderError(w, r, http.StatusNotFound, "Book not found.")
+		return
+	}
+	if !s.requireCSRF(w, r, sess, fmt.Sprintf("book:%d:format", workID)) {
+		return
+	}
+	detail, err := s.svc.GetBookDetail(user.ID, workID)
+	if err != nil || !detail.HasUserBook {
+		s.renderError(w, r, http.StatusNotFound, "Book not found.")
+		return
+	}
+	rawFormat := strings.TrimSpace(r.FormValue("format"))
+	var format model.Format
+	if rawFormat == "" || strings.EqualFold(rawFormat, "unknown") || strings.EqualFold(rawFormat, "default") {
+		format = model.FormatUnknown
+	} else {
+		parsed, valid := parseFormat(rawFormat)
+		if !valid {
+			s.setFlash(w, "err", "Invalid format.")
+			http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+			return
+		}
+		format = parsed
+	}
+	if err := s.svc.SetUserBookFormatOverride(user.ID, workID, format); err != nil {
+		if errors.Is(err, service.ErrNotFound) {
+			s.renderError(w, r, http.StatusNotFound, "Book not found.")
+			return
+		}
+		s.setFlash(w, "err", "Could not update format.")
+		http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+		return
+	}
+	if format == model.FormatUnknown {
+		s.setFlash(w, "msg", "Format reset to edition default.")
+	} else {
+		s.setFlash(w, "msg", "Format updated to "+formatLabel(format)+".")
+	}
+	http.Redirect(w, r, fmt.Sprintf("/book/%d", workID), http.StatusSeeOther)
+}
+
+const maxFormAudioMinutes uint64 = 100000
+
+func parseOptionalFormatInput(raw string) (model.Format, string) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return model.FormatUnknown, ""
+	}
+	parsed, valid := parseFormat(raw)
+	if !valid {
+		return model.FormatUnknown, "Invalid format."
+	}
+	return parsed, ""
+}
+
+func parseOptionalISBNInput(raw string) (isbn13, isbn10, errMsg string) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", "", ""
+	}
+	cleaned := model.ValidISBN(raw)
+	if cleaned == "" {
+		return "", "", "Invalid ISBN-10 or ISBN-13."
+	}
+	if len(cleaned) == 13 {
+		return cleaned, "", ""
+	}
+	isbn13, _ = model.ISBN10To13(cleaned)
+	return isbn13, cleaned, ""
+}
+
+func parseOptionalYearInput(raw string, allowZero bool) (int16, string) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, ""
+	}
+	y, err := strconv.Atoi(raw)
+	if err != nil || y < -32768 || y > 9999 || (!allowZero && y == 0) {
+		return 0, "Invalid publication year."
+	}
+	return int16(y), ""
+}
+
+func parseOptionalPagesInput(raw string) (uint32, string) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, ""
+	}
+	p, err := strconv.ParseUint(raw, 10, 32)
+	if err != nil {
+		return 0, "Invalid page count."
+	}
+	return uint32(p), ""
+}
+
+func parseOptionalAudioDurationInput(rawHours, rawMins string) (uint32, string) {
+	rawHours = strings.TrimSpace(rawHours)
+	rawMins = strings.TrimSpace(rawMins)
+	var totalSecs uint64
+	if rawHours != "" {
+		if len(rawHours) > maxAudioHoursParamLen {
+			return 0, "Invalid audio duration."
+		}
+		h, err := strconv.ParseFloat(rawHours, 64)
+		if err != nil || math.IsNaN(h) || math.IsInf(h, 0) || h < 0 || h > float64(maxFormAudioMinutes)/60.0 {
+			return 0, "Invalid audio duration."
+		}
+		totalSecs += uint64(math.Round(h * 3600))
+	}
+	if rawMins != "" {
+		m, err := strconv.ParseUint(rawMins, 10, 64)
+		if err != nil || m > maxFormAudioMinutes {
+			return 0, "Invalid audio duration."
+		}
+		totalSecs += m * 60
+	}
+	if totalSecs > maxFormAudioMinutes*60 || totalSecs > math.MaxUint32 {
+		return 0, "Audio duration is too large."
+	}
+	return uint32(totalSecs), ""
+}
+
+// parseRoleContributors parses one or more names for a fixed contributor role
+// (e.g. Narrator or Translator), splitting only on semicolons or newlines so
+// names containing commas (such as "Smith, Jane") are preserved losslessly.
+func parseRoleContributors(raw, role string) []model.Contributor {
+	var out []model.Contributor
+	for _, part := range strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ';' || r == '\n' || r == '\r'
+	}) {
+		name := model.NormalizeWhitespace(part)
+		if name == "" {
+			continue
+		}
+		out = append(out, model.Contributor{Name: name, Role: role})
+	}
+	return out
+}
+
+func (s *Server) handleBookEditionNew(w http.ResponseWriter, r *http.Request) {
+	sess, user, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	workID, ok := parseUint32Path(r, "id")
+	if !ok {
+		s.renderError(w, r, http.StatusNotFound, "Book not found.")
+		return
+	}
+	if !s.requireCSRF(w, r, sess, fmt.Sprintf("book:%d:edition:new", workID)) {
+		return
+	}
+	detail, err := s.svc.GetBookDetail(user.ID, workID)
+	if err != nil || !detail.HasUserBook {
+		s.renderError(w, r, http.StatusNotFound, "Book not found.")
+		return
+	}
+	redirectURL := fmt.Sprintf("/book/%d", workID)
+
+	format, errMsg := parseOptionalFormatInput(r.FormValue("format"))
+	if errMsg != "" {
+		s.setFlash(w, "err", "Invalid edition format.")
+		http.Redirect(w, r, redirectURL, http.StatusSeeOther)
+		return
+	}
+	isbn13, isbn10, errMsg := parseOptionalISBNInput(r.FormValue("isbn"))
+	if errMsg != "" {
+		s.setFlash(w, "err", errMsg)
+		http.Redirect(w, r, redirectURL, http.StatusSeeOther)
+		return
+	}
+	pages, errMsg := parseOptionalPagesInput(r.FormValue("pages"))
+	if errMsg != "" {
+		s.setFlash(w, "err", errMsg)
+		http.Redirect(w, r, redirectURL, http.StatusSeeOther)
+		return
+	}
+	audioSecs, errMsg := parseOptionalAudioDurationInput(r.FormValue("audio_hours"), r.FormValue("audio_minutes"))
+	if errMsg != "" {
+		s.setFlash(w, "err", errMsg)
+		http.Redirect(w, r, redirectURL, http.StatusSeeOther)
+		return
+	}
+	pubYear, errMsg := parseOptionalYearInput(r.FormValue("publish_year"), true)
+	if errMsg != "" {
+		s.setFlash(w, "err", errMsg)
+		http.Redirect(w, r, redirectURL, http.StatusSeeOther)
+		return
+	}
+	var abridged model.AbridgedState
+	switch strings.ToLower(strings.TrimSpace(r.FormValue("abridged"))) {
+	case "", "unknown":
+		abridged = model.AbridgedUnknown
+	case "unabridged":
+		abridged = model.AbridgedUnabridged
+	case "abridged":
+		abridged = model.AbridgedYes
+	default:
+		s.setFlash(w, "err", "Invalid abridged value.")
+		http.Redirect(w, r, redirectURL, http.StatusSeeOther)
+		return
+	}
+
+	var contributors []model.Contributor
+	contributors = append(contributors, parseRoleContributors(r.FormValue("narrator"), "Narrator")...)
+	contributors = append(contributors, parseRoleContributors(r.FormValue("translator"), "Translator")...)
+
+	_, err = s.svc.CreateUserEdition(user.ID, workID, service.CreateUserEditionInput{
+		Title:        strings.TrimSpace(r.FormValue("title")),
+		Format:       format,
+		ISBN13:       isbn13,
+		ISBN10:       isbn10,
+		ASIN:         strings.TrimSpace(r.FormValue("asin")),
+		PageCount:    pages,
+		AudioSeconds: audioSecs,
+		Publisher:    strings.TrimSpace(r.FormValue("publisher")),
+		PublishYear:  pubYear,
+		Abridged:     abridged,
+		Language:     strings.TrimSpace(r.FormValue("language")),
+		Contributors: contributors,
+	})
+	if err != nil {
+		if errors.Is(err, service.ErrNotFound) {
+			s.renderError(w, r, http.StatusNotFound, "Book not found.")
+			return
+		}
+		s.setFlash(w, "err", "Could not save your edition.")
+		http.Redirect(w, r, redirectURL, http.StatusSeeOther)
+		return
+	}
+	s.setFlash(w, "msg", "Your edition was added.")
+	http.Redirect(w, r, redirectURL, http.StatusSeeOther)
+}
+
 func (s *Server) remoteCatalogDisabled() bool {
 	return s.cat == nil || s.cat.DisableRemote()
 }
@@ -3809,16 +4174,16 @@ func (s *Server) previewCoverAvailable(coverID uint32) bool {
 	return s.cat != nil && s.cat.HasCachedPreview(coverID)
 }
 
-func (s *Server) bookCoverRefetchTarget(workID uint32, detail service.BookDetail) model.Edition {
+func (s *Server) bookCoverRefetchTarget(workID, userID uint32, detail service.BookDetail) model.Edition {
 	if detail.UserBook.EditionID != 0 {
 		if detail.CurrentEdition.ID == detail.UserBook.EditionID && detail.CurrentEdition.WorkID == workID {
 			return detail.CurrentEdition
 		}
-		if ed, found := s.st.GetEdition(detail.UserBook.EditionID); found && ed.WorkID == workID {
+		if ed, found := s.st.GetEditionForUser(detail.UserBook.EditionID, userID); found && ed.WorkID == workID {
 			return ed
 		}
 	}
-	ed, _ := s.bestWorkCoverEdition(workID)
+	ed, _ := s.bestWorkCoverEditionForUser(workID, userID)
 	return ed
 }
 
@@ -3885,7 +4250,12 @@ func (s *Server) handleBookCoverRefetch(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	redirectURL := fmt.Sprintf("/book/%d", workID)
-	targetEd := s.bookCoverRefetchTarget(workID, detail)
+	targetEd := s.bookCoverRefetchTarget(workID, user.ID, detail)
+	if detail.Work.OwnerUserID != 0 || targetEd.OwnerUserID != 0 {
+		s.setFlash(w, "err", "Cover refresh is only available for shared catalog editions.")
+		http.Redirect(w, r, redirectURL, http.StatusSeeOther)
+		return
+	}
 	if isCoverLockedEdition(detail.Work, targetEd) {
 		s.renderError(w, r, http.StatusForbidden, "This edition's cover is locked and cannot be refreshed.")
 		return
@@ -3955,6 +4325,8 @@ type addHitView struct {
 	StatusLabel string
 	CoverURL    string
 	IsRemote    bool
+	IsL2        bool
+	PrefillURL  string
 }
 
 type manualBookForm struct {
@@ -3971,6 +4343,7 @@ type manualBookForm struct {
 	Format         string
 	Status         string
 	Description    string
+	L2WorkKey      string
 }
 
 type duplicateWarningView struct {
@@ -4026,6 +4399,38 @@ func makeAddHitView(work model.Work, ed model.Edition, inLibrary bool, userStatu
 	}
 }
 
+func buildL2PrefillURL(workKey, editionKey, isbn, query string) string {
+	vals := url.Values{}
+	if workKey != "" {
+		vals.Set("prefill_l2", workKey)
+	}
+	if editionKey != "" {
+		vals.Set("prefill_ed", editionKey)
+	}
+	if isbn != "" {
+		vals.Set("prefill_isbn", isbn)
+	}
+	if query != "" {
+		vals.Set("q", query)
+	}
+	return "/add?" + vals.Encode() + "#manual-add"
+}
+
+func formatManualContributors(contribs []model.Contributor) string {
+	if len(contribs) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(contribs))
+	for _, c := range contribs {
+		if c.Role != "" {
+			parts = append(parts, c.Name+" ("+c.Role+")")
+		} else {
+			parts = append(parts, c.Name)
+		}
+	}
+	return strings.Join(parts, ", ")
+}
+
 func (s *Server) handleAddGet(w http.ResponseWriter, r *http.Request) {
 	sess, user, ok := s.requireSession(w, r)
 	if !ok {
@@ -4052,7 +4457,7 @@ func (s *Server) handleAddGet(w http.ResponseWriter, r *http.Request) {
 				}
 				searchErr = "Remote Open Library search had an error; showing available matches."
 			}
-			hits = s.toAddHitViews(res.Hits, isLive, false)
+			hits = s.toAddHitViews(res.Hits, isLive, false, query)
 		} else {
 			// L1-first local search; falls back to local L2 archive (zero network) on ISBN miss or <8 L1 hits.
 			if isbn := model.ValidISBN(query); isbn != "" {
@@ -4090,7 +4495,7 @@ func (s *Server) handleAddGet(w http.ResponseWriter, r *http.Request) {
 						}
 						searchErr = "Local archive search had an error; showing available matches."
 					}
-					hits = s.toAddHitViews(res.Hits, isLive, false)
+					hits = s.toAddHitViews(res.Hits, isLive, false, query)
 				}
 			} else {
 				works := s.st.SearchWorks(query, 24)
@@ -4106,7 +4511,7 @@ func (s *Server) handleAddGet(w http.ResponseWriter, r *http.Request) {
 						}
 						searchErr = "Local archive search had an error; showing available matches."
 					}
-					hits = s.toAddHitViews(res.Hits, isLive, false)
+					hits = s.toAddHitViews(res.Hits, isLive, false, query)
 				} else if len(works) > 0 {
 					// Read library membership without nesting catalogMu.RLock() inside slot.mu.RLock().
 					var inLibArr [24]bool
@@ -4179,6 +4584,41 @@ func (s *Server) handleAddGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var manualForm manualBookForm
+	if prefillL2 := model.NormalizeOLWorkKey(q.Get("prefill_l2")); prefillL2 != "" && s.cat.HasOLArchive() {
+		prefillEd := strings.TrimSpace(q.Get("prefill_ed"))
+		prefillISBN := strings.TrimSpace(q.Get("prefill_isbn"))
+		if lw, led, lmeta, found, err := s.cat.LookupL2Work(prefillL2, prefillEd, prefillISBN); err == nil && found {
+			var yearStr string
+			if lw.Year != 0 {
+				yearStr = strconv.Itoa(int(lw.Year))
+			}
+			var pagesStr string
+			pages := led.PageCount
+			if pages == 0 && led.Format != model.FormatAudiobook {
+				pages = lw.MedianPages
+			}
+			if pages > 0 {
+				pagesStr = strconv.FormatUint(uint64(pages), 10)
+			}
+			manualForm = manualBookForm{
+				Title:          lw.Title,
+				Subtitle:       lmeta.Subtitle,
+				Authors:        strings.Join(lw.Authors, ", "),
+				Contributors:   formatManualContributors(led.Contributors),
+				ISBN:           firstNonEmpty(led.ISBN13, led.ISBN10),
+				Year:           yearStr,
+				SeriesName:     lmeta.SeriesName,
+				SeriesPosition: lmeta.SeriesPosition,
+				Pages:          pagesStr,
+				Format:         formatKey(led.Format),
+				Status:         "tbr",
+				Description:    lmeta.Description,
+				L2WorkKey:      lw.Key,
+			}
+		}
+	}
+
 	data := addPageData{
 		pageBase:      s.baseData(w, r, "Add Books — HashBooks", "add", &user, &sess, "logout", "add_manual"),
 		AddCSRF:       addCSRF,
@@ -4188,23 +4628,28 @@ func (s *Server) handleAddGet(w http.ResponseWriter, r *http.Request) {
 		SearchErr:     searchErr,
 		Formats:       allFormatOptions,
 		Statuses:      allStatusOptions,
+		Manual:        manualForm,
 	}
 	s.render(w, "add.html", http.StatusOK, data)
 }
 
-func (s *Server) toAddHitViews(raw []catalog.SearchHit, localOnly, editionsResolved bool) []addHitView {
+func (s *Server) toAddHitViews(raw []catalog.SearchHit, localOnly, editionsResolved bool, query string) []addHitView {
 	out := make([]addHitView, 0, len(raw))
 	for _, h := range raw {
 		hasRemoteEd := h.Work.ID != 0 && h.Edition.ID == 0 &&
 			(h.Edition.OpenLibraryKey != "" || h.Edition.ISBN13 != "" || h.Edition.ISBN10 != "")
 		ed := h.Edition
 		var coverURL string
-		if h.Work.ID != 0 && !hasRemoteEd {
+		if h.Work.ID != 0 {
 			coverEd := ed
-			if ed.ID == 0 && !editionsResolved {
+			if !hasRemoteEd && ed.ID == 0 && !editionsResolved {
 				if defEd, ok := s.defaultWorkEdition(h.Work.ID); ok {
 					ed = defEd
 				}
+				if best, ok := s.bestWorkCoverEdition(h.Work.ID); ok {
+					coverEd = best
+				}
+			} else if hasRemoteEd {
 				if best, ok := s.bestWorkCoverEdition(h.Work.ID); ok {
 					coverEd = best
 				}
@@ -4217,6 +4662,10 @@ func (s *Server) toAddHitViews(raw []catalog.SearchHit, localOnly, editionsResol
 		}
 		v := makeAddHitView(h.Work, ed, h.InLibrary, h.UserStatus, hasRemoteEd)
 		v.CoverURL = coverURL
+		if h.Work.ID == 0 && h.FromArchive && v.WorkKey != "" {
+			v.IsL2 = true
+			v.PrefillURL = buildL2PrefillURL(v.WorkKey, v.EditionKey, v.ISBN, query)
+		}
 		out = append(out, v)
 	}
 	return out
@@ -4254,41 +4703,137 @@ func (s *Server) handleAddPost(w http.ResponseWriter, r *http.Request) {
 	editionKey := strings.TrimSpace(r.FormValue("edition_key"))
 	isbn := strings.TrimSpace(r.FormValue("isbn"))
 
-	if workID != 0 && editionID == 0 && (editionKey != "" || isbn != "") {
-		work, ed, err := s.cat.MaterializeOpenLibrary(r.Context(), workKey, editionKey, isbn)
-		if err != nil {
-			s.setFlash(w, "err", "Could not fetch edition details from Open Library.")
+	if workID != 0 && editionID == 0 && (workKey != "" || editionKey != "" || isbn != "") {
+		targetWork, ok := s.st.GetWorkForUser(workID, user.ID)
+		if !ok {
+			s.setFlash(w, "err", "Book not found.")
 			http.Redirect(w, r, "/add", http.StatusSeeOther)
 			return
 		}
-		if work.ID != workID {
-			s.setFlash(w, "err", "Open Library edition belongs to a different work.")
-			http.Redirect(w, r, "/add", http.StatusSeeOther)
-			return
+		// Validate any supplied work_key against targetWork BEFORE any lookup or write.
+		if workKey != "" {
+			normWK := model.NormalizeOLWorkKey(workKey)
+			if normWK == "" {
+				s.setFlash(w, "err", "Invalid Open Library work key.")
+				http.Redirect(w, r, "/add", http.StatusSeeOther)
+				return
+			}
+			if resolvedID, found := s.svc.ResolveWorkByKey(normWK); !found || resolvedID != targetWork.ID {
+				s.setFlash(w, "err", "Open Library edition belongs to a different work.")
+				http.Redirect(w, r, "/add", http.StatusSeeOther)
+				return
+			}
 		}
-		editionID = ed.ID
-	} else if workID == 0 && workKey != "" && editionKey == "" && isbn == "" {
-		if resolvedID, found := s.svc.ResolveWorkByKey(workKey); found {
-			workID = resolvedID
-		} else {
-			work, ed, err := s.cat.MaterializeOpenLibrary(r.Context(), workKey, editionKey, isbn)
+		if editionKey != "" || isbn != "" {
+			// Check if a matching edition already exists for this user on targetWork.
+			normEdKey := model.NormalizeOLEditionKey(editionKey)
+			cleanISBN := model.ValidISBN(isbn)
+			for _, existing := range s.st.ListEditionsForUser(targetWork.ID, user.ID) {
+				if (normEdKey != "" && existing.OpenLibraryKey == normEdKey) ||
+					(cleanISBN != "" && (existing.ISBN13 == cleanISBN || existing.ISBN10 == cleanISBN)) {
+					editionID = existing.ID
+					break
+				}
+			}
+			if editionID == 0 {
+				// Strictly read-only lookup; validate parent work BEFORE creating any user-local EditionDelta.
+				lw, led, _, err := s.cat.LookupRemoteBookReadOnly(r.Context(), workKey, editionKey, isbn)
+				if err != nil {
+					s.setFlash(w, "err", "Could not fetch edition details from Open Library.")
+					http.Redirect(w, r, "/add", http.StatusSeeOther)
+					return
+				}
+				if lw.Key != "" {
+					if resolvedID, found := s.svc.ResolveWorkByKey(lw.Key); !found || resolvedID != targetWork.ID {
+						s.setFlash(w, "err", "Open Library edition belongs to a different work.")
+						http.Redirect(w, r, "/add", http.StatusSeeOther)
+						return
+					}
+				}
+				if led.OpenLibraryKey != "" || led.ISBN13 != "" || led.ISBN10 != "" || led.Format != model.FormatUnknown {
+					createdEd, err := s.svc.CreateUserEdition(user.ID, targetWork.ID, service.CreateUserEditionInput{
+						Title:          led.Title,
+						Format:         led.Format,
+						ISBN13:         led.ISBN13,
+						ISBN10:         led.ISBN10,
+						ASIN:           led.ASIN,
+						OpenLibraryKey: led.OpenLibraryKey,
+						PageCount:      led.PageCount,
+						AudioSeconds:   led.AudioSeconds,
+						Publisher:      led.Publisher,
+						PublishYear:    led.PublishYear,
+						Abridged:       led.Abridged,
+						Language:       led.Language,
+						Contributors:   led.Contributors,
+					})
+					if err != nil {
+						s.setFlash(w, "err", "Could not save edition details.")
+						http.Redirect(w, r, "/add", http.StatusSeeOther)
+						return
+					}
+					editionID = createdEd.ID
+				} else if defEd, ok := s.defaultWorkEditionForUser(targetWork.ID, user.ID); ok {
+					editionID = defEd.ID
+				}
+			}
+		}
+	} else if workID == 0 && (workKey != "" || editionKey != "" || isbn != "") {
+		if workKey != "" {
+			if resolvedID, found := s.svc.ResolveWorkByKey(workKey); found {
+				workID = resolvedID
+			}
+		}
+		if workID == 0 && isbn != "" {
+			if cleanISBN := model.ValidISBN(isbn); cleanISBN != "" {
+				if ed, found := s.st.FindEditionByISBN(cleanISBN); found {
+					workID = ed.WorkID
+					editionID = ed.ID
+				}
+			}
+		}
+		if workID == 0 {
+			// L2 archive or remote OL hits NEVER mutate global L1: resolve read-only
+			// and create a strictly private user-local work + SubmissionNewWork.
+			lw, led, lmeta, err := s.cat.LookupRemoteBookReadOnly(r.Context(), workKey, editionKey, isbn)
 			if err != nil {
 				s.setFlash(w, "err", "Could not fetch book details from Open Library.")
 				http.Redirect(w, r, "/add", http.StatusSeeOther)
 				return
 			}
-			workID = work.ID
-			editionID = ed.ID
-		}
-	} else if workID == 0 && (workKey != "" || editionKey != "" || isbn != "") {
-		work, ed, err := s.cat.MaterializeOpenLibrary(r.Context(), workKey, editionKey, isbn)
-		if err != nil {
-			s.setFlash(w, "err", "Could not fetch book details from Open Library.")
-			http.Redirect(w, r, "/add", http.StatusSeeOther)
+			pages := led.PageCount
+			if pages == 0 && led.Format != model.FormatAudiobook {
+				pages = lw.MedianPages
+			}
+			created, err := s.svc.CreateUserWorkAndAdd(user.ID, service.CreateUserWorkAndAddInput{
+				Title:          lw.Title,
+				Subtitle:       lmeta.Subtitle,
+				Authors:        lw.Authors,
+				Contributors:   led.Contributors,
+				ISBN13:         led.ISBN13,
+				ISBN10:         led.ISBN10,
+				Year:           lw.Year,
+				SeriesName:     lmeta.SeriesName,
+				SeriesPosition: lmeta.SeriesPosition,
+				PageCount:      pages,
+				AudioSeconds:   led.AudioSeconds,
+				Format:         led.Format,
+				Publisher:      led.Publisher,
+				Language:       led.Language,
+				Description:    lmeta.Description,
+				Subjects:       lmeta.Subjects,
+				Status:         status,
+				L2WorkKey:      firstNonEmpty(lw.Key, workKey),
+				Source:         "web_add_post",
+			})
+			if err != nil {
+				s.setFlash(w, "err", "Could not add book to your shelf.")
+				http.Redirect(w, r, "/add", http.StatusSeeOther)
+				return
+			}
+			s.setFlash(w, "msg", "Added to your shelf.")
+			http.Redirect(w, r, fmt.Sprintf("/book/%d", created.Work.ID), http.StatusSeeOther)
 			return
 		}
-		workID = work.ID
-		editionID = ed.ID
 	}
 	if workID == 0 {
 		s.setFlash(w, "err", "Missing book identifier.")
@@ -4400,6 +4945,19 @@ func (s *Server) findManualDuplicate(title string, authors []string) *duplicateW
 	return nil
 }
 
+func (s *Server) renderAddManualError(w http.ResponseWriter, r *http.Request, user model.User, sess model.Session, form manualBookForm, errMsg string) {
+	pb := s.baseData(w, r, "Add Books — HashBooks", "add", &user, &sess, "logout", "add_manual")
+	pb.FlashErr = errMsg
+	data := addPageData{
+		pageBase: pb,
+		AddCSRF:  service.SignCSRF(sess.CSRFSecret, "add"),
+		Formats:  allFormatOptions,
+		Statuses: allStatusOptions,
+		Manual:   form,
+	}
+	s.render(w, "add.html", http.StatusBadRequest, data)
+}
+
 func (s *Server) handleAddManual(w http.ResponseWriter, r *http.Request) {
 	sess, user, ok := s.requireSession(w, r)
 	if !ok {
@@ -4422,11 +4980,11 @@ func (s *Server) handleAddManual(w http.ResponseWriter, r *http.Request) {
 		Format:         strings.TrimSpace(r.FormValue("format")),
 		Status:         strings.TrimSpace(r.FormValue("status")),
 		Description:    strings.TrimSpace(r.FormValue("description")),
+		L2WorkKey:      model.NormalizeOLWorkKey(r.FormValue("l2_work_key")),
 	}
 	title := form.Title
 	if title == "" {
-		s.setFlash(w, "err", "Book title is required.")
-		http.Redirect(w, r, "/add", http.StatusSeeOther)
+		s.renderAddManualError(w, r, user, sess, form, "Book title is required.")
 		return
 	}
 	var authors []string
@@ -4436,74 +4994,45 @@ func (s *Server) handleAddManual(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	contributors := parseManualContributors(form.Contributors)
-	var year int16
-	if form.Year != "" {
-		if y, err := strconv.Atoi(form.Year); err == nil && y != 0 && y >= -32768 && y <= 9999 {
-			year = int16(y)
-		}
+	year, errMsg := parseOptionalYearInput(form.Year, false)
+	if errMsg != "" {
+		s.renderAddManualError(w, r, user, sess, form, errMsg)
+		return
 	}
-	var pages uint32
-	if form.Pages != "" {
-		if p, err := strconv.ParseUint(form.Pages, 10, 32); err == nil {
-			pages = uint32(p)
-		}
+	pages, errMsg := parseOptionalPagesInput(form.Pages)
+	if errMsg != "" {
+		s.renderAddManualError(w, r, user, sess, form, errMsg)
+		return
 	}
-	var audioSecs uint32
-	if form.AudioMinutes != "" {
-		if m, err := strconv.ParseUint(form.AudioMinutes, 10, 32); err == nil {
-			audioSecs = uint32(m) * 60
-		}
+	audioSecs, errMsg := parseOptionalAudioDurationInput("", form.AudioMinutes)
+	if errMsg != "" {
+		s.renderAddManualError(w, r, user, sess, form, errMsg)
+		return
 	}
-	format, _ := parseFormat(form.Format)
+	format, errMsg := parseOptionalFormatInput(form.Format)
+	if errMsg != "" {
+		s.renderAddManualError(w, r, user, sess, form, errMsg)
+		return
+	}
 	status := model.StatusTBR
-	if parsed, valid := parseStatus(form.Status); valid {
+	if form.Status != "" {
+		parsed, valid := parseStatus(form.Status)
+		if !valid {
+			s.renderAddManualError(w, r, user, sess, form, "Invalid reading status.")
+			return
+		}
 		status = parsed
 	}
-	var isbn13, isbn10 string
-	if isbn := model.ValidISBN(form.ISBN); isbn != "" {
-		switch len(isbn) {
-		case 13:
-			isbn13 = isbn
-		case 10:
-			isbn10 = isbn
-			isbn13, _ = model.ISBN10To13(isbn)
-		}
-	}
-
-	var rnd [8]byte
-	_, _ = rand.Read(rnd[:])
-	workInput := model.Work{
-		Key:         "manual:" + hex.EncodeToString(rnd[:]),
-		Title:       title,
-		Authors:     authors,
-		Year:        year,
-		MedianPages: pages,
-	}
-	ed := model.Edition{
-		WorkID:       1, // validated prior to PutWork; overwritten with saved work.ID below
-		Title:        title,
-		Format:       format,
-		ISBN13:       isbn13,
-		ISBN10:       isbn10,
-		PageCount:    pages,
-		AudioSeconds: audioSecs,
-		PublishYear:  year,
-		Contributors: contributors,
-	}
-	if err := workInput.Validate(); err != nil {
-		s.setFlash(w, "err", "Could not save manual book.")
-		http.Redirect(w, r, "/add", http.StatusSeeOther)
-		return
-	}
-	if err := ed.Validate(); err != nil {
-		s.setFlash(w, "err", "Invalid edition details.")
-		http.Redirect(w, r, "/add", http.StatusSeeOther)
+	isbn13, isbn10, errMsg := parseOptionalISBNInput(form.ISBN)
+	if errMsg != "" {
+		s.renderAddManualError(w, r, user, sess, form, errMsg)
 		return
 	}
 
-	// ISBN uniqueness is enforced unconditionally (even with allow_duplicate=1)
-	// before creating any work so conflicts never orphan catalog records.
-	if conflict := s.findISBNConflict(ed.ISBN13, ed.ISBN10); conflict != nil {
+	// ISBN uniqueness against global L1 is checked unconditionally (even with
+	// allow_duplicate=1) before creating any user-local work so users can jump
+	// straight to the shared catalog entry instead of creating duplicates.
+	if conflict := s.findISBNConflict(isbn13, isbn10); conflict != nil {
 		data := addPageData{
 			pageBase:   s.baseData(w, r, "Add Books — HashBooks", "add", &user, &sess, "logout", "add_manual"),
 			AddCSRF:    service.SignCSRF(sess.CSRFSecret, "add"),
@@ -4531,46 +5060,35 @@ func (s *Server) handleAddManual(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	work, err := s.st.PutWork(workInput)
+	source := "web_manual"
+	if form.L2WorkKey != "" {
+		source = "web_l2_prefill"
+	}
+	created, err := s.svc.CreateUserWorkAndAdd(user.ID, service.CreateUserWorkAndAddInput{
+		Title:          title,
+		Subtitle:       form.Subtitle,
+		Authors:        authors,
+		Contributors:   contributors,
+		ISBN13:         isbn13,
+		ISBN10:         isbn10,
+		Year:           year,
+		SeriesName:     form.SeriesName,
+		SeriesPosition: form.SeriesPosition,
+		PageCount:      pages,
+		AudioSeconds:   audioSecs,
+		Format:         format,
+		Description:    form.Description,
+		Status:         status,
+		L2WorkKey:      form.L2WorkKey,
+		Source:         source,
+	})
 	if err != nil {
 		s.setFlash(w, "err", "Could not save manual book.")
 		http.Redirect(w, r, "/add", http.StatusSeeOther)
 		return
 	}
-	var metaErr bool
-	if form.Subtitle != "" || form.Description != "" || form.SeriesName != "" || form.SeriesPosition != "" {
-		if err := s.st.PutWorkMeta(model.WorkMeta{
-			WorkID:         work.ID,
-			Subtitle:       form.Subtitle,
-			Description:    form.Description,
-			SeriesName:     form.SeriesName,
-			SeriesPosition: form.SeriesPosition,
-		}); err != nil {
-			metaErr = true
-		}
-	}
-	ed.WorkID = work.ID
-	savedEd, err := s.st.PutEdition(ed)
-	if err != nil {
-		s.setFlash(w, "err", "Could not save edition details.")
-		http.Redirect(w, r, "/add", http.StatusSeeOther)
-		return
-	}
-	if _, err := s.svc.AddBook(user.ID, service.AddBookInput{
-		WorkID:    work.ID,
-		EditionID: savedEd.ID,
-		Status:    status,
-	}); err != nil {
-		s.setFlash(w, "err", "Could not add manual book to your shelf.")
-		http.Redirect(w, r, "/add", http.StatusSeeOther)
-		return
-	}
-	if metaErr {
-		s.setFlash(w, "err", "Book added, but additional metadata could not be saved.")
-	} else {
-		s.setFlash(w, "msg", "Book added to your shelf.")
-	}
-	http.Redirect(w, r, fmt.Sprintf("/book/%d", work.ID), http.StatusSeeOther)
+	s.setFlash(w, "msg", "Book added to your shelf.")
+	http.Redirect(w, r, fmt.Sprintf("/book/%d", created.Work.ID), http.StatusSeeOther)
 }
 
 // ---------- Import & Review Queue ----------

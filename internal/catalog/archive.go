@@ -210,7 +210,7 @@ func (c *Catalog) archiveWorkToHit(rec olarchive.WorkRecord, edNum uint32, isbn 
 			if len(local.Authors) == 0 && len(rec.Authors) > 0 {
 				local.Authors = cleanStrings(rec.Authors)
 			}
-			return SearchHit{Work: local, Edition: edition, EditionCount: len(rec.Editions)}, meta
+			return SearchHit{Work: local, Edition: edition, EditionCount: len(rec.Editions), FromArchive: edition.ID == 0}, meta
 		}
 	}
 	w := model.Work{
@@ -225,7 +225,181 @@ func (c *Catalog) archiveWorkToHit(rec olarchive.WorkRecord, edNum uint32, isbn 
 	if w.Year == 0 {
 		w.Year = edition.PublishYear
 	}
-	return SearchHit{Work: w, Edition: edition, EditionCount: len(rec.Editions)}, meta
+	return SearchHit{Work: w, Edition: edition, EditionCount: len(rec.Editions), FromArchive: true}, meta
+}
+
+// LookupL2Work performs a strictly read-only lookup in the local L2 Open Library
+// archive (ol-archive.bin) by workKey, editionKey, or isbn without mutating
+// global L1 store state and without issuing any network requests. Explicit
+// workKey/editionKey/isbn arguments must be valid and mutually consistent; a
+// default archive edition is chosen only when no explicit editionKey or isbn
+// was supplied.
+func (c *Catalog) LookupL2Work(workKey, editionKey, isbn string) (model.Work, model.Edition, model.WorkMeta, bool, error) {
+	if c == nil || c.opts.OLArchive == nil {
+		return model.Work{}, model.Edition{}, model.WorkMeta{}, false, nil
+	}
+	if strings.TrimSpace(workKey) != "" {
+		workKey = model.NormalizeOLWorkKey(workKey)
+		if workKey == "" {
+			return model.Work{}, model.Edition{}, model.WorkMeta{}, false, store.ErrInvalid
+		}
+	} else {
+		workKey = ""
+	}
+	if strings.TrimSpace(editionKey) != "" {
+		editionKey = model.NormalizeOLEditionKey(editionKey)
+		if editionKey == "" {
+			return model.Work{}, model.Edition{}, model.WorkMeta{}, false, store.ErrInvalid
+		}
+	} else {
+		editionKey = ""
+	}
+	if strings.TrimSpace(isbn) != "" {
+		isbn = model.ValidISBN(isbn)
+		if isbn == "" {
+			return model.Work{}, model.Edition{}, model.WorkMeta{}, false, store.ErrInvalid
+		}
+	} else {
+		isbn = ""
+	}
+
+	var (
+		rec   olarchive.WorkRecord
+		edNum uint32
+		found bool
+		err   error
+	)
+	switch {
+	case editionKey != "":
+		parsed, ok := olarchive.ParseOLEditionNum(editionKey)
+		if !ok {
+			return model.Work{}, model.Edition{}, model.WorkMeta{}, false, store.ErrInvalid
+		}
+		edNum = parsed
+		rec, found, err = c.opts.OLArchive.LookupEdition(edNum)
+	case isbn != "":
+		isbnNum, ok := olarchive.ParseISBN13(isbn)
+		if !ok {
+			return model.Work{}, model.Edition{}, model.WorkMeta{}, false, store.ErrInvalid
+		}
+		rec, edNum, found, err = c.opts.OLArchive.LookupISBN13(isbnNum)
+	case workKey != "":
+		workNum, ok := olarchive.ParseOLWorkNum(workKey)
+		if !ok {
+			return model.Work{}, model.Edition{}, model.WorkMeta{}, false, store.ErrInvalid
+		}
+		rec, found, err = c.opts.OLArchive.LookupWork(workNum)
+	default:
+		return model.Work{}, model.Edition{}, model.WorkMeta{}, false, nil
+	}
+	if err != nil || !found {
+		return model.Work{}, model.Edition{}, model.WorkMeta{}, false, err
+	}
+
+	resolvedWorkKey := archiveWorkKey(rec.OLWorkNum)
+	if workKey != "" && resolvedWorkKey != "" && workKey != resolvedWorkKey {
+		id1, ok1 := c.resolveWorkIDByKeyOrAlias(workKey)
+		id2, ok2 := c.resolveWorkIDByKeyOrAlias(resolvedWorkKey)
+		if !ok1 || !ok2 || id1 != id2 {
+			return model.Work{}, model.Edition{}, model.WorkMeta{}, false, store.ErrConflict
+		}
+	}
+
+	meta := archiveMetaFromWork(rec)
+	var ed model.Edition
+	switch {
+	case edNum != 0:
+		edRec, ok := pickArchiveEdition(rec, edNum, "")
+		if !ok {
+			return model.Work{}, model.Edition{}, model.WorkMeta{}, false, nil
+		}
+		if isbn != "" && !archiveEditionMatchesISBN(edRec, isbn) {
+			return model.Work{}, model.Edition{}, model.WorkMeta{}, false, store.ErrConflict
+		}
+		ed = archiveEditionToModel(edRec, 0)
+	case isbn != "":
+		edRec, ok := pickArchiveEdition(rec, 0, isbn)
+		if !ok {
+			return model.Work{}, model.Edition{}, model.WorkMeta{}, false, nil
+		}
+		ed = archiveEditionToModel(edRec, 0)
+	default:
+		if edRec, ok := pickArchiveEdition(rec, 0, ""); ok {
+			ed = archiveEditionToModel(edRec, 0)
+		} else {
+			ed = model.Edition{
+				Title:  model.NormalizeWhitespace(rec.Title),
+				Format: model.FormatUnknown,
+			}
+		}
+	}
+	ed.OpenLibraryCoverID = 0
+	ed.CoverSHA256 = [32]byte{}
+	if ed.ISBN13 != "" && ed.ISBN10 == "" {
+		ed.ISBN10, _ = model.ISBN13To10(ed.ISBN13)
+	}
+
+	w := model.Work{
+		Key:            resolvedWorkKey,
+		Title:          model.NormalizeWhitespace(rec.Title),
+		Authors:        cleanStrings(rec.Authors),
+		Year:           rec.FirstPublishYear,
+		MedianPages:    archiveMedianPages(rec.Editions),
+		GenreThemes:    MapSubjectsToGenres(meta.Subjects),
+		SeedPopularity: rec.SeedPopularity,
+	}
+	if w.Year == 0 {
+		w.Year = ed.PublishYear
+	}
+	if err := w.Validate(); err != nil {
+		return model.Work{}, model.Edition{}, model.WorkMeta{}, false, nil
+	}
+	return w, ed, meta, true, nil
+}
+
+// LookupRemoteBookReadOnly resolves Open Library metadata for a work/edition/ISBN
+// from the local L2 archive first (zero network) and falls back to read-only L3
+// Open Library HTTP when enabled. It never writes to or mutates global L1 state.
+func (c *Catalog) LookupRemoteBookReadOnly(ctx context.Context, workKey, editionKey, isbn string) (model.Work, model.Edition, model.WorkMeta, error) {
+	if c == nil {
+		return model.Work{}, model.Edition{}, model.WorkMeta{}, store.ErrNotFound
+	}
+	if strings.TrimSpace(workKey) != "" {
+		workKey = model.NormalizeOLWorkKey(workKey)
+		if workKey == "" {
+			return model.Work{}, model.Edition{}, model.WorkMeta{}, store.ErrInvalid
+		}
+	} else {
+		workKey = ""
+	}
+	if strings.TrimSpace(editionKey) != "" {
+		editionKey = model.NormalizeOLEditionKey(editionKey)
+		if editionKey == "" {
+			return model.Work{}, model.Edition{}, model.WorkMeta{}, store.ErrInvalid
+		}
+	} else {
+		editionKey = ""
+	}
+	if strings.TrimSpace(isbn) != "" {
+		isbn = model.ValidISBN(isbn)
+		if isbn == "" {
+			return model.Work{}, model.Edition{}, model.WorkMeta{}, store.ErrInvalid
+		}
+	} else {
+		isbn = ""
+	}
+	if w, ed, meta, found, err := c.LookupL2Work(workKey, editionKey, isbn); err != nil {
+		return model.Work{}, model.Edition{}, model.WorkMeta{}, err
+	} else if found {
+		return w, ed, meta, nil
+	}
+	hit, meta, err := c.remoteBookWith(context.WithValue(ctx, longLookup{}, true), workKey, editionKey, isbn, nil, nil)
+	if err != nil {
+		return model.Work{}, model.Edition{}, model.WorkMeta{}, remoteBookError{err}
+	}
+	hit.Edition.OpenLibraryCoverID = 0
+	hit.Edition.CoverSHA256 = [32]byte{}
+	return hit.Work, hit.Edition, meta, nil
 }
 
 func (c *Catalog) archiveLookupISBN(isbn string) (SearchHit, model.WorkMeta, bool, error) {

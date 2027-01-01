@@ -634,6 +634,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /book/{id}/translator", s.handleBookTranslator)
 	s.mux.HandleFunc("POST /book/{id}/shelves", s.handleBookShelves)
 	s.mux.HandleFunc("POST /book/{id}/edition", s.handleBookEdition)
+	s.mux.HandleFunc("POST /book/{id}/edition/new", s.handleBookEditionNew)
+	s.mux.HandleFunc("POST /book/{id}/format", s.handleBookFormat)
 	s.mux.HandleFunc("POST /book/{id}/cover/refetch", s.handleBookCoverRefetch)
 	s.mux.HandleFunc("POST /book/{id}/favorite", s.handleBookFavorite)
 	s.mux.HandleFunc("POST /book/{id}/remove", s.handleBookRemove)

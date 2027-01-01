@@ -623,6 +623,16 @@ func TestEndToEndFlowsAndImportAndMCPToken(t *testing.T) {
 	}
 
 	// 6. Queued background CSV Import + Zero-JS meta-refresh + Review Queue resolve.
+	// Seed one global L1 catalog work so row 1 matches global L1 while step 3's manual
+	// book remains strictly user-local (never polluting global L1).
+	if _, err := env.st.PutWork(model.Work{
+		Key:     "/works/OL59863W",
+		Title:   "The Left Hand of Darkness",
+		Authors: []string{"Ursula K. Le Guin"},
+		Year:    1969,
+	}); err != nil {
+		t.Fatalf("seed global L1 work for import: %v", err)
+	}
 	importHTML := env.get("/import", sid).Body.String()
 	impCSRF := extractCSRFForAction(t, importHTML, "/import")
 	var mp bytes.Buffer
@@ -630,7 +640,7 @@ func TestEndToEndFlowsAndImportAndMCPToken(t *testing.T) {
 	_ = mw.WriteField("csrf", impCSRF)
 	fw, _ := mw.CreateFormFile("file", "goodreads.csv")
 	_, _ = fw.Write([]byte("Book Id,Title,Author,ISBN,ISBN13,My Rating,Binding,Exclusive Shelf\n" +
-		"1,The Dispossessed,Ursula K. Le Guin,,,5,Paperback,read\n" +
+		"1,The Left Hand of Darkness,Ursula K. Le Guin,,,5,Paperback,read\n" +
 		"2,Mystery Novel Unknown,Jane Doe,,,4,Hardcover,to-read\n"))
 	_ = mw.Close()
 
@@ -1650,9 +1660,12 @@ func TestRemoteEditionsAndCoverPreviewAndGzip(t *testing.T) {
 	if afterDetail.UserBook.Rating != rating || afterDetail.UserBookText.ReviewText != review {
 		t.Fatalf("rating/review lost after edition switch: rating=%v review=%q", afterDetail.UserBook.Rating, afterDetail.UserBookText.ReviewText)
 	}
-	switchedEd, _ := st.GetEdition(afterDetail.UserBook.EditionID)
-	if switchedEd.OpenLibraryKey != "/books/OL421M" {
-		t.Fatalf("expected switched edition /books/OL421M, got %q", switchedEd.OpenLibraryKey)
+	if _, leaked := st.GetEdition(afterDetail.UserBook.EditionID); leaked {
+		t.Fatalf("remote edition switch mutated global L1 for edition %d", afterDetail.UserBook.EditionID)
+	}
+	switchedEd, _ := st.GetEditionForUser(afterDetail.UserBook.EditionID, alice.ID)
+	if switchedEd.OpenLibraryKey != "/books/OL421M" || switchedEd.OwnerUserID != alice.ID || switchedEd.Flags != model.EditionFlagDelta {
+		t.Fatalf("expected user-local delta /books/OL421M, got %+v", switchedEd)
 	}
 	if switchedEd.ISBN13 == "9780000000002" {
 		t.Fatalf("fake user-submitted ISBN was attached to materialized edition!")
@@ -2906,7 +2919,7 @@ func TestAddLiveISBNAndRemoteEditionForLocalWork(t *testing.T) {
 	}
 	csrf := extractCSRFForAction(t, body, "/add")
 
-	// 3. POST /add materializes the new remote edition instead of reusing localEd.
+	// 3. POST /add creates a user-local EditionDelta for the new remote edition without mutating global L1.
 	form := url.Values{
 		"csrf":        {csrf},
 		"work_id":     {fmt.Sprintf("%d", localWork.ID)},
@@ -2919,18 +2932,25 @@ func TestAddLiveISBNAndRemoteEditionForLocalWork(t *testing.T) {
 	if post.Code != http.StatusSeeOther || post.Header().Get("Location") != fmt.Sprintf("/book/%d", localWork.ID) {
 		t.Fatalf("POST /add = %d (%q)", post.Code, post.Header().Get("Location"))
 	}
-	eds := st.ListEditions(localWork.ID)
+	if globalEds := st.ListEditions(localWork.ID); len(globalEds) != 1 {
+		t.Fatalf("POST /add mutated global L1 editions: got %d, want 1", len(globalEds))
+	}
+	_, readerUser, err := svc.AuthenticateSession(sid.Value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eds := st.ListEditionsForUser(localWork.ID, readerUser.ID)
 	if len(eds) != 2 {
-		t.Fatalf("expected 2 editions after materializing remote edition, got %d: %+v", len(eds), eds)
+		t.Fatalf("expected 2 editions visible to owner after user-local delta creation, got %d: %+v", len(eds), eds)
 	}
 	var materialized bool
 	for _, ed := range eds {
-		if ed.OpenLibraryKey == "/books/OL999M" && ed.ISBN13 == "9780441172719" {
+		if ed.OpenLibraryKey == "/books/OL999M" && ed.ISBN13 == "9780441172719" && ed.OwnerUserID == readerUser.ID && ed.Flags == model.EditionFlagDelta {
 			materialized = true
 		}
 	}
 	if !materialized {
-		t.Fatalf("remote edition /books/OL999M was not materialized: %+v", eds)
+		t.Fatalf("remote edition /books/OL999M was not saved as user-local delta: %+v", eds)
 	}
 }
 

@@ -26,6 +26,7 @@
       <div class="row">
         {{if .Detail.HasUserBook}}
           <span class="badge badge-{{.StatusKey}}">{{statusName .Detail.UserBook.Status}}</span>
+          {{if .Detail.Format}}<span class="badge">{{formatName .Detail.Format}}{{if .Detail.FormatOverride}} (custom){{end}}</span>{{end}}
           {{if .Detail.UserBook.Rating}}<span class="badge badge-star">&#9733; {{ratingStr .Detail.UserBook.Rating}}</span>{{end}}
           {{if .Detail.UserBook.Favorite}}<span class="badge">Favorite{{if .Detail.UserBook.FavoriteRank}} #{{.Detail.UserBook.FavoriteRank}}{{end}}</span>{{end}}
           {{range .Detail.Shelves}}<a class="tag" href="/shelf?shelf={{.Slot}}">{{.Name}}</a>{{end}}
@@ -265,10 +266,9 @@
         </form>
       </div>
 
-      {{if or .Detail.Editions .IsOLWork}}
       <div id="editions" class="stack">
         <div class="row-between">
-          <h3>Edition</h3>
+          <h3>Edition &amp; Format</h3>
           {{if .IsOLWork}}
             {{if .ShowRemoteEditions}}
               <a class="small" href="/book/{{.Detail.Work.ID}}#editions">Hide Open Library editions</a>
@@ -283,13 +283,93 @@
           <select name="edition_id" aria-label="Choose edition">
             {{range .Detail.Editions}}
               <option value="{{.ID}}"{{if eq .ID $.Detail.UserBook.EditionID}} selected{{end}}>
-                {{formatName .Format}}{{if .PublishYear}} ({{yearStr .PublishYear}}){{end}}{{if .PageCount}} &middot; {{.PageCount}}p{{end}}{{if .ISBN13}} &middot; {{.ISBN13}}{{end}}
+                {{formatName .Format}}{{if .PublishYear}} ({{yearStr .PublishYear}}){{end}}{{if .PageCount}} &middot; {{.PageCount}}p{{end}}{{if .ISBN13}} &middot; {{.ISBN13}}{{end}}{{if .OwnerUserID}} (My edition){{end}}
               </option>
             {{end}}
           </select>
           <button class="btn btn-sm" type="submit">Switch</button>
         </form>
         {{end}}
+        <form method="post" action="/book/{{.Detail.Work.ID}}/format" class="row">
+          <input type="hidden" name="csrf" value="{{.CSRFFormat}}">
+          <label class="small muted" for="book-format">Format</label>
+          <select id="book-format" name="format">
+            <option value=""{{if eq .FormatOverrideKey ""}} selected{{end}}>Edition default{{if .CurrentEdition.Format}} ({{formatName .CurrentEdition.Format}}){{end}}</option>
+            {{range .Formats}}
+              <option value="{{.Value}}"{{if eq $.FormatOverrideKey .Value}} selected{{end}}>{{.Label}}</option>
+            {{end}}
+          </select>
+          <button class="btn btn-sm" type="submit">Save format</button>
+        </form>
+        <details>
+          <summary class="small muted">Add my edition</summary>
+          <form method="post" action="/book/{{.Detail.Work.ID}}/edition/new" class="stack">
+            <input type="hidden" name="csrf" value="{{.CSRFEditionNew}}">
+            <p class="tiny muted">Saved privately to your library and queued for catalog review. Never modifies the shared catalog.</p>
+            <div class="grid-2">
+              <div class="field">
+                <label for="ed-title">Edition title (optional)</label>
+                <input id="ed-title" name="title" type="text" placeholder="{{.Detail.Work.Title}}">
+              </div>
+              <div class="field">
+                <label for="ed-format">Format</label>
+                <select id="ed-format" name="format">
+                  <option value="">Unspecified</option>
+                  {{range .Formats}}<option value="{{.Value}}">{{.Label}}</option>{{end}}
+                </select>
+              </div>
+              <div class="field">
+                <label for="ed-isbn">ISBN-10 or ISBN-13</label>
+                <input id="ed-isbn" name="isbn" type="text">
+              </div>
+              <div class="field">
+                <label for="ed-asin">ASIN (optional)</label>
+                <input id="ed-asin" name="asin" type="text" maxlength="32">
+              </div>
+              <div class="field">
+                <label for="ed-pages">Pages</label>
+                <input id="ed-pages" name="pages" type="number" min="0" inputmode="numeric">
+              </div>
+              <div class="field">
+                <label for="ed-year">Publish year</label>
+                <input id="ed-year" name="publish_year" type="number" min="-32768" max="9999">
+              </div>
+              <div class="field">
+                <label for="ed-audio-hours">Audio hours</label>
+                <input id="ed-audio-hours" name="audio_hours" type="number" min="0" step="any" inputmode="decimal">
+              </div>
+              <div class="field">
+                <label for="ed-audio-minutes">Audio minutes</label>
+                <input id="ed-audio-minutes" name="audio_minutes" type="number" min="0" inputmode="numeric">
+              </div>
+              <div class="field">
+                <label for="ed-publisher">Publisher</label>
+                <input id="ed-publisher" name="publisher" type="text">
+              </div>
+              <div class="field">
+                <label for="ed-language">Language (e.g. eng, spa)</label>
+                <input id="ed-language" name="language" type="text" maxlength="16">
+              </div>
+              <div class="field">
+                <label for="ed-abridged">Edition text (optional)</label>
+                <select id="ed-abridged" name="abridged">
+                  <option value="">Unspecified</option>
+                  <option value="unabridged">Full / complete</option>
+                  <option value="abridged">Shortened / condensed</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="ed-narrator">Narrator (optional)</label>
+                <input id="ed-narrator" name="narrator" type="text">
+              </div>
+              <div class="field">
+                <label for="ed-translator">Translator (optional)</label>
+                <input id="ed-translator" name="translator" type="text">
+              </div>
+            </div>
+            <button class="btn btn-sm" type="submit">Add my edition</button>
+          </form>
+        </details>
         {{if .ShowRemoteEditions}}
           {{if .RemoteEditionsErr}}
             <p class="small muted">{{.RemoteEditionsErr}}</p>
@@ -331,7 +411,6 @@
           {{end}}
         {{end}}
       </div>
-      {{end}}
 
       <details>
         <summary class="small muted">{{if .Detail.Translator}}Edit translation{{else}}Add translation{{end}}</summary>
